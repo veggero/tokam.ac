@@ -110,8 +110,11 @@ Office.Popover {
         gallery.picked(shape)
         if (atOnce) drawer.putInMiddle(shape)
         else drawer.start(shape, on)
-        gallery.close()
+        // A second click still finds its button: one on a popover that is closing goes nowhere.
+        if (atOnce) gallery.close()
+        else away.restart()
     }
+    Timer { id: away; interval: 250; onTriggered: gallery.close() }
     // A popup gives the keys back to who had them, after its last frame.
     onClosed: {
         if (drawer.shape) drawer.forceActiveFocus(Qt.OtherFocusReason)
@@ -192,9 +195,10 @@ Office.Popover {
                                     icon.height: Kirigami.Units.iconSizes.smallMedium
                                     icon.color: Kirigami.Theme.textColor
                                     ToolTip.text: button.text
-                                    ToolTip.visible: button.hovered || button.current
+                                    // Not while a word is typed: it would be over the field.
+                                    ToolTip.visible: button.hovered || (button.current && gallery.moved)
                                     ToolTip.delay: Kirigami.Units.toolTipDelay
-                                    onClicked: gallery.take(button.modelData, false, button.mapToItem(null, button.pressX, button.pressY))
+                                    onClicked: gallery.take(button.modelData, false, button.mapToGlobal(button.pressX, button.pressY))
                                     onDoubleClicked: gallery.take(button.modelData, true)
                                 }
                             }

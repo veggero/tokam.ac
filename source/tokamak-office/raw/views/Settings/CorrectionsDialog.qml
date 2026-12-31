@@ -56,8 +56,7 @@ Kirigami.Dialog {
             TabButton { text: i18nc("@title:tab what is corrected while typing", "Corrections") }
             TabButton { text: i18nc("@title:tab words replaced while typing", "Replacements") }
         }
-        SwipeView {
-            interactive: false
+        Office.PageStack {
             clip: true
             Layout.fillWidth: true
             Layout.fillHeight: true
@@ -67,7 +66,6 @@ Kirigami.Dialog {
 
             ScrollView {
                 id: page
-                visible: SwipeView.isCurrentItem
                 contentWidth: availableWidth
                 ColumnLayout {
                     width: page.availableWidth
@@ -98,7 +96,6 @@ Kirigami.Dialog {
             }
 
             ColumnLayout {
-                visible: SwipeView.isCurrentItem
                 spacing: 0
                 onVisibleChanged: if (visible) typed.forceActiveFocus()
                 RowLayout {
@@ -184,11 +181,12 @@ Kirigami.Dialog {
                             required property int index
                             width: ListView.view.width
                             highlighted: row.model.typed === typed.text
+                            readonly property color ink: row.highlighted ? Kirigami.Theme.highlightedTextColor : Kirigami.Theme.textColor
                             onClicked: { typed.text = row.model.typed; replacement.text = row.model.replacement; replacement.forceActiveFocus() }
                             contentItem: RowLayout {
                                 spacing: Kirigami.Units.largeSpacing
-                                Label { Layout.preferredWidth: list.width * 0.38; text: row.model.typed; elide: Text.ElideRight; textFormat: Text.PlainText }
-                                Label { Layout.fillWidth: true; text: row.model.replacement; elide: Text.ElideRight; textFormat: Text.PlainText }
+                                Label { Layout.preferredWidth: list.width * 0.38; text: row.model.typed; color: row.ink; elide: Text.ElideRight; textFormat: Text.PlainText }
+                                Label { Layout.fillWidth: true; text: row.model.replacement; color: row.ink; elide: Text.ElideRight; textFormat: Text.PlainText }
                                 Office.TipToolButton {
                                     opacity: row.hovered || row.highlighted || activeFocus ? 1 : 0
                                     icon.name: "edit-delete-remove"

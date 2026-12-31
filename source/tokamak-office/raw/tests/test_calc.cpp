@@ -98,6 +98,10 @@ private Q_SLOTS:
         QCOMPARE(names(), QStringLiteral("Sheet1|Sheet 2|Sheet 3"));
         QVERIFY(call("calc.renameSheet", "{'at':0,'name':'Budget','title':'Rename'}").toBool());
         QVERIFY(!call("calc.renameSheet", "{'at':1,'name':'Budget','title':'Rename'}").toBool());
+        call("calc.moveSheets", "{'sheets':[0],'to':1,'title':'Move'}");
+        QCOMPARE(names(), QStringLiteral("Sheet 2|Budget|Sheet 3"));
+        call("calc.moveSheets", "{'sheets':[1],'to':0,'title':'Move'}");
+        QCOMPARE(names(), QStringLiteral("Budget|Sheet 2|Sheet 3"));
         call("calc.moveSheets", "{'sheets':[0],'to':2,'title':'Move'}");
         QCOMPARE(names(), QStringLiteral("Sheet 2|Sheet 3|Budget"));
         call("calc.moveSheets", "{'sheets':[1,2],'to':0,'title':'Move'}");

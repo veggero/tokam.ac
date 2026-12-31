@@ -43,7 +43,7 @@ Item {
     // Where a connector can hold to: [{ x, y, width, height }] in twips.
     property var places: []
 
-    // `on` is where in the window it was clicked.
+    // `on` is where on the screen it was clicked: the popover is a window of its own.
     function start(shape, on) {
         drawer.points = []
         drawer.dragging = false
@@ -226,8 +226,9 @@ Item {
         }
         onPressed: (mouse) => {
             if (mouse.button === Qt.RightButton) return drawer.byPoints && drawer.points.length > 1 ? drawer.finish() : drawer.stop()
-            const pressed = drawer.mapToItem(null, mouse.x, mouse.y), near = Qt.styleHints.startDragDistance
-            if (Date.now() - drawer.pickedAt < Qt.styleHints.mouseDoubleClickInterval && Math.abs(pressed.x - drawer.pickedOn.x) < near && Math.abs(pressed.y - drawer.pickedOn.y) < near)
+            const pressed = drawer.mapToGlobal(mouse.x, mouse.y), near = Qt.styleHints.startDragDistance
+            // With time to spare: between them the popover closes.
+            if (Date.now() - drawer.pickedAt < Qt.styleHints.mouseDoubleClickInterval * 3 && Math.abs(pressed.x - drawer.pickedOn.x) < near && Math.abs(pressed.y - drawer.pickedOn.y) < near)
                 return drawer.putInMiddle(drawer.shape)
             const here = drawer.view.toDocument(Qt.point(mouse.x, mouse.y))
             if (drawer.byPoints) {

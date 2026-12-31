@@ -1,0 +1,978 @@
+From b109370e724f2fb8933d8a1570484d0d0435a0cb Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Thu, 31 Dec 2026 15:04:54 +0000
+Subject: [PATCH] containments/panel: Keep dragged applets under the pointer
+
+A dragged applet used to be taken out of the layout and centred on the pointer, its
+place in the panel was found again at every move and at the drop, and Escape didn't
+bring it back. Now the applet itself follows the pointer from where it was grabbed,
+on the lifted surface of the style, and its place in the layout is the gap that an
+outline shows. The others move out of the way when it covers them up to the middle,
+so sizes don't make them go back and forth, and it is dropped into the gap.
+
+Flexible spacers become short while they are dragged, as they can be as long as the
+panel. An applet leaves the panel only when the pointer is well outside of it, comes
+back into the gap, and returns to its old place with Escape or when it is not dropped
+on anything. In edit mode applets dropped on a task manager go into the panel, too.
+Ctrl+Shift+arrows move the applet whose popup is open.
+---
+diff --git a/containments/panel/AppletContainer.qml b/containments/panel/AppletContainer.qml
+index fa0e2c65c76f22f826963936685c1ff635d2c860..f34c1279d0f464ed184f0991336605ba978ae880 100644
+--- a/containments/panel/AppletContainer.qml
++++ b/containments/panel/AppletContainer.qml
+@@ -15,17 +15,22 @@ import org.kde.plasma.plasmoid
+ Loader {
+     required property Item applet
+     required property int index
+-    property Item temporarySpacer
+-    property Item dragging
+     property bool isAppletContainer: true
+     property bool isMarginSeparator: ((applet.Plasmoid?.constraintHints & Plasmoid.MarginAreasSeparator) == Plasmoid.MarginAreasSeparator)
+     property int appletIndex: index // To make sure it's always readable even inside other models
+     property bool inThickArea: false
+-    visible: applet.Plasmoid?.status !== PlasmaCore.Types.HiddenStatus || (!Plasmoid.immutable && Plasmoid.userConfiguring) || Containment.corona.editMode;
++    visible: !isAway && (applet.Plasmoid?.status !== PlasmaCore.Types.HiddenStatus || (!Plasmoid.immutable && Plasmoid.userConfiguring) || Containment.corona.editMode)
+ 
+-    //when the applet moves caused by its resize, don't animate.
+-    //this is completely heuristic, but looks way less "jumpy"
+-    property bool movingForResize: false
++    // While it is dragged, it is seen where the pointer is and not where the layout has made room for it
++    property bool isDragged: false
++    property real dragPosition: 0
++    property real dragLength: 0
++    // Where it was grabbed, as a part of its length
++    property real grabbedAt: 0.5
++    // Dragged out of the panel: the others close the gap
++    property bool isAway: false
++    // See LayoutManager.makeRoomFor()
++    property var lastMove: null
+ 
+     property bool wantsToFillWidth: applet?.Layout.fillWidth
+     property bool wantsToFillHeight: applet?.Layout.fillHeight
+diff --git a/containments/panel/ConfigOverlay.qml b/containments/panel/ConfigOverlay.qml
+index 82d282af6e9f42641063b132c601659a0691a86c..69ee9d855ed7dfa307c28256d94168b546fe1ce1 100644
+--- a/containments/panel/ConfigOverlay.qml
++++ b/containments/panel/ConfigOverlay.qml
+@@ -10,7 +10,6 @@ import QtQuick
+ import QtQuick.Layouts
+ import QtQuick.Window
+ 
+-import org.kde.draganddrop as DragDrop
+ import org.kde.plasma.plasmoid
+ import org.kde.plasma.core as PlasmaCore
+ import org.kde.plasma.components as PlasmaComponents3
+@@ -23,108 +22,72 @@ MouseArea {
+     z: 1000
+     hoverEnabled: true
+ 
++    required property ContainmentItem panel
+     required property var layoutManager
+-    required property ListModel appletsModel
+-    required property GridLayout currentLayout
+-    required property Item addWidgetsButton
+-    required property Item lastSpacer
+-    required property DragDrop.DropArea dropArea
+-    required property Component appletContainerComponent
+     required property bool isHorizontal
+-    required property bool reverse
+     required property int rootLength
+ 
++    // The applet that the pointer is on, or whose settings are open
+     property AppletContainer currentApplet
+-    property int draggedItemIndex
+-    property real startDragOffset: 0.0
++    // The pressed applet: it follows the pointer from the beginning
++    property AppletContainer draggedApplet
++    property int indexBeforeDrag
++    // Whether it was moved enough to not be a click
+     property bool dragAndDropping: false
++    // What the pointer has outside of the panel
++    property var dragPicture: null
+     property point __mouseDownPos
+ 
+     property AppletContainer __previousApplet
++    property bool isOverApplet: false
++
++    cursorShape: dragAndDropping ? Qt.ClosedHandCursor : isOverApplet ? Qt.OpenHandCursor : Qt.ArrowCursor
+ 
+     Drag.dragType: Drag.Automatic
+     Drag.active: false
+     Drag.supportedActions: Qt.MoveAction
+     Drag.mimeData: {
+-        "text/x-plasmoidinstanceid": Plasmoid.containment.id+':'+configurationArea.currentApplet?.applet.Plasmoid.id
++        "text/x-plasmoidinstanceid": Plasmoid.containment.id+':'+configurationArea.draggedApplet?.applet.Plasmoid.id
+     }
+-    Drag.onDragFinished: dropEvent => {
+-        if (dropEvent != Qt.MoveAction) {
+-            //currentApplet.applet.plasmoid.internalAction("remove").trigger()
+-            appletsModel.insert(configurationArea.draggedItemIndex - 1, {applet: currentApplet.applet});
++    Drag.onDragFinished: {
++        // Neither moved to another containment nor dropped in this one
++        if (panel.awayApplet) {
++            panel.awayApplet = null;
++            returnDraggedApplet();
+         }
+-        currentApplet.destroy()
+-        configurationArea.dragAndDropping = false
+-        configurationArea.layoutManager.save()
++        draggedApplet = null;
++        dragAndDropping = false;
++    }
++
++    function containerAt(x: real, y: real): AppletContainer {
++        return layoutManager.containers().find(container => isHorizontal
++            ? x >= container.x && x < container.x + container.width
++            : y >= container.y && y < container.y + container.height) ?? null;
+     }
+ 
+     onPositionChanged: mouse => {
+-        if (pressed) {
+-            // We start a drag when the Manhattan length of the mouse travel is more than startDragDistance
+-            if (!configurationArea.dragAndDropping &&
+-                configurationArea.currentApplet &&
+-                Math.abs(mouse.x - __mouseDownPos.x) + Math.abs(mouse.y - __mouseDownPos.y)  > Qt.styleHints.startDragDistance) {
+-                // We set the current applet being dragged as a property of placeHolder
+-                // to be able to read its properties from the LayoutManager
+-                const oldCurrentApplet = currentApplet;
+-                appletsModel.insert(configurationArea.currentApplet.index, {applet: placeHolder});
+-                placeHolder.parent.inThickArea = configurationArea.currentApplet.inThickArea
+-                currentApplet = appletContainerComponent.createObject(dropArea, {applet: configurationArea.currentApplet.applet, x: configurationArea.currentApplet.x,
+-                                                                            y: configurationArea.currentApplet.y, z: 900,
+-                                                                            width: configurationArea.currentApplet.width, height: configurationArea.currentApplet.height, index: -1})
+-                placeHolder.parent.dragging = currentApplet
+-                configurationArea.draggedItemIndex = oldCurrentApplet.index
+-
+-                appletsModel.remove(oldCurrentApplet.index)
+-                configurationArea.dragAndDropping = true
+-
+-                if (Plasmoid.formFactor === PlasmaCore.Types.Vertical) {
+-                    startDragOffset = __mouseDownPos.y - currentApplet.y;
+-                } else {
+-                    startDragOffset = __mouseDownPos.x - currentApplet.x;
+-                }
+-
+-            } else if (configurationArea.dragAndDropping && configurationArea.currentApplet) {
+-                // If the object has been dragged outside of the panel and there's
+-                // a different containment there, we remove it from the panel
+-                // containment and add it to the new one.
+-                var padding = Kirigami.Units.gridUnit * 5;
+-                if (currentApplet && (mouse.x < -padding || mouse.y < -padding ||
+-                    mouse.x > width + padding || mouse.y > height + padding)) {
+-                    configurationArea.currentApplet.grabToImage(result => {
+-                        configurationArea.Drag.imageSource = result.url
+-                        appletsModel.remove((placeHolder.parent as AppletContainer).index)
+-                        currentApplet.visible = false
+-                        configurationArea.Drag.active = true
+-                    })
+-                }
+-                if (Plasmoid.formFactor === PlasmaCore.Types.Vertical && currentApplet) {
+-                    currentApplet.y = mouse.y - startDragOffset;
+-                } else {
+-                    currentApplet.x = mouse.x - startDragOffset;
+-                }
+-
+-                const item = configurationArea.layoutManager.childAtCoordinates(mouse.x, mouse.y);
+-
+-                if (item && item.applet !== placeHolder) {
+-                    var posInItem = mapToItem(item, mouse.x, mouse.y)
+-                    var pos = configurationArea.isHorizontal ? posInItem.x : posInItem.y
+-                    var size = configurationArea.isHorizontal ? item.width : item.height
+-                    if (configurationArea.reverse) {
+-                        pos = size - pos
+-                    }
+-                    if (pos < size / 3) {
+-                        configurationArea.layoutManager.move(placeHolder.parent, item.index)
+-                    } else if (pos > size / 3 * 2) {
+-                        configurationArea.layoutManager.move(placeHolder.parent, item.index+1)
+-                    }
+-                }
++        if (!pressed) {
++            const container = containerAt(mouse.x, mouse.y);
++            isOverApplet = container !== null;
++            if (container) {
++                currentApplet = container;
+             }
++        } else if (draggedApplet && !Drag.active) {
++            // We start a drag when the Manhattan length of the mouse travel is more than startDragDistance
++            if (!dragAndDropping && Math.abs(mouse.x - __mouseDownPos.x) + Math.abs(mouse.y - __mouseDownPos.y) > Qt.styleHints.startDragDistance) {
++                dragAndDropping = true;
++                currentApplet = null;
++                draggedApplet.lift();
++                dragPicture = null;
++                draggedApplet.grabToImage(result => { dragPicture = result; });
++            }
++            draggedApplet.dragTo(isHorizontal ? mouse.x : mouse.y, dragAndDropping);
+ 
+-        } else if (!configurationArea.dragAndDropping) {
+-            const item = currentLayout.childAt(mouse.x, mouse.y);
+-            if (item && item !== lastSpacer) {
+-                currentApplet = item;
++            // Far enough from the panel the applet leaves it, and can be dropped anywhere else. It stays in
++            // the panel until then, as nobody moves the pointer exactly along a thin panel.
++            const padding = Kirigami.Units.gridUnit * 3;
++            if (dragAndDropping && dragPicture && (mouse.x < -padding || mouse.y < -padding || mouse.x > width + padding || mouse.y > height + padding)) {
++                dragOut();
+             }
+         }
+ 
+@@ -150,26 +113,30 @@ MouseArea {
+             showTimer.restart();
+         } else {
+             hideTimer.restart();
+-            dragAndDropping = false;
+         }
+         __previousApplet = currentApplet;
+     }
+ 
+     onPressed: mouse => {
+-        configurationArea.currentApplet = currentLayout.childAt(mouse.x, mouse.y) as AppletContainer;
+-        // BUG 454095: Don't allow dragging lastSpacer as it's not a real applet
+-        if (!configurationArea.currentApplet || configurationArea.currentApplet == lastSpacer || configurationArea.currentApplet == addWidgetsButton) {
+-            configurationArea.currentApplet = null;
++        currentApplet = containerAt(mouse.x, mouse.y);
++        if (!currentApplet) {
+             return;
+         }
+-        __mouseDownPos.x = mouse.x;
+-        __mouseDownPos.y = mouse.y;
++        __mouseDownPos = Qt.point(mouse.x, mouse.y);
++        indexBeforeDrag = currentApplet.index;
++        draggedApplet = currentApplet;
++        draggedApplet.startDragging(isHorizontal ? mouse.x : mouse.y);
+     }
+ 
+-    onReleased: mouse => {
+-        if (configurationArea.dragAndDropping) {
++    onReleased: {
++        if (Drag.active) {
++            return;
++        }
++        if (dragAndDropping) {
+             finishDragOperation();
+-        } else {
++        } else if (draggedApplet) {
++            draggedApplet.stopDragging();
++            draggedApplet = null;
+             tooltip.openedByTap = true;
+             tooltip.raise();
+             hideTimer.stop();
+@@ -177,42 +144,75 @@ MouseArea {
+         }
+     }
+ 
+-    onCanceled: finishDragOperation()
+-
+-    function finishDragOperation() {
+-        // When the applet was dragged out of the panel, Drag.onDragFinished puts it back
+-        if (!configurationArea.dragAndDropping || configurationArea.Drag.active) {
+-            return;
++    onCanceled: {
++        // Outside of the panel the pointer belongs to the drag
++        if (!Drag.active) {
++            cancelDragOperation();
+         }
+-        configurationArea.dragAndDropping = false
+-        if (!currentApplet) {
+-            return;
+-        }
+-        appletsModel.set((placeHolder.parent as AppletContainer).index, {applet: currentApplet.applet})
+-        let newCurrentApplet = currentApplet.applet.parent
+-        newCurrentApplet.animateFrom(currentApplet.x, currentApplet.y)
+-        newCurrentApplet.dragging = null
+-        placeHolder.parent = this
+-        currentApplet.destroy()
+-        configurationArea.layoutManager.save()
+     }
+ 
+-    Item {
+-        id: placeHolder
+-        property Item dragging
+-        property bool busy: false
+-        property bool isPlaceholder: true
+-        visible: configurationArea.containsMouse
+-        Layout.preferredWidth: configurationArea.currentApplet?.Layout.preferredWidth ?? 0
+-        Layout.preferredHeight: configurationArea.currentApplet?.Layout.preferredHeight ?? 0
+-        Layout.maximumWidth: configurationArea.currentApplet?.Layout.maximumWidth ?? 0
+-        Layout.maximumHeight: configurationArea.currentApplet?.Layout.maximumHeight ?? 0
+-        Layout.minimumWidth: configurationArea.currentApplet?.Layout.minimumWidth ?? 0
+-        Layout.minimumHeight: configurationArea.currentApplet?.Layout.minimumHeight ?? 0
+-        Layout.fillWidth: configurationArea.currentApplet?.Layout.fillWidth ?? false
+-        Layout.fillHeight: configurationArea.currentApplet?.Layout.fillHeight ?? false
++    function finishDragOperation(): void {
++        if (!draggedApplet || Drag.active) {
++            return;
++        }
++        draggedApplet.stopDragging();
++        draggedApplet = null;
++        dragAndDropping = false;
+     }
+ 
++    function cancelDragOperation(): void {
++        if (draggedApplet && !Drag.active) {
++            returnDraggedApplet();
++            draggedApplet = null;
++            dragAndDropping = false;
++        }
++    }
++
++    function returnDraggedApplet(): void {
++        draggedApplet.isAway = false;
++        panel.checkLastSpacer();
++        layoutManager.moveTo(draggedApplet, indexBeforeDrag);
++        draggedApplet.stopDragging();
++    }
++
++    function dragOut(): void {
++        const container = draggedApplet;
++        Drag.imageSource = dragPicture.url;
++        Drag.hotSpot = Qt.point(isHorizontal ? container.grabbedAt * container.dragLength : container.width / 2,
++                                isHorizontal ? container.height / 2 : container.grabbedAt * container.dragLength);
++        container.isAway = true;
++        panel.awayApplet = container;
++        panel.checkLastSpacer();
++        Drag.active = true;
++    }
++
++    function moveCurrentApplet(step: int): void {
++        const containers = layoutManager.containers();
++        const next = containers[containers.indexOf(currentApplet) + step];
++        if (next) {
++            layoutManager.moveTo(currentApplet, next.index);
++            layoutManager.save();
++            followTimer.restart();
++        }
++    }
++
++    Shortcut {
++        sequence: "Escape"
++        // The keyboard focus is in one of the other windows of the edit mode
++        context: Qt.ApplicationShortcut
++        enabled: configurationArea.dragAndDropping
++        onActivated: configurationArea.cancelDragOperation()
++    }
++
++    Timer {
++        // The popup doesn't follow its visual parent by itself. It goes there when the applet has arrived.
++        id: followTimer
++        interval: Kirigami.Units.longDuration * 2
++        onTriggered: {
++            tooltip.visualParent = handle;
++            tooltip.visualParent = Qt.binding(() => configurationArea.currentApplet);
++        }
++    }
+     Timer {
+         id: hideTimer
+         interval: Kirigami.Units.humanMoment
+@@ -231,10 +231,20 @@ MouseArea {
+     Item {
+         id: handle
+ 
+-        x: configurationArea.currentApplet?.x ?? 0
+-        y: configurationArea.currentApplet?.y ?? 0
+-        width: configurationArea.currentApplet?.width ?? 0
+-        height: configurationArea.currentApplet?.height ?? 0
++        // It fades out where it is
++        property AppletContainer applet
++        Binding on applet {
++            when: configurationArea.currentApplet !== null
++            value: configurationArea.currentApplet
++            restoreMode: Binding.RestoreNone
++        }
++
++        x: applet?.x ?? 0
++        y: applet?.y ?? 0
++        width: applet?.width ?? 0
++        height: applet?.height ?? 0
++        // The applet that is dragged has a surface of its own, and gets to its place before it's outlined
++        visible: !(applet?.isRaised ?? false)
+ 
+         opacity: configurationArea.currentApplet && (outline.styled || configurationArea.containsMouse) ? 1 : 0
+ 
+@@ -256,7 +266,6 @@ MouseArea {
+             opacity: 0.5
+ 
+             Kirigami.Icon {
+-                visible: !configurationArea.dragAndDropping
+                 source: "transform-move"
+                 width: Math.min(parent.width, parent.height)
+                 height: width
+@@ -264,32 +273,20 @@ MouseArea {
+             }
+         }
+         Behavior on x {
+-            enabled: !configurationArea.pressed
+-            NumberAnimation {
+-                duration: Kirigami.Units.longDuration
+-                easing.type: Easing.InOutQuad
+-            }
++            enabled: handle.opacity > 0
++            PlasmaExtras.MoveAnimation { }
+         }
+         Behavior on y {
+-            enabled: !configurationArea.pressed
+-            NumberAnimation {
+-                duration: Kirigami.Units.longDuration
+-                easing.type: Easing.InOutQuad
+-            }
++            enabled: handle.opacity > 0
++            PlasmaExtras.MoveAnimation { }
+         }
+         Behavior on width {
+-            enabled: !configurationArea.pressed
+-            NumberAnimation {
+-                duration: Kirigami.Units.longDuration
+-                easing.type: Easing.InOutQuad
+-            }
++            enabled: handle.opacity > 0
++            PlasmaExtras.MoveAnimation { }
+         }
+         Behavior on height {
+-            enabled: !configurationArea.pressed
+-            NumberAnimation {
+-                duration: Kirigami.Units.longDuration
+-                easing.type: Easing.InOutQuad
+-            }
++            enabled: handle.opacity > 0
++            PlasmaExtras.MoveAnimation { }
+         }
+         Behavior on opacity {
+             NumberAnimation {
+@@ -301,7 +298,7 @@ MouseArea {
+     PlasmaCore.PopupPlasmaWindow {
+         id: tooltip
+         property bool openedByTap
+-        visible: configurationArea.currentApplet && !configurationArea.dragAndDropping && !showTimer.running
++        visible: configurationArea.currentApplet && !showTimer.running
+         visualParent: configurationArea.currentApplet
+         // Try to dodge the ruler, as we can't cover it since it's a layershell surface
+         margin: configurationArea.Window.window?.lengthMode === 2 ? Kirigami.Units.gridUnit * 2 : 0
+@@ -315,7 +312,7 @@ MouseArea {
+             }
+         }
+         onActiveChanged: {
+-            if (!active && !configurationArea.dragAndDropping) {
++            if (!active) {
+                 configurationArea.currentApplet = null;
+             }
+         }
+@@ -355,6 +352,14 @@ MouseArea {
+                 sequence: "Escape"
+                 onActivated: Plasmoid.containment.corona.editMode = false
+             }
++            Shortcut {
++                sequence: configurationArea.isHorizontal ? "Ctrl+Shift+Left" : "Ctrl+Shift+Up"
++                onActivated: configurationArea.moveCurrentApplet(configurationArea.isHorizontal && configurationArea.panel.reverse ? 1 : -1)
++            }
++            Shortcut {
++                sequence: configurationArea.isHorizontal ? "Ctrl+Shift+Right" : "Ctrl+Shift+Down"
++                onActivated: configurationArea.moveCurrentApplet(configurationArea.isHorizontal && configurationArea.panel.reverse ? -1 : 1)
++            }
+ 
+             ColumnLayout {
+                 id: handleButtons
+diff --git a/containments/panel/LayoutManager.js b/containments/panel/LayoutManager.js
+index cee7703aadde172ecb0c9dadc2970b6722240763..8ec4eb4621405fa0b8b473a27e259acd401ce020 100644
+--- a/containments/panel/LayoutManager.js
++++ b/containments/panel/LayoutManager.js
+@@ -11,7 +11,7 @@ var plasmoid;
+ var marginHighlights;
+ var appletsModel;
+ 
+-function addApplet(applet, x, y) {
++function addApplet(applet, x, y, index = -1) {
+     let appletItem = root.itemFor(applet);
+     // don't show applet if it chooses to be hidden but still make it
+     // accessible in the panelcontroller
+@@ -37,7 +37,9 @@ function addApplet(applet, x, y) {
+     // of a specific type, and the containment caring about the applet type. In a better
+     // system the containment would be informed of requested launchers, and determine by
+     // itself what it wants to do with that information.
+-    if (applet.pluginName === "org.kde.plasma.icon" && x === 0 && y === 0 &&
++    if (index >= 0) {
++        appletsModel.insert(Math.min(index, appletsModel.count), new_element);
++    } else if (applet.pluginName === "org.kde.plasma.icon" && x === 0 && y === 0 &&
+             (middle = currentLayout.childAt(root.width / 2, root.height / 2))) {
+         appletsModel.insert(middle.index, new_element);
+     // Fall through to determining an appropriate insert position.
+@@ -104,54 +106,63 @@ function reorderApplets(order) {
+     let i = 0;
+     order.forEach((appletId) => {
+         if (appletId in containerById) {
+-            move(containerById[appletId], i);
++            moveTo(containerById[appletId], i);
++            ++i;
+         }
+-        ++i;
+     });
+ }
+ 
+-function childAtCoordinates(x, y) {
+-    if (root.isHorizontal) {
+-        y = layout.height / 2;
+-    } else {
+-        x = layout.width / 2;
+-    }
+-    /*
+-     * When adding a new panel, childAt will return lastSpacer, and that's where
+-     * `index` property works.
+-     */
+-    var child = layout.childAt(x, y);
+-    while (!child) {
+-        if (root.isHorizontal) {
+-            // Only yields incorrect results for widgets smaller than the
+-            // row/column spacing, which is luckily fairly unrealistic
+-            x -= Math.max(1, layout.rowSpacing)
+-        } else {
+-            y -= Math.max(1, layout.columnSpacing)
+-        }
+-        if (x < 0 || y < 0) {
+-            return 0;
+-        }
+-        child = layout.childAt(x, y);
+-    }
+-    return child
++// The applets that are in the layout, in the order of the panel. Their places are those that the layout gives them,
++// which is not where they are seen while they are moving there.
++function containers() {
++    return Array.from(layout.children).filter(child => child.isAppletContainer && child.visible);
++}
++
++function middle(container) {
++    return root.isHorizontal ? container.x + container.width / 2 : container.y + container.height / 2;
+ }
+ 
+ function indexAtCoordinates(x, y) {
+-    let child = childAtCoordinates(x, y)
+-    if ((root.plasmoid.formFactor === 3 && y < child.y + child.height/2) ||
+-        (root.plasmoid.formFactor !== 3 && x < child.x + child.width/2)) {
+-        return child.index;
+-    } else {
+-        return child.index+1;
++    const position = root.isHorizontal ? x : y;
++    const isMirrored = root.isHorizontal && root.reverse;
++    const next = containers().find(container => isMirrored ? middle(container) < position : middle(container) > position);
++    return next ? next.index : appletsModel.count;
++}
++
++// Lets the others make room for something that is dragged along the panel: each one gets out of the way when what is
++// dragged covers it up to its middle. This way it doesn't come back at once, whatever their sizes are.
++function makeRoomFor(container, start, length) {
++    const isMirrored = root.isHorizontal && root.reverse;
++    let first = container.index;
++    let last = container.index;
++    for (const other of containers()) {
++        if (other === container) {
++            continue;
++        }
++        if ((other.index < container.index) !== isMirrored ? middle(other) > start : middle(other) < start + length) {
++            first = Math.min(first, other.index);
++            last = Math.max(last, other.index);
++        }
+     }
++    const target = first < container.index ? first : last;
++    if (target === container.index) {
++        return;
++    }
++    // Spacers change their sizes with every move, and with them the places of the others. Don't let these go back and forth
++    // when the pointer hardly moves.
++    const isForward = target > container.index;
++    const lastMove = container.lastMove;
++    if (lastMove && lastMove.isForward !== isForward && Math.abs(lastMove.start - start) < Kirigami.Units.gridUnit) {
++        return;
++    }
++    container.lastMove = {start, isForward};
++    moveTo(container, target);
+ }
+ 
+ function updateMargins() {
+     var inThickArea = false;
+     for (var i = 0; i < appletsModel.count; ++i) {
+         var child = appletsModel.get(i).applet.parent
+-        if (child.dragging) {child = child.dragging}
+         child.inThickArea = inThickArea
+         if (child.isMarginSeparator) {
+             inThickArea = !inThickArea
+@@ -159,15 +170,9 @@ function updateMargins() {
+     }
+ }
+ 
+-function move(applet, end) {
+-    var start = applet.index
+-    var target = end - (start < end)
+-    if (start == target) return;
+-    // Setting oldX,oldY allows for position animations
+-    for (let i = Math.min(start, end); i <= Math.max(start, end-1); i++) {
+-        let el = layout.children[i]
+-        el.oldX = el.x, el.oldY = el.y
++function moveTo(container, index) {
++    if (container.index !== index) {
++        appletsModel.move(container.index, index, 1);
++        updateMargins();
+     }
+-    appletsModel.move(start, target, 1)
+-    updateMargins()
+ }
+diff --git a/containments/panel/main.qml b/containments/panel/main.qml
+index 2277a16762294096f7cb7e7b993643103d503c2f..d5363c775764018664c937bcd289a49ac480dfc3 100644
+--- a/containments/panel/main.qml
++++ b/containments/panel/main.qml
+@@ -13,6 +13,7 @@ import org.kde.plasma.plasmoid
+ import org.kde.plasma.core as PlasmaCore
+ import org.kde.ksvg as KSvg
+ import org.kde.plasma.components as PC3
++import org.kde.plasma.extras as PlasmaExtras
+ import org.kde.draganddrop as DragDrop
+ import org.kde.kirigami as Kirigami
+ import org.kde.taskmanager as TaskManager
+@@ -59,6 +60,12 @@ ContainmentItem {
+     // True when e.g. the task manager is drag and dropping tasks.
+     property bool appletRequestsInhibitDnD: false
+     property bool reverse: Application.layoutDirection === Qt.RightToLeft
++    // Applets move to their new places while the panel is changed. At other times they are there at once, like when a task manager grows.
++    readonly property bool isRearranged: Containment.corona.editMode || dropArea.containsDrag || rearrangedTimer.running
++    // One of the applets that is dragged out of the panel, and may come back
++    property AppletContainer awayApplet: null
++    // Where something was dropped, to put the new applet there
++    property var lastDrop: null
+ 
+ //END properties
+ 
+@@ -131,7 +138,11 @@ ContainmentItem {
+             delete applet.positionBeforeDeletion
+         }
+ 
+-        LayoutManager.addApplet(applet, pos.x, pos.y);
++        if (root.lastDrop && geometry.x === root.lastDrop.x && geometry.y === root.lastDrop.y) {
++            LayoutManager.addApplet(applet, pos.x, pos.y, root.lastDrop.index++);
++        } else {
++            LayoutManager.addApplet(applet, pos.x, pos.y);
++        }
+         root.checkLastSpacer();
+ 
+         // When a new preset panel is added, avoid calling save() multiple times
+@@ -143,6 +154,9 @@ ContainmentItem {
+ 
+         if (plasmoidItem) {
+             appletsModel.remove(plasmoidItem.parent.index);
++            if (plasmoidItem.parent === root.awayApplet) {
++                root.awayApplet = null;
++            }
+             applet["positionBeforeDeletion"] = Qt.point(plasmoidItem.parent.x, plasmoidItem.parent.y)
+         }
+         checkLastSpacer();
+@@ -182,16 +196,10 @@ ContainmentItem {
+         const component = Qt.createComponent("ConfigOverlay.qml");
+         configOverlay = component.createObject(this, {
+             "anchors.fill": dropArea,
++            "panel": root,
+             "layoutManager": Qt.binding(() => root.layoutManager),
+-            "appletsModel": appletsModel,
+-            "currentLayout": currentLayout,
+-            "appletContainerComponent": appletContainerComponent,
+-            "dropArea": dropArea,
+             "isHorizontal": Qt.binding(() => root.isHorizontal),
+-            "rootLength": Qt.binding(() => root.isHorizontal ? root.width : root.height),
+-            "reverse": Qt.binding(() => root.reverse),
+-            "lastSpacer": lastSpacer,
+-            "addWidgetsButton": addWidgetsButton
++            "rootLength": Qt.binding(() => root.isHorizontal ? root.width : root.height)
+         });
+         component.destroy();
+     }
+@@ -299,14 +307,26 @@ ContainmentItem {
+             //during drag operations we disable panel auto resize
+             root.fixedWidth = root.Layout.preferredWidth
+             root.fixedHeight = root.Layout.preferredHeight
+-            appletsModel.insert(LayoutManager.indexAtCoordinates(event.x, event.y), {applet: dndSpacer})
++            if (root.awayApplet) {
++                root.awayApplet.isAway = false;
++                root.checkLastSpacer();
++            } else {
++                appletsModel.insert(LayoutManager.indexAtCoordinates(event.x, event.y), {applet: dndSpacer})
++            }
+         }
+ 
+         onDragMove: event => {
+-            LayoutManager.move(dndSpacer.parent, LayoutManager.indexAtCoordinates(event.x, event.y));
++            const container = root.awayApplet ?? dndSpacer.parent;
++            const length = root.awayApplet?.dragLength ?? dndSpacer.length;
++            const grabbedAt = root.awayApplet?.grabbedAt ?? 0.5;
++            LayoutManager.makeRoomFor(container, (root.isHorizontal ? event.x : event.y) - grabbedAt * length, length);
+         }
+ 
+         onDragLeave: event => {
++            if (root.awayApplet) {
++                root.awayApplet.isAway = true;
++                root.checkLastSpacer();
++            }
+             /*
+             * When reordering task items, dragLeave signal will be emitted directly
+             * without dragEnter, and in this case parent.index is undefined, so also
+@@ -315,22 +335,60 @@ ContainmentItem {
+             const spacerContainer = dndSpacer.parent as AppletContainer
+             if (typeof(spacerContainer?.index) === "number" && spacerContainer.index > -1) {
+                 appletsModel.remove(spacerContainer.index);
+-                root.fixedWidth = root.fixedHeight = 0;
+             }
++            endDrag();
+         }
+ 
+         onDrop: event => {
+-            const index = (dndSpacer.parent as AppletContainer).index;
+-            appletsModel.remove(index);
+-            if (!event.mimeData.hasUrls || !root.addLaunchersNextToSpacer(event.mimeData.urls, index)) {
+-                root.processMimeData(event.mimeData, event.x, event.y);
++            if (root.awayApplet) {
++                const container = root.awayApplet;
++                root.awayApplet = null;
++                container.dragPosition = (root.isHorizontal ? event.x : event.y) - container.grabbedAt * container.dragLength;
++                container.stopDragging();
++            } else {
++                const index = (dndSpacer.parent as AppletContainer).index;
++                appletsModel.remove(index);
++                root.lastDrop = {x: event.x, y: event.y, index};
++                if (!event.mimeData.hasUrls || !root.addLaunchersNextToSpacer(event.mimeData.urls, index)) {
++                    root.processMimeData(event.mimeData, event.x, event.y);
++                }
+             }
+             event.accept(event.proposedAction);
++            endDrag();
++        }
++
++        function endDrag(): void {
+             root.fixedWidth = root.fixedHeight = 0;
++            rearrangedTimer.restart();
++        }
++
++        // Until the applets are at their places after the last change
++        Timer {
++            id: rearrangedTimer
++            interval: Kirigami.Units.humanMoment
+         }
+ 
+ //BEGIN components
+ 
++        // Where what is dragged would land
++        component DropOutline: Item {
++            PlasmaCore.StyledFrame {
++                id: outline
++                anchors.fill: parent
++                visible: styled
++                element: "panelitem"
++                hints: ["editing", "selected"]
++                checked: true
++            }
++            Rectangle {
++                anchors.fill: parent
++                visible: !outline.styled
++                color: Kirigami.Theme.highlightColor
++                radius: Kirigami.Units.cornerRadius
++                opacity: 0.5
++            }
++        }
++
+ 
+         Component {
+             id: appletContainerComponent
+@@ -433,6 +491,109 @@ ContainmentItem {
+                 onWantsToFillWidthChanged: root.checkLastSpacer()
+                 onWantsToFillHeightChanged: root.checkLastSpacer()
+ 
++                readonly property bool isSpacer: applet?.Plasmoid?.pluginName === "org.kde.plasma.panelspacer"
++                // Where it is seen along the panel
++                property real position: isDragged ? dragPosition : root.isHorizontal ? x : y
++                property real length: isDragged ? dragLength : root.isHorizontal ? width : height
++                property bool isAnimated: true
++                // It is above the others until it is back at its place
++                property bool isRaised: false
++
++                Behavior on position {
++                    // Before it has a size the layout hasn't given it a place yet
++                    enabled: container.isAnimated && root.isRearranged && container.width > 0 && container.height > 0
++                    PlasmaExtras.MoveAnimation { }
++                }
++                Behavior on length {
++                    // The others don't have a size that depends on where they are
++                    enabled: container.isSpacer && root.isRearranged && container.width > 0 && container.height > 0
++                    PlasmaExtras.MoveAnimation { }
++                }
++                onPositionChanged: checkRaised()
++                onIsRaisedChanged: {
++                    // Writing the configuration takes a moment, in which nothing would move
++                    if (!isRaised) {
++                        LayoutManager.save();
++                    }
++                }
++
++                Item {
++                    id: spacerArea
++                    width: root.isHorizontal ? container.length : container.width
++                    height: root.isHorizontal ? container.height : container.length
++                }
++
++                z: isRaised ? 1 : 0
++                // Outside of the panel, and when it comes back, the pointer has a picture of it
++                opacity: root.awayApplet === container ? 0 : 1
++                transform: Translate {
++                    x: root.isHorizontal ? container.position - container.x : 0
++                    y: root.isHorizontal ? 0 : container.position - container.y
++                }
++
++                function startDragging(grabPosition: real): void {
++                    grabbedAt = (grabPosition - position) / length;
++                    dragLength = Qt.binding(() => root.isHorizontal ? width : height);
++                    dragPosition = position;
++                    lastMove = null;
++                    isAnimated = false;
++                    isDragged = true;
++                }
++
++                function lift(): void {
++                    isRaised = true;
++                    if (isSpacer) {
++                        // It can be nearly as long as the panel: the pointer holds a short one, which fits between the others
++                        dragLength = Math.min(length, Kirigami.Units.gridUnit * 5);
++                    }
++                }
++
++                function dragTo(pointer: real, makeRoom: bool): void {
++                    const first = root.isHorizontal ? Layout.leftMargin : Layout.topMargin;
++                    const last = root.isHorizontal ? currentLayout.width - Layout.rightMargin : currentLayout.height - Layout.bottomMargin;
++                    const start = length => Math.max(first, Math.min(last - length, pointer - grabbedAt * length));
++                    dragPosition = Qt.binding(() => start(length));
++                    if (makeRoom) {
++                        LayoutManager.makeRoomFor(container, start(dragLength), dragLength);
++                    }
++                }
++
++                function stopDragging(): void {
++                    dragPosition = dragPosition; // the layout may change its length now
++                    isAnimated = true;
++                    isDragged = false;
++                    checkRaised();
++                }
++
++                function checkRaised(): void {
++                    if (!isDragged && Math.abs(position - (root.isHorizontal ? x : y)) < 0.5) {
++                        isRaised = false;
++                    }
++                }
++
++                Loader {
++                    z: -2
++                    active: container.isDragged && container.isRaised
++                    x: root.isHorizontal ? container.x - container.position : 0
++                    y: root.isHorizontal ? 0 : container.y - container.position
++                    width: container.width
++                    height: container.height
++                    sourceComponent: DropOutline { }
++                }
++
++                Loader {
++                    z: -1
++                    active: container.isRaised
++                    x: root.isHorizontal ? 0 : -container.getMargins("left")
++                    y: root.isHorizontal ? -container.getMargins("top") : 0
++                    width: root.isHorizontal ? container.length : container.width + container.getMargins("left") + container.getMargins("right")
++                    height: root.isHorizontal ? container.height + container.getMargins("top") + container.getMargins("bottom") : container.length
++                    sourceComponent: PlasmaExtras.Highlight {
++                        hovered: true
++                        lifted: container.isDragged
++                    }
++                }
++
+                 availWidth: root.width - Layout.leftMargin - Layout.rightMargin
+                 availHeight: root.height - Layout.topMargin - Layout.bottomMargin
+                 function findPositive(first, second) {return first > 0 ? first : second}
+@@ -452,7 +613,7 @@ ContainmentItem {
+                     id: marginHighlightElements
+                     anchors.fill: parent
+                     // index -1 is for floating applets, which do not need a margin highlight
+-                    opacity: Plasmoid.containment.corona.editMode && dropArea.marginAreasEnabled && !(root.configOverlay?.dragAndDropping ?? false) && container.index != -1 ? 1 : 0
++                    opacity: Plasmoid.containment.corona.editMode && dropArea.marginAreasEnabled && !(root.configOverlay?.dragAndDropping ?? false) ? 1 : 0
+                     Behavior on opacity {
+                         NumberAnimation {
+                             duration: Kirigami.Units.longDuration
+@@ -529,7 +690,7 @@ ContainmentItem {
+                 onAppletChanged: {
+                     if (applet) {
+                         applet.parent = container
+-                        applet.anchors.fill = container
++                        applet.anchors.fill = isSpacer ? spacerArea : container
+                     } else if (index >= 0) {
+                         // It was not removed by onAppletRemoved already
+                         appletsModel.remove(index)
+@@ -540,26 +701,6 @@ ContainmentItem {
+                 sourceComponent: PC3.BusyIndicator {
+                     z: 999
+                 }
+-
+-                property int oldX: 0
+-                property int oldY: 0
+-                onXChanged: if (oldX) animateFrom(oldX, y)
+-                onYChanged: if (oldY) animateFrom(x, oldY)
+-                transform: Translate{id: translation}
+-                function animateFrom(xa, ya) {
+-                    if (root.isHorizontal) translation.x = xa - x
+-                    else translation.y = ya - y
+-                    oldX = oldY = 0
+-                    translAnim.running = true
+-                }
+-                NumberAnimation {
+-                    id: translAnim
+-                    duration: Kirigami.Units.shortDuration
+-                    easing.type: Easing.OutCubic
+-                    target: translation
+-                    properties: "x,y"
+-                    to: 0
+-                }
+             }
+         }
+ //END components
+@@ -575,13 +716,17 @@ ContainmentItem {
+             bottomMargin: root.isHorizontal || !panelMetrics.styled ? 0 : Math.min(dropArea.spacingAtMinSize, panelMetrics.padding.bottom + currentLayout.rowSpacing)
+         }
+ 
++        // Where something from outside of the panel would land. As long as it isn't known what that is, it's square like most applets
+         Item {
+             id: dndSpacer
+             property bool busy: false
+-            Layout.preferredWidth: width
+-            Layout.preferredHeight: height
+-            width: root.isHorizontal ? Kirigami.Units.iconSizes.sizeForLabels * 5 : currentLayout.width
+-            height: root.isHorizontal ? currentLayout.height : Kirigami.Units.iconSizes.sizeForLabels * 5
++            readonly property real length: Math.min(root.width, root.height)
++            Layout.preferredWidth: root.isHorizontal ? length : currentLayout.width
++            Layout.preferredHeight: root.isHorizontal ? currentLayout.height : length
++
++            DropOutline {
++                anchors.fill: parent
++            }
+         }
+ 
+         ListModel {
+@@ -627,6 +772,23 @@ ContainmentItem {
+             flow: root.isHorizontal ? GridLayout.LeftToRight : GridLayout.TopToBottom
+             layoutDirection: Application.layoutDirection
+         }
++
++        // In edit mode applets are dropped on the panel, not on the applets under the pointer: a task manager would take them
++        DragDrop.DropArea {
++            anchors.fill: parent
++            z: 1
++            enabled: Containment.corona.editMode
++            onDragEnter: event => {
++                if (event.mimeData.formats.some(format => format.startsWith("text/x-plasmoid"))) {
++                    dropArea.dragEnter(event);
++                } else {
++                    event.ignore();
++                }
++            }
++            onDragMove: event => dropArea.dragMove(event)
++            onDragLeave: event => dropArea.dragLeave(event)
++            onDrop: event => dropArea.drop(event)
++        }
+     }
+     MouseArea {
+         anchors.fill: parent
+

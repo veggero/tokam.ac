@@ -39,9 +39,11 @@ ComboBox {
     }
 
     contentItem: Item {
+        // As wide as hides the arrow of the box: its tip showed at the right.
         Rectangle {
             anchors.verticalCenter: parent.verticalCenter
-            width: parent.width
+            anchors.horizontalCenter: parent.horizontalCenter
+            width: parent.width + 4
             height: Math.round(Kirigami.Units.gridUnit * 0.9)
             radius: 3
             visible: !box.mixed

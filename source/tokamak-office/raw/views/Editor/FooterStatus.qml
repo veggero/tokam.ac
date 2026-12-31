@@ -19,6 +19,7 @@ Label {
     elide: Text.ElideRight
     opacity: status.clickable && hover.hovered ? 0.75 : 1
     activeFocusOnTab: status.clickable
+    Accessible.name: status.text.replace(/<[^>]*>/g, "")
     Accessible.role: status.clickable ? Accessible.Button : Accessible.StaticText
     Accessible.onPressAction: status.clicked()
     Keys.onSpacePressed: if (status.clickable) status.clicked()

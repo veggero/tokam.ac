@@ -95,6 +95,8 @@ Office.PanelSection {
         Accessible.name: section.title
         Keys.onReturnPressed: if (currentIndex >= 0) actions.change("apply", section.list[currentIndex].name)
         ScrollBar.vertical: ScrollBar { id: bar; policy: list.contentHeight > list.height + 1 ? ScrollBar.AsNeeded : ScrollBar.AlwaysOff }
+        // At its ends the panel goes on.
+        Kirigami.WheelHandler { target: list; blockTargetWheel: false }
 
         delegate: ItemDelegate {
             id: row

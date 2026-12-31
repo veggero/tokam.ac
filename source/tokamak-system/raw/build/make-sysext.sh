@@ -19,6 +19,10 @@ for f in "$OUT"/qt-overlay/usr/lib/libQt6*.so.*.*.*; do
 done
 # The wizard of the first start is run from there by the login manager's autostart entry in the image.
 [ ! -e "$R/opt/tokamak/lib/libexec/plasma-setup" ] || install -Dm755 "$R/opt/tokamak/lib/libexec/plasma-setup" "$R/usr/lib/plasma-setup"
+[ ! -e "$R/opt/tokamak/lib/tmpfiles.d/plasma-setup-tmpfiles.conf" ] || install -Dm644 "$R"/opt/tokamak/lib/tmpfiles.d/plasma-setup-tmpfiles.conf -t "$R/usr/lib/tmpfiles.d"   # its home folder
+# Built with the rest, but not in KDE Linux: a second "Login Screen" page, for SDDM, which isn't there, and a tool for icon artists.
+rm -rf "$R"/opt/tokamak/{lib/plugins/plasma/kcms/systemsettings/kcm_sddm.so,share/applications/{kcm_sddm,org.kde.iconexplorer}.desktop,share/sddm,bin/{sddmthemeinstaller,iconexplorer}} \
+  "$R"/opt/tokamak/{share/knsrcfiles/sddmtheme.knsrc,lib/kf6/kauth/kcmsddm_authhelper,share/dbus-1/system-services/org.kde.kcontrol.kcmsddm.service,share/dbus-1/system.d/org.kde.kcontrol.kcmsddm.conf}
 # The login screen: its programs and colours. The sessions it offers are the ones in /usr.
 rm -rf "$R/opt/tokamak/share/wayland-sessions"
 install -m755 "$T/build/tokamak-login" "$R/opt/tokamak/libexec/"
@@ -34,11 +38,15 @@ mv "$R/usr/lib/tokamak/updater/tokamakctl" "$R/usr/bin/tokamakctl"
 install -m644 "$T"/build/user-units/* "$R/usr/lib/systemd/user/"
 ln -s ../tokamak-restart.path "$R/usr/lib/systemd/user/graphical-session.target.wants/"
 install -m644 "$T/build/tokamak.desktop" "$R/usr/share/wayland-sessions/tokamak.desktop"
+N=${TOKAMAK_RELEASE:-$(date -u +%Y%m%d%H%M)}
 printf 'ID=kde-linux\nVERSION_ID=%s\nARCHITECTURE=x86-64\nTOKAMAK_RELEASE=%s\nTOKAMAK_STACK=%s\n' "$V" \
-  "${TOKAMAK_RELEASE:-$(date -u +%Y%m%d%H%M)}" \
+  "$N" \
   "$(git -C "$(dirname "$(readlink -f "$0")")" rev-parse --short HEAD 2>/dev/null || echo unknown)" > "$R/usr/lib/extension-release.d/extension-release.tokamak"
 rm -f "$OUT/tokamak_$V.raw"
-"$T/build/env.sh" "$V" mkfs.erofs -zzstd,level=9 -C65536 -Eztailpacking --all-root -T0 --ignore-mtime -U 746f6b61-6d61-6b00-0000-000000000000 "/mnt/out/tokamak_$V.raw" /mnt/out/sysext-root
+# Every file has the date of the release, kept once for all of them (so deltas stay small): the lists of applications, icons, compiled QML
+# and so on that KDE keeps in the home are made again when something in /opt/tokamak is newer than they are.
+DATE=$(date -u -d "${N:0:8} ${N:8:2}:${N:10:2}" +%s)
+"$T/build/env.sh" "$V" mkfs.erofs -zzstd,level=9 -C65536 -Eztailpacking --all-root -T$DATE --ignore-mtime -U 746f6b61-6d61-6b00-0000-000000000000 "/mnt/out/tokamak_$V.raw" /mnt/out/sysext-root
 rm -rf "$R"
 (cd "$OUT" && sha256sum "tokamak_$V.raw" > "tokamak_$V.raw.sha256")
 ls -la "$OUT/tokamak_$V.raw"

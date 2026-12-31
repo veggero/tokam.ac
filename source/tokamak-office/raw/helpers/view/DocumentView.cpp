@@ -12,6 +12,9 @@
 #include <QGuiApplication>
 #include <QImageReader>
 #include <QInputMethod>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
 #include <QMimeData>
 #include <QQuickWindow>
 #include <QSGOpacityNode>
@@ -113,11 +116,18 @@ void DocumentView::setDocument(OfficeDocument *document)
             relayout();
             takeCursor();
         });
-        connect(document, &OfficeDocument::infoChanged, this, &DocumentView::relayout);
+        connect(document, &OfficeDocument::infoChanged, this, [this] {
+            relayout();
+            // The page may have another size.
+            if (m_level) applyFit();
+        });
         connect(document, &OfficeDocument::partChanged, this, [this] {
             // Every sheet keeps its own place; LibreOffice says where its cursor is after.
-            m_selection.clear();
-            m_object.clear();
+            // The parts of a text are its pages: what is selected is on the new one.
+            if (m_document->kind() != OfficeDocument::Text) {
+                m_selection.clear();
+                m_object.clear();
+            }
             sheetPartChanged();
             relayout();
             sendVisibleArea();
@@ -309,8 +319,7 @@ void DocumentView::relayout()
 
 void DocumentView::clampScroll()
 {
-    // A sheet goes on past what is used of it.
-    const QSizeF room = sheet() ? m_whole : m_content;
+    const QSizeF room = this->room();
     m_scroll.setX(std::clamp(m_scroll.x(), 0.0, std::max(0.0, room.width() - width())));
     m_scroll.setY(std::clamp(m_scroll.y(), 0.0, std::max(0.0, room.height() - height())));
     if (sheet()) fitContentToScroll();
@@ -323,13 +332,15 @@ void DocumentView::changed()
     Q_EMIT placed();
 }
 
-// Where the document's own corner would be for this piece, on a pixel of the screen.
+// Where the document's own corner would be for this piece, on a pixel of the screen: with a
+// fractional scale the view itself can start between two pixels, and each tile would round its own way.
 QPointF DocumentView::pieceOffset(const Piece &piece) const
 {
     const qreal s = scale(), r = ratio();
+    const QPointF corner = mapToScene({});
     const qreal x = piece.target.x() - (piece.heldX ? 0 : m_scroll.x()) - piece.source.x() * s;
     const qreal y = piece.target.y() - (piece.heldY ? 0 : m_scroll.y()) - piece.source.y() * s;
-    return {std::round(x * r) / r, std::round(y * r) / r};
+    return {std::round((x + corner.x()) * r) / r - corner.x(), std::round((y + corner.y()) * r) / r - corner.y()};
 }
 
 QRectF DocumentView::pieceInView(const Piece &piece) const
@@ -599,6 +610,12 @@ void DocumentView::updatePolish()
     request();
 }
 
+void DocumentView::tellWhenDrawn()
+{
+    m_tellingDrawn = true;
+    polish();
+}
+
 void DocumentView::request()
 {
     if (!m_document || m_document->status() != OfficeDocument::Ready || !m_level || !isVisible() || width() < 1) return;
@@ -632,6 +649,10 @@ void DocumentView::request()
         for (const Piece &piece : std::as_const(m_pieces)) near << tilesIn(piece, m_level, height() * 0.6);
         std::sort(near.begin(), near.end(), nearer);
         ask(near, aheadAtOnce);
+    }
+    if (m_tellingDrawn && !visible.isEmpty() && std::all_of(visible.cbegin(), visible.cend(), [this](const Key &key) { const Tile &tile = m_tiles[key]; return tile.drawn && !tile.asked; })) {
+        m_tellingDrawn = false;
+        Q_EMIT drawn();
     }
 
     const qsizetype room = std::max<qsizetype>(96, visible.size() * 3);
@@ -929,7 +950,16 @@ void DocumentView::onCallback(int type, const QString &payload)
         m_object.insert(QStringLiteral("handles"), handles);
         break;
     }
-    case LOK_CALLBACK_SEARCH_RESULT_SELECTION: break;
+    case LOK_CALLBACK_SEARCH_RESULT_SELECTION: {
+        if (sheet()) break;
+        // What was found comes in view, and not behind the bar it was looked for in.
+        const QJsonArray found = QJsonDocument::fromJson(payload.toUtf8()).object().value(QLatin1String("searchResultSelection")).toArray();
+        QRect place = rectangle(found.first().toObject().value(QLatin1String("rectangles")).toString().section(QLatin1Char(';'), 0, 0));
+        if (place.isEmpty()) break;
+        place.setTop(place.top() - qRound(60 / scale()));
+        show(place);
+        break;
+    }
     case LOK_CALLBACK_MOUSE_POINTER: setPointer(payload); return;
     default: return;
     }
@@ -1150,12 +1180,21 @@ void DocumentView::wheelEvent(QWheelEvent *event)
         return;
     }
     const bool sideways = event->modifiers() & Qt::ShiftModifier;
-    QPointF by = -QPointF(event->pixelDelta());
-    const bool smooth = !by.isNull();
-    if (!smooth) by = -turned / 120 * QGuiApplication::styleHints()->wheelScrollLines() * 24;
-    if (sideways && by.x() == 0) by = QPointF(by.y(), 0);
-    if (m_sheet->mirrored() && sheet()) by.setX(-by.x());
-    scrollBy(by.x(), by.y(), !smooth && m_smoothScrolling);
+    const bool mirrored = m_sheet->mirrored() && sheet();
+    if (m_scroller && (event->phase() != Qt::NoScrollPhase || !event->pixelDelta().isNull())) {
+        const auto turn = [&](QPoint by) {
+            if (sideways && by.x() == 0) by = by.transposed();
+            return mirrored ? QPoint(-by.x(), by.y()) : by;
+        };
+        QWheelEvent held(event->position(), event->globalPosition(), turn(event->pixelDelta()), turn(event->angleDelta()), event->buttons(), event->modifiers(), event->phase(), event->inverted(), event->source(), event->pointingDevice());
+        held.setTimestamp(event->timestamp());
+        QCoreApplication::sendEvent(m_scroller, &held);
+        return;
+    }
+    QPointF by = -turned / 120 * QGuiApplication::styleHints()->wheelScrollLines() * 24;
+    if (sideways && by.x() == 0) by = by.transposed();
+    if (mirrored) by.setX(-by.x());
+    scrollBy(by.x(), by.y(), m_smoothScrolling);
 }
 
 void DocumentView::sharePrimary()

@@ -92,6 +92,8 @@ for r in $list; do
   fi
   rm -rf /mnt/build/stage-$r "$begin"
 done
+# The file types of our apps, one file each: KService reads only those, so without them no app is found for a type of ours.
+update-mime-database "$PREFIX/share/mime" || failed="$failed mime"
 # Keep going past failures so one run shows all of them.
 echo "$failed" | xargs -n1 > /mnt/build/FAILED 2>/dev/null || true
 [ -z "$failed" ] && echo "=== done" || { echo "=== failed:$failed"; exit 1; }

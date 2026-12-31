@@ -16,6 +16,7 @@ Office.CommandButton {
         id: chooser
         title: i18nc("@title:window", "Insert Media")
         nameFilters: [i18n("Videos and sounds (%1)", "*.mp4 *.m4v *.webm *.mkv *.mov *.avi *.ogv *.mpg *.mpeg *.mp3 *.m4a *.ogg *.oga *.opus *.flac *.wav *.aac"), i18n("All files (%1)", "*")]
-        onPicked: (files) => Office.Editing.editor.run("InsertAVMedia", { URL: String(files[0]) })
+        // Kept in the document itself, as a picture is: a mere link breaks as soon as either file is moved or sent.
+        onPicked: (files) => Office.Editing.editor.run("InsertAVMedia", { URL: String(files[0]), IsLink: false })
     }
 }

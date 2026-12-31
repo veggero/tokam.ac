@@ -13,7 +13,9 @@ the original as possible, so a fix can go both ways.
 
 ## Rules
 
-- **Pages change in a `SwipeView` or a `StackView`**, never in a `StackLayout` or with an animation of their own: the style moves them.
+- **Pages change in `Office.PageStack`**, the rows of the toolbar, the panels, the sheets and the documents too: never in a `SwipeView`, a `StackLayout`
+  or with an animation of their own. It is a `StackView`, so the style moves them. What changes inside a page (a sheet, a view) goes through its `change()`.
+- **What is empty says so with a `Kirigami.PlaceholderMessage`** with an icon; only in a popup, where nothing matches, without.
   A header is a `ToolBar`, and the window follows when it is dragged. All rules on one page: `~/kde/work/materials/RULES.md`.
 - **The style draws everything.** On Tokamak that is Union (`org.kde.union`) with the `tokamak` theme, on others whatever is set;
   `tools/stage.sh` shows both. See "The style" below before making anything that has a surface, a border or a highlight.

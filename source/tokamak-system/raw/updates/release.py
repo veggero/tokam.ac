@@ -90,7 +90,7 @@ def metainfo(rel, c):
   <name>Tokamak</name>
   <summary>The Tokamak desktop</summary>
   <description><p>Plasma with the Tokamak fixes and design. Used after the next restart.</p></description>
-  <url type="homepage">https://nicco.love/tokamak/</url>
+  <url type="homepage">https://tokam.ac/</url>
   <metadata_license>CC0-1.0</metadata_license>
   <releases>
 {items}  </releases>
@@ -156,12 +156,14 @@ def pull(rel, r):
     if later: print('a newer one is out already'); return
     if not before:
         print(f'no release before it for KDE Linux {v}: nobody moves to {v} any more, who is on it keeps this Tokamak until the next one'); return
-    o = before[-1]; n = max(now().strftime('%Y%m%d%H%M'), str(int(max(rel)) + 1))
+    o = before[-1]; n = max(now(), datetime.datetime.strptime(max(rel) + '+0000', '%Y%m%d%H%M%z') + datetime.timedelta(minutes=1))
+    date = str(int(n.timestamp()) // 60 * 60); n = n.strftime('%Y%m%d%H%M')
     with tempfile.TemporaryDirectory(dir=FILES) as t:
         env(raw(o, v), 'fsck.erofs', f'--extract={t}/x', raw(o, v), rw=t)
         p = pathlib.Path(t) / 'x/usr/lib/extension-release.d/extension-release.tokamak'; p.chmod(0o644)
         p.write_text(re.sub(r'^TOKAMAK_RELEASE=.*$', f'TOKAMAK_RELEASE={n}', p.read_text(), flags=re.M))
-        img = f'{t}/new.raw'; mkfs = re.search(r'mkfs\.erofs (-.*?) "', (T / 'build/make-sysext.sh').read_text())[1].split()
+        img = f'{t}/new.raw'; mkfs = re.search(r'mkfs\.erofs (-.*?) "', (T / 'build/make-sysext.sh').read_text())[1]
+        mkfs = mkfs.replace('$DATE', date).split()
         env(img, 'mkfs.erofs', *mkfs, img, f'{t}/x', rw=t)
         add(rel, img, was, rel[o]['notes'])
         run('chmod', '-R', 'u+w', f'{t}/x')

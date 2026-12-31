@@ -429,10 +429,18 @@ void OfficeDocument::unwatch(OfficeCommand *by)
 
 void OfficeDocument::setPart(int part)
 {
+    const bool ahead = std::exchange(m_ahead, -1) == part;
     if (part < 0 || part >= m_parts || part == m_part) return;
     m_part = part;
-    send({Protocol::SetPart, part});
+    if (!ahead) send({Protocol::SetPart, part});
     Q_EMIT partChanged();
+}
+
+void OfficeDocument::sendAhead(int part)
+{
+    if (part < 0 || part >= m_parts || part == m_part) return;
+    m_ahead = part;
+    send({Protocol::SetPart, part});
 }
 
 void OfficeDocument::setPartMode(int mode)
@@ -480,8 +488,12 @@ void OfficeDocument::onInfo(const QCborMap &info)
     const auto number = [&info](const char *key) { return int(info.value(QLatin1String(key)).toInteger()); };
     m_parts = number("parts");
     m_size = QSize(number("width"), number("height"));
-    m_partNames = QVariant(info.value(QLatin1String("names")).toArray().toVariantList()).toStringList();
-    m_partHashes = QVariant(info.value(QLatin1String("hashes")).toArray().toVariantList()).toStringList();
+    const QStringList names = QVariant(info.value(QLatin1String("names")).toArray().toVariantList()).toStringList();
+    // The comments say the number of their sheet, and LibreOffice doesn't say that a new or a moved one changed it.
+    if (std::exchange(m_partNames, names) != names) m_commentsDue.start();
+    // A slide that took another's place may have been painted as it was before.
+    const QStringList hashes = QVariant(info.value(QLatin1String("hashes")).toArray().toVariantList()).toStringList();
+    const bool reordered = std::exchange(m_partHashes, hashes) != hashes && kind() == Presentation;
     m_pages.clear();
     for (const QString &page : info.value(QLatin1String("pages")).toString().split(QLatin1Char(';'), Qt::SkipEmptyParts)) {
         const QList<int> n = numbers(page);
@@ -489,13 +501,13 @@ void OfficeDocument::onInfo(const QCborMap &info)
     }
     // The masters come in the place of the slides without a word of LibreOffice's to paint them.
     const bool others = std::exchange(m_shown, number("mode")) != number("mode");
-    const int part = number("part");
+    const int part = m_ahead < 0 ? number("part") : m_part;
     const bool moved = part != m_part;
     m_part = part;
     Q_EMIT infoChanged();
     if (moved) Q_EMIT partChanged();
+    if (others || reordered) Q_EMIT callback(LOK_CALLBACK_INVALIDATE_TILES, QStringLiteral("EMPTY"));
     if (!others) return;
-    Q_EMIT callback(LOK_CALLBACK_INVALIDATE_TILES, QStringLiteral("EMPTY"));
     Q_EMIT contentChanged();
 }
 
@@ -537,7 +549,7 @@ void OfficeDocument::onCallback(int type, const QString &payload)
     case LOK_CALLBACK_STATUS_INDICATOR_START:
     case LOK_CALLBACK_STATUS_INDICATOR_FINISH: return;
     case LOK_CALLBACK_SET_PART:
-        if (const int part = payload.toInt(); part != m_part) {
+        if (const int part = payload.toInt(); part != m_part && m_ahead < 0) {
             m_part = part;
             Q_EMIT partChanged();
         }
@@ -574,7 +586,7 @@ void OfficeDocument::onCallback(int type, const QString &payload)
     case LOK_CALLBACK_CONTEXT_MENU: Q_EMIT contextMenuRequested(object(payload)); return;
     case LOK_CALLBACK_HYPERLINK_CLICKED: Q_EMIT linkActivated(payload); return;
     case LOK_CALLBACK_SEARCH_NOT_FOUND: Q_EMIT searchNotFound(payload); return;
-    case LOK_CALLBACK_SEARCH_RESULT_SELECTION: Q_EMIT searchResult(-1, object(payload)); return;
+    case LOK_CALLBACK_SEARCH_RESULT_SELECTION: Q_EMIT searchResult(-1, object(payload)); break;
     default: break;
     }
     Q_EMIT callback(type, payload);

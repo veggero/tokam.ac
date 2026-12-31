@@ -94,6 +94,8 @@ ToolBar {
             }
         }
 
+        Office.SidewaysWheel { target: bar.contentItem }
+
         Item { Layout.fillWidth: true }
 
         ToolButton {

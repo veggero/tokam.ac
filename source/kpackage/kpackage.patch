@@ -1,0 +1,92 @@
+diff --git a/autotests/querytest.cpp b/autotests/querytest.cpp
+index 9abb05034eda7305d48fac825a29190b395e8eb7..c6f8aa206f5c16f5faac8535bb1ec19326934a9c 100644
+--- a/autotests/querytest.cpp
++++ b/autotests/querytest.cpp
+@@ -10,6 +10,9 @@
+ #include <KLocalizedString>
+ #include <QCoreApplication>
+ #include <QStandardPaths>
++#include <QTemporaryDir>
++
++#include <algorithm>
+ 
+ #include "packagejob.h"
+ #include "packageloader.h"
+@@ -95,6 +98,34 @@ void QueryTest::queryCustomPlugin()
+     QCOMPARE(KPackage::PackageLoader::self()->listPackages(QStringLiteral("Plasma/TestKPackageInternalPlasmoid")).count(), 3);
+ }
+ 
++void QueryTest::listInstalledTwice()
++{
++    m_dataDir.removeRecursively();
++    QVERIFY(checkedInstall(packageFormat, QFINDTESTDATA("data/testpackage"), KJob::NoError));
++    QVERIFY(checkedInstall(packageFormat, QFINDTESTDATA("data/testfallbackpackage"), KJob::NoError));
++
++    // One of them is in another prefix as well, and one is only there
++    QTemporaryDir otherDir;
++    const QString root = KPackage::PackageLoader::self()->loadPackage(packageFormat).defaultPackageRoot();
++    const QString otherRoot = otherDir.filePath(root);
++    QVERIFY(QDir().mkpath(otherRoot));
++    const auto installed = QDir(m_dataDir.filePath(root)).entryList(QDir::Dirs | QDir::NoDotAndDotDot);
++    QCOMPARE(installed.count(), 2);
++    QVERIFY(QFile::link(m_dataDir.filePath(root) + QLatin1Char('/') + installed.first(), otherRoot + QLatin1Char('/') + installed.first()));
++    QVERIFY(QFile::link(QFINDTESTDATA("data/testpackagesdep"), otherRoot + QStringLiteral("/testpackagesdep")));
++
++    const QByteArray oldDataDirs = qgetenv("XDG_DATA_DIRS");
++    qputenv("XDG_DATA_DIRS", QFile::encodeName(otherDir.path()));
++    const auto packages = KPackage::PackageLoader::self()->listKPackages(packageFormat);
++    qputenv("XDG_DATA_DIRS", oldDataDirs);
++
++    QCOMPARE(packages.count(), 3);
++    // The preferred one is listed
++    QVERIFY(std::ranges::none_of(packages, [&](const KPackage::Package &package) {
++        return package.path().startsWith(otherRoot + QLatin1Char('/') + installed.first());
++    }));
++}
++
+ QTEST_MAIN(QueryTest)
+ 
+ #include "moc_querytest.cpp"
+diff --git a/autotests/querytest.h b/autotests/querytest.h
+index ddc9d7cfef71ae70046c9fb9122fad3dedd53c42..4a5f3ad9a406376ec4a16eaa2820c65e09c09092 100644
+--- a/autotests/querytest.h
++++ b/autotests/querytest.h
+@@ -20,6 +20,7 @@ private Q_SLOTS:
+     void initTestCase();
+     void installAndQuery();
+     void queryCustomPlugin();
++    void listInstalledTwice();
+ 
+ private:
+     const QString packageFormat = "Plasma/TestKPackageInternalPlasmoid";
+diff --git a/src/kpackage/packageloader.cpp b/src/kpackage/packageloader.cpp
+index f1eb2bf4a161b020471e1e6cbf641a8ebd8c38a0..88ad7301032395367d7ef2bf3652213b89e64fcf 100644
+--- a/src/kpackage/packageloader.cpp
++++ b/src/kpackage/packageloader.cpp
+@@ -104,14 +104,16 @@ QList<Package> PackageLoader::listKPackages(const QString &packageFormat, const
+         }
+     }
+ 
++    // Directories are in order of preference, so a package hides those with the same name in the following ones
++    std::unordered_set<QString> names;
+     for (auto const &plugindir : std::as_const(paths)) {
+         QDirIterator it(plugindir, QDir::Dirs | QDir::NoDotAndDotDot);
+-        std::unordered_set<QString> dirs;
+         while (it.hasNext()) {
+             it.next();
+ 
+             const QString dir = it.filePath();
+-            if (!dirs.insert(it.fileInfo().fileName()).second) {
++            const QString name = it.fileName();
++            if (names.contains(name)) {
+                 continue;
+             }
+             Package package(structure);
+@@ -119,6 +121,7 @@ QList<Package> PackageLoader::listKPackages(const QString &packageFormat, const
+             if (package.isValid()) {
+                 // Ignore packages with empty metadata here
+                 if (packageFormat.isEmpty() || !package.metadata().isValid() || readKPackageType(package.metadata()) == packageFormat) {
++                    names.insert(name);
+                     lst << package;
+                 } else {
+                     qInfo() << "KPackage in" << package.path() << readKPackageType(package.metadata()) << "does not match requested format" << packageFormat;

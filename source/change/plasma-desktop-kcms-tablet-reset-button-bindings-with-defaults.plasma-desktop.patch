@@ -1,0 +1,124 @@
+From 48fce887f3ac0de7a1d02c55967409a94b0bf4ad Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Thu, 31 Dec 2026 16:58:13 +0000
+Subject: [PATCH] kcms/tablet: Reset button bindings with Defaults
+
+Defaults only forgot the unsaved bindings, so the saved ones stayed, and the
+page counted as changed from the defaults even when all bindings were empty.
+Clear the saved bindings too, and look at all of them to tell if the page is
+at its defaults.
+---
+diff --git a/kcms/tablet/kcmtablet.cpp b/kcms/tablet/kcmtablet.cpp
+index 6e4eb6a9806a199ddc48c999155fa1805f2af8ba..5757e5e16571894623468a647485cdf2ca071518 100644
+--- a/kcms/tablet/kcmtablet.cpp
++++ b/kcms/tablet/kcmtablet.cpp
+@@ -321,7 +321,7 @@ Tablet::~Tablet()
+ 
+ void Tablet::refreshNeedsSave()
+ {
+-    setNeedsSave(isSaveNeeded());
++    settingsChanged();
+ }
+ 
+ bool Tablet::isSaveNeeded() const
+@@ -333,17 +333,47 @@ bool Tablet::isSaveNeeded() const
+ 
+ bool Tablet::isDefaults() const
+ {
+-    if (!m_unsavedMappings.isEmpty())
+-        return false;
++    Mappings mappings = savedMappings();
++    for (const auto &[type, devices] : m_unsavedMappings.asKeyValueRange()) {
++        for (const auto &[device, buttons] : devices.asKeyValueRange()) {
++            mappings[type][device].insert(buttons);
++        }
++    }
++    for (const auto &devices : std::as_const(mappings)) {
++        for (const auto &buttons : devices) {
++            for (const InputSequence &sequence : buttons) {
++                if (!sequence.toConfigFormat().isEmpty()) {
++                    return false;
++                }
++            }
++        }
++    }
++    return !m_syncWithMouse && m_tabletsModel->isDefaults();
++}
+ 
+-    const auto cfg = KSharedConfig::openConfig("kcminputrc");
+-    if (cfg->group("ButtonRebinds").group("Tablet").isValid()) {
+-        return false;
++Tablet::Mappings Tablet::savedMappings()
++{
++    Mappings mappings;
++    const auto rebinds = KSharedConfig::openConfig("kcminputrc")->group("ButtonRebinds");
++    for (const auto &type : std::to_array<QString>({"Tablet", "TabletTool", "TabletDial", "TabletRing"})) {
++        const auto typeGroup = rebinds.group(type);
++        const QStringList devices = typeGroup.groupList();
++        for (const QString &device : devices) {
++            const auto readButtons = [&buttons = mappings[type][device]](const KConfigGroup &group, uint mode) {
++                const QStringList keys = group.keyList();
++                for (const QString &key : keys) {
++                    buttons[{key.toUInt(), mode}] = InputSequence(group.readEntry(key, QStringList()));
++                }
++            };
++            const auto deviceGroup = typeGroup.group(device);
++            readButtons(deviceGroup, 0);
++            const QStringList modes = deviceGroup.groupList();
++            for (const QString &mode : modes) {
++                readButtons(deviceGroup.group(mode), mode.toUInt());
++            }
++        }
+     }
+-    if (cfg->group("ButtonRebinds").group("TabletTool").isValid()) {
+-        return false;
+-    }
+-    return m_tabletsModel->isDefaults();
++    return mappings;
+ }
+ 
+ void Tablet::load()
+@@ -407,12 +437,21 @@ void Tablet::save()
+     KConfigGroup tabletGroup = cfg->group(QStringLiteral("Tablet"));
+     tabletGroup.writeEntry(QStringLiteral("SyncWithMouse"), m_syncWithMouse, KConfig::Notify);
+     cfg->sync();
++
++    refreshNeedsSave();
+ }
+ 
+ void Tablet::defaults()
+ {
+     m_tabletsModel->defaults();
+-    m_unsavedMappings.clear();
++    m_unsavedMappings = savedMappings();
++    for (auto &devices : m_unsavedMappings) {
++        for (auto &buttons : devices) {
++            for (InputSequence &sequence : buttons) {
++                sequence = {};
++            }
++        }
++    }
+     m_syncWithMouse = false;
+     Q_EMIT settingsRestored();
+     Q_EMIT syncWithMouseChanged();
+diff --git a/kcms/tablet/kcmtablet.h b/kcms/tablet/kcmtablet.h
+index fc90f51730777ec9ac0222cb1386b0cfd4c41180..3226c85c8e3825614e85a13017f7ba8baca88554 100644
+--- a/kcms/tablet/kcmtablet.h
++++ b/kcms/tablet/kcmtablet.h
+@@ -64,10 +64,14 @@ Q_SIGNALS:
+     void syncWithMouseChanged();
+ 
+ private:
++    // By type of input, device, and button and mode
++    using Mappings = QHash<QString, QHash<QString, QHash<std::pair<uint, uint>, InputSequence>>>;
++
+     void refreshNeedsSave();
++    static Mappings savedMappings();
+ 
+     TabletsModel *m_tabletsModel;
+-    QHash<QString, QHash<QString, QHash<std::pair<uint, uint>, InputSequence>>> m_unsavedMappings;
++    Mappings m_unsavedMappings;
+     WacomDeviceDatabase *m_db = nullptr;
+     bool m_syncWithMouse;
+ };
+

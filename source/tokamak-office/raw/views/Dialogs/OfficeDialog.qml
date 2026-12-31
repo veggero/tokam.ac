@@ -113,6 +113,7 @@ ApplicationWindow {
                 model: root.sided ? root.pages.values.tabs : []
                 currentIndex: root.pages?.page ?? 0
                 ScrollBar.vertical: ScrollBar {}
+                Kirigami.WheelHandler { target: side }
                 Accessible.role: Accessible.PageTabList
                 TextMetrics { id: longest; font: Kirigami.Theme.defaultFont; text: root.sided ? root.pages.values.tabs.reduce((a, t) => t.text.length > a.length ? t.text : a, "") : "" }
                 Keys.onUpPressed: root.pages.showPage(Math.max(0, root.pages.page - 1))
@@ -142,6 +143,7 @@ ApplicationWindow {
             clip: true
             ScrollBar.vertical: ScrollBar {}
             ScrollBar.horizontal: ScrollBar {}
+            Kirigami.WheelHandler { target: scroll }
             // What the cursor goes into by Tab comes into sight.
             readonly property Item at: root.activeFocusItem
             onAtChanged: {

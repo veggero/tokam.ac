@@ -164,8 +164,12 @@ Kirigami.Dialog {
                             id: grip
                             target: null
                             xAxis.enabled: false
+                            // The row is a button in a list: both would keep the press.
+                            grabPermissions: PointerHandler.CanTakeOverFromAnything
                             cursorShape: Qt.ClosedHandCursor
-                            onActiveChanged: if (!active) picked.move(one.index, one.index + Math.round(activeTranslation.y / one.height))
+                            property real by: 0
+                            onActiveTranslationChanged: if (active) by = activeTranslation.y
+                            onActiveChanged: if (!active) picked.move(one.index, one.index + Math.round(by / one.height))
                         }
                     }
                     function move(from, to) {

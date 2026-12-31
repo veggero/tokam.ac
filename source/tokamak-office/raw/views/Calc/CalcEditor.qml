@@ -13,6 +13,7 @@ FocusScope {
 
     readonly property Office.OfficeDocument document: Office.Editing.document
     readonly property alias view: grid.view
+    readonly property alias area: grid.area
     readonly property alias panels: frame
     readonly property var tabs: [
         { id: "home", text: i18nc("@title:tab", "Home"), row: homeRow },
@@ -225,13 +226,20 @@ FocusScope {
                     Office.CalcCommentsPanel { comments: notes }
                 }
             ]
-            Office.SheetGrid {
-                id: grid
+            Office.PageStack {
+                id: sheets
                 anchors.fill: parent
                 focus: true
-                headers: root.modes.headers ?? true
-                Office.PageBreaks { calc: root; parent: grid.view; anchors.fill: parent; visible: root.paged }
-                Office.CellComments { id: notes; calc: root; parent: grid.view; anchors.fill: parent }
+                clip: true
+                currentIndex: 0
+                Office.SheetGrid {
+                    id: grid
+                    focus: true
+                    area.leaf: sheets
+                    headers: root.modes.headers ?? true
+                    Office.PageBreaks { calc: root; parent: grid.view; anchors.fill: parent; visible: root.paged }
+                    Office.CellComments { id: notes; calc: root; parent: grid.view; anchors.fill: parent }
+                }
             }
         }
     }

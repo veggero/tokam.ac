@@ -1,0 +1,181 @@
+From 3b01683c865941415629cb411c8448c22cd5ebeb Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Thu, 31 Dec 2026 13:12:23 +0000
+Subject: [PATCH] WheelHandler: Stop inertia scrolling when something else scrolls or is pressed
+
+It went on after a press, fought with a new scroll, with the keyboard and with
+the scroll bar over the position of the content, and started also when the
+fingers had come to rest before they were lifted.
+
+Content that is scrolled in the wheel signal now goes on at the speed it was
+given there, and stays where it is when it was not scrolled.
+
+With blockTargetWheel off, scrolling with a touchpad now reaches what is behind
+the Flickable at its ends, as it already does with a mouse.
+---
+diff --git a/src/output/qtquick/plugin/WheelHandler.cpp b/src/output/qtquick/plugin/WheelHandler.cpp
+index 1a8edfedef72a849c18d8c458d3f44591f983819..5b38bb0ef120879be4969579688c788f5f06dbff 100644
+--- a/src/output/qtquick/plugin/WheelHandler.cpp
++++ b/src/output/qtquick/plugin/WheelHandler.cpp
+@@ -143,6 +143,7 @@ void WheelHandler::setTarget(QQuickItem *target)
+     if (m_flickable) {
+         m_flickable->removeEventFilter(this);
+         disconnect(m_flickable, nullptr, m_filterItem, nullptr);
++        disconnect(m_flickable, nullptr, this, SLOT(_k_contentMoved()));
+         disconnect(m_flickable, &QQuickItem::parentChanged, this, &WheelHandler::_k_rebindScrollBars);
+     }
+ 
+@@ -167,6 +168,8 @@ void WheelHandler::setTarget(QQuickItem *target)
+ 
+     if (target) {
+         target->installEventFilter(this);
++        connect(target, SIGNAL(contentXChanged()), this, SLOT(_k_contentMoved()));
++        connect(target, SIGNAL(contentYChanged()), this, SLOT(_k_contentMoved()));
+ 
+         // Stack WheelFilterItem over the Flickable's scrollable content
+         m_filterItem->stackAfter(target->property("contentItem").value<QQuickItem *>());
+@@ -425,6 +428,24 @@ void WheelHandler::setScrolling(bool scrolling)
+     m_filterItem->setEnabled(m_wheelScrolling);
+ }
+ 
++void WheelHandler::stopInertiaScrolling()
++{
++    m_xInertiaScrollAnimation.stop();
++    m_yInertiaScrollAnimation.stop();
++}
++
++void WheelHandler::_k_contentMoved()
++{
++    // Something else moved the content, such as the keyboard or the scroll bar: don't take it back.
++    // The Flickable may round the position it is given.
++    const auto movedAway = [this](const QPropertyAnimation &animation, const char *property) {
++        return animation.state() == QAbstractAnimation::Running && std::abs(m_flickable->property(property).toReal() - animation.currentValue().toReal()) > 1;
++    };
++    if (movedAway(m_xInertiaScrollAnimation, "contentX") || movedAway(m_yInertiaScrollAnimation, "contentY")) {
++        stopInertiaScrolling();
++    }
++}
++
+ void WheelHandler::startInertiaScrolling()
+ {
+     const qreal width = m_flickable->width();
+@@ -444,7 +465,7 @@ void WheelHandler::startInertiaScrolling()
+     QPointF maxExtent = QPointF(width, height) - (QPointF(contentWidth, contentHeight) + QPointF(rightMargin, bottomMargin) + QPointF(originX, originY));
+ 
+     QPointF totalDelta(0, 0);
+-    for (const QPoint delta : std::as_const(m_wheelEvents)) {
++    for (const QPointF &delta : std::as_const(m_wheelEvents)) {
+         totalDelta += delta;
+     }
+     const uint64_t elapsed = std::max<uint64_t>(m_timestamps.last() - m_timestamps.first(), 1);
+@@ -453,7 +474,9 @@ void WheelHandler::startInertiaScrolling()
+     // the actual scrolling speed by some factor,
+     // chosen manually here to be 2.5. Otherwise, the
+     // scrolling will appear to be too slow.
+-    const qreal speedFactor = 2.5;
++    // Content that was scrolled in the wheel signal goes on
++    // at the speed it was given there.
++    const qreal speedFactor = m_scrolledBySignal ? 1 : 2.5;
+ 
+     // We get the velocity in px/s by calculating
+     // displacement / elapsed time; we multiply by
+@@ -493,6 +516,10 @@ void WheelHandler::startInertiaScrolling()
+ 
+     m_xScrollAnimation.stop();
+     m_yScrollAnimation.stop();
++    if (auto window = m_flickable->window()) {
++        // A press anywhere stops it, also when an item in the Flickable takes it.
++        window->installEventFilter(this);
++    }
+     if (realTime.x() > 0) {
+         m_xInertiaScrollAnimation.setStartValue(startValue.x());
+         m_xInertiaScrollAnimation.setEndValue(boundedEndValue.x());
+@@ -690,6 +717,14 @@ bool WheelHandler::scrollRight(qreal stepSize)
+ 
+ bool WheelHandler::eventFilter(QObject *watched, QEvent *event)
+ {
++    if (watched->isWindowType()) {
++        if (event->type() == QEvent::MouseButtonPress || event->type() == QEvent::TouchBegin) {
++            stopInertiaScrolling();
++            watched->removeEventFilter(this);
++        }
++        return false;
++    }
++
+     auto item = qobject_cast<QQuickItem *>(watched);
+     if (!item || !item->isEnabled()) {
+         return false;
+@@ -744,6 +779,20 @@ bool WheelHandler::eventFilter(QObject *watched, QEvent *event)
+             m_unionWheelEvent.initializeFromEvent(wheelEvent);
+         }
+ 
++        // Fingers that rest before they are lifted don't leave any speed behind.
++        constexpr uint64_t restDuration = 100;
++        if (wheelEvent->isBeginEvent() || (!m_timestamps.isEmpty() && wheelEvent->timestamp() > m_timestamps.last() + restDuration)) {
++            m_wheelEvents.clear();
++            m_timestamps.clear();
++        }
++        if (!wheelEvent->isEndEvent()) {
++            stopInertiaScrolling();
++        }
++
++        const auto contentPosition = [this] {
++            return m_flickable ? QPointF(m_flickable->property("contentX").toReal(), m_flickable->property("contentY").toReal()) : QPointF();
++        };
++        const QPointF oldPosition = contentPosition();
+         Q_EMIT wheel(&m_unionWheelEvent);
+ 
+         if (m_wheelEvents.count() > 6) {
+@@ -753,7 +802,8 @@ bool WheelHandler::eventFilter(QObject *watched, QEvent *event)
+         if (m_wheelEvents.count() > 2 && wheelEvent->isEndEvent()) {
+             startInertiaScrolling();
+         } else {
+-            m_wheelEvents.enqueue(wheelEvent->pixelDelta());
++            m_scrolledBySignal = m_unionWheelEvent.isAccepted();
++            m_wheelEvents.enqueue(m_scrolledBySignal ? oldPosition - contentPosition() : QPointF(wheelEvent->pixelDelta()));
+             m_timestamps.enqueue(wheelEvent->timestamp());
+         }
+ 
+@@ -773,6 +823,10 @@ bool WheelHandler::eventFilter(QObject *watched, QEvent *event)
+         // NOTE: Wheel events created by touchpad gestures with pixel deltas will cause scrolling to jump back
+         // to where scrolling started unless the event is always accepted before it reaches the Flickable.
+         bool flickableWillUseGestureScrolling = !(wheelEvent->source() == Qt::MouseEventNotSynthesized || wheelEvent->pixelDelta().isNull());
++        if (flickableWillUseGestureScrolling && !scrolled && !m_blockTargetWheel) {
++            // Not for the Flickable, but what is behind it can still have it.
++            wheelEvent->ignore();
++        }
+         return scrolled || m_blockTargetWheel || flickableWillUseGestureScrolling;
+     }
+ 
+diff --git a/src/output/qtquick/plugin/WheelHandler.h b/src/output/qtquick/plugin/WheelHandler.h
+index 4dad374cb075838ea164a0b78241448908c49dae..acf9a542af6364a271da59204fd5eb5ebd841b9b 100644
+--- a/src/output/qtquick/plugin/WheelHandler.h
++++ b/src/output/qtquick/plugin/WheelHandler.h
+@@ -395,6 +395,7 @@ protected:
+ 
+ private Q_SLOTS:
+     void _k_rebindScrollBars();
++    void _k_contentMoved();
+ 
+ private:
+     void classBegin() override;
+@@ -402,6 +403,7 @@ private:
+ 
+     void setScrolling(bool scrolling);
+     void startInertiaScrolling();
++    void stopInertiaScrolling();
+     bool scrollFlickable(QPointF pixelDelta, QPointF angleDelta = {}, Qt::KeyboardModifiers modifiers = Qt::NoModifier);
+ 
+     // TODO: There is currently no way of accessing settings from Union. Implement this once that is done
+@@ -435,8 +437,9 @@ private:
+     Qt::KeyboardModifiers m_pageScrollModifiers = m_defaultPageScrollModifiers;
+     QTimer m_wheelScrollingTimer;
+     UnionWheelEvent m_unionWheelEvent;
+-    QQueue<QPoint> m_wheelEvents;
++    QQueue<QPointF> m_wheelEvents;
+     QQueue<uint64_t> m_timestamps;
++    bool m_scrolledBySignal = false;
+ 
+     // Smooth scrolling
+     QPropertyAnimation m_xScrollAnimation{nullptr, "contentX"};
+

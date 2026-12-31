@@ -19,19 +19,19 @@ Item {
         root.document.call("styles." + what, { family: root.family, name: name }, () => root.changed())
         Office.Editing.view.forceActiveFocus()
     }
-    function openFor(style) { menu.style = style; menu.load().popup() }
+    function openFor(style) { actions.style = style; actions.load().popup() }
     function askNew() { naming.load().open() }
 
     Office.MenuLoader {
-        id: menu
+        id: actions
         property var style: ({})
         sourceComponent: Menu {
-            MenuItem { text: i18nc("@action:inmenu a style", "Apply"); icon.name: "dialog-ok-apply"; onTriggered: root.change("apply", menu.style.name) }
+            MenuItem { text: i18nc("@action:inmenu a style", "Apply"); icon.name: "dialog-ok-apply"; onTriggered: root.change("apply", actions.style.name) }
             MenuSeparator {}
-            MenuItem { text: i18nc("@action:inmenu a style", "Edit Style…"); icon.name: "document-edit"; onTriggered: root.change("edit", menu.style.name) }
-            MenuItem { text: i18nc("@action:inmenu a style takes the look of what is selected", "Update from Selection"); icon.name: "view-refresh"; onTriggered: root.change("update", menu.style.name) }
+            MenuItem { text: i18nc("@action:inmenu a style", "Edit Style…"); icon.name: "document-edit"; onTriggered: root.change("edit", actions.style.name) }
+            MenuItem { text: i18nc("@action:inmenu a style takes the look of what is selected", "Update from Selection"); icon.name: "view-refresh"; onTriggered: root.change("update", actions.style.name) }
             MenuItem { text: i18nc("@action:inmenu a style", "New Style from Selection…"); icon.name: "list-add"; onTriggered: root.askNew() }
-            MenuItem { text: i18nc("@action:inmenu a style", "Delete Style"); icon.name: "edit-delete"; enabled: menu.style.own ?? false; onTriggered: root.change("remove", menu.style.name) }
+            MenuItem { text: i18nc("@action:inmenu a style", "Delete Style"); icon.name: "edit-delete"; enabled: actions.style.own ?? false; onTriggered: root.change("remove", actions.style.name) }
         }
     }
 

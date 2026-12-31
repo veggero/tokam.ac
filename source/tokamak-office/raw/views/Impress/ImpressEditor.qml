@@ -15,6 +15,7 @@ FocusScope {
 
     readonly property Office.OfficeDocument document: Office.Editing.document
     readonly property alias view: area.view
+    readonly property alias area: area
     readonly property alias panels: frame
     readonly property alias previewer: previewer
     readonly property alias presenter: presenter
@@ -51,13 +52,24 @@ FocusScope {
     ]
     property int currentView: 0
     // What the keys go to: the document, or the view in its place.
-    readonly property Item focusTarget: other.item ?? area.view
+    readonly property Item focusTarget: outline.item ?? overview.item ?? area.view
     function pickView(index) {
         if (root.slides.masters && index !== 0) root.editMasters(false)
+        const forward = index > root.currentView, page = index === 1 ? outline : index === 3 ? overview : slide
+        if (page !== slide) ways.show(page, index)
+        else if (page !== ways.page) {
+            root.showPages(index === 2)
+            ways.show(page, index, false, area.whenDrawn)
+        } else if (index !== root.currentView) area.change(forward, done => { root.showPages(index === 2); done() })
         root.currentView = index
-        if (index === 2) root.document.call("impress.openNotes", {})
-        root.document.partMode = index === 2 ? 1 : 0
         Qt.callLater(() => Office.Editing.editor.focusDocument())
+    }
+    // The pages of the notes in the place of the slides.
+    property bool notesPages: false
+    function showPages(on) {
+        if (on) root.document.call("impress.openNotes", {})
+        root.document.partMode = on ? 1 : 0
+        notes.atOnce(() => root.notesPages = on)
     }
     function enter() { root.pickView(root.currentView === 2 ? 2 : 0) }
     function editMasters(on) {
@@ -219,7 +231,7 @@ FocusScope {
                 current: root.currentView
                 onActivated: (index) => root.pickView(index)
             }
-            zooms: area.visible
+            zooms: ways.page === slide
             Office.FooterStatus {
                 text: root.slides.picked.length > 1 ? i18np("<b>%1</b> slide selected", "<b>%1</b> slides selected", root.slides.picked.length) : ""
             }
@@ -229,7 +241,7 @@ FocusScope {
             Office.FooterStatus {
                 text: root.slides.ratioText
                 clickable: true
-                onClicked: sizes.load().popup(this, 0, -sizes.load().implicitHeight)
+                onClicked: sizes.above(this)
                 tip: i18n("How large the slides are")
                 Office.MenuLoader { id: sizes; sourceComponent: Office.SlideSizeMenu { slides: root.slides } }
             }
@@ -274,20 +286,25 @@ FocusScope {
             }
         ]
 
-        SplitView {
-            id: split
+        Office.PageStack {
+            id: ways
             anchors.fill: parent
-            orientation: Qt.Vertical
-            handle: Office.SplitLine {}
+            clip: true
+            focus: true
+            currentIndex: 0
 
-            Item {
-                SplitView.fillHeight: true
-                SplitView.minimumHeight: Kirigami.Units.gridUnit * 8
+            SplitView {
+                id: slide
+                orientation: Qt.Vertical
+                handle: Office.SplitLine {}
+                // The other views are of the slides.
+                onVisibleChanged: if (!visible && root.notesPages && root.currentView !== 2) root.showPages(false)
 
                 Office.DocumentArea {
                     id: area
-                    anchors.fill: parent
-                    visible: root.currentView === 0 || root.currentView === 2
+                    SplitView.fillHeight: true
+                    SplitView.minimumHeight: Kirigami.Units.gridUnit * 8
+                    leaf: ways
                     margin: Kirigami.Units.gridUnit
                     focus: visible
                     Component.onCompleted: view.fit = Office.DocumentView.FitPage
@@ -298,7 +315,7 @@ FocusScope {
 
                     Office.SlideCommentMarks { anchors.fill: parent; column: threads; visible: threads.wanted }
                     Loader {
-                        active: root.tab === "animations" && root.currentView === 0
+                        active: root.tab === "animations" && !root.notesPages
                         visible: !previewer.playing
                         anchors.fill: parent
                         sourceComponent: Office.AnimationMarks { view: area.view; animations: root.animations }
@@ -307,31 +324,36 @@ FocusScope {
 
                     beside: Office.CommentsColumn {
                         id: threads
-                        readonly property bool wanted: kept.comments && root.currentView === 0 && !root.slides.masters && (count > 0 || writing)
+                        readonly property bool wanted: kept.comments && !root.notesPages && !root.slides.masters && (count > 0 || writing)
                         anchors.fill: parent
                         view: area.view
                         shown: threads.threads.threads.filter((thread, i) => root.commentSlides[i] === root.slides.current)
                     }
                 }
-                Loader {
-                    id: other
-                    anchors.fill: parent
-                    active: root.currentView === 1 || root.currentView === 3
-                    focus: active
-                    sourceComponent: root.currentView === 1 ? outline : overview
-                }
-                Component { id: outline; Office.SlideOutline { slides: root.slides; focus: true } }
-                Component { id: overview; Office.SlideOverview { slides: root.slides; focus: true; onEntered: root.pickView(0) } }
-            }
 
-            Office.SlidingPane {
-                name: "impress.notesSize"
-                edge: Qt.BottomEdge
-                open: kept.notes && root.currentView === 0 && !root.slides.masters
-                defaultSize: Kirigami.Units.gridUnit * 7
-                minimumSize: Kirigami.Units.gridUnit * 4
-                maximumSize: split.height - Kirigami.Units.gridUnit * 8
-                Office.NotesPane { anchors.fill: parent; slides: root.slides }
+                Office.SlidingPane {
+                    id: notes
+                    name: "impress.notesSize"
+                    edge: Qt.BottomEdge
+                    open: kept.notes && !root.notesPages && !root.slides.masters
+                    defaultSize: Kirigami.Units.gridUnit * 7
+                    minimumSize: Kirigami.Units.gridUnit * 4
+                    maximumSize: slide.height - Kirigami.Units.gridUnit * 8
+                    Office.NotesPane { anchors.fill: parent; slides: root.slides }
+                }
+            }
+            // There while they show, and on their way out.
+            Loader {
+                id: outline
+                active: root.currentView === 1 || visible
+                focus: active
+                sourceComponent: Office.SlideOutline { slides: root.slides; focus: true }
+            }
+            Loader {
+                id: overview
+                active: root.currentView === 3 || visible
+                focus: active
+                sourceComponent: Office.SlideOverview { slides: root.slides; focus: true; onEntered: root.pickView(0) }
             }
         }
     }

@@ -1,0 +1,181 @@
+From 0627108463deaa68a45b5e1a88ed74ec588e74c4 Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Thu, 31 Dec 2026 16:44:44 +0000
+Subject: [PATCH] StyleTransition: Keep the shape of a background that fades away
+
+The tab that was the current one became a small pill with round corners at once, and only then faded. Now it stays joined to the page until it is gone, in Quick and in Widgets. The light of the pointer, which has the new shape, waits for that.
+---
+diff --git a/autotests/TestTransition.cpp b/autotests/TestTransition.cpp
+index a51db6dd8075924fb28735eb82ba8d54d6464d3c..793e5a88f2cfaf8831ea8c4c669472355f350388 100644
+--- a/autotests/TestTransition.cpp
++++ b/autotests/TestTransition.cpp
+@@ -358,6 +358,47 @@ private Q_SLOTS:
+         QVERIFY(!style.properties()->outline()->left()->size());
+     }
+ 
++    // Something that loses its background doesn't get another shape before that is gone.
++    void testShape()
++    {
++        const TransitionList transitions{Transition{.duration = 100ms, .easing = Transition::Linear}};
++        const auto withInset = [&](qreal inset) {
++            auto result = create(transitions);
++            result->setLayout(std::make_unique<LayoutPropertyGroup>());
++            result->layout()->setInset(std::make_unique<SizePropertyGroup>());
++            result->layout()->inset()->setTop(inset);
++            return result;
++        };
++        const auto start = withInset(1.0);
++        start->setBackground(std::make_unique<BackgroundPropertyGroup>());
++        start->background()->setColor(White);
++        const auto end = withInset(4.0);
++        const auto inset = [](const StyleTransition &style) {
++            return style.properties()->layout()->inset()->top().value();
++        };
++
++        StyleTransition style;
++        style.setTarget(start, 0ms);
++        style.setTarget(end, 0ms);
++        QCOMPARE(inset(style), 1.0);
++        QVERIFY(style.advance(50ms));
++        QCOMPARE(inset(style), 1.0);
++        QVERIFY(!style.advance(100ms));
++        QCOMPARE(inset(style), 4.0);
++
++        // What gets a background has its shape at once, also on the way back.
++        style.setTarget(start, 100ms);
++        QCOMPARE(inset(style), 1.0);
++        style.advance(150ms);
++        style.setTarget(end, 150ms);
++        style.advance(160ms);
++        QCOMPARE(inset(style), 1.0);
++        style.setTarget(start, 160ms);
++        QCOMPARE(inset(style), 1.0);
++        style.advance(300ms);
++        QCOMPARE(inset(style), 1.0);
++    }
++
+     void testCopyGroup()
+     {
+         // Groups that are not set should also not be set in a copy.
+diff --git a/src/StyleTransition.cpp b/src/StyleTransition.cpp
+index 2ae20229ea47b7379bcc57b6b18abc89a428fbb6..c23f7854438d3288317bdcb83b9661faa61fc4f5 100644
+--- a/src/StyleTransition.cpp
++++ b/src/StyleTransition.cpp
+@@ -221,9 +221,39 @@ TransitionValue RunningTransition::advance(std::chrono::milliseconds now)
+     return mix(from, to, amount);
+ }
+ 
++// The corners and how far the element is from its edges.
++static bool haveSameShape(const StylePropertyGroup *first, const StylePropertyGroup *second)
++{
++    const auto isSame = [](const auto *left, const auto *right) {
++        return left == right || (left && right && *left == *right);
++    };
++    return isSame(first->corners(), second->corners())
++        && isSame(first->layout() ? first->layout()->inset() : nullptr, second->layout() ? second->layout()->inset() : nullptr);
++}
++
++static void copyShape(const StylePropertyGroup *from, StylePropertyGroup *to)
++{
++    to->setCorners(from->corners() ? std::make_unique<CornersPropertyGroup>(*from->corners()) : nullptr);
++    if (!to->layout()) {
++        to->setLayout(std::make_unique<LayoutPropertyGroup>());
++    }
++    const auto inset = from->layout() ? from->layout()->inset() : nullptr;
++    to->layout()->setInset(inset ? std::make_unique<SizePropertyGroup>(*inset) : nullptr);
++}
++
++static bool hasBackgroundColor(const StylePropertyGroup *properties)
++{
++    const auto background = properties->background();
++    const auto color = background ? background->color() : std::nullopt;
++    return color && color->isValid() && color->toRgba().alpha() > 0;
++}
++
+ class Union::StyleTransitionPrivate
+ {
+ public:
++    // Returns the change of the background color, or nullptr if there is none.
++    const RunningTransition *backgroundTransition() const;
++
+     void setTarget(const TransitionProperty &property, const StylePropertyGroup *previous, std::chrono::milliseconds now, qreal durationMultiplier);
+     void setTarget(const TransitionProperty &property,
+                    qsizetype image,
+@@ -237,8 +267,18 @@ public:
+     // Only set while something is changing.
+     StylePropertyGroupPtr current;
+     QList<RunningTransition> running;
++    // Whether the shape is still the one from before.
++    bool keepsShape = false;
+ };
+ 
++const RunningTransition *StyleTransitionPrivate::backgroundTransition() const
++{
++    const auto itr = std::ranges::find_if(running, [](const RunningTransition &transition) {
++        return transition.property->name == "background-color";
++    });
++    return itr != running.end() ? &*itr : nullptr;
++}
++
+ void StyleTransitionPrivate::setTarget(const TransitionProperty &property,
+                                        const StylePropertyGroup *previous,
+                                        std::chrono::milliseconds now,
+@@ -378,6 +418,22 @@ bool StyleTransition::setTarget(const StylePropertyGroupPtr &target, std::chrono
+     }
+ 
+     d->current = std::make_shared<StylePropertyGroup>(*target);
++
++    // A background that fades away keeps its shape, so that it doesn't jump just before it is gone. What appears in the new
++    // shape waits for that.
++    const auto background = d->backgroundTransition();
++    d->keepsShape = background && hasBackgroundColor(previous.get()) && !hasBackgroundColor(target.get()) && !haveSameShape(previous.get(), target.get());
++    if (d->keepsShape) {
++        copyShape(previous.get(), d->current.get());
++        const auto end = background->start + background->duration * background->easing.end();
++        for (auto &transition : d->running) {
++            const auto image = std::get_if<ImageLayer>(&transition.from);
++            if (image && image->isNone() && transition.created == now) {
++                transition.start = std::max(transition.start, end);
++            }
++        }
++    }
++
+     advance(now);
+     return true;
+ }
+@@ -393,6 +449,11 @@ bool StyleTransition::advance(std::chrono::milliseconds now)
+         return false;
+     }
+ 
++    if (const auto background = d->backgroundTransition(); d->keepsShape && (!background || background->isDone(now))) {
++        d->keepsShape = false;
++        d->current = std::make_shared<StylePropertyGroup>(*d->target);
++    }
++
+     for (auto &transition : d->running) {
+         if (const auto value = transition.advance(now); !std::holds_alternative<std::monostate>(value)) {
+             d->write(transition, value);
+@@ -413,6 +474,7 @@ void StyleTransition::finish()
+ {
+     d->running.clear();
+     d->current.reset();
++    d->keepsShape = false;
+ }
+ 
+ qreal StyleTransition::progress(QByteArrayView property) const
+diff --git a/src/StyleTransition.h b/src/StyleTransition.h
+index 885cc1cb5dd805e0adccb19c8223330cc45524d1..6749a2dc17a1cbc93813bcf0f70d4fc39438cdfe 100644
+--- a/src/StyleTransition.h
++++ b/src/StyleTransition.h
+@@ -87,8 +87,8 @@ public:
+     /*!
+      * The properties as of the last call to setTarget() or advance().
+      *
+-     * Calling advance() will modify the returned group, rather than create a
+-     * new one, for as long as it returns true.
++     * Calling advance() usually modifies the returned group rather than creating
++     * a new one, for as long as it returns true.
+      */
+     StylePropertyGroupPtr properties() const;
+ 
+

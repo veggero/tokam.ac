@@ -123,6 +123,7 @@ Item {
             highlightMoveDuration: 0
             boundsBehavior: Flickable.StopAtBounds
             ScrollBar.vertical: ScrollBar { id: bar }
+            Kirigami.WheelHandler { target: rows }
             onCurrentIndexChanged: positionViewAtIndex(currentIndex, ListView.Contain)
             delegate: ItemDelegate {
                 id: row

@@ -28,6 +28,7 @@ QString dataFile(const QString &name)
     return folder + QLatin1Char('/') + name;
 }
 QString adoptedFile() { return dataFile(QStringLiteral("libreoffice-options.xcu")); }
+QString colorsFile() { return dataFile(QStringLiteral("colors.xcu")); }
 QString wordsFile() { return dataFile(QStringLiteral("wordbook/standard.dic")); }
 
 QByteArray read(const QString &path)
@@ -147,7 +148,26 @@ void EngineSettings::write(const QString &profile)
     item(QStringLiteral("/org.openoffice.Setup/Office"), QStringLiteral("ooSetupInstCompleted"), QStringLiteral("true"));
     for (const Value &value : values()) item(value.path, value.name, value.value);
     for (const QByteArray &changed : itemsOf(read(adoptedFile()))) registry.write(changed + '\n');
+    // Beside the profile too, to know at its end whether they changed in it.
+    const QByteArray colors = read(colorsFile());
+    registry.write(colors);
+    if (QFile started(profile + QStringLiteral("/colors.xcu")); started.open(QIODevice::WriteOnly)) started.write(colors);
     registry.write("</oor:items>\n");
+}
+
+void EngineSettings::keepColors(const QString &profile)
+{
+    const auto colorsIn = [&profile](const char *name) {
+        QByteArrayList lines;
+        for (const QByteArray &line : read(profile + QLatin1String(name)).split('\n'))
+            if (line.contains("oor:path=\"/org.openoffice.Office.Common/UserColors\"")) lines << line + '\n';
+        std::sort(lines.begin(), lines.end());
+        return lines.join();
+    };
+    const QByteArray now = colorsIn("/user/registrymodifications.xcu");
+    if (now.isEmpty() || now == colorsIn("/colors.xcu")) return;
+    QSaveFile file(colorsFile());
+    if (file.open(QIODevice::WriteOnly) && file.write(now) == now.size()) file.commit();
 }
 
 void EngineSettings::apply(OfficeDocument *document)

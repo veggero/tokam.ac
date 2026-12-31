@@ -110,9 +110,8 @@ Office.FormDialog {
             Tab { text: i18nc("@title:tab properties under names people make up", "Your Own") }
         }
 
-        SwipeView {
+        Office.PageStack {
             id: pages
-            interactive: false
             clip: true
             // As tall as the tallest page shown yet: a page not shown has no height.
             property real tallest: 0
@@ -123,7 +122,6 @@ Office.FormDialog {
 
             Kirigami.FormLayout {
                 id: general
-                visible: SwipeView.isCurrentItem
                 readonly property string file: String(root.document.file)
                 readonly property var counts: root.said?.counts ?? ({})
                 Fact {
@@ -171,7 +169,6 @@ Office.FormDialog {
             }
 
             Kirigami.FormLayout {
-                visible: SwipeView.isCurrentItem
                 Written { name: "Title"; Kirigami.FormData.label: i18n("Title:") }
                 Written { name: "Subject"; Kirigami.FormData.label: i18n("Subject:") }
                 Written { name: "Author"; Kirigami.FormData.label: i18n("Author:") }
@@ -196,7 +193,6 @@ Office.FormDialog {
             }
 
             ColumnLayout {
-                visible: SwipeView.isCurrentItem
                 spacing: Kirigami.Units.smallSpacing
                 Repeater {
                     id: rows

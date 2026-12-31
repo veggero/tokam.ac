@@ -306,9 +306,24 @@ export function viewOptions() {
     for (const name in options) out[name] = read(settings, options[name], null)
     return out
 }
-export function setViewOptions(values) {
-    const settings = controller().ViewSettings
-    for (const name in values) settings[options[name]] = values[name]
+// `width`: how wide the text is to be without pages, in pixels at 100%.
+export function setViewOptions({ values, width }) {
+    // LibreOffice takes a text without pages for a change of the document.
+    const edited = document().isModified(), settings = controller().ViewSettings
+    for (const name in values ?? {}) settings[options[name]] = values[name]
+    if (width || values?.pageless === false) bridge.keepWidth(width ?? 0)
+    if (width) {
+        // It is as wide as LibreOffice's own window, which nobody sees, with a border of 21 pixels around. That is looked at
+        // again as the zoom changes, and the lines as the pages go.
+        controller().Frame.ContainerWindow.setPosSize(0, 0, width - 21, 600, 15)
+        for (const zoom of [99, 100]) settings.ZoomValue = zoom
+        for (const on of [false, true]) {
+            settings.ShowOnlineLayout = on
+            // Lays all of the text out now, where it would else go on a little at a time.
+            document().refresh()
+        }
+    }
+    if (!edited) document().setModified(false)
     return viewOptions()
 }
 

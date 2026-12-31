@@ -10,9 +10,11 @@
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QRect>
+#include <QSet>
 
 #include <algorithm>
 #include <cerrno>
+#include <chrono>
 #include <cstdlib>
 #include <cstring>
 #include <sys/mman.h>
@@ -35,6 +37,7 @@ QString take(char *text)
     return result;
 }
 int integer(const QCborArray &message, int at) { return int(message.at(at).toInteger()); }
+qint64 now() { return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
 QByteArray utf8(const QCborArray &message, int at) { return message.at(at).toString().toUtf8(); }
 // The files LibreOffice's dialogs and their pages are made from, as it names them. It describes to us only
 // some, those Collabora Online has tried, and draws the others itself; naming one here has it described too.
@@ -112,7 +115,11 @@ void Engine::work(int worker)
             while (worker < m_inCharge && m_handling) m_queued.wait(&m_queueLock);
             m_inCharge = std::min(m_inCharge, worker);
             m_queued.wakeAll();
-            while (m_inCharge == worker && m_requests.empty() && m_tileRequests.empty() && !m_infoDue && !m_infoMaybe) m_queued.wait(&m_queueLock);
+            while (m_inCharge == worker && m_requests.empty() && m_tileRequests.empty() && !m_infoDue && !m_infoMaybe) {
+                const qint64 due = m_echoDue;
+                if (due && now() >= due) break;
+                m_queued.wait(&m_queueLock, due ? QDeadlineTimer(due - now()) : QDeadlineTimer(QDeadlineTimer::Forever));
+            }
             if (m_inCharge != worker) return;
             m_handling = true;
             // What was typed or clicked goes before what is drawn: the picture is then of what it did.
@@ -124,6 +131,15 @@ void Engine::work(int worker)
         }
         const bool maybe = m_infoMaybe.exchange(false);
         if (const bool due = m_infoDue.exchange(false); due || maybe) sendInfo(!due);
+        if (const qint64 due = m_echoDue; due && now() >= due) {
+            {
+                QMutexLocker lock(&m_echoLock);
+                m_echoDue = 0;
+                m_fresh = false;
+                m_paintedSince = 0;
+            }
+            send({Protocol::Callback, LOK_CALLBACK_INVALIDATE_TILES, QStringLiteral("EMPTY")});
+        }
         if (!message.isEmpty()) handle(message);
     }
 }
@@ -180,6 +196,42 @@ void Engine::send(const QCborArray &message)
     }
 }
 
+// A text without pages is said to need painting again by painting it, tile after tile without end. That is told from a
+// change by the pictures: once all that was painted since the last time is what it was, it waits, longer and longer, and
+// is then said all the same, as a change could have been in it.
+bool Engine::isEcho(const char *payload)
+{
+    QMutexLocker lock(&m_echoLock);
+    const bool echo = m_paintedSince > 0 && !m_fresh && now() - m_touched > 1500 && !strncmp(payload, "0, 0, ", 6);
+    m_paintedSince = 0;
+    if (echo) {
+        if (m_echoDue) return true;
+        m_echoWait = std::clamp<qint64>(m_echoWait * 2, 500, 8000);
+        m_echoDue = now() + m_echoWait;
+        QMutexLocker queue(&m_queueLock);
+        m_queued.wakeAll();
+        return true;
+    }
+    if (m_fresh) m_echoWait = 0;
+    m_echoDue = 0;
+    m_fresh = false;
+    return false;
+}
+
+void Engine::painted(const QCborArray &tile, const uchar *pixels)
+{
+    const size_t picture = qHashBits(pixels, size_t(Protocol::tileBytes));
+    QMutexLocker lock(&m_echoLock);
+    ++m_paintedSince;
+    if (m_tilePictures.size() > 2000) m_tilePictures.clear();
+    size_t &known = m_tilePictures[{tile.at(5).toInteger(), tile.at(6).toInteger(), tile.at(7).toInteger()}];
+    if (known == picture) return;
+    known = picture;
+    m_fresh = true;
+    // Something did change: at once.
+    if (m_echoDue) m_echoDue = 1;
+}
+
 void Engine::officeCallback(int type, const char *payload, void *engine)
 {
     auto *self = static_cast<Engine *>(engine);
@@ -197,6 +249,7 @@ void Engine::documentCallback(int type, const char *payload, void *engine)
         if (const int sheet = self->m_document->getPart(); self->m_sheet.exchange(sheet) != sheet) documentCallback(LOK_CALLBACK_SET_PART, QByteArray::number(sheet).constData(), engine);
     if (type == LOK_CALLBACK_STATE_CHANGED && (QLatin1StringView(payload) == QLatin1String(".uno:Undo=disabled") || QLatin1StringView(payload) == QLatin1String(".uno:Redo=disabled"))) return self->sendSteps();
     if (type == LOK_CALLBACK_CURSOR_VISIBLE) self->m_writing = !strcmp(payload, "true");
+    if (type == LOK_CALLBACK_INVALIDATE_TILES && Script::pageless() && self->isEcho(payload)) return;
     self->send({Protocol::Callback, type, QString::fromUtf8(payload ? payload : "")});
     if (type == LOK_CALLBACK_UNO_COMMAND_RESULT && (strstr(payload, ".uno:Undo") || strstr(payload, ".uno:Redo"))) self->sendSteps();
     // Asked of LibreOffice from here, inside its own call, the sizes are the old ones.
@@ -294,6 +347,10 @@ void Engine::handle(const QCborArray &m)
         if (const Aside before = m_aside.exchange(aside); before != Nothing && before != aside) settle();
     }
 
+    // What only asks or paints changes nothing; a script does when it leaves a step to undo.
+    static const QSet<int> asking{Protocol::PaintTile, Protocol::CallScript, Protocol::CommandValues, Protocol::SelectedText, Protocol::SelectionKind, Protocol::ClientZoom, Protocol::VisibleArea, Protocol::PaintPart, Protocol::Thumbnail, Protocol::TrimMemory};
+    if (!asking.contains(request)) m_touched = now();
+
     switch (request) {
     case Protocol::Key:
         if (window()) doc.postWindowKeyEvent(window(), number(2), number(3), number(4));
@@ -325,7 +382,9 @@ void Engine::handle(const QCborArray &m)
         QString error;
         const QByteArray answer = callScript(m.at(2).toString(), utf8(m, 3), &error);
         reply(m.at(1), QCborArray{QString::fromUtf8(answer), error});
-        if (m_script && m_script->leftStep()) sendSteps();
+        const bool step = m_script && m_script->leftStep();
+        if (step) sendSteps();
+        if (step || m.at(2).toString().startsWith(QLatin1String("writer.set"))) m_touched = now();
         // LibreOffice says nothing of a master that comes or goes.
         if (constexpr int masters = 1; doc.getEditMode() == masters) m_infoMaybe = true;
         break;
@@ -364,6 +423,9 @@ void Engine::handle(const QCborArray &m)
     case Protocol::VisibleArea: doc.setClientVisibleArea(number(1), number(2), number(3), number(4)); break;
     case Protocol::SaveAs: {
         const QByteArray format = utf8(m, 3), options = utf8(m, 4);
+        QString trouble;
+        // Without the script no property was ever set, and a save does not wait for it.
+        if (m_script) callScript(QStringLiteral("properties.trimFonts"), "{}", &trouble);
         const bool saved = doc.saveAs(utf8(m, 2).constData(), orNull(format), orNull(options));
         const QString error = saved ? QString() : take(m_office->getError());
         reply(m.at(1), saved ? QString() : error.isEmpty() ? QStringLiteral("LibreOffice gave no reason.") : error);
@@ -415,6 +477,7 @@ void Engine::paintTile(const QCborArray &m)
     const int mode = slides ? m_document->getEditMode() : integer(m, 4);
     m_document->paintPartTile(pixels, integer(m, 3), mode, Protocol::tileSize, Protocol::tileSize, integer(m, 5), integer(m, 6), integer(m, 7), integer(m, 8));
     if (slides) withoutLine(pixels, Protocol::tileSize, Protocol::tileSize, integer(m, 6) == 0, integer(m, 5) == 0);
+    if (Script::pageless()) painted(m, pixels);
     send({Protocol::TileDone, slot, m.at(2)});
 }
 

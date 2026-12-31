@@ -23,29 +23,40 @@ ColumnLayout {
         Layout.fillWidth: true
         sourceComponent: Office.DialogTabBar { pages: root.control }
     }
-    Item {
+    Office.PageStack {
         id: pages
         Layout.fillWidth: true
         Layout.fillHeight: true
         implicitWidth: { let w = 0; for (let i = 0; i < made.count; ++i) w = Math.max(w, made.itemAt(i)?.implicitWidth ?? 0); return w }
         implicitHeight: { let h = 0; for (let i = 0; i < made.count; ++i) h = Math.max(h, made.itemAt(i)?.implicitHeight ?? 0); return h }
+    }
+    Item {
+        visible: false
         Repeater {
             id: made
             model: root.control.parts
-            Loader {
+            Item {
                 id: page
                 required property Office.DialogControl part
                 required property int index
                 readonly property bool shown: index === root.control.page
-                property bool seen: false
-                onShownChanged: if (shown) seen = true
-                Component.onCompleted: if (shown) seen = true
-                // Not stretched where nothing in it wants the room.
-                width: part.growsDown ? pages.width : Math.min(pages.width, Math.max(implicitWidth, Kirigami.Units.gridUnit * 36))
-                height: part.growsDown ? pages.height : Math.min(pages.height, implicitHeight)
-                visible: shown
-                active: seen
-                sourceComponent: Component { Office.DialogItem { control: page.part } }
+                onShownChanged: page.follow()
+                Component.onCompleted: page.follow()
+                function follow() {
+                    if (!page.shown) return
+                    content.active = true
+                    pages.show(page, page.index)
+                }
+                implicitWidth: content.implicitWidth
+                implicitHeight: content.implicitHeight
+                Loader {
+                    id: content
+                    // Not stretched where nothing in it wants the room.
+                    width: page.part.growsDown ? page.width : Math.min(page.width, Math.max(implicitWidth, Kirigami.Units.gridUnit * 36))
+                    height: page.part.growsDown ? page.height : Math.min(page.height, implicitHeight)
+                    active: false
+                    sourceComponent: Component { Office.DialogItem { control: page.part } }
+                }
             }
         }
     }

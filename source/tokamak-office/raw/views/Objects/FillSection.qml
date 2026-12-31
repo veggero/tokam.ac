@@ -217,7 +217,7 @@ Office.PanelSection {
     }
     Office.SettingRow {
         visible: section.style === "HATCH"
-        label: i18nc("@label between lines that fill a shape, and how they are turned", "Spacing, angle")
+        label: i18nc("@label between lines that fill a shape, and how they are turned", "Gap, angle")
         Number { name: "FillHatch"; part: "Distance"; length: true; least: 10; title: i18nc("@action:undo", "Spacing of the Lines") }
         Number { name: "FillHatch"; part: "Angle"; per: 10; unit: "°"; least: 0; most: 3600; title: i18nc("@action:undo", "Angle of the Lines") }
     }

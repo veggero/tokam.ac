@@ -74,6 +74,7 @@ Kirigami.Dialog {
             clip: true
             model: root.versions
             ScrollBar.vertical: ScrollBar {}
+            Kirigami.WheelHandler { target: list }
 
             delegate: ItemDelegate {
                 id: row

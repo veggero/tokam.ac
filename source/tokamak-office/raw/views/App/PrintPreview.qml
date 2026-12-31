@@ -24,7 +24,7 @@ Kirigami.Dialog {
     parent: Overlay.overlay
     padding: 0
     preferredWidth: parent ? parent.width - Kirigami.Units.gridUnit * 4 : 0
-    preferredHeight: parent ? parent.height - Kirigami.Units.gridUnit * 9 : 0
+    preferredHeight: parent ? parent.height - Kirigami.Units.gridUnit * 4 : 0
     standardButtons: Kirigami.Dialog.NoButton
 
     onAboutToShow: {
@@ -40,9 +40,12 @@ Kirigami.Dialog {
     PdfDocument { id: pdf }
 
     Pane {
-        implicitWidth: root.preferredWidth
-        implicitHeight: root.preferredHeight
-        padding: 0
+        // What the header and the footer leave of the dialog.
+        height: root.contentItem.availableHeight
+        topPadding: 0
+        bottomPadding: 0
+        leftPadding: 0
+        rightPadding: 0
         // As behind a document.
         Kirigami.Theme.colorSet: Kirigami.Theme.View
         Kirigami.Theme.inherit: false
@@ -64,6 +67,7 @@ Kirigami.Dialog {
             keyNavigationEnabled: true
             boundsBehavior: Flickable.StopAtBounds
             ScrollBar.vertical: ScrollBar { parent: grid.parent; anchors.right: parent.right; anchors.top: parent.top; anchors.bottom: parent.bottom }
+            Kirigami.WheelHandler { target: grid }
 
             delegate: Item {
                 id: cell
@@ -102,8 +106,9 @@ Kirigami.Dialog {
                 }
             }
             WheelHandler {
+                acceptedDevices: PointerDevice.Mouse | PointerDevice.TouchPad
                 acceptedModifiers: Qt.ControlModifier
-                onWheel: (event) => root.zoom(event.angleDelta.y > 0 ? 1.2 : 1 / 1.2)
+                onWheel: (event) => root.zoom(Math.pow(1.2, event.angleDelta.y / 120))
             }
             Keys.onPressed: (event) => {
                 if (event.key === Qt.Key_Plus || event.key === Qt.Key_Equal) root.zoom(1.2)
@@ -112,10 +117,10 @@ Kirigami.Dialog {
                 event.accepted = true
             }
         }
-        BusyIndicator {
+        Kirigami.LoadingPlaceholder {
             anchors.centerIn: parent
-            running: root.pages.busy
-            visible: running
+            width: Math.min(parent.width - Kirigami.Units.gridUnit * 4, Kirigami.Units.gridUnit * 20)
+            visible: root.pages.busy
         }
         Kirigami.PlaceholderMessage {
             anchors.centerIn: parent

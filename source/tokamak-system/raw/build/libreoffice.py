@@ -15,7 +15,7 @@ NO_SHARE = re.compile(r'^(gnome.xcd|wizards|xdg|glade|fonts|tipoftheday|uno_pack
 NO_IMAGES = re.compile(r'images_(?!colibre)')
 
 if not os.path.isdir(IMAGE): sys.exit(f'image {V} is not mounted (env.sh {V} true)')
-same = subprocess.run(['dpkg-query', '-W', 'libreoffice-core', 'libreoffice-dev', 'hyphen-en-us', 'mythes-en-us', 'libexttextcat-data', 'liblangtag-common'], capture_output=True, text=True, check=True).stdout + open(__file__).read()
+same = subprocess.run(['dpkg-query', '-W', 'libreoffice-core', 'libreoffice-dev', 'hyphen-en-us', 'mythes-en-us', 'libexttextcat-data', 'liblangtag-common', 'fonts-opensymbol'], capture_output=True, text=True, check=True).stdout + open(__file__).read()
 mark = f'{OUT}/.made'
 if os.path.exists(mark) and open(mark).read() == same and os.path.isdir(SDK): sys.exit(0)
 for d in (OUT, USR, SDK): shutil.rmtree(d, ignore_errors=True)
@@ -26,6 +26,8 @@ copy(f'{LO}/program', f'{OUT}/program', lambda d, n: d == f'{LO}/program' and NO
 copy(f'{LO}/share', f'{OUT}/share', lambda d, n: (d in (f'{LO}/share', f'{LO}/share/registry') and NO_SHARE.search(n)) or NO_IMAGES.match(n))
 copy(f'{LO}/presets', f'{OUT}/presets')
 for f in ('LICENSE.html', 'NOTICE', 'CREDITS.fodt'): shutil.copy(f'{LO}/{f}', OUT)
+# The signs of bullets in documents of Word and LibreOffice; for the engine, and for who else shows such a document
+for d in (f'{OUT}/share/fonts/truetype', f'{USR}/share/fonts/opensymbol'): copy('/usr/share/fonts/truetype/libreoffice', d)
 for d in ('uno_packages/cache', 'prereg/bundled', 'extensions'): os.makedirs(f'{OUT}/share/{d}', exist_ok=True)
 
 def edit(f, was, now):

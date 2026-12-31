@@ -82,6 +82,8 @@ public:
     int parts() const { return m_parts; }
     int part() const { return m_part; }
     void setPart(int part);
+    // LibreOffice goes to that part now, for what is typed from here on; what shows it follows when `part` is set to it.
+    Q_INVOKABLE void sendAhead(int part);
     QStringList partNames() const { return m_partNames; }
     QStringList partHashes() const { return m_partHashes; }
     QSize size() const { return m_size; }
@@ -235,6 +237,7 @@ private:
     bool m_saving = false;
     int m_parts = 0;
     int m_part = 0;
+    int m_ahead = -1;
     int m_partMode = 0;
     // The slides, their masters or the notes, as LibreOffice numbers them.
     int m_shown = 0;

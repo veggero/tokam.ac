@@ -17,7 +17,7 @@ Item {
     // The window's DocumentActions.
     required property var actions
 
-    // Whether the screen is up; `backTo` names the document under it, if any.
+    // Whether the screen is up; `backTo` names the document it is in the place of, if any.
     readonly property bool opened: root.shown
     property bool shown: false
     property string backTo: ""
@@ -30,7 +30,7 @@ Item {
     // The Settings page to open on, or "" for the one it last showed.
     signal settingsRequested(string category)
 
-    // Arriving without a fade, as at start, where there is nothing yet to fade from.
+    // Arriving without moving, as at start, where there is nothing yet to come from.
     property bool atOnce: false
     function open(backTo, atOnce) {
         root.backTo = backTo
@@ -44,7 +44,7 @@ Item {
         Qt.callLater(root.focusPage)
     }
     function close() { root.shown = false }
-    // Back to the document underneath, when there is one.
+    // Back to the document, when there is one.
     function goBack() { if (root.backTo !== "") root.close() }
 
     function refresh() {
@@ -61,15 +61,11 @@ Item {
     // The last message posted before the screen came up: what is said while it is up is said over its pages.
     property int notesSince: 0
 
-    visible: opacity > 0
-    opacity: root.shown ? 1 : 0
-    enabled: root.shown
-    // Fades as one picture, not as a stack of see-through parts.
-    layer.enabled: opacity > 0 && opacity < 1
+    // As it was until it has left.
+    enabled: root.visible
     focus: root.shown
-    Behavior on opacity { enabled: !root.atOnce; NumberAnimation { duration: Kirigami.Units.longDuration; easing.type: Office.Motion.easing(root.shown) } }
 
-    // The screen covers the window, so every key is the screen's while it is
+    // The screen is all of the window, so every key is the screen's while it is
     // up, but for the ones of the whole application.
     Keys.onShortcutOverride: (event) => event.accepted = !["app.settings", "app.quit", "app.fullScreen"].some(id => Office.Keymap.matches(event, id))
     Keys.onEscapePressed: root.goBack()
@@ -111,17 +107,9 @@ Item {
     function focusFirst() { [homePage, recentPage, templatesPage].find(p => p.current)?.item?.focusStart() }
     function focusSearch() { frame.search.forceActiveFocus(Qt.BacktabFocusReason); return true }
 
-    // Swallows the pointer, so nothing under the screen is hovered or clicked.
-    MouseArea {
-        anchors.fill: parent
-        hoverEnabled: true
-        acceptedButtons: Qt.AllButtons
-        onWheel: (wheel) => wheel.accepted = true
-    }
-
     component Recent: RecentDocuments {
         Layout.fillWidth: true
-        documents: root.shown ? Office.RecentFiles.entries : []
+        documents: root.visible ? Office.RecentFiles.entries : []
         query: root.query
         now: root.now
         mode: root.recentMode
@@ -214,10 +202,9 @@ Item {
             since: root.notesSince
             leavesTransient: true
         }
-        SwipeView {
+        Office.PageStack {
             anchors.fill: parent
             anchors.topMargin: messages.height
-            interactive: false
             clip: true
             currentIndex: ["home", "recent", "templates", "about"].indexOf(root.page)
 
@@ -229,7 +216,6 @@ Item {
                 active: false
                 onCurrentChanged: if (current) active = true
                 Component.onCompleted: if (current) active = true
-                visible: SwipeView.isCurrentItem
             }
 
             Page {

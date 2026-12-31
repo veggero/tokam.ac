@@ -160,7 +160,7 @@ FocusScope {
                     ToolTip.text: name.text
                     ToolTip.visible: row.hovered && name.truncated
                     ToolTip.delay: Kirigami.Units.toolTipDelay
-                    TapHandler { acceptedButtons: Qt.RightButton; onTapped: menu.openFor(row.index) }
+                    TapHandler { acceptedButtons: Qt.RightButton; onTapped: actions.openFor(row.index) }
                     opacity: list.dragged >= 0 && row.index >= list.dragged && row.index < root.endOf(list.dragged) ? 0.5 : 1
                     DragHandler {
                         target: null
@@ -227,26 +227,26 @@ FocusScope {
     }
 
     // Until there is something to list.
-    Office.MutedLabel {
+    Kirigami.PlaceholderMessage {
         anchors.centerIn: parent
         width: parent.width - Kirigami.Units.gridUnit * 2
         visible: !root.searching && outline.value !== undefined && root.headings.length === 0
-        text: i18n("Headings show here")
-        horizontalAlignment: Text.AlignHCenter
-        wrapMode: Text.Wrap
+        icon.name: "view-list-tree"
+        text: i18n("No headings")
+        explanation: i18n("The headings of the text show here.")
     }
 
     Office.MenuLoader {
-        id: menu
+        id: actions
         property int row: -1
-        readonly property var heading: root.headings[menu.row] ?? ({ level: 1 })
-        function openFor(row) { menu.row = row; menu.load().popup() }
+        readonly property var heading: root.headings[actions.row] ?? ({ level: 1 })
+        function openFor(row) { actions.row = row; actions.load().popup() }
         sourceComponent: Menu {
-            MenuItem { text: i18nc("@action:inmenu a heading becomes one of the level above", "Raise Level"); icon.name: "format-indent-less"; enabled: menu.heading.level > 1; onTriggered: root.setLevel(menu.row, -1) }
-            MenuItem { text: i18nc("@action:inmenu a heading becomes one of the level under", "Lower Level"); icon.name: "format-indent-more"; enabled: menu.heading.level < 10; onTriggered: root.setLevel(menu.row, 1) }
+            MenuItem { text: i18nc("@action:inmenu a heading becomes one of the level above", "Raise Level"); icon.name: "format-indent-less"; enabled: actions.heading.level > 1; onTriggered: root.setLevel(actions.row, -1) }
+            MenuItem { text: i18nc("@action:inmenu a heading becomes one of the level under", "Lower Level"); icon.name: "format-indent-more"; enabled: actions.heading.level < 10; onTriggered: root.setLevel(actions.row, 1) }
             MenuSeparator {}
-            MenuItem { text: i18nc("@action:inmenu a chapter", "Move Up"); icon.name: "arrow-up"; enabled: menu.row > 0; onTriggered: root.move(menu.row, { by: -1 }) }
-            MenuItem { text: i18nc("@action:inmenu a chapter", "Move Down"); icon.name: "arrow-down"; enabled: root.endOf(menu.row) < root.headings.length; onTriggered: root.move(menu.row, { by: 1 }) }
+            MenuItem { text: i18nc("@action:inmenu a chapter", "Move Up"); icon.name: "arrow-up"; enabled: actions.row > 0; onTriggered: root.move(actions.row, { by: -1 }) }
+            MenuItem { text: i18nc("@action:inmenu a chapter", "Move Down"); icon.name: "arrow-down"; enabled: root.endOf(actions.row) < root.headings.length; onTriggered: root.move(actions.row, { by: 1 }) }
         }
     }
 }

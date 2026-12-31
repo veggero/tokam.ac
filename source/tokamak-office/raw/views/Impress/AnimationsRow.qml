@@ -37,6 +37,7 @@ Office.CommandRow {
         run: () => row.animations.play(null)
     }
     Office.RowField {
+        id: hint
         property bool shown: !!row.animations?.ready && !row.wanted
         label: i18n("Select an object to animate it")
     }
@@ -125,7 +126,7 @@ Office.CommandRow {
         icon.name: "arrow-down"
         run: () => row.animations.shift(1)
     }
-    Office.CommandSeparator {}
+    Office.CommandSeparator { property bool shown: play.shown || hint.shown || row.wanted }
     Office.CommandButton {
         id: panel
         label: i18n("Order")

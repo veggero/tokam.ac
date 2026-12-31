@@ -71,6 +71,10 @@ class DocumentView : public QQuickItem
     Q_PROPERTY(bool opensObject MEMBER m_opensObject NOTIFY opensObjectChanged)
     // Whether the wheel glides from place to place.
     Q_PROPERTY(bool smoothScrolling MEMBER m_smoothScrolling NOTIFY smoothScrollingChanged)
+    // What a touchpad's scrolling goes to, which says where to by scrollX and scrollY.
+    Q_PROPERTY(QQuickItem *scroller MEMBER m_scroller)
+    // How far there is to scroll: a sheet goes on past what is used of it.
+    Q_PROPERTY(QSizeF room READ room NOTIFY scrolled)
     Q_PROPERTY(bool panning READ panning WRITE setPanning NOTIFY panningChanged)
 
 public:
@@ -97,6 +101,7 @@ public:
     void setScrollY(qreal y);
     qreal contentWidth() const { return m_content.width(); }
     qreal contentHeight() const { return m_content.height(); }
+    QSizeF room() const { return sheet() ? m_whole : m_content; }
     void setMargin(qreal margin);
     QSizeF frozen() const { return m_frozen * scale(); }
     SheetGeometry *sheetGeometry() const { return m_sheet; }
@@ -131,6 +136,8 @@ public:
     Q_INVOKABLE void show(const QRect &rectangle, bool atTop = false);
     Q_INVOKABLE void showPage(int page);
     Q_INVOKABLE void showCaret();
+    // drawn() once all that is seen now is there.
+    Q_INVOKABLE void tellWhenDrawn();
     // For a sheet: from its cells to the item's coordinates and back. A range over the part that stays and the part that scrolls is what is seen of it.
     Q_INVOKABLE QRectF cellsToView(const QRect &cells) const;
     Q_INVOKABLE QPoint cellAt(const QPointF &point) const;
@@ -164,6 +171,7 @@ Q_SIGNALS:
     void scrolled();
     void placed();
     void selectionDone();
+    void drawn();
     // Keys LibreOffice is not given, for the window to use.
     void escapePressed();
     void imagesDropped(const QList<QUrl> &images, const QPoint &at);
@@ -278,6 +286,7 @@ private:
     qint64 m_stamp = 0;
     quint64 m_frame = 0;
     bool m_lostTextures = false;
+    bool m_tellingDrawn = false;
 
     QRect m_caret;
     bool m_caretVisible = false;
@@ -293,6 +302,7 @@ private:
     // Set by typing and commands, cleared by scrolling away: the view goes where the caret goes.
     bool m_following = false;
     bool m_smoothScrolling = true;
+    QPointer<QQuickItem> m_scroller;
     int m_pressed = 0;
     int m_clicks = 0;
     QPointF m_pressedAt;

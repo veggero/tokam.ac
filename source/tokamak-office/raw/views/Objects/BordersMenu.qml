@@ -12,7 +12,7 @@ Office.CommandMenuButton {
     id: root
 
     // The dialog that has all there is about them.
-    property string more: "FormatCellDialog"
+    property string more: "FormatCellBorders"
 
     command: "SetBorderStyle"
     split: true

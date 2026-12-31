@@ -42,6 +42,7 @@ Popup {
         highlightMoveDuration: 0
         boundsBehavior: Flickable.StopAtBounds
         ScrollBar.vertical: ScrollBar { id: bar }
+        Kirigami.WheelHandler { target: list }
         onModelChanged: if (model) Qt.callLater(root.show, root.current)
         delegate: ItemDelegate {
             required property int index

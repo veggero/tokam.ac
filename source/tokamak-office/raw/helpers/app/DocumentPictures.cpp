@@ -70,6 +70,8 @@ void DocumentPictures::draw(OfficeDocument *document, const QSize &size, std::fu
 
 void DocumentPictures::take(OfficeDocument *document, const QUrl &file)
 {
+    // One with a password is not to be read by who does not know it, its first page included.
+    if (document->encrypted()) return forget(file);
     draw(document, QSize(480, 640), [file](const QImage &picture) {
         const QString path = kept(file);
         QDir().mkpath(QFileInfo(path).path());

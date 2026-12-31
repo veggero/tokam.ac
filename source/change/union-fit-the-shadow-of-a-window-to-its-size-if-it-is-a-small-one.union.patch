@@ -1,0 +1,202 @@
+From 1b694043091ec01c975b6462fe0bf8812532da9b Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Thu, 31 Dec 2026 14:37:37 +0000
+Subject: [PATCH] Fit the shadow of a window to its size if it is a small one
+
+The shadow of a window is an image that can be stretched, with corners as large as the blur needs. Popups, tooltips and on-screen displays that are smaller than two of those corners got the outer half of each, so the shadow had a visible step in the middle and could be seen through the window. Render it for the actual size in that case.
+---
+diff --git a/autotests/TestBoxShadow.cpp b/autotests/TestBoxShadow.cpp
+index 1a9058c40f0b157914b1fc9f9caa980d7b1e7a78..600f1c3a967ff835aed068060ec0e27779e56632 100644
+--- a/autotests/TestBoxShadow.cpp
++++ b/autotests/TestBoxShadow.cpp
+@@ -46,6 +46,26 @@ private Q_SLOTS:
+         QCOMPARE(qAlpha(texture.image.pixel(size.width() - 1, size.height() / 2)), 255);
+     }
+ 
++    void testTextureOfSmallElement()
++    {
++        // Smaller than its corners and the blur, so there is nothing to stretch.
++        const QSizeF size{60, 24};
++        const auto corners = BoxShape::Corners{BoxShape::CornerData{99}, {99}, {99}, {99}};
++        const BoxShadowList shadows{BoxShadow{.offset = {0, 10}, .blur = 20, .color = Color::rgba(0, 0, 0, 255)}};
++        const auto texture = BoxShadowRenderer::texture(corners, shadows, 1.0, size);
++        const auto margins = texture.margins;
++        QCOMPARE(texture.image.size(), size.toSize().grownBy(margins));
++
++        QImage expected{texture.image.size(), QImage::Format_ARGB32_Premultiplied};
++        expected.fill(Qt::transparent);
++        QPainter painter{&expected};
++        BoxShadowRenderer::draw(&painter, BoxShape{QRectF{QPointF(margins.left(), margins.top()), size}, corners}, shadows);
++        painter.end();
++        for (int y = 0; y < expected.height(); ++y) {
++            QCOMPARE_LE(std::abs(qAlpha(texture.image.pixel(margins.left() - 2, y)) - qAlpha(expected.pixel(margins.left() - 2, y))), 1);
++        }
++    }
++
+     void testColorSchemeChange()
+     {
+         const auto shape = BoxShape{QRectF{0, 0, 50, 50}};
+diff --git a/src/BoxShadowRenderer.cpp b/src/BoxShadowRenderer.cpp
+index 5d85e3652015bf54107a16f3b39ea40ca895c57c..d2357509de4f041d96745e7374a1fe54fbeacc37 100644
+--- a/src/BoxShadowRenderer.cpp
++++ b/src/BoxShadowRenderer.cpp
+@@ -352,8 +352,11 @@ QMarginsF BoxShadowRenderer::outsets(const BoxShape &shape, const BoxShadowList
+     return shadowOutsets(shape, shadows);
+ }
+ 
+-BoxShadowRenderer::Texture BoxShadowRenderer::texture(const BoxShape::Corners &corners, const BoxShadowList &shadows, qreal devicePixelRatio)
++BoxShadowRenderer::Texture
++BoxShadowRenderer::texture(const BoxShape::Corners &elementCorners, const BoxShadowList &shadows, qreal devicePixelRatio, const QSizeF &elementSize)
+ {
++    const auto corners = elementSize.isValid() ? BoxShape{QRectF{QPointF{}, elementSize}, elementCorners}.corners() : elementCorners;
++
+     // Any size that has space for the corners is fine.
+     const auto length = 2.0 * fixedExtent(corners, QMarginsF{}, shadows);
+     const auto shape = BoxShape{QRectF{0.0, 0.0, length, length}, corners};
+@@ -375,7 +378,12 @@ BoxShadowRenderer::Texture BoxShadowRenderer::texture(const BoxShape::Corners &c
+     // the size of the image always is.
+     const auto extent = int(fixedExtent(scaledShape.corners(), QMarginsF{}, scaledShadows));
+     const QSizeF margins{horizontal * devicePixelRatio, vertical * devicePixelRatio};
+-    const QSize size{qCeil(2 * extent + 1 + 2 * margins.width()), qCeil(2 * extent + 1 + 2 * margins.height())};
++    // In a small element, the shadows of opposite edges and corners overlap.
++    auto contents = QSizeF(2 * extent + 1, 2 * extent + 1);
++    if (elementSize.isValid()) {
++        contents = contents.boundedTo(QSizeF(elementSize * devicePixelRatio));
++    }
++    const QSize size{qCeil(contents.width() + 2 * margins.width()), qCeil(contents.height() + 2 * margins.height())};
+     const QRectF rect{QPointF{margins.width(), margins.height()}, size - 2 * margins};
+ 
+     auto image = renderShadows(size, BoxShape{rect, scaledShape.corners()}, QMarginsF{}, scaledShadows, false);
+@@ -386,12 +394,18 @@ BoxShadowRenderer::Texture BoxShadowRenderer::texture(const BoxShape::Corners &c
+     };
+ }
+ 
+-BoxShadowRenderer::Texture BoxShadowRenderer::texture(const StylePropertyGroup *properties, qreal devicePixelRatio)
++static BoxShadowList shadowsFromProperties(const StylePropertyGroup *properties)
+ {
+     const auto shadow = properties ? properties->shadow() : nullptr;
+-    if (!shadow) {
+-        return Texture{};
+-    }
+-
+-    return texture(BoxShape::cornersFromProperties(properties), shadow->layers().value_or(BoxShadowList{}), devicePixelRatio);
++    return shadow ? shadow->layers().value_or(BoxShadowList{}) : BoxShadowList{};
++}
++
++BoxShadowRenderer::Texture BoxShadowRenderer::texture(const StylePropertyGroup *properties, qreal devicePixelRatio, const QSizeF &size)
++{
++    return texture(BoxShape::cornersFromProperties(properties), shadowsFromProperties(properties), devicePixelRatio, size);
++}
++
++qreal BoxShadowRenderer::stretchableSize(const StylePropertyGroup *properties)
++{
++    return 2.0 * fixedExtent(BoxShape::cornersFromProperties(properties), QMarginsF{}, shadowsFromProperties(properties)) + 1.0;
+ }
+diff --git a/src/BoxShadowRenderer.h b/src/BoxShadowRenderer.h
+index 5c0af5c32cc97a7731250bf61b6180394370871e..ffd84ddd5da5c0be1e7d00fe65da2e9fed080cd3 100644
+--- a/src/BoxShadowRenderer.h
++++ b/src/BoxShadowRenderer.h
+@@ -57,13 +57,23 @@ public:
+      * and the edges of the image. Like the size of the corners, they do not
+      * depend on \a devicePixelRatio, which only changes the resolution of the
+      * image.
++     *
++     * An element that is smaller than stretchableSize() needs its \a size, for an
++     * image without anything to stretch in that direction.
+      */
+-    static Texture texture(const BoxShape::Corners &corners, const BoxShadowList &shadows, qreal devicePixelRatio = 1.0);
++    static Texture texture(const BoxShape::Corners &corners, const BoxShadowList &shadows, qreal devicePixelRatio = 1.0, const QSizeF &size = QSizeF{});
+     /*!
+      * Render the shadows that are described by \a properties to an image that can
+-     * be used as the shadow of a window of any size.
++     * be used as the shadow of a window, which can have any size if no \a size is
++     * given.
+      */
+-    static Texture texture(const Properties::StylePropertyGroup *properties, qreal devicePixelRatio = 1.0);
++    static Texture texture(const Properties::StylePropertyGroup *properties, qreal devicePixelRatio = 1.0, const QSizeF &size = QSizeF{});
++
++    /*!
++     * The width and height from which on the texture() of the shadows that are
++     * described by \a properties is the same for all elements.
++     */
++    static qreal stretchableSize(const Properties::StylePropertyGroup *properties);
+ };
+ 
+ }
+diff --git a/src/output/qtquick/plugin/WindowShadow.cpp b/src/output/qtquick/plugin/WindowShadow.cpp
+index 4ba2fe0d16618cd68608b0566e793db671989772..eff587710f6e5d13c236ab8a9a2578ec6c4a332c 100644
+--- a/src/output/qtquick/plugin/WindowShadow.cpp
++++ b/src/output/qtquick/plugin/WindowShadow.cpp
+@@ -76,8 +76,7 @@ void WindowShadow::remove()
+ 
+ void WindowShadow::updateTexture()
+ {
+-    m_texture = BoxShadowRenderer::texture(m_properties.get(), m_window ? m_window->devicePixelRatio() : 1.0);
+-    m_installed = false;
++    m_textureSize = QSizeF{};
+     update();
+ }
+ 
+@@ -98,6 +97,13 @@ void WindowShadow::update()
+         BoxShape::fromProperties(m_background->mapRectToScene(alignRect(m_background->boundingRect(), m_background)), m_properties.get()),
+         SurroundingFilter::forWindow(m_elements, StyleRegistry::instance()->defaultStyle()));
+ 
++    const auto stretchableSize = BoxShadowRenderer::stretchableSize(m_properties.get());
++    if (const auto size = rect.size().boundedTo(QSizeF{stretchableSize, stretchableSize}); size != m_textureSize) {
++        m_texture = BoxShadowRenderer::texture(m_properties.get(), m_window->devicePixelRatio(), size);
++        m_textureSize = size;
++        m_installed = false;
++    }
++
+     const auto platform = StyleRegistry::instance()->platform();
+     if (m_texture.image.isNull()) {
+         platform->uninstallWindowShadow(m_window);
+diff --git a/src/output/qtquick/plugin/WindowShadow.h b/src/output/qtquick/plugin/WindowShadow.h
+index 152ab62fb3d26d4559b8afedb6658af9f918c57e..5754479004ef5347ff4be7d8b9cc26780fe960db 100644
+--- a/src/output/qtquick/plugin/WindowShadow.h
++++ b/src/output/qtquick/plugin/WindowShadow.h
+@@ -75,6 +75,7 @@ private:
+     Union::ElementList m_elements;
+ 
+     BoxShadowRenderer::Texture m_texture;
++    QSizeF m_textureSize;
+     QMargins m_margins;
+     bool m_installed = false;
+ };
+diff --git a/src/output/qtwidgets/ShadowRenderer.cpp b/src/output/qtwidgets/ShadowRenderer.cpp
+index 550933d5e16ae01eda887f26359076ca69f26607..8475a001d4bcce5f59ba58d6cbccc6a529713c29 100644
+--- a/src/output/qtwidgets/ShadowRenderer.cpp
++++ b/src/output/qtwidgets/ShadowRenderer.cpp
+@@ -42,14 +42,17 @@ void ShadowRenderer::drawShadow(QWidget *widget)
+     }
+ 
+     const auto devicePixelRatio = window->devicePixelRatio();
+-    if (window == m_window && devicePixelRatio == m_devicePixelRatio) {
++    const auto stretchableSize = Union::BoxShadowRenderer::stretchableSize(m_properties.get());
++    const auto size = QSizeF(widget->size()).boundedTo(QSizeF{stretchableSize, stretchableSize});
++    if (window == m_window && devicePixelRatio == m_devicePixelRatio && size == m_size) {
+         return;
+     }
+ 
+     m_window = window;
+     m_devicePixelRatio = devicePixelRatio;
++    m_size = size;
+ 
+-    const auto texture = Union::BoxShadowRenderer::texture(m_properties.get(), devicePixelRatio);
++    const auto texture = Union::BoxShadowRenderer::texture(m_properties.get(), devicePixelRatio, size);
+     if (texture.image.isNull()) {
+         m_platform->uninstallWindowShadow(window);
+     } else {
+diff --git a/src/output/qtwidgets/ShadowRenderer.h b/src/output/qtwidgets/ShadowRenderer.h
+index 954a29b0935c81d7baa7f5fc065535202dbde10a..31c640ac46d9eab7f26f4b2f1fcc0713d3195797 100644
+--- a/src/output/qtwidgets/ShadowRenderer.h
++++ b/src/output/qtwidgets/ShadowRenderer.h
+@@ -44,6 +44,7 @@ private:
+     // The window that has the shadow that matches the current properties.
+     QPointer<QWindow> m_window;
+     qreal m_devicePixelRatio = 1.0;
++    QSizeF m_size;
+ };
+ 
+ }
+

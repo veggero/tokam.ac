@@ -6,6 +6,7 @@
 #include "Protocol.h"
 
 #include <QCborMap>
+#include <QHash>
 #include <QMutex>
 #include <QWaitCondition>
 #include <atomic>
@@ -92,6 +93,17 @@ private:
     enum Aside { Nothing, Typed, Command };
     // What the last request left to LibreOffice's own thread.
     std::atomic<Aside> m_aside = Nothing;
+    // When something was last done to the document, in milliseconds.
+    std::atomic<qint64> m_touched = 0;
+    // Of a text without pages: see isEcho().
+    bool isEcho(const char *payload);
+    void painted(const QCborArray &tile, const uchar *pixels);
+    QMutex m_echoLock;
+    QHash<QList<qint64>, size_t> m_tilePictures;
+    int m_paintedSince = 0;
+    bool m_fresh = true;
+    std::atomic<qint64> m_echoDue = 0;
+    qint64 m_echoWait = 0;
     std::atomic<bool> m_loading = false;
 
     QMutex m_sendLock;

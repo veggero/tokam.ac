@@ -58,6 +58,12 @@ Item {
         const size = pane.name !== "" ? Number(kept.value(pane.name, 0)) : 0
         pane.size = size > 0 ? Math.max(pane.minimumSize, size) : pane.defaultSize
     }
+    // It does not slide for what work() changes.
+    function atOnce(work) {
+        pane.restored = false
+        work()
+        pane.restored = true
+    }
     property bool restored: false
     Component.onCompleted: { pane.restore(); Qt.callLater(() => pane.restored = true) }
     onNameChanged: pane.restore()

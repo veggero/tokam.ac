@@ -21,7 +21,8 @@ Office.CommandRow {
         tip: i18n("The language of the paragraph, or of what is selected")
         popup: Menu {
             Repeater {
-                model: row.writer.languages
+                // The paragraph's too, where there is no dictionary for it.
+                model: ["", "zxx", ...row.writer.languages].includes(row.writer.language) ? row.writer.languages : [...row.writer.languages, row.writer.language]
                 Office.CheckEntry {
                     required property string modelData
                     text: Office.Languages.name(modelData)
@@ -48,6 +49,7 @@ Office.CommandRow {
         split: true
         labelled: true
         label: i18nc("@action:button a recorded change", "Accept")
+        choosable: row.writer.changes > 0
         popup: Office.CommandMenu { commands: ["AcceptTrackedChange", "AcceptTrackedChangeToNext", "AcceptAllTrackedChanges"] }
     }
     Office.CommandMenuButton {
@@ -55,6 +57,7 @@ Office.CommandRow {
         split: true
         labelled: true
         label: i18nc("@action:button a recorded change", "Reject")
+        choosable: row.writer.changes > 0
         popup: Office.CommandMenu { commands: ["RejectTrackedChange", "RejectTrackedChangeToNext", "RejectAllTrackedChanges"] }
     }
     Office.CommandButton { command: "AcceptTrackedChanges"; labelled: true; label: i18n("Manage Changes") }

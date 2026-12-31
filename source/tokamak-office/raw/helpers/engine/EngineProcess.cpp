@@ -4,6 +4,7 @@
 #include "EngineProcess.h"
 #include "Protocol.h"
 #include "Profile.h"
+#include "settings/EngineSettings.h"
 
 #include <KLocalizedString>
 #include <QCoreApplication>
@@ -94,6 +95,7 @@ EngineProcess::~EngineProcess()
         m_process.kill();
         m_process.waitForFinished(1000);
     }
+    EngineSettings::keepColors(m_profile.path());
     if (m_tiles) munmap(m_tiles, size_t(Protocol::tileBytes * Protocol::tileSlots));
 }
 
@@ -151,6 +153,10 @@ void EngineProcess::start()
     QProcessEnvironment environment = QProcessEnvironment::systemEnvironment();
     // LibreOffice loads a spelling dictionary in a language only where it is allowed to.
     environment.insert(QStringLiteral("LOK_ALLOWLIST_LANGUAGES"), Profile::spellingLanguages().join(QLatin1Char(' ')));
+    // It ends without tidying up, and what it writes for a while can be large: beside its profile it goes with it,
+    // and is on the disk, where /tmp can be memory.
+    const QString temporary = m_profile.filePath(QStringLiteral("tmp"));
+    if (QDir().mkpath(temporary)) environment.insert(QStringLiteral("TMPDIR"), temporary);
     m_process.setProcessEnvironment(environment);
     m_process.setProcessChannelMode(QProcess::MergedChannels);
     connect(&m_process, &QProcess::readyRead, this, [this] {

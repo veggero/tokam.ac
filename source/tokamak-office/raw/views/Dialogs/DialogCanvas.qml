@@ -18,8 +18,12 @@ Item {
     readonly property bool paper: root.preview || root.control.name === "errorsentence" || /^textview|charset$/.test(root.control.name)
     readonly property real inset: root.paper ? Kirigami.Units.smallSpacing : 0
 
-    implicitWidth: root.control.pictureSize.width + root.inset * 2
-    implicitHeight: root.control.pictureSize.height + root.inset * 2
+    // LibreOffice draws no edge around a text, and nothing at all of an empty one before it is clicked.
+    readonly property bool writes: root.control.name.startsWith("textview")
+    readonly property bool blank: root.writes && root.control.picture === ""
+
+    implicitWidth: (root.blank ? Kirigami.Units.gridUnit * 11 : root.control.pictureSize.width) + root.inset * 2
+    implicitHeight: (root.blank ? Kirigami.Units.gridUnit * 14 : root.control.pictureSize.height) + root.inset * 2
     activeFocusOnTab: !root.preview && root.control.enabled
     Accessible.role: Accessible.Graphic
     Accessible.name: root.control.label
@@ -27,7 +31,7 @@ Item {
     onActiveFocusChanged: if (activeFocus) root.control.focused()
     Keys.onPressed: (event) => event.accepted = ![Qt.Key_Tab, Qt.Key_Backtab, Qt.Key_Escape, Qt.Key_Return, Qt.Key_Enter].includes(event.key) && root.control.key(event.key, event.modifiers, event.text)
 
-    Frame { visible: root.paper && !root.control.onWhite && !root.control.edged && root.control.picture !== ""; anchors.fill: parent }
+    Frame { visible: root.paper && !root.control.onWhite && (root.writes || (!root.control.edged && root.control.picture !== "")); anchors.fill: parent }
     Rectangle {
         visible: root.paper && root.control.onWhite
         anchors.fill: parent
@@ -48,7 +52,7 @@ Item {
     // LibreOffice takes a press by itself for the second of a double click, so it is told of one only when something is dragged.
     MouseArea {
         id: pointer
-        anchors.fill: picture
+        anchors.fill: root.blank ? root : picture
         preventStealing: true
         property point start
         property bool drags: false

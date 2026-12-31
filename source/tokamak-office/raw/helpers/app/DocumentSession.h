@@ -108,6 +108,7 @@ private:
     void proceed(const QUrl &to);
     void write();
     void finish(const QString &error);
+    bool held(const QString &path) const;
     void upload(const QString &from, const QUrl &to, std::function<void(const QString &)> done);
     void follow(KJob *job, const QString &what);
     void onStatus();

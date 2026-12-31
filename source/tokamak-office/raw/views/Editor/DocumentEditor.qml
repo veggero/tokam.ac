@@ -63,9 +63,9 @@ Item {
     // The numbers of the chart selected.
     function editChart() { chartData.load().open() }
     Office.DialogLoader { id: chartData; host: editor; sourceComponent: Office.ChartDataDialog { document: editor.document } }
-    function find() { editor.view?.parent.find() }
-    function findNext(backward) { editor.view?.parent.findNext(backward) }
-    function replace() { editor.view?.parent.replace() }
+    function find() { editor.kindEditor?.area.find() }
+    function findNext(backward) { editor.kindEditor?.area.findNext(backward) }
+    function replace() { editor.kindEditor?.area.replace() }
     // What LibreOffice leaves to the window: the editor of the kind has its own, by the command's name.
     readonly property var own: Object.assign({
         SearchDialog: editor.replace,
@@ -147,26 +147,21 @@ Item {
             Layout.preferredHeight: header.commandsShown ? rows.implicitHeight + rows.y * 2 : 0
             visible: Layout.preferredHeight > 0
             clip: true
-            Item {
+            Office.PageStack {
                 id: rows
                 x: Kirigami.Units.largeSpacing
                 y: Kirigami.Units.largeSpacing
                 width: parent.width - x * 2
                 implicitHeight: Office.SettingStyle.fieldHeight
                 height: implicitHeight
-                Repeater {
-                    model: editor.tabs
-                    Loader {
-                        required property var modelData
-                        readonly property bool shown: modelData.id === editor.currentTab
-                        property bool wanted: false
-                        onShownChanged: if (shown) wanted = true
-                        Component.onCompleted: if (shown) wanted = true
-                        anchors.fill: parent
-                        active: wanted
-                        visible: shown
-                        sourceComponent: modelData.row
-                    }
+                visible: !!rows.tab
+                readonly property var tab: editor.tabs.find(tab => tab.id === editor.currentTab) ?? null
+                property var made: ({})
+                onTabChanged: {
+                    if (!rows.tab) return
+                    const id = rows.tab.id
+                    if (!rows.made[id]) rows.made[id] = rows.tab.row.createObject(editor, { visible: false })
+                    rows.show(rows.made[id], editor.tabs.indexOf(rows.tab))
                 }
             }
         }
@@ -203,11 +198,14 @@ Item {
     Office.DialogHost { anchors.fill: parent }
     Office.DocumentMenu {}
 
-    BusyIndicator {
+    Kirigami.LoadingPlaceholder {
         anchors.centerIn: parent
+        width: Math.min(parent.width - Kirigami.Units.gridUnit * 4, Kirigami.Units.gridUnit * 20)
+        readonly property bool loading: editor.document.status === Office.OfficeDocument.Loading || editor.document.status === Office.OfficeDocument.Ready && editor.document.size.width <= 0
         // Not for a document that opens at once.
-        visible: waited.up && editor.document.status === Office.OfficeDocument.Loading
-        running: visible
-        Office.Moment { id: waited; property bool past: false; interval: 400 }
+        property bool long: false
+        onLoadingChanged: long = false
+        visible: loading && long
+        Timer { running: parent.loading; interval: 400; onTriggered: parent.long = true }
     }
 }

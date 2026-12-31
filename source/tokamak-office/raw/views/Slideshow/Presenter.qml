@@ -220,7 +220,11 @@ Item {
     // [{ name, display }], as the setting has them.
     readonly property var displays: [
         { name: i18nc("@item the screen a slide show is on", "Automatic"), display: 0 },
-        ...Array.from(Qt.application.screens).map((s, i) => ({ name: i18nc("@item %1 a screen's name, %2 its size", "%1 (%2)", [s.manufacturer, s.model].filter(t => t).join(" ") || s.name, Math.round(s.width * s.devicePixelRatio) + " × " + Math.round(s.height * s.devicePixelRatio)), display: i + 1 })),
+        // Two of the same make are told apart by where they are plugged in.
+        ...Array.from(Qt.application.screens).map((s, i, all) => {
+            const name = [s.manufacturer, s.model].filter(t => t).join(" "), same = all.filter(o => [o.manufacturer, o.model].filter(t => t).join(" ") === name).length > 1
+            return { name: name === "" ? s.name : same ? i18nc("@item %1 a screen's name, %2 its connector", "%1 (%2)", name, s.name) : name, display: i + 1 }
+        }),
         { name: i18nc("@item the screens a slide show is on", "All Screens"), display: -1 }
     ]
     readonly property var consoleModes: [

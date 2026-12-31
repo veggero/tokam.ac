@@ -138,6 +138,7 @@ Office.DialogWell {
                             width: Kirigami.Units.iconSizes.small
                             height: width
                             source: "arrow-down"
+                            selected: row.highlighted
                             rotation: row.expanded ? 0 : -90
                             TapHandler { gesturePolicy: TapHandler.WithinBounds; onTapped: root.control.expand(row.index, !row.expanded) }
                         }

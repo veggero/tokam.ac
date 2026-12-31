@@ -7,10 +7,20 @@ export QT_QUICK_CONTROLS_STYLE=org.kde.union   # QML apps in the Tokamak style t
 export PATH=$P/bin:$PATH
 export LD_LIBRARY_PATH=$P/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}
 export QT_PLUGIN_PATH=$P/lib/plugins:$P/lib/qt6/plugins${QT_PLUGIN_PATH:+:$QT_PLUGIN_PATH}
-export QML_IMPORT_PATH=$P/lib/qml:$P/lib/qt6/qml${QML_IMPORT_PATH:+:$QML_IMPORT_PATH}
-export QML2_IMPORT_PATH=$QML_IMPORT_PATH
+# Only this one: Flatpaks set it to their own, but would keep a QML_IMPORT_PATH, and those that may read all files (Haruna) then
+# took Tokamak's QML files with their own libraries and didn't start.
+export QML2_IMPORT_PATH=$P/lib/qml:$P/lib/qt6/qml${QML2_IMPORT_PATH:+:$QML2_IMPORT_PATH}
+unset QML_IMPORT_PATH
 export XDG_DATA_DIRS=$P/share:${XDG_DATA_DIRS:-/usr/local/share:/usr/share}
 export XDG_CONFIG_DIRS=$P/etc/xdg:${XDG_CONFIG_DIRS:-/etc/xdg}
+
+# Another Tokamak than last time: KDE's caches are made again. When it is newer they notice by the date of the files, but not when
+# it is the one before ("going back").
+C=${XDG_CACHE_HOME:-$HOME/.cache}; N=$(sed -n 's/^TOKAMAK_RELEASE=//p' /usr/lib/extension-release.d/extension-release.tokamak)
+if [ "$(cat "$C/tokamak-release" 2>/dev/null)" != "$N" ]; then
+  rm -rf "$C"/ksycoca6* "$C"/*.kcache "$C"/plasma-svgelements* "$C"/*/qmlcache
+  mkdir -p "$C"; echo "$N" > "$C/tokamak-release"
+fi
 
 # Plasma's services run as systemd user units. For the ones Tokamak rebuilt, put its copies (whose ExecStart points into
 # /opt/tokamak) in the runtime control dir, which wins over /usr/lib/systemd/user for this session only; startplasma
@@ -25,9 +35,41 @@ for u in "$P"/lib/systemd/user/*; do
   [ -e "$D/$n" ] && continue
   cp -r "$u" "$D/$n" && installed+=("$n")
 done
+# The programs that start at login: systemd made its services for them before this session, with KDE Linux's paths. Its session restore
+# doesn't know the mark that Tokamak's leaves when it saves: programs came back at every login, also after they were closed.
+own() {
+  mkdir -p "$D/$1.d" && printf '[Service]\nExecStart=\nExecStart=:%s\n' "$2" > "$D/$1.d/tokamak.conf" && installed+=("$1.d")
+}
+own 'app-org.kde.plasma\x2dfallback\x2dsession\x2drestore@autostart.service' "$P/lib/libexec/plasma-fallback-session-restore"
+own 'app-org.kde.discover.notifier@autostart.service' "$P/lib/libexec/DiscoverNotifier --check-delay 20"
+# Merkuro's reminders, which KDE Linux doesn't have, for who uses Merkuro
+n=app-org.kde.kalendarac@autostart.service; w=xdg-desktop-autostart.target.wants
+if [ -d "${XDG_DATA_HOME:-$HOME/.local/share}/akonadi" ] && [ ! -e "$D/$n" ]; then
+  cat > "$D/$n" <<UNIT
+[Unit]
+Description=Reminders of Merkuro
+After=graphical-session.target
+PartOf=graphical-session.target
+[Service]
+Type=exec
+ExecCondition=/usr/bin/kde-systemd-start-condition --condition "kalendaracrc:General:Autostart:true"
+ExecStart=$P/bin/kalendarac
+TimeoutStopSec=5s
+Slice=app.slice
+UNIT
+  mkdir -p "$D/$w" && ln -sf "../$n" "$D/$w/$n" && installed+=("$n" "$w/$n")
+fi
 systemctl --user daemon-reload
 
+# The same for what D-Bus starts (the log out screen, plasma-shutdown, kiod, Akonadi, Merkuro's reminders): the bus was there before
+# this session and only knows the system's directories, and this one, which comes first.
+B=$XDG_RUNTIME_DIR/dbus-1/services
+bus() { busctl --user --timeout=5 call org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus ReloadConfig; }
+mkdir -p "$B" && cp "$P"/share/dbus-1/services/*.service "$B/" && bus
+
 cleanup() {
+  for u in "$P"/share/dbus-1/services/*.service; do rm -f "$B/${u##*/}"; done
+  bus
   for n in "${installed[@]}"; do rm -rf "$D/$n"; done
   systemctl --user daemon-reload
 }

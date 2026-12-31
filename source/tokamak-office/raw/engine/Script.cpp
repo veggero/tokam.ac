@@ -34,7 +34,9 @@
 
 #include <future>
 #include <typelib/typedescription.hxx>
+#include <sys/mman.h>
 #include <uno/data.h>
+#include <unistd.h>
 
 using namespace com::sun::star;
 using uno::TypeDescription;
@@ -224,6 +226,56 @@ bool Script::within(const QByteArray &install, const std::function<void()> &what
     thread->addCallback(new Callback([&] { what(); done.set_value(); }), uno::Any());
     done.get_future().wait();
     return true;
+}
+
+namespace
+{
+std::atomic<int> keptWidth = 0;
+// In twips, without the grey around it.
+int browseWidth() { return keptWidth * 15 - 810; }
+}
+
+bool Script::pageless() { return keptWidth > 0; }
+
+// LibreOffice makes the lines as wide as what it shows, and while it paints a tile it shows only that: the text would be
+// laid out narrow for every tile, wide again after, and all painted anew without end. So while there are no pages its
+// function that says how wide (SwViewShell::GetBrowseWidth) goes on in ours. Only on x86, whose jump this is, and only
+// if it begins as the one this was written for.
+void Script::keepWidth(int width)
+{
+#ifdef __x86_64__
+    constexpr size_t size = 16;
+    static uchar was[size];
+    static uchar *there = nullptr;
+    const auto write = [](const uchar *code) {
+        const quintptr page = quintptr(sysconf(_SC_PAGESIZE)), start = quintptr(there) & ~(page - 1);
+        const size_t length = quintptr(there) + size - start;
+        if (mprotect(reinterpret_cast<void *>(start), length, PROT_READ | PROT_WRITE | PROT_EXEC)) return false;
+        memcpy(there, code, size);
+        mprotect(reinterpret_cast<void *>(start), length, PROT_READ | PROT_EXEC);
+        return true;
+    };
+    if ((width > 0) != pageless()) {
+        if (width > 0) {
+            there = officeFunction<uchar *>(m_install, "libswlo.so", "_ZNK11SwViewShell14GetBrowseWidthEv");
+            // endbr64; push %rbp; lea …(%rip), %rdx; mov %rsp, %rbp; push %r14
+            constexpr uchar first[] = {0xf3, 0x0f, 0x1e, 0xfa, 0x55, 0x48, 0x8d, 0x15}, then[] = {0x48, 0x89, 0xe5, 0x41};
+            if (!there || memcmp(there, first, sizeof first) || memcmp(there + 12, then, sizeof then)) return;
+            memcpy(was, there, size);
+            // endbr64; movabs $ours, %rax; jmp *%rax
+            uchar jump[size] = {0xf3, 0x0f, 0x1e, 0xfa, 0x48, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xe0};
+            int (*const ours)() = browseWidth;
+            memcpy(jump + 6, &ours, sizeof ours);
+            keptWidth = width;
+            if (!write(jump)) keptWidth = 0;
+            return;
+        }
+        if (!write(was)) return;
+    }
+    keptWidth = std::max(0, width);
+#else
+    Q_UNUSED(width)
+#endif
 }
 
 bool Script::press(const QByteArray &install, const QString &name)

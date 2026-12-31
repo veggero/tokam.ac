@@ -19,6 +19,7 @@ install(DIRECTORY icons/ DESTINATION ${KDE_INSTALL_ICONDIR}/tokamak)
 install(DIRECTORY syntax-highlighting/ DESTINATION ${KDE_INSTALL_DATADIR}/org.kde.syntax-highlighting/themes)
 install(DIRECTORY color-schemes/ DESTINATION ${KDE_INSTALL_DATADIR}/color-schemes)
 install(DIRECTORY wallpapers/ DESTINATION ${KDE_INSTALL_WALLPAPERDIR})
+install(DIRECTORY fonts/ DESTINATION ${KDE_INSTALL_DATADIR}/fonts/tokamak)
 
 kpackage_install_package(look-and-feel/org.kde.tokamak org.kde.tokamak.desktop look-and-feel plasma)
 kpackage_install_package(look-and-feel/org.kde.tokamakdark org.kde.tokamakdark.desktop look-and-feel plasma)

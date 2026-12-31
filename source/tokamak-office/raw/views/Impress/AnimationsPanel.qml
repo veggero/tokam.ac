@@ -71,13 +71,13 @@ Item {
     }
 
     // Until something moves.
-    Office.MutedLabel {
+    Kirigami.PlaceholderMessage {
         anchors.centerIn: parent
         width: parent.width - Kirigami.Units.gridUnit * 2
         visible: !!root.animations?.ready && !root.some
-        text: add.visible ? i18n("The effects of this slide show here in their order") : i18n("Select an object to animate it")
-        horizontalAlignment: Text.AlignHCenter
-        wrapMode: Text.Wrap
+        icon.name: "media-playback-start"
+        text: i18n("No animations")
+        explanation: add.visible ? i18n("The effects of this slide show here in their order.") : i18n("Select an object to animate it.")
     }
 
     Office.MenuLoader {

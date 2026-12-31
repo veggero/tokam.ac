@@ -39,10 +39,12 @@ Shape {
             for (let i = 0; i < root.dash.dots; ++i) pattern.push(root.dash.round ? 0.01 : 1, root.dash.gap)
             return pattern
         }
-        startX: root.thickness
-        startY: root.height / 2
-        // Not through an end one can see through.
-        PathLine { x: root.width - (!root.end ? root.thickness : /unfilled/.test(root.end.name) ? root.drawn.long : /^(CF|Line|Dim)/.test(root.end.name) ? 2 : root.drawn.long * 0.6); y: root.height / 2 }
+        // Both ends at once: set one by one they were at times left at different heights.
+        PathPolyline {
+            // Not through an end one can see through.
+            readonly property real until: root.width - (!root.end ? root.thickness : /unfilled/.test(root.end.name) ? root.drawn.long : /^(CF|Line|Dim)/.test(root.end.name) ? 2 : root.drawn.long * 0.6)
+            path: [Qt.point(root.thickness, root.height / 2), Qt.point(until, root.height / 2)]
+        }
     }
     Shape {
         visible: !!root.end

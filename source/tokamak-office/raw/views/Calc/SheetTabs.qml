@@ -30,11 +30,7 @@ RowLayout {
 
     spacing: 0
 
-    WheelHandler {
-        target: null
-        acceptedDevices: PointerDevice.Mouse | PointerDevice.TouchPad
-        onWheel: (event) => bar.scroll(-(event.angleDelta.y !== 0 ? event.angleDelta.y : event.angleDelta.x) / 120 * Kirigami.Units.gridUnit * 3)
-    }
+    Office.SidewaysWheel { target: root.tabList }
 
     Office.OfficeQuery {
         id: query
@@ -51,7 +47,10 @@ RowLayout {
         Office.Editing.view.forceActiveFocus()
     }
     function go(part) {
-        root.document.part = part
+        if (part !== root.part) {
+            root.document.sendAhead(part)
+            Office.Editing.editor.kindEditor.area.change(part > root.part, done => { root.document.part = part; done() })
+        }
         Office.Editing.view.forceActiveFocus()
     }
     function step(by) {
@@ -136,6 +135,18 @@ RowLayout {
         // The tab being dragged, and where it would go.
         property Item dragged: null
         property int target: -1
+        // Let go, it settles there, until LibreOffice says the new order.
+        property bool settling: false
+        property string before
+        readonly property string order: root.shown.map(s => s.name).join("/")
+        onOrderChanged: if (bar.order !== bar.before) bar.settle()
+        function settle() {
+            if (!bar.settling) return
+            bar.settling = false
+            bar.dragged = null
+            Qt.callLater(tabs.renew)
+        }
+        Timer { running: bar.settling; interval: 1500; onTriggered: bar.settle() }
         function scroll(by) {
             const least = root.tabList.originX, most = least + root.tabList.contentWidth - root.tabList.width
             root.tabList.contentX = Math.max(least, Math.min(most, root.tabList.contentX + by))
@@ -224,15 +235,30 @@ RowLayout {
                 }
 
                 // Dragged along the bar it goes over the others, which make room for it.
-                z: drag.active ? 1 : 0
+                z: bar.dragged === tab ? 1 : 0
                 readonly property real aside: {
                     if (!bar.dragged || bar.dragged === tab) return 0
                     const from = bar.dragged.index, to = bar.target
                     return tab.index > from && tab.index <= to ? -bar.dragged.width : tab.index < from && tab.index >= to ? bar.dragged.width : 0
                 }
+                // From its place to the one it was dropped at.
+                readonly property real there: {
+                    let there = 0
+                    for (let i = tab.index + 1; i <= bar.target; ++i) there += bar.itemAt(i)?.width ?? 0
+                    for (let i = bar.target; i < tab.index; ++i) there -= bar.itemAt(i)?.width ?? 0
+                    return there
+                }
+                readonly property real carried: drag.active ? drag.activeTranslation.x : bar.settling && bar.dragged === tab ? tab.there : 0
+                // What it goes over fades under it, the tabs being see-through.
+                opacity: {
+                    if (!bar.dragged || bar.dragged === tab) return 1
+                    const covered = (bar.dragged.width + tab.width) / 2 - Math.abs(bar.dragged.x + bar.dragged.carried + bar.dragged.width / 2 - tab.x - tab.aside - tab.width / 2)
+                    return Math.max(0, Math.min(1, 1 - covered * 3 / tab.width))
+                }
+                Behavior on opacity { enabled: bar.dragged !== null; NumberAnimation { duration: Kirigami.Units.shortDuration } }
                 transform: [
                     Translate { x: tab.aside; Behavior on x { enabled: bar.dragged !== null; NumberAnimation { duration: Kirigami.Units.shortDuration; easing.type: Easing.OutCubic } } },
-                    Translate { x: drag.active ? drag.activeTranslation.x : 0 }
+                    Translate { x: tab.carried; Behavior on x { enabled: bar.settling; NumberAnimation { duration: Kirigami.Units.shortDuration; easing.type: Easing.OutCubic } } }
                 ]
                 DragHandler {
                     id: drag
@@ -246,9 +272,9 @@ RowLayout {
                             return
                         }
                         const to = bar.target
-                        bar.dragged = null
-                        Qt.callLater(tabs.renew)
-                        if (to < 0 || to === tab.index) return
+                        bar.before = bar.order
+                        bar.settling = true
+                        if (to < 0 || to === tab.index) return bar.settle()
                         const moved = root.picked.includes(tab.sheet.part) ? root.picked : [tab.sheet.part]
                         root.change("moveSheets", { sheets: moved, to: root.shown[to].part, title: i18n("Move Sheet") })
                     }

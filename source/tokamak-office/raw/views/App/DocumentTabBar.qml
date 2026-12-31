@@ -30,19 +30,7 @@ ToolBar {
     onPagesChanged: tabs.syncRows()
     bottomPadding: 0
 
-    // Down or right goes on to the last tab.
-    WheelHandler {
-        target: null
-        acceptedDevices: PointerDevice.Mouse | PointerDevice.TouchPad
-        enabled: tabs.contentWidth > tabs.width
-        onWheel: (event) => {
-            const turn = event.angleDelta.y !== 0 ? event.angleDelta.y : event.angleDelta.x
-            const pixels = event.pixelDelta.y !== 0 ? event.pixelDelta.y : event.pixelDelta.x
-            const by = pixels !== 0 ? pixels : turn / 120 * Kirigami.Units.gridUnit * 3
-            const least = tabs.originX, most = tabs.originX + tabs.contentWidth - tabs.width
-            tabs.contentX = Math.max(least, Math.min(most, tabs.contentX - by))
-        }
-    }
+    Office.SidewaysWheel { target: tabs }
 
     contentItem: ListView {
         id: tabs
@@ -136,7 +124,8 @@ ToolBar {
                 strip.activated(tab.page)
             }
             width: Math.min(Math.max(tabs.tabMinimum, tab.wanted), tabs.tabMaximum, tabs.tabShare)
-            readonly property real wanted: icon.width + name.implicitWidth + closeButton.implicitWidth + 2 * words.spacing + leftPadding + rightPadding
+            // Whole pixels, as the layout gives: a name a third of one short of them was cut.
+            readonly property real wanted: icon.width + Math.ceil(name.implicitWidth) + closeButton.implicitWidth + 2 * words.spacing + leftPadding + rightPadding
 
             contentItem: RowLayout {
                 id: words

@@ -25,6 +25,7 @@ ListView {
     boundsBehavior: Flickable.StopAtBounds
     clip: interactive
     ScrollBar.vertical: ScrollBar {}
+    Kirigami.WheelHandler { target: root }
     activeFocusOnTab: true
     model: root.control.rows
     currentIndex: -1

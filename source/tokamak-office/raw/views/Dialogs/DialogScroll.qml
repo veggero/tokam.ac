@@ -54,17 +54,22 @@ Item {
         position: root.shifted ? (root.bar.value - root.bar.lower) / range : 0
         onPositionChanged: if (pressed) root.control.send("scrollv", Math.round(root.bar.lower + position * range))
     }
-    WheelHandler {
-        enabled: root.shifted
-        acceptedDevices: PointerDevice.Mouse | PointerDevice.TouchPad
-        property real left: 0
-        onWheel: (event) => {
-            left += event.angleDelta.y / 120
-            const steps = Math.trunc(left)
-            if (steps === 0) return
-            left -= steps
-            const step = root.bar.step_increment || 1
-            root.control.send("scrollv", Math.max(root.bar.lower, Math.min(root.bar.upper - root.bar.page_size, root.bar.value - steps * step)))
+    // The lines LibreOffice shifts go by what one of them takes here.
+    readonly property real step: root.height / Math.max(1, root.bar.page_size ?? 1)
+    Office.FingerScroller {
+        id: fingers
+        anchors.fill: parent
+        visible: root.shifted
+        readonly property real most: root.shifted ? root.bar.upper - root.bar.lower - root.bar.page_size : 0
+        readonly property int line: Math.round(fingers.contentY / root.step)
+        function settle() {
+            if (root.shifted && !answer.running) fingers.follow(Qt.size(width, height + fingers.most * root.step), Qt.point(0, (root.bar.value - root.bar.lower) * root.step))
         }
+        onMoved: answer.restart()
+        onLineChanged: if (!fingers.following) root.control.send("scrollv", Math.round(root.bar.lower + fingers.line))
+        Component.onCompleted: fingers.settle()
+        // What it says while it is on its way is where it was.
+        Timer { id: answer; interval: 300; onTriggered: fingers.settle() }
+        Connections { target: root; function onBarChanged() { fingers.settle() } function onStepChanged() { fingers.settle() } }
     }
 }

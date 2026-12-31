@@ -1,0 +1,276 @@
+From d50e195b994872804e15f8c6b51a8823df93bd47 Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Thu, 31 Dec 2026 15:38:56 +0000
+Subject: [PATCH] Quick: Use Qt's text rendering with fractional scales on Wayland, too
+
+Digits and letters lost their lowest row of pixels with a scale factor like
+1.25, because native text rendering was used. It is distorted with fractional
+scale factors, but Qt says that the one of the screen is 2 then. Compare the
+resolution of the screen with its logical size instead.
+---
+diff --git a/src/PlatformPlugin.cpp b/src/PlatformPlugin.cpp
+index 5aa99cea03ba1f799abfa6449d6942d19bd1ef1c..662d080f742ece62bfc482dfea1c20d76f129b23 100644
+--- a/src/PlatformPlugin.cpp
++++ b/src/PlatformPlugin.cpp
+@@ -3,6 +3,9 @@
+ 
+ #include "PlatformPlugin.h"
+ 
++#include <cmath>
++
++#include <QGuiApplication>
+ #include <QIcon>
+ #include <QStandardPaths>
+ 
+@@ -113,6 +116,12 @@ bool PlatformPlugin::canBlurBehind() const
+     return true;
+ }
+ 
++bool PlatformPlugin::hasFractionalScale() const
++{
++    const qreal scale = qGuiApp->devicePixelRatio();
++    return !qFuzzyCompare(scale, std::round(scale));
++}
++
+ void PlatformPlugin::setPopupOrigin(QWindow * /*window*/, const BoxShape & /*origin*/)
+ {
+ }
+diff --git a/src/PlatformPlugin.h b/src/PlatformPlugin.h
+index 38f8f71b6bd4f69ee97ef75dbd096ccb308f5a94..41b8517ef59e61bd29754ea7301b1dccff007664 100644
+--- a/src/PlatformPlugin.h
++++ b/src/PlatformPlugin.h
+@@ -120,6 +120,13 @@ public:
+      */
+     virtual bool canBlurBehind() const;
+ 
++    /*!
++     * Returns whether one of the screens has a scale factor that is not an integer.
++     *
++     * By default this goes by \c{QGuiApplication::devicePixelRatio()}.
++     */
++    virtual bool hasFractionalScale() const;
++
+     /*!
+      * Set which part of its transient parent a popup window belongs to.
+      *
+diff --git a/src/output/qtquick/plugin/UnionPlugin.cpp b/src/output/qtquick/plugin/UnionPlugin.cpp
+index 49734c2319271d78140998ffc10ba5e3a178b411..0f4ed866730b7991df3f991f7d5193071f45eefa 100644
+--- a/src/output/qtquick/plugin/UnionPlugin.cpp
++++ b/src/output/qtquick/plugin/UnionPlugin.cpp
+@@ -2,27 +2,14 @@
+ // SPDX-FileCopyrightText: 2024 Arjen Hiemstra <ahiemstra@heimr.nl>
+ 
+ #include "UnionPlugin.h"
+-#include <QGuiApplication>
+ #include <QQuickWindow>
+ 
++#include <PlatformPlugin.h>
+ #include <StyleRegistry.h>
+ 
+-#include <cmath>
+-
+ UnionPlugin::UnionPlugin(QObject *parent)
+     : QQmlEngineExtensionPlugin(parent)
+ {
+-    // NativeTextRendering is still distorted sometimes with fractional scale factors,
+-    // so use Qt's rendering with those. QTBUG-126577
+-    // Otherwise it is better, also with a scale of 2: it is not distorted then, and it
+-    // puts the baseline on a whole pixel. The distance fields of Qt's rendering make
+-    // text look blurry and too bold if that isn't the case.
+-    const qreal scale = qApp->devicePixelRatio();
+-    if (qFuzzyCompare(scale, std::round(scale))) {
+-        QQuickWindow::setTextRenderType(QQuickWindow::NativeTextRendering);
+-    } else {
+-        QQuickWindow::setTextRenderType(QQuickWindow::QtTextRendering);
+-    }
+ }
+ 
+ void UnionPlugin::initializeEngine(QQmlEngine *, const char *)
+@@ -31,6 +18,14 @@ void UnionPlugin::initializeEngine(QQmlEngine *, const char *)
+     Q_UNUSED(registration);
+ 
+     Union::StyleRegistry::instance()->load();
++
++    // NativeTextRendering is still distorted sometimes with fractional scale factors,
++    // so use Qt's rendering with those. QTBUG-126577
++    // Otherwise it is better, also with a scale of 2: it is not distorted then, and it
++    // puts the baseline on a whole pixel. The distance fields of Qt's rendering make
++    // text look blurry and too bold if that isn't the case.
++    const bool isFractional = Union::StyleRegistry::instance()->platform()->hasFractionalScale();
++    QQuickWindow::setTextRenderType(isFractional ? QQuickWindow::QtTextRendering : QQuickWindow::NativeTextRendering);
+ }
+ 
+ #include "moc_UnionPlugin.cpp"
+diff --git a/src/platform/plasma/CMakeLists.txt b/src/platform/plasma/CMakeLists.txt
+index 598907326124259c96bd577f9bad030e56302454..ba31726c390f37cd794e9caf75bb8a20d6ed7d8e 100644
+--- a/src/platform/plasma/CMakeLists.txt
++++ b/src/platform/plasma/CMakeLists.txt
+@@ -3,6 +3,8 @@
+ 
+ add_library(union-platform-plasma MODULE)
+ target_sources(union-platform-plasma PRIVATE
++    OutputScale.cpp
++    OutputScale.h
+     PlasmaPlatformPlugin.cpp
+     PlasmaPlatformPlugin.h
+     WindowDecoration.cpp
+diff --git a/src/platform/plasma/OutputScale.cpp b/src/platform/plasma/OutputScale.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..c31b31a6f7002a432dd1498319a2eecd8861bbbe
+--- /dev/null
++++ b/src/platform/plasma/OutputScale.cpp
+@@ -0,0 +1,99 @@
++// SPDX-License-Identifier: LGPL-2.1-only OR LGPL-3.0-only OR LicenseRef-KDE-Accepted-LGPL
++// SPDX-FileCopyrightText: 2026 Niccolò Venerandi <niccolo@venerandi.com>
++
++#include "OutputScale.h"
++
++#include <algorithm>
++#include <cmath>
++#include <cstring>
++#include <list>
++
++#include <QGuiApplication>
++#include <QScreen>
++
++#include <wayland-client.h>
++
++namespace
++{
++struct Output {
++    wl_output *object = nullptr;
++    QString name;
++    // In physical pixels.
++    QSize size;
++};
++
++const wl_output_listener outputListener{
++    .geometry = [](void *, wl_output *, int32_t, int32_t, int32_t, int32_t, int32_t, const char *, const char *, int32_t) {},
++    .mode =
++        [](void *data, wl_output *, uint32_t flags, int32_t width, int32_t height, int32_t) {
++            if (flags & WL_OUTPUT_MODE_CURRENT) {
++                static_cast<Output *>(data)->size = QSize{width, height};
++            }
++        },
++    .done = [](void *, wl_output *) {},
++    .scale = [](void *, wl_output *, int32_t) {},
++    .name =
++        [](void *data, wl_output *, const char *name) {
++            static_cast<Output *>(data)->name = QString::fromUtf8(name);
++        },
++    .description = [](void *, wl_output *, const char *) {},
++};
++
++const wl_registry_listener registryListener{
++    .global =
++        [](void *data, wl_registry *registry, uint32_t id, const char *interface, uint32_t version) {
++            if (std::strcmp(interface, wl_output_interface.name) != 0 || version < WL_OUTPUT_NAME_SINCE_VERSION) {
++                return;
++            }
++            auto &output = static_cast<std::list<Output> *>(data)->emplace_back();
++            output.object = static_cast<wl_output *>(wl_registry_bind(registry, id, &wl_output_interface, WL_OUTPUT_NAME_SINCE_VERSION));
++            wl_output_add_listener(output.object, &outputListener, &output);
++        },
++    .global_remove = [](void *, wl_registry *, uint32_t) {},
++};
++}
++
++bool hasFractionalOutputScale()
++{
++    const auto application = qGuiApp->nativeInterface<QNativeInterface::QWaylandApplication>();
++    if (!application) {
++        return false;
++    }
++
++    // Qt only shares the logical size of outputs, not the one in pixels. Use a queue of our
++    // own to ask for that, so no events of Qt are handled here.
++    const auto display = application->display();
++    const auto queue = wl_display_create_queue(display);
++    const auto wrapper = static_cast<wl_display *>(wl_proxy_create_wrapper(display));
++    wl_proxy_set_queue(reinterpret_cast<wl_proxy *>(wrapper), queue);
++    const auto registry = wl_display_get_registry(wrapper);
++    wl_proxy_wrapper_destroy(wrapper);
++
++    std::list<Output> outputs;
++    wl_registry_add_listener(registry, &registryListener, &outputs);
++    // The first one is for the outputs, the second one for what they are like.
++    wl_display_roundtrip_queue(display, queue);
++    wl_display_roundtrip_queue(display, queue);
++
++    const auto isFractional = [](const Output &output) {
++        const auto screens = QGuiApplication::screens();
++        const auto screen = std::ranges::find(screens, output.name, &QScreen::name);
++        if (screen == screens.end() || (*screen)->size().isEmpty()) {
++            return false;
++        }
++        // The sides are swapped if the output is rotated. The logical size is rounded.
++        const auto longest = [](const QSize &size) {
++            return qreal(std::max(size.width(), size.height()));
++        };
++        const qreal scale = longest(output.size) / longest((*screen)->size());
++        return std::abs(scale - std::round(scale)) > 0.01;
++    };
++    const bool result = std::ranges::any_of(outputs, isFractional);
++
++    for (const auto &output : outputs) {
++        wl_output_release(output.object);
++    }
++    wl_registry_destroy(registry);
++    wl_event_queue_destroy(queue);
++    return result;
++}
+diff --git a/src/platform/plasma/OutputScale.h b/src/platform/plasma/OutputScale.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..8eb9bbfbe2f8582a6e47c46a06366dd4e5e14607
+--- /dev/null
++++ b/src/platform/plasma/OutputScale.h
+@@ -0,0 +1,12 @@
++// SPDX-License-Identifier: LGPL-2.1-only OR LGPL-3.0-only OR LicenseRef-KDE-Accepted-LGPL
++// SPDX-FileCopyrightText: 2026 Niccolò Venerandi <niccolo@venerandi.com>
++
++#pragma once
++
++/*!
++ * Returns whether one of the outputs of the Wayland compositor has a fractional scale factor.
++ *
++ * QScreen::devicePixelRatio() is the next higher integer for those, and the scale factor of a
++ * window is only known after it was shown.
++ */
++bool hasFractionalOutputScale();
+diff --git a/src/platform/plasma/PlasmaPlatformPlugin.cpp b/src/platform/plasma/PlasmaPlatformPlugin.cpp
+index b8ef3dccd8ac585af4f65d8af9ee00adb37badee..068846ec7cc25abd214795b865cf77c348201bd9 100644
+--- a/src/platform/plasma/PlasmaPlatformPlugin.cpp
++++ b/src/platform/plasma/PlasmaPlatformPlugin.cpp
+@@ -20,6 +20,7 @@
+ #include <StylePackage.h>
+ #include <StyleRegistry.h>
+ 
++#include "OutputScale.h"
+ #include "WindowDecoration.h"
+ 
+ using namespace Qt::StringLiterals;
+@@ -266,6 +267,11 @@ bool PlasmaPlatformPlugin::canBlurBehind() const
+     return KWindowEffects::isEffectAvailable(KWindowEffects::BlurBehind);
+ }
+ 
++bool PlasmaPlatformPlugin::hasFractionalScale() const
++{
++    return PlatformPlugin::hasFractionalScale() || hasFractionalOutputScale();
++}
++
+ void PlasmaPlatformPlugin::setPopupOrigin(QWindow *window, const Union::BoxShape &origin)
+ {
+     KWindowEffects::setOrigin(window, toRoundedRect(origin));
+diff --git a/src/platform/plasma/PlasmaPlatformPlugin.h b/src/platform/plasma/PlasmaPlatformPlugin.h
+index 6a4ca0b56f4d92eab79f34444419ccfc78ab7a52..c22a51822b0ac73b63ffdd6f32816934d79a8728 100644
+--- a/src/platform/plasma/PlasmaPlatformPlugin.h
++++ b/src/platform/plasma/PlasmaPlatformPlugin.h
+@@ -34,6 +34,7 @@ public:
+ 
+     void setBackdrop(QWindow *window, const Union::Backdrop &backdrop) override;
+     bool canBlurBehind() const override;
++    bool hasFractionalScale() const override;
+     void setPopupOrigin(QWindow *window, const Union::BoxShape &origin) override;
+     void trackDecoration(QWindow *window) override;
+     QMarginsF decorationBorders(const QWindow *window) const override;
+

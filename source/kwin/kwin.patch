@@ -5688,6 +5688,53 @@ index e350d5a947cfc25382bdd4f26ccdfa8ee77e7fcc..ebaefca98ddf57623d739947a65cfa55
      next.uuid = props->uuid.value_or(next.uuid);
  
      setState(next);
+diff --git a/src/backends/wayland/wayland_backend.cpp b/src/backends/wayland/wayland_backend.cpp
+index 44fdd0730296d2fc3649cf2685eb7a5a11a3977c..1b589b2f18b52c5e01703b265a3a98776fa2c75d 100644
+--- a/src/backends/wayland/wayland_backend.cpp
++++ b/src/backends/wayland/wayland_backend.cpp
+@@ -116,8 +116,21 @@ WaylandInputDevice::WaylandInputDevice(KWayland::Client::Pointer *pointer, Wayla
+         const QSizeF panelSize = QSize(std::round(output->modeSize().width() / output->scale()),
+                                        std::round(output->modeSize().height() / output->scale()));
+         const QPointF absolutePos = output->position() + output->transform().inverted().map(inPanel, panelSize);
++        const bool isAtEdge = !RectF(1, 1, panelSize.width() - 2, panelSize.height() - 2).contains(inPanel);
++        m_edgePosition = isAtEdge ? std::make_optional(absolutePos) : std::nullopt;
+         Q_EMIT pointerMotionAbsolute(absolutePos, std::chrono::milliseconds(time), this);
+     });
++    if (KWayland::Client::RelativePointerManager *manager = m_seat->backend()->display()->relativePointerManager()) {
++        // The host has nothing to say about the position of a pointer that is pushed against the edge
++        // of its screen, but the screen edges only activate while the pointer goes on being pushed.
++        m_pushingPointer.reset(manager->createRelativePointer(pointer));
++        connect(m_pushingPointer.get(), &RelativePointer::relativeMotion, this, [this](const QSizeF &delta, const QSizeF &deltaNonAccelerated, quint64 timestamp) {
++            if (m_edgePosition && !m_seat->relativePointerDevice()) {
++                // The same clock as that of the other events, which only have 32 bits for the time.
++                Q_EMIT pointerMotionAbsolute(*m_edgePosition, std::chrono::milliseconds(quint32(timestamp / 1000)), this);
++            }
++        });
++    }
+     connect(pointer, &Pointer::buttonStateChanged, this, [this](quint32 serial, quint32 time, quint32 button, Pointer::ButtonState nativeState) {
+         PointerButtonState state;
+         switch (nativeState) {
+diff --git a/src/backends/wayland/wayland_backend.h b/src/backends/wayland/wayland_backend.h
+index 95ab39e4146636c6ae409adc7556dcf85bf2478e..69d6fb31aef8e4c68e7dad5809db29c0f1f88bcc 100644
+--- a/src/backends/wayland/wayland_backend.h
++++ b/src/backends/wayland/wayland_backend.h
+@@ -24,6 +24,7 @@
+ #include <QObject>
+ #include <QPoint>
+ #include <QSize>
++#include <optional>
+ 
+ struct wl_buffer;
+ struct wl_display;
+@@ -96,6 +97,8 @@ private:
+     std::unique_ptr<KWayland::Client::Touch> m_touch;
+     std::unique_ptr<KWayland::Client::RelativePointer> m_relativePointer;
+     std::unique_ptr<KWayland::Client::Pointer> m_pointer;
++    std::unique_ptr<KWayland::Client::RelativePointer> m_pushingPointer;
++    std::optional<QPointF> m_edgePosition;
+     std::unique_ptr<KWayland::Client::PointerPinchGesture> m_pinchGesture;
+     std::unique_ptr<KWayland::Client::PointerSwipeGesture> m_swipeGesture;
+ 
 diff --git a/src/backends/wayland/wayland_output.cpp b/src/backends/wayland/wayland_output.cpp
 index 329c6886f5ce65acef826bb40e449a87727951d9..1cc3b2ed50dbcfc4c0b96fa20c3924592ef973ba 100644
 --- a/src/backends/wayland/wayland_output.cpp
@@ -9122,6 +9169,33 @@ index ca5836c7f58b6839f8e7ed428954c6665bcf2d0f..8d16dff8925c7925d1c99367febc4353
  
 -install(FILES virtualdesktopssettings.kcfg DESTINATION ${KDE_INSTALL_KCFGDIR})
 +install(FILES virtualdesktopssettings.kcfg plasmashellsettings.kcfg DESTINATION ${KDE_INSTALL_KCFGDIR})
+diff --git a/src/kcms/desktop/animationsmodel.cpp b/src/kcms/desktop/animationsmodel.cpp
+index 2adf889aff9b93d7cc1f1c46d84124216160a52b..5eda96fc89f7271858e6805fafe31f0537a13924 100644
+--- a/src/kcms/desktop/animationsmodel.cpp
++++ b/src/kcms/desktop/animationsmodel.cpp
+@@ -120,6 +120,13 @@ int AnimationsModel::modelAnimationIndex() const
+         }
+     }
+ 
++    // None is enabled, offer the default one
++    for (int i = 0; i < rowCount(); ++i) {
++        if (index(i, 0).data(EnabledByDefaultRole).toBool()) {
++            return i;
++        }
++    }
++
+     return 0;
+ }
+ 
+@@ -151,7 +158,7 @@ bool AnimationsModel::isDefaults() const
+ {
+     // effect at m_animationIndex index may not be the current saved selected effect
+     const bool enabledByDefault = index(m_animationIndex, 0).data(EnabledByDefaultRole).toBool();
+-    return enabledByDefault;
++    return m_animationEnabled && enabledByDefault;
+ }
+ 
+ bool AnimationsModel::needsSave() const
 diff --git a/src/kcms/desktop/plasmashellsettings.kcfg b/src/kcms/desktop/plasmashellsettings.kcfg
 new file mode 100644
 index 0000000000000000000000000000000000000000..70a9998aa089d31194533faaf4fb3503eb69190b
@@ -9155,10 +9229,22 @@ index 0000000000000000000000000000000000000000..a4ea382d1ecd9e986dbfcda2a12009cb
 +ParentInConstructor=true
 +Notifiers=true
 diff --git a/src/kcms/desktop/ui/main.qml b/src/kcms/desktop/ui/main.qml
-index 834fa6fa4a0bff4580931c7024f64d073ad41573..863fad8b09f79e4c6348ace4ab5e64c44c765320 100644
+index 834fa6fa4a0bff4580931c7024f64d073ad41573..69455702d1492280e913928b3f02fd66dde02980 100644
 --- a/src/kcms/desktop/ui/main.qml
 +++ b/src/kcms/desktop/ui/main.qml
-@@ -242,6 +242,22 @@ KCM.ScrollViewKCM {
+@@ -131,7 +131,11 @@ KCM.ScrollViewKCM {
+                         id: discardEditButton
+                         icon.name: "dialog-cancel-symbolic"
+                         text: i18nc("@info:tooltip", "Cancel rename")
++                        // Taking the focus from the field would accept the new name
++                        focusPolicy: Qt.TabFocus
+                         onClicked: {
++                            // Hiding the field accepts what is in it, too
++                            renameField.text = model.display;
+                             renameLayout.visible = false;
+                         }
+                         QQC2.ToolTip.text: text
+@@ -242,6 +246,22 @@ KCM.ScrollViewKCM {
                  }
              }
  
@@ -9356,56 +9442,69 @@ index 9315b5aed59e5e08d9b841d10eb0406f626466a2..5e8bf4eb88afb9bf68b1bf7eeb5f8a80
                  },
                  {
 diff --git a/src/kcms/options/ui/main.qml b/src/kcms/options/ui/main.qml
-index c402605ea872ca39ead299f05f63fa76afa28781..5fb5355d8d711f9855537ee008eea81622884758 100644
+index c402605ea872ca39ead299f05f63fa76afa28781..534021c690a6abfd01fe46036f483a2644362599 100644
 --- a/src/kcms/options/ui/main.qml
 +++ b/src/kcms/options/ui/main.qml
-@@ -13,46 +13,43 @@ import org.kde.kirigami as Kirigami
+@@ -5,6 +5,7 @@
+ */
+ 
+ import QtQuick
++import QtQuick.Controls as QQC2
+ import QtQuick.Layouts
+ 
+ import org.kde.kcmutils as KCM
+@@ -12,56 +13,119 @@ import org.kde.kirigami as Kirigami
+ 
  import org.kde.plasma.kcm.kwinoptions
  
- KCM.SimpleKCM {
--    topPadding: 0
+-KCM.SimpleKCM {
++KCM.AbstractKCM {
++    implicitWidth: Kirigami.Units.gridUnit * 40
++    implicitHeight: Kirigami.Units.gridUnit * 30
++
++    framedView: false
++    headerPaddingEnabled: false
+     topPadding: 0
      leftPadding: 0
      rightPadding: 0
--    bottomPadding: 0
-+
+     bottomPadding: 0
+ 
+-    ColumnLayout {
+-        spacing: 0
 +    header: Kirigami.NavigationTabBar {
 +        Kirigami.Theme.colorSet: Kirigami.Theme.Window
-+
-+        actions: [
-+            Kirigami.Action {
-+                icon.name: "window-focus"
-+                text: i18nd("kcmkwm", "&Focus")
-+                checked: stackLayout.currentIndex === 0
-+                onTriggered: stackLayout.currentIndex = 0
-+            },
-+            Kirigami.Action {
-+                icon.name: "system-run-symbolic"
-+                text: i18nd("kcmkwm", "Titlebar A&ctions")
-+                checked: stackLayout.currentIndex === 1
-+                onTriggered: stackLayout.currentIndex = 1
-+            },
-+            Kirigami.Action {
-+                icon.name: "system-run-symbolic"
-+                text: i18nd("kcmkwm", "W&indow Actions")
-+                checked: stackLayout.currentIndex === 2
-+                onTriggered: stackLayout.currentIndex = 2
-+            },
-+            Kirigami.Action {
-+                icon.name: "preferences-system-windows-move-symbolic"
-+                text: i18nd("kcmkwm", "Mo&vement & Placement")
-+                checked: stackLayout.currentIndex === 3
-+                onTriggered: stackLayout.currentIndex = 3
-+            },
-+        ]
-+    }
- 
-     ColumnLayout {
-         spacing: 0
  
 -        Kirigami.NavigationTabBar {
 -            Kirigami.Theme.colorSet: Kirigami.Theme.Window
 -            Layout.fillWidth: true
--
++        actions: [
++            Kirigami.Action {
++                icon.name: "window-focus"
++                text: i18nd("kcmkwm", "&Focus")
++                checked: pages.shownIndex === 0
++                onTriggered: pages.shownIndex = 0
++            },
++            Kirigami.Action {
++                icon.name: "system-run-symbolic"
++                text: i18nd("kcmkwm", "Titlebar A&ctions")
++                checked: pages.shownIndex === 1
++                onTriggered: pages.shownIndex = 1
++            },
++            Kirigami.Action {
++                icon.name: "system-run-symbolic"
++                text: i18nd("kcmkwm", "W&indow Actions")
++                checked: pages.shownIndex === 2
++                onTriggered: pages.shownIndex = 2
++            },
++            Kirigami.Action {
++                icon.name: "preferences-system-windows-move-symbolic"
++                text: i18nd("kcmkwm", "Mo&vement & Placement")
++                checked: pages.shownIndex === 3
++                onTriggered: pages.shownIndex = 3
++            },
++        ]
++    }
+ 
 -            actions: [
 -                Kirigami.Action {
 -                    icon.name: "window-focus"
@@ -9432,11 +9531,87 @@ index c402605ea872ca39ead299f05f63fa76afa28781..5fb5355d8d711f9855537ee008eea816
 -                    onTriggered: stackLayout.currentIndex = 3
 -                },
 -            ]
--        }
--
-         StackLayout {
-             id: stackLayout
++    // Every page scrolls on its own
++    component ScrollablePage: QQC2.ScrollView {
++        id: scrollablePage
++
++        default property alias content: contentLayout.data
++
++        visible: false
++
++        Item {
++            width: scrollablePage.availableWidth
++            implicitHeight: contentLayout.implicitHeight + contentLayout.anchors.margins * 2
++
++            ColumnLayout {
++                id: contentLayout
++
++                anchors {
++                    left: parent.left
++                    right: parent.right
++                    top: parent.top
++                    margins: Kirigami.Units.smallSpacing
++                }
++                spacing: 0
++            }
+         }
++    }
  
+-        StackLayout {
+-            id: stackLayout
++    QQC2.StackView {
++        id: pages
+ 
+-            Layout.preferredHeight: children[currentIndex].implicitHeight
++        readonly property list<Item> tabPages: [focusPage, titlebarActionsPage, windowActionsPage, movementPage]
++        property int shownIndex: 0
+ 
+-            Focus {}
+-            TitlebarActions {}
+-            WindowActions {}
+-            MovementAndPlacement {}
++        anchors.fill: parent
++        clip: true
++
++        onShownIndexChanged: {
++            const forward = shownIndex > tabPages.indexOf(currentItem);
++            replaceCurrentItem(tabPages[shownIndex], {}, forward ? QQC2.StackView.PushTransition : QQC2.StackView.PopTransition);
++        }
++        Component.onCompleted: push(tabPages[shownIndex], {}, QQC2.StackView.Immediate)
++    }
++
++    ScrollablePage {
++        id: focusPage
++
++        Focus {
++            Layout.fillWidth: true
++        }
++    }
++
++    ScrollablePage {
++        id: titlebarActionsPage
++
++        TitlebarActions {
++            Layout.fillWidth: true
++        }
++    }
++
++    ScrollablePage {
++        id: windowActionsPage
++
++        WindowActions {
++            Layout.fillWidth: true
++        }
++    }
++
++    ScrollablePage {
++        id: movementPage
++
++        MovementAndPlacement {
++            Layout.fillWidth: true
+         }
+     }
+ }
 diff --git a/src/kcms/rules/kcmrules.cpp b/src/kcms/rules/kcmrules.cpp
 index 19cea24992ee8481f816133aff84e3f8472bcff3..c1ea5f555b6bad5dbf18a418c40032d3e5c511d3 100644
 --- a/src/kcms/rules/kcmrules.cpp
@@ -9483,14 +9658,71 @@ index 96d4e3d73963bf45fa562d6a9508c68eab2cbdab..e04f593bb1fbb4bf706b59446f468546
          {PopupLayer, i18n("Popup")},
          {CriticalNotificationLayer, i18n("Critical notification")},
          {OnScreenDisplayLayer, i18n("On-screen display")},
+diff --git a/src/kcms/rules/ui/main.qml b/src/kcms/rules/ui/main.qml
+index 1228c6d286d0d22596834fe62fedfa332b4048de..1b89919fd68dda1f03d67d3cdb441387ca9df8d4 100644
+--- a/src/kcms/rules/ui/main.qml
++++ b/src/kcms/rules/ui/main.qml
+@@ -173,6 +173,8 @@ KCM.ScrollViewKCM {
+                     Layout.fillWidth: true
+                     background: Item {}
+                     horizontalAlignment: Text.AlignLeft
++                    // Show the start of long descriptions unless they are edited
++                    autoScroll: activeFocus
+                     text: model && model.display
+                     onEditingFinished: {
+                         kcm.setRuleDescription(index, text);
+@@ -184,7 +186,6 @@ KCM.ScrollViewKCM {
+                             text = model.display;
+                         case Qt.Key_Enter:
+                         case Qt.Key_Return:
+-                        case Qt.Key_Tab:
+                             ruleBookItem.forceActiveFocus();
+                             event.accepted = true;
+                             break;
+diff --git a/src/kcms/screenedges/monitor.cpp b/src/kcms/screenedges/monitor.cpp
+index d50b4958b42f73efa9476ef50720920e2ea3c777..80845c6c57ec49cad08691e376938795b529c1ac 100644
+--- a/src/kcms/screenedges/monitor.cpp
++++ b/src/kcms/screenedges/monitor.cpp
+@@ -81,7 +81,7 @@ void Monitor::resizeEvent(QResizeEvent *e)
+ bool Monitor::event(QEvent *event)
+ {
+     const bool r = ScreenPreviewWidget::event(event);
+-    if (event->type() == QEvent::ScreenChangeInternal) {
++    if (event->type() == QEvent::ScreenChangeInternal || event->type() == QEvent::DevicePixelRatioChange) {
+         QRect avail = screenFromWidget(this)->geometry();
+         setRatio((qreal)avail.width() / (qreal)avail.height());
+         checkSize();
+@@ -231,6 +231,7 @@ void Monitor::Corner::mousePressEvent(QGraphicsSceneMouseEvent *e)
+ 
+ void Monitor::Corner::paint(QPainter *painter, const QStyleOptionGraphicsItem *option, QWidget *widget)
+ {
++    m_button->setDevicePixelRatio(painter->device()->devicePixelRatioF());
+     if (m_hover) {
+         m_button->setElementPrefix("normal");
+ 
+diff --git a/src/kcms/screenedges/screenpreviewwidget.cpp b/src/kcms/screenedges/screenpreviewwidget.cpp
+index 2da238184e75327c9dd792a71495466a302f145f..c531e6397ae3d380adad2b3057dabacabc4e4813 100644
+--- a/src/kcms/screenedges/screenpreviewwidget.cpp
++++ b/src/kcms/screenedges/screenpreviewwidget.cpp
+@@ -39,6 +39,7 @@ public:
+ 
+     void updateScreenGraphics()
+     {
++        screenGraphics->setDevicePixelRatio(q->devicePixelRatioF());
+         int bottomElements = screenGraphics->elementSize("base").height() + screenGraphics->marginSize(KSvg::FrameSvg::BottomMargin);
+         QRect bounds(QPoint(0, 0), QSize(q->width(), q->height() - bottomElements));
+ 
 diff --git a/src/kcms/taskswitching/ui/main.qml b/src/kcms/taskswitching/ui/main.qml
-index f04c5c1f7d0d0fa58d35e1abe62cde83028bec11..b493c1d0e00a33b7bddd038d556080f2822df0e7 100644
+index f04c5c1f7d0d0fa58d35e1abe62cde83028bec11..40516b09188ac53a25a7a19dd958a792d369fa24 100644
 --- a/src/kcms/taskswitching/ui/main.qml
 +++ b/src/kcms/taskswitching/ui/main.qml
-@@ -16,19 +16,21 @@ import org.kde.kwin.kcmtaskswitching
+@@ -16,39 +16,44 @@ import org.kde.kwin.kcmtaskswitching
  KCM.AbstractKCM {
      id: root
  
++    implicitWidth: Kirigami.Units.gridUnit * 40
++    implicitHeight: Kirigami.Units.gridUnit * 30
++
 +    framedView: false
 +    headerPaddingEnabled: false
      topPadding: 0
@@ -9512,8 +9744,38 @@ index f04c5c1f7d0d0fa58d35e1abe62cde83028bec11..b493c1d0e00a33b7bddd038d556080f2
              actions: [
                  // TODO: Need custom symbolic icons for each of these, like in
                  //       Accessibility & Power Managment KCMs
-@@ -61,57 +63,56 @@ KCM.AbstractKCM {
-             visible: kcm.tabBoxLimitedByFocusPolicy && stackLayout.currentIndex !== 2
+                 Kirigami.Action {
+                     text: i18nc("@title:tab", "Task Switcher")
+                     icon.name: "preferences-system-tabbox-symbolic"
+-                    checked: stackLayout.currentIndex === 0
+-                    onTriggered: stackLayout.currentIndex = 0
++                    checked: pages.shownIndex === 0
++                    onTriggered: pages.shownIndex = 0
+                 },
+                 Kirigami.Action {
+                     text: i18nc("@title:tab", "Task Switcher (Alternative)")
+                     icon.name: "preferences-system-tabbox-symbolic"
+-                    checked: stackLayout.currentIndex === 1
+-                    onTriggered: stackLayout.currentIndex = 1
++                    checked: pages.shownIndex === 1
++                    onTriggered: pages.shownIndex = 1
+                 },
+                 Kirigami.Action {
+                     text: i18nc("@title:tab", "Overview")
+                     icon.name: "preferences-system-windows-effect-overview-symbolic"
+-                    checked: stackLayout.currentIndex === 2
+-                    onTriggered: stackLayout.currentIndex = 2
++                    checked: pages.shownIndex === 2
++                    onTriggered: pages.shownIndex = 2
+                 }
+             ]
+         }
+@@ -58,61 +63,97 @@ KCM.AbstractKCM {
+ 
+             position: Kirigami.InlineMessage.Position.Header
+             type: Kirigami.MessageType.Information
+-            visible: kcm.tabBoxLimitedByFocusPolicy && stackLayout.currentIndex !== 2
++            visible: kcm.tabBoxLimitedByFocusPolicy && pages.shownIndex !== 2
              text: i18nc("@info", "Focus policy settings limit the functionality of navigating through windows.")
          }
 +    }
@@ -9522,37 +9784,35 @@ index f04c5c1f7d0d0fa58d35e1abe62cde83028bec11..b493c1d0e00a33b7bddd038d556080f2
 -            id: scrollView
 -            Layout.fillWidth: true
 -            Layout.fillHeight: true
-+    QQC2.ScrollView {
-+        id: scrollView
-+        anchors.fill: parent
++    // Every page scrolls on its own
++    component ScrollablePage: QQC2.ScrollView {
++        id: scrollablePage
  
 -            Item {
 -                width: scrollView.availableWidth
 -                height: Math.max(implicitHeight, scrollView.availableHeight)
 -                implicitHeight: (stackLayout.children[stackLayout.currentIndex]?.implicitHeight ?? 0) + Kirigami.Units.gridUnit * 2
-+        Item {
-+            width: scrollView.availableWidth
-+            height: Math.max(implicitHeight, scrollView.availableHeight)
-+            implicitHeight: (stackLayout.children[stackLayout.currentIndex]?.implicitHeight ?? 0) + Kirigami.Units.gridUnit * 2
++        default property alias content: contentLayout.data
  
 -                StackLayout {
 -                    id: stackLayout
 -                    anchors.fill: parent
 -                    anchors.margins: Kirigami.Units.gridUnit
-+            StackLayout {
-+                id: stackLayout
-+                anchors.fill: parent
-+                anchors.margins: Kirigami.Units.gridUnit
++        visible: false
  
 -                    currentIndex: 0
-+                currentIndex: 0
++        Item {
++            width: scrollablePage.availableWidth
++            implicitHeight: contentLayout.implicitHeight + contentLayout.anchors.margins * 2
  
 -                    // "Task Switcher"
 -                    TabBoxSettings {
 -                        enabled: !kcm.tabBoxLimitedByFocusPolicy
 -                        isAlternative: false
 -                    }
--
++            ColumnLayout {
++                id: contentLayout
+ 
 -                    // "Task Switcher (Alternative)"
 -                    ColumnLayout {
 -                        enabled: !kcm.tabBoxLimitedByFocusPolicy
@@ -9579,41 +9839,162 @@ index f04c5c1f7d0d0fa58d35e1abe62cde83028bec11..b493c1d0e00a33b7bddd038d556080f2
 -
 -                    // "Overview"
 -                    OverviewSettings {}
-+                // "Task Switcher"
-+                TabBoxSettings {
-+                    enabled: !kcm.tabBoxLimitedByFocusPolicy
-+                    isAlternative: false
++                anchors {
++                    left: parent.left
++                    right: parent.right
++                    top: parent.top
++                    margins: Kirigami.Units.gridUnit
                  }
-+
-+                // "Task Switcher (Alternative)"
-+                ColumnLayout {
-+                    enabled: !kcm.tabBoxLimitedByFocusPolicy
-+                    spacing: Kirigami.Units.largeSpacing
-+
-+                    QQC2.Label {
-+                        Layout.fillWidth: true
-+                        Layout.maximumWidth: Kirigami.Units.gridUnit * 24
-+                        Layout.alignment: Qt.AlignHCenter
-+
-+                        horizontalAlignment: Text.AlignHCenter
-+                        textFormat: Text.PlainText
-+                        wrapMode: Text.Wrap
-+
-+                        text: i18nc("@info", "The alternative task switcher is a second switcher with its own separate shortcut, appearance, and behavior settings.")
-+                    }
-+
-+                    TabBoxSettings {
-+                        Layout.fillWidth: true
-+
-+                        isAlternative: true
-+                    }
-+                }
-+
-+                // "Overview"
-+                OverviewSettings {}
++                spacing: Kirigami.Units.largeSpacing
              }
          }
      }
++
++    QQC2.StackView {
++        id: pages
++
++        readonly property list<Item> tabPages: [taskSwitcherPage, alternativeTaskSwitcherPage, overviewPage]
++        property int shownIndex: 0
++
++        anchors.fill: parent
++        clip: true
++
++        onShownIndexChanged: {
++            const forward = shownIndex > tabPages.indexOf(currentItem);
++            replaceCurrentItem(tabPages[shownIndex], {}, forward ? QQC2.StackView.PushTransition : QQC2.StackView.PopTransition);
++        }
++        Component.onCompleted: push(tabPages[shownIndex], {}, QQC2.StackView.Immediate)
++    }
++
++    // "Task Switcher"
++    ScrollablePage {
++        id: taskSwitcherPage
++
++        enabled: !kcm.tabBoxLimitedByFocusPolicy
++
++        TabBoxSettings {
++            Layout.fillWidth: true
++
++            isAlternative: false
++        }
++    }
++
++    // "Task Switcher (Alternative)"
++    ScrollablePage {
++        id: alternativeTaskSwitcherPage
++
++        enabled: !kcm.tabBoxLimitedByFocusPolicy
++
++        QQC2.Label {
++            Layout.fillWidth: true
++            Layout.maximumWidth: Kirigami.Units.gridUnit * 24
++            Layout.alignment: Qt.AlignHCenter
++
++            horizontalAlignment: Text.AlignHCenter
++            textFormat: Text.PlainText
++            wrapMode: Text.Wrap
++
++            text: i18nc("@info", "The alternative task switcher is a second switcher with its own separate shortcut, appearance, and behavior settings.")
++        }
++
++        TabBoxSettings {
++            Layout.fillWidth: true
++
++            isAlternative: true
++        }
++    }
++
++    // "Overview"
++    ScrollablePage {
++        id: overviewPage
++
++        OverviewSettings {
++            Layout.fillWidth: true
++        }
++    }
+ }
+diff --git a/src/kcms/virtualkeyboard/kcmvirtualkeyboard.cpp b/src/kcms/virtualkeyboard/kcmvirtualkeyboard.cpp
+index 2c5215c0bb7325af50ec146cbab9a96b1e8d1672..3168f05ebc563fa25bd4f0cecab40f818b5dde08 100644
+--- a/src/kcms/virtualkeyboard/kcmvirtualkeyboard.cpp
++++ b/src/kcms/virtualkeyboard/kcmvirtualkeyboard.cpp
+@@ -24,12 +24,15 @@
+ 
+ K_PLUGIN_FACTORY_WITH_JSON(KcmVirtualKeyboardFactory, "kcm_virtualkeyboard.json", registerPlugin<KcmVirtualKeyboard>(); registerPlugin<VirtualKeyboardData>();)
+ 
++// What KWin's InputMethod uses when nothing is configured
++static constexpr auto s_defaultMode = KWinVirtualKeyboard::VirtualKeyboardMode::TouchOnly;
++
+ KcmVirtualKeyboard::KcmVirtualKeyboard(QObject *parent, const KPluginMetaData &metaData)
+     : KQuickManagedConfigModule(parent, metaData)
+     , m_data(new VirtualKeyboardData(this))
+     , m_model(new VirtualKeyboardsModel(this))
+     , m_dbusInterface(std::make_unique<KWinVirtualKeyboard>())
+-    , m_mode(static_cast<KWinVirtualKeyboard::VirtualKeyboardMode>(m_dbusInterface->mode()))
++    , m_mode(savedMode())
+ {
+     qmlRegisterAnonymousType<VirtualKeyboardSettings>("org.kde.kwin.virtualkeyboardsettings", 1);
+     qmlRegisterType<KWinVirtualKeyboard>("org.kde.kwin.virtualkeyboard", 1, 0, "KWinVirtualKeyboard");
+@@ -49,7 +52,34 @@ void KcmVirtualKeyboard::setMode(KWinVirtualKeyboard::VirtualKeyboardMode mode)
+     }
+     m_mode = mode;
+     Q_EMIT modeChanged(mode);
+-    setNeedsSave(true);
++    settingsChanged();
++}
++
++void KcmVirtualKeyboard::load()
++{
++    KQuickManagedConfigModule::load();
++    setMode(savedMode());
++}
++
++void KcmVirtualKeyboard::defaults()
++{
++    KQuickManagedConfigModule::defaults();
++    setMode(s_defaultMode);
++}
++
++bool KcmVirtualKeyboard::isSaveNeeded() const
++{
++    return m_mode != savedMode();
++}
++
++bool KcmVirtualKeyboard::isDefaults() const
++{
++    return m_mode == s_defaultMode;
++}
++
++KWinVirtualKeyboard::VirtualKeyboardMode KcmVirtualKeyboard::savedMode() const
++{
++    return static_cast<KWinVirtualKeyboard::VirtualKeyboardMode>(m_dbusInterface->mode());
+ }
+ 
+ void KcmVirtualKeyboard::save()
+diff --git a/src/kcms/virtualkeyboard/kcmvirtualkeyboard.h b/src/kcms/virtualkeyboard/kcmvirtualkeyboard.h
+index 7d5fdd0bde378c327c01d73920bde623f717d919..be21d066ea4a7429ddc3e16d849682ef49f2aa34 100644
+--- a/src/kcms/virtualkeyboard/kcmvirtualkeyboard.h
++++ b/src/kcms/virtualkeyboard/kcmvirtualkeyboard.h
+@@ -54,7 +54,9 @@ public:
+     ~KcmVirtualKeyboard() override;
+ 
+     VirtualKeyboardSettings *settings() const;
++    void load() override;
+     void save() override;
++    void defaults() override;
+     VirtualKeyboardsModel *keyboardsModel() const
+     {
+         return m_model;
+@@ -75,6 +77,10 @@ Q_SIGNALS:
+     void modeChanged(KWinVirtualKeyboard::VirtualKeyboardMode mode);
+ 
+ private:
++    bool isSaveNeeded() const override;
++    bool isDefaults() const override;
++    KWinVirtualKeyboard::VirtualKeyboardMode savedMode() const;
++
+     VirtualKeyboardData *m_data;
+     VirtualKeyboardsModel *const m_model;
+     std::unique_ptr<KWinVirtualKeyboard> m_dbusInterface;
 diff --git a/src/kcms/xwayland/kwinxwaylandsettings.kcfg b/src/kcms/xwayland/kwinxwaylandsettings.kcfg
 index 0ebcdddb1832263d9e48e60e79e05563ff631ec7..5d3143ebe3788229f79317072fbe11171d369713 100644
 --- a/src/kcms/xwayland/kwinxwaylandsettings.kcfg
@@ -11021,7 +11402,7 @@ index c53c10f83a39707047d5c119973e35621f275c6c..49edd95b8bab4b512e0e4ff2801fb4db
  
  bool PlaceholderInputEventFilter::touchDown(TouchDownEvent *event)
 diff --git a/src/placement.cpp b/src/placement.cpp
-index cd13738d513af4b1da5bb9e750b556e967e55c77..2cdd0952f55d3f9745be1b696855cea8734fe465 100644
+index cd13738d513af4b1da5bb9e750b556e967e55c77..3970b0cba0839913bf0e0caca7f2d3e299619b22 100644
 --- a/src/placement.cpp
 +++ b/src/placement.cpp
 @@ -46,7 +46,7 @@ std::optional<PlacementCommand> Placement::place(const Window *c, const RectF &a
@@ -11033,6 +11414,17 @@ index cd13738d513af4b1da5bb9e750b556e967e55c77..2cdd0952f55d3f9745be1b696855cea8
          return placeDialog(c, area.toRect(), options->placement());
      } else if (c->isPictureInPicture()) {
          return placePictureInPicture(c, area.toRect());
+@@ -579,7 +579,9 @@ RectF Placement::cascadeIfCovering(const Window *window, const RectF &geometry,
+                 continue;
+             }
+ 
+-            if (possibleGeo.contains(other->frameGeometry()) && !coveredArea.contains(other->frameGeometry())) {
++            // with a fractional scale, the edges of windows at the same place can differ by a rounding error
++            const RectF otherGeo = other->frameGeometry().adjusted(0.5, 0.5, -0.5, -0.5);
++            if (possibleGeo.contains(otherGeo) && !coveredArea.contains(otherGeo)) {
+                 // placed window would completely overlap another window which is not already
+                 // covered by other windows: try to cascade it from the topleft of that other
+                 // window
 diff --git a/src/plugins/CMakeLists.txt b/src/plugins/CMakeLists.txt
 index 24f5e3ff13fe809b3654ad6aeac06e566a74600b..2b3a83d224c83d8796a039df3cb28309e5175c41 100644
 --- a/src/plugins/CMakeLists.txt
@@ -13925,6 +14317,37 @@ index ea0ac71a4543618d6d4f7ca4d433409a4bc7be41..5e4b8205c13fd4eb39cf5e68830c3c70
  };
  
  } // namespace
+diff --git a/src/plugins/krunner-integration/windowsrunnerinterface.cpp b/src/plugins/krunner-integration/windowsrunnerinterface.cpp
+index c616a29b1262ecec36054981c8b43b97be228db6..7cce17c968141ce248b29ca9276ff893be74b358 100644
+--- a/src/plugins/krunner-integration/windowsrunnerinterface.cpp
++++ b/src/plugins/krunner-integration/windowsrunnerinterface.cpp
+@@ -105,7 +105,7 @@ RemoteMatches WindowsRunner::Match(const QString &searchTerm)
+             if (window->isUnmanaged()) {
+                 continue;
+             }
+-            if (!window->isNormalWindow()) {
++            if (!window->isNormalWindow() || window->caption().isEmpty()) { // KRunner itself has no title
+                 continue;
+             }
+             const QString appName = window->resourceClass();
+@@ -158,7 +158,7 @@ RemoteMatches WindowsRunner::Match(const QString &searchTerm)
+         if (window->isUnmanaged()) {
+             continue;
+         }
+-        if (!window->isNormalWindow()) {
++        if (!window->isNormalWindow() || window->caption().isEmpty()) {
+             continue;
+         }
+         const QString appName = window->resourceClass();
+@@ -180,7 +180,7 @@ RemoteMatches WindowsRunner::Match(const QString &searchTerm)
+                 if (window->isUnmanaged()) {
+                     continue;
+                 }
+-                if (!window->isNormalWindow()) {
++                if (!window->isNormalWindow() || window->caption().isEmpty()) {
+                     continue;
+                 }
+                 if ((window->desktops().contains(desktop) || window->isOnAllDesktops()) && actionSupported(window, action)) {
 diff --git a/src/plugins/magiclamp/metadata.json b/src/plugins/magiclamp/metadata.json
 index 1839b299db5abcb851ff47b4aa32489f186f9332..8b5981056ea76165d23df02957ae1d35018f7721 100644
 --- a/src/plugins/magiclamp/metadata.json
@@ -14122,10 +14545,10 @@ index 0000000000000000000000000000000000000000..dc012867cf639c300d16b9053fd078e8
 +}
 diff --git a/src/plugins/morph/morph.cpp b/src/plugins/morph/morph.cpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..2bfde0d6fa3dd523a679e165611e2b248c163606
+index 0000000000000000000000000000000000000000..51a7a92815c675e016c79a758298415da5e62699
 --- /dev/null
 +++ b/src/plugins/morph/morph.cpp
-@@ -0,0 +1,678 @@
+@@ -0,0 +1,700 @@
 +/*
 +    SPDX-FileCopyrightText: 2026 Niccolò Venerandi <niccolo@venerandi.com>
 +
@@ -14299,6 +14722,14 @@ index 0000000000000000000000000000000000000000..2bfde0d6fa3dd523a679e165611e2b24
 +        .box = box,
 +        .center = box.center(),
 +    };
++}
++
++/**
++ * Whether the window is at the side of the screen until it's closed, like the widget explorer and the activity switcher.
++ */
++static bool isSideBar(const EffectWindow *window)
++{
++    return window->isDock() && !window->isLayerShell() && isVerticalPanel(window);
 +}
 +
 +static bool isAnimated(const EffectWindow *window)
@@ -14637,10 +15068,19 @@ index 0000000000000000000000000000000000000000..2bfde0d6fa3dd523a679e165611e2b24
 +void MorphEffect::windowAdded(EffectWindow *window)
 +{
 +    manage(window);
-+    if (!window->isVisible() || !isAnimated(window) || !canAnimate(window) || isGrabbed(window, WindowAddedGrabRole)) {
++    if (!window->isVisible() || !(isAnimated(window) || isSideBar(window)) || !canAnimate(window) || isGrabbed(window, WindowAddedGrabRole)) {
 +        return;
 +    }
 +    window->setData(WindowAddedGrabRole, QVariant::fromValue(static_cast<void *>(this)));
++
++    if (isSideBar(window)) {
++        const MorphOrigin origin = screenEdgeOrigin(window);
++        MorphAnimation *animation = ensureAnimation(window);
++        animation->isAtScreenEdge = true;
++        animation->motion.setBox(origin.box);
++        show(window, origin);
++        return;
++    }
 +
 +    // A menu that is opened again while it's still going away is another window, and goes on from there
 +    MorphAnimation *previous = nullptr;
@@ -14669,11 +15109,16 @@ index 0000000000000000000000000000000000000000..2bfde0d6fa3dd523a679e165611e2b24
 +    if (!find(window) && (window->isMinimized() || window->isHidden())) {
 +        return;
 +    }
-+    if (window->skipsCloseAnimation() || !isAnimated(window) || !canAnimate(window) || isGrabbed(window, WindowClosedGrabRole)) {
++    if (window->skipsCloseAnimation() || !(isAnimated(window) || isSideBar(window)) || !canAnimate(window) || isGrabbed(window, WindowClosedGrabRole)) {
 +        remove(window);
 +        return;
 +    }
 +    window->setData(WindowClosedGrabRole, QVariant::fromValue(static_cast<void *>(this)));
++    if (isSideBar(window)) {
++        ensureAnimation(window)->isAtScreenEdge = true;
++        hide(window, screenEdgeOrigin(window));
++        return;
++    }
 +    hide(window, originOf(window));
 +}
 +
@@ -15172,6 +15617,32 @@ index 92181627827ef322df758d226699377d30caac10..0f888cf13485aba058c088cef57a0694
      NightLightMode m_mode = NightLightMode::DarkLight;
  
      // the previous and next sunrise/sunset intervals - in UTC time
+diff --git a/src/plugins/outputlocator/OutputLabel.qml b/src/plugins/outputlocator/OutputLabel.qml
+index 912e52ff0fcaa061fe0dc3fea4a4dc2d067620f3..c110ba7b70b1bcbddee639a800968cbacb57dbfe 100644
+--- a/src/plugins/outputlocator/OutputLabel.qml
++++ b/src/plugins/outputlocator/OutputLabel.qml
+@@ -30,9 +30,10 @@ Rectangle {
+     }
+ 
+     color: Kirigami.Theme.backgroundColor
++    radius: Kirigami.Units.cornerRadius
+     border {
+-        color: Kirigami.Theme.textColor
+-        width: 2
++        color: Kirigami.ColorUtils.linearInterpolation(Kirigami.Theme.backgroundColor, Kirigami.Theme.textColor, Kirigami.Theme.frameContrast)
++        width: 1
+     }
+ 
+     implicitHeight: contentRow.implicitHeight
+@@ -54,6 +55,8 @@ Rectangle {
+                     topMargin: root.border.width
+                     bottomMargin: root.border.width
+                 }
++                topLeftRadius: root.radius - root.border.width
++                bottomLeftRadius: root.radius - root.border.width
+                 color: root.badgeColor
+ 
+                 PlasmaComponents3.Label {
 diff --git a/src/plugins/overview/DesktopBar.qml b/src/plugins/overview/DesktopBar.qml
 index 0154357456934641c0c640aadb5b1b8a2e627d25..24a2cd1b970bfb56d5f4f288aa1285668f61e740 100644
 --- a/src/plugins/overview/DesktopBar.qml
@@ -16839,15 +17310,16 @@ index 7fd2a2550121d9d094ec6a99174a3e59c6bea9c3..0930ece3825b474653ca168e5f22901a
      "X-Plasma-API": "javascript"
  }
 diff --git a/src/plugins/sessionquit/package/contents/code/main.js b/src/plugins/sessionquit/package/contents/code/main.js
-index 6b73fd90b496a013e9383f7f8911aa8b0c9131f2..a9da0f1cedffba702120dfec978141e88c300bd6 100644
+index 6b73fd90b496a013e9383f7f8911aa8b0c9131f2..669df515ccbbfe24fca6814eb72079586cb5a0c1 100644
 --- a/src/plugins/sessionquit/package/contents/code/main.js
 +++ b/src/plugins/sessionquit/package/contents/code/main.js
-@@ -25,8 +25,48 @@ var quitEffect = {
+@@ -25,8 +25,49 @@ var quitEffect = {
              to: 0.0
          });
      },
 +    fadeOut: function (window) {
-+        if (window.modal) {
++        // An animation would show windows that are minimized or on other desktops
++        if (window.modal || !window.visible) {
 +            return;
 +        }
 +        if (window.quitFadeAnimation) {
@@ -17598,6 +18070,18 @@ index e4e30db44123191be21fb79edb1da9f3f77f0264..0dab7edf5bb79219677c11ed163b9e35
 +    "X-KWin-Replaced-By": "morph",
      "X-Plasma-API": "javascript"
  }
+diff --git a/src/plugins/stickykeys/stickykeys.cpp b/src/plugins/stickykeys/stickykeys.cpp
+index 68b55f0a61752ef7adf1a5751ba6ced69c10b4c6..0138b6b3e17c9cc84e9b662e2605682cf3549893 100644
+--- a/src/plugins/stickykeys/stickykeys.cpp
++++ b/src/plugins/stickykeys/stickykeys.cpp
+@@ -96,6 +96,7 @@ void StickyKeysFilter::loadConfig(const KConfigGroup &group)
+             if (state != KeyState::None) {
+                 state = KeyState::None;
+                 input()->keyboard()->xkb()->setModifierLatched(keyToModifier(key), false);
++                input()->keyboard()->xkb()->setModifierLocked(keyToModifier(key), false);
+                 changed = true;
+             }
+         }
 diff --git a/src/plugins/strip-effect-metadata.py b/src/plugins/strip-effect-metadata.py
 index 6981aa4c536674fa4ec41594add78dbf41c8d970..ded7bde8169aa6db4703b2abf7924e778edcad0f 100755
 --- a/src/plugins/strip-effect-metadata.py
@@ -17823,6 +18307,31 @@ index 0000000000000000000000000000000000000000..91ed5a1305b8a455ea25af5e187a6780
 +};
 +
 +}
+diff --git a/src/plugins/tileseditor/Main.qml b/src/plugins/tileseditor/Main.qml
+index 533757ba653e5d24fc7c8258ff549cca1bde1d36..7361b6c8290cfd0e5d64b15d97a5601eaacf475e 100644
+--- a/src/plugins/tileseditor/Main.qml
++++ b/src/plugins/tileseditor/Main.qml
+@@ -189,11 +189,20 @@ FocusScope {
+         y: Math.round(parent.height / 2 - height / 2)
+         width: Math.min(root.width - Kirigami.Units.gridUnit * 4, implicitWidth)
+         height: Math.round(implicitHeight * (width / implicitWidth))
++        leftPadding: background.margins.left
++        rightPadding: background.margins.right
++        topPadding: background.margins.top
++        bottomPadding: background.margins.bottom
+ 
+         modal: true
+         dim: true
+         onOpened: forceActiveFocus()
+         onClosed: root.forceActiveFocus()
++
++        background: KSvg.FrameSvgItem {
++            imagePath: "widgets/background"
++        }
++
+         component LayoutButton: PlasmaComponents.AbstractButton {
+             id: button
+             Layout.fillWidth: true
 diff --git a/src/plugins/windowsystem/windoweffects.cpp b/src/plugins/windowsystem/windoweffects.cpp
 index 02aca1eb0b216c84e4941fc9a7e7fbf59a4b0d34..c9897b8d57f62bce280481741ad2dc02782159b0 100644
 --- a/src/plugins/windowsystem/windoweffects.cpp
@@ -18038,6 +18547,27 @@ index 0c9cb1ab6467a62590094c1ea8f4584b02b72278..d727390e479b2f0d1defb0a9f43137f5
          if (auto f = focus()) {
              f->setLastUsageSerial(serial);
          } else if (auto d = decoration()) {
+diff --git a/src/qml/onscreennotification/plasma/main.qml b/src/qml/onscreennotification/plasma/main.qml
+index 8b1c2dede0a770132f2a5125becab23e18bfcf2e..7bef7684f17d254b049e8b206f296d1412318aa8 100644
+--- a/src/qml/onscreennotification/plasma/main.qml
++++ b/src/qml/onscreennotification/plasma/main.qml
+@@ -23,12 +23,16 @@ PlasmaCore.Dialog {
+     mainItem: RowLayout {
+         spacing: Kirigami.Units.smallSpacing
+         Kirigami.Icon {
++            Layout.leftMargin: Kirigami.Units.smallSpacing
+             implicitWidth: Kirigami.Units.iconSizes.medium
+             implicitHeight: implicitWidth
+             source: osd.iconName
+             visible: osd.iconName !== ""
+         }
+         PlasmaComponents3.Label {
++            // Room for the round ends of the frame
++            Layout.leftMargin: osd.iconName === "" ? Kirigami.Units.largeSpacing : 0
++            Layout.rightMargin: Kirigami.Units.largeSpacing
+             text: osd.message
+         }
+     }
 diff --git a/src/resources.qrc b/src/resources.qrc
 index 92bbe5242622e22b4f5603891074af4d4a6f68ff..bd1eaaef9ba7efc0ae23932d2d6906615cae1a4d 100644
 --- a/src/resources.qrc
@@ -19612,6 +20142,29 @@ index c03ca26ebf0239df92d89e8fb77240c47b46981a..788b47817f0c9196948b96229480554f
          m_closingWindowsGuard.reset();
          QDBusConnection::sessionBus().send(dbusMessage.createReply(true));
      });
+diff --git a/src/tabbox/switchers/thumbnail_grid/contents/ui/main.qml b/src/tabbox/switchers/thumbnail_grid/contents/ui/main.qml
+index 55fe8207adfe83426d80b348cc296e03b233b73f..87a4b6c5ce954ed5dbfc278c52b2308f67737e44 100644
+--- a/src/tabbox/switchers/thumbnail_grid/contents/ui/main.qml
++++ b/src/tabbox/switchers/thumbnail_grid/contents/ui/main.qml
+@@ -115,6 +115,9 @@ KWin.TabBoxSwitcher {
+                     keyNavigationWraps: true
+                     highlightMoveDuration: 0
+ 
++                    // The view gets its size after the current index, keep the selected window in it
++                    onHeightChanged: Qt.callLater(positionViewAtIndex, currentIndex, GridView.Contain)
++
+                     delegate: MouseArea {
+                         id: thumbnailGridItem
+                         width: thumbnailGridView.cellWidth
+@@ -173,7 +176,7 @@ KWin.TabBoxSwitcher {
+                                     visible: model.closeable && typeof tabBox.model.close !== 'undefined' &&
+                                             (thumbnailGridItem.containsMouse
+                                             || closeButton.hovered
+-                                            || thumbnailGridItem.focus
++                                            || thumbnailGridItem.GridView.isCurrentItem
+                                             || Kirigami.Settings.tabletMode
+                                             || Kirigami.Settings.hasTransientTouchInput
+                                             )
 diff --git a/src/tablet_input.cpp b/src/tablet_input.cpp
 index 4b45cbb4572a60a7d7d42a8247de5bca9ae64bb4..a3135d1634f1605bedd6d0d0f4d753bc0b23352f 100644
 --- a/src/tablet_input.cpp
@@ -19635,7 +20188,7 @@ index 4b45cbb4572a60a7d7d42a8247de5bca9ae64bb4..a3135d1634f1605bedd6d0d0f4d753bc
              f->setLastUsageSerial(serial);
          } else if (auto d = decoration()) {
 diff --git a/src/tiles/tile.cpp b/src/tiles/tile.cpp
-index c05d440731f8328dfde4fd32de7a34a978119448..b3405d264912230d7b4fef5242660e018d1ff616 100644
+index c05d440731f8328dfde4fd32de7a34a978119448..56a7c1d740d45bd98d344b4eb205b17db8301a5f 100644
 --- a/src/tiles/tile.cpp
 +++ b/src/tiles/tile.cpp
 @@ -54,6 +54,17 @@ Tile::Tile(TileManager *tiling, Tile *parent)
@@ -19656,7 +20209,34 @@ index c05d440731f8328dfde4fd32de7a34a978119448..b3405d264912230d7b4fef5242660e01
  }
  
  VirtualDesktop *Tile::desktop() const
-@@ -664,7 +675,7 @@ void Tile::arrange()
+@@ -393,6 +404,26 @@ void Tile::resizeBy(const QPointF &deltaInPixels, Qt::Edges edges)
+         return;
+     }
+ 
++    if (m_quickTileMode != QuickTileMode(QuickTileFlag::Custom)) {
++        // The quick tiles overlap, so they have no layout. The root tile adjusts the other ones.
++        const RectF bounds = m_tiling->output()->geometryF();
++        const QPointF delta(deltaInPixels.x() / bounds.width(), deltaInPixels.y() / bounds.height());
++
++        RectF geometry = m_relativeGeometry;
++        if (edges & Qt::LeftEdge) {
++            geometry.setLeft(geometry.left() + delta.x());
++        } else if (edges & Qt::RightEdge) {
++            geometry.setRight(geometry.right() + delta.x());
++        }
++        if (edges & Qt::TopEdge) {
++            geometry.setTop(geometry.top() + delta.y());
++        } else if (edges & Qt::BottomEdge) {
++            geometry.setBottom(geometry.bottom() + delta.y());
++        }
++        setRelativeGeometry(geometry);
++        return;
++    }
++
+     Tile *horizontalParent = nullptr;
+     if (edges & (Qt::LeftEdge | Qt::RightEdge)) {
+         if (Tile *reference = layoutReference(LayoutDirection::Horizontal)) {
+@@ -664,7 +695,7 @@ void Tile::arrange()
  
  bool Tile::manage(Window *window)
  {
@@ -19679,7 +20259,7 @@ index fd40250cf9463125a8ee8a8e10525611412594f3..c71bf2c2b0cd161b3f36bcdb4896fff8
          f->setLastUsageSerial(serial);
      } else if (auto d = decoration()) {
 diff --git a/src/useractions.cpp b/src/useractions.cpp
-index a61ebff3f5c84a0961d775e3779fadffc14db79e..5613f7c6e39fa052bafa51bf8c89fb1827a5bc2d 100644
+index a61ebff3f5c84a0961d775e3779fadffc14db79e..5709d0560f36e2bd8cc80f976106e6d7c323b2a1 100644
 --- a/src/useractions.cpp
 +++ b/src/useractions.cpp
 @@ -138,6 +138,10 @@ void UserActionsMenu::show(const Rect &pos, Window *window)
@@ -19693,6 +20273,21 @@ index a61ebff3f5c84a0961d775e3779fadffc14db79e..5613f7c6e39fa052bafa51bf8c89fb18
  }
  
  void UserActionsMenu::grabInput()
+@@ -260,12 +264,12 @@ void UserActionsMenu::init()
+ 
+ #if KWIN_BUILD_KCMS
+     QAction *action = advancedMenu->addAction(i18n("Configure Special &Window Settings…"));
+-    action->setIcon(QIcon::fromTheme(QStringLiteral("preferences-system-windows-actions")));
++    action->setIcon(QIcon::fromTheme(QStringLiteral("configure")));
+     action->setData(Options::WindowRulesOp);
+     m_rulesOperation = action;
+ 
+     action = advancedMenu->addAction(i18n("Configure S&pecial Application Settings…"));
+-    action->setIcon(QIcon::fromTheme(QStringLiteral("preferences-system-windows-actions")));
++    action->setIcon(QIcon::fromTheme(QStringLiteral("configure")));
+     action->setData(Options::ApplicationRulesOp);
+     m_applicationRulesOperation = action;
+ #endif
 @@ -331,7 +335,7 @@ void UserActionsMenu::menuAboutToShow()
      }
  
@@ -19702,7 +20297,19 @@ index a61ebff3f5c84a0961d775e3779fadffc14db79e..5613f7c6e39fa052bafa51bf8c89fb18
      m_moveOperation->setEnabled(m_window->isMovableAcrossScreens());
      m_maximizeOperation->setEnabled(m_window->isMaximizable());
      m_maximizeOperation->setChecked(m_window->maximizeMode() == MaximizeFull);
-@@ -595,8 +599,13 @@ void UserActionsMenu::activityPopupAboutToShow()
+@@ -583,20 +587,19 @@ void UserActionsMenu::activityPopupAboutToShow()
+             m_window->setOnAllActivities(!m_window->isOnAllActivities());
+         }
+     });
+-    static QPointer<QActionGroup> allActivitiesGroup;
+-    if (!allActivitiesGroup) {
+-        allActivitiesGroup = new QActionGroup(m_activityMenu);
+-    }
+-    allActivitiesGroup->addAction(action);
+-
+     if (m_window && m_window->isOnAllActivities()) {
+         action->setChecked(true);
+     }
      m_activityMenu->addSeparator();
  
      const auto activities = Workspace::self()->activities()->all();
@@ -19716,7 +20323,7 @@ index a61ebff3f5c84a0961d775e3779fadffc14db79e..5613f7c6e39fa052bafa51bf8c89fb18
          QString name = activity.name();
          name.replace('&', "&&");
          auto action = m_activityMenu->addAction(name);
-@@ -612,7 +621,7 @@ void UserActionsMenu::activityPopupAboutToShow()
+@@ -612,7 +615,7 @@ void UserActionsMenu::activityPopupAboutToShow()
              }
          });
  
@@ -19725,7 +20332,7 @@ index a61ebff3f5c84a0961d775e3779fadffc14db79e..5613f7c6e39fa052bafa51bf8c89fb18
              action->setChecked(true);
          }
      }
-@@ -620,6 +629,9 @@ void UserActionsMenu::activityPopupAboutToShow()
+@@ -620,6 +623,9 @@ void UserActionsMenu::activityPopupAboutToShow()
      m_activityMenu->addSeparator();
      for (const QString &id : activities) {
          const KActivities::Info activity(id);
@@ -22544,7 +23151,7 @@ index e27709f22bb3f61cbf96ceb080a9ede429c60359..fc9a1dcbaf7e7bd7562bd2f9de527a4f
      /// Provide the @p creator function that will be used to create a token given its parameters
      void setActivationTokenCreator(const CreatorFunction &creator);
 diff --git a/src/wayland/xdgshell.cpp b/src/wayland/xdgshell.cpp
-index 06e68459f2d1361f93c27c3495a837ea03d8dd40..fafbf8f3692defff476e26c207fdf7dee579c4fe 100644
+index 06e68459f2d1361f93c27c3495a837ea03d8dd40..d97bbb25d3dc5eaa81106a570d926d7d9deb691e 100644
 --- a/src/wayland/xdgshell.cpp
 +++ b/src/wayland/xdgshell.cpp
 @@ -1208,6 +1208,11 @@ static QPointF popupOffset(const RectF &anchorRect, const Qt::Edges anchorEdge,
@@ -22568,6 +23175,23 @@ index 06e68459f2d1361f93c27c3495a837ea03d8dd40..fafbf8f3692defff476e26c207fdf7de
      const QPointF offset = QPointF(d->offset) / m_parentScale;
      const QSizeF size = QSizeF(d->size) / m_popupScale;
  
+@@ -1302,12 +1307,13 @@ RectF XdgPositioner::placement(const RectF &bounds) const
+         }
+     }
+     if (d->slideConstraintAdjustments & Qt::Vertical) {
+-        if (!inBounds(popupRect, Qt::TopEdge)) {
+-            popupRect.moveTop(bounds.top());
+-        }
+         if (!inBounds(popupRect, Qt::BottomEdge)) {
+             popupRect.moveBottom(bounds.bottom());
+         }
++        // Goes last: the start of a popup that is taller than the bounds should be visible.
++        if (!inBounds(popupRect, Qt::TopEdge)) {
++            popupRect.moveTop(bounds.top());
++        }
+     }
+     if (d->resizeConstraintAdjustments & Qt::Vertical) {
+         RectF unconstrainedRect = popupRect;
 diff --git a/src/wayland/xdgshell.h b/src/wayland/xdgshell.h
 index 868bb99916ae928faa73cf200fcdd259c78c8048..140984dc8ffb478a86c34239bd9c8e4d4504459d 100644
 --- a/src/wayland/xdgshell.h

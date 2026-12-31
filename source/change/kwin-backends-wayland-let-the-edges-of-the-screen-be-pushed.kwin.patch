@@ -1,0 +1,63 @@
+From a6813b96c8419c78e32d1174db95ea95d9e09017 Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Thu, 31 Dec 2026 14:13:36 +0000
+Subject: [PATCH] backends/wayland: Let the edges of the screen be pushed
+
+Screen edges activate when the pointer goes on being pushed against
+them. A nested session only heard about the position of the pointer,
+which doesn't change any more once the host has stopped it at the edge
+of its own screen. So the first contact was all that ever arrived, and
+hot corners, like the one that opens the overview, never did anything in
+a window that covers the whole screen.
+
+Listen to the relative motion as well while the pointer is at the edge,
+and tell the position again for it.
+---
+diff --git a/src/backends/wayland/wayland_backend.cpp b/src/backends/wayland/wayland_backend.cpp
+index 44fdd0730296d2fc3649cf2685eb7a5a11a3977c..1b589b2f18b52c5e01703b265a3a98776fa2c75d 100644
+--- a/src/backends/wayland/wayland_backend.cpp
++++ b/src/backends/wayland/wayland_backend.cpp
+@@ -116,8 +116,21 @@ WaylandInputDevice::WaylandInputDevice(KWayland::Client::Pointer *pointer, Wayla
+         const QSizeF panelSize = QSize(std::round(output->modeSize().width() / output->scale()),
+                                        std::round(output->modeSize().height() / output->scale()));
+         const QPointF absolutePos = output->position() + output->transform().inverted().map(inPanel, panelSize);
++        const bool isAtEdge = !RectF(1, 1, panelSize.width() - 2, panelSize.height() - 2).contains(inPanel);
++        m_edgePosition = isAtEdge ? std::make_optional(absolutePos) : std::nullopt;
+         Q_EMIT pointerMotionAbsolute(absolutePos, std::chrono::milliseconds(time), this);
+     });
++    if (KWayland::Client::RelativePointerManager *manager = m_seat->backend()->display()->relativePointerManager()) {
++        // The host has nothing to say about the position of a pointer that is pushed against the edge
++        // of its screen, but the screen edges only activate while the pointer goes on being pushed.
++        m_pushingPointer.reset(manager->createRelativePointer(pointer));
++        connect(m_pushingPointer.get(), &RelativePointer::relativeMotion, this, [this](const QSizeF &delta, const QSizeF &deltaNonAccelerated, quint64 timestamp) {
++            if (m_edgePosition && !m_seat->relativePointerDevice()) {
++                // The same clock as that of the other events, which only have 32 bits for the time.
++                Q_EMIT pointerMotionAbsolute(*m_edgePosition, std::chrono::milliseconds(quint32(timestamp / 1000)), this);
++            }
++        });
++    }
+     connect(pointer, &Pointer::buttonStateChanged, this, [this](quint32 serial, quint32 time, quint32 button, Pointer::ButtonState nativeState) {
+         PointerButtonState state;
+         switch (nativeState) {
+diff --git a/src/backends/wayland/wayland_backend.h b/src/backends/wayland/wayland_backend.h
+index 95ab39e4146636c6ae409adc7556dcf85bf2478e..69d6fb31aef8e4c68e7dad5809db29c0f1f88bcc 100644
+--- a/src/backends/wayland/wayland_backend.h
++++ b/src/backends/wayland/wayland_backend.h
+@@ -24,6 +24,7 @@
+ #include <QObject>
+ #include <QPoint>
+ #include <QSize>
++#include <optional>
+ 
+ struct wl_buffer;
+ struct wl_display;
+@@ -96,6 +97,8 @@ private:
+     std::unique_ptr<KWayland::Client::Touch> m_touch;
+     std::unique_ptr<KWayland::Client::RelativePointer> m_relativePointer;
+     std::unique_ptr<KWayland::Client::Pointer> m_pointer;
++    std::unique_ptr<KWayland::Client::RelativePointer> m_pushingPointer;
++    std::optional<QPointF> m_edgePosition;
+     std::unique_ptr<KWayland::Client::PointerPinchGesture> m_pinchGesture;
+     std::unique_ptr<KWayland::Client::PointerSwipeGesture> m_swipeGesture;
+ 
+

@@ -4,6 +4,7 @@
 #include "Bench.h"
 #include "app/DocumentSession.h"
 
+#include <KUser>
 #include <QFile>
 #include <QProcess>
 #include <QQmlComponent>
@@ -194,6 +195,42 @@ private Q_SLOTS:
         QVERIFY(textOf(file).contains(u"Kept"));
     }
 
+    // The lock file of an engine that was killed is no reason to wait, and somebody else's is one not to write.
+    void savesPastTheLocksOfACrash()
+    {
+        const QTemporaryDir folder;
+        const QUrl file = QUrl::fromLocalFile(folder.filePath(u"a.odt"_s));
+        const QString lock = folder.filePath(u".~lock.a.odt#"_s);
+        const auto held = [](const QString &lock, const QString &host) {
+            QFile write(lock);
+            QVERIFY(write.open(QIODevice::WriteOnly));
+            write.write(u"Somebody,%1,%2,31.12.2026 19:26,file:///gone/engine-abc;"_s.arg(KUser().loginName(), host).toUtf8());
+        };
+        Desk desk;
+        desk.session.create(OfficeDocument::Text);
+        QVERIFY(desk.ready());
+        desk.write(u"Kept"_s);
+        held(lock, u"elsewhere"_s);
+        QSignalSpy declined(&desk.session, &DocumentSession::closeDeclined);
+        QVERIFY(!desk.session.mayClose());
+        desk.session.saveTo(file);
+        QCOMPARE(declined.size(), 1);
+        QVERIFY(desk.document.modified());
+        QVERIFY(!QFile::exists(file.toLocalFile()));
+        held(lock, QSysInfo::machineHostName());
+        desk.session.saveTo(file);
+        QVERIFY(desk.settled());
+        QVERIFY(textOf(file).contains(u"Kept"));
+        const QString copy = folder.filePath(u"b.odt"_s), another = folder.filePath(u".~lock.b.odt#"_s);
+        held(another, u"elsewhere"_s);
+        desk.session.saveCopyTo(QUrl::fromLocalFile(copy));
+        QTest::qWait(500);
+        QVERIFY(!QFile::exists(copy));
+        QFile::remove(another);
+        desk.session.saveCopyTo(QUrl::fromLocalFile(copy));
+        QVERIFY(Bench::until([&] { return QFileInfo(copy).size() > 0; }));
+    }
+
     void propertiesAreKeptInTheFile()
     {
         const QTemporaryDir folder;
@@ -209,6 +246,8 @@ private Q_SLOTS:
             desk.session.saveTo(file);
             QVERIFY(desk.settled());
         }
+        // The fonts it uses are in it, not every one its styles name.
+        QVERIFY(QFileInfo(file.toLocalFile()).size() < 5'000'000);
         Desk desk;
         desk.session.open(file);
         QVERIFY(desk.ready());

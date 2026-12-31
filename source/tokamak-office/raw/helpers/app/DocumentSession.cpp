@@ -331,6 +331,7 @@ void DocumentSession::write()
     const QUrl to = m_to;
     if (to.isLocalFile()) {
         const QString path = to.toLocalFile();
+        if (held(path)) return finish(QStringLiteral("locked"));
         if (QFileInfo::exists(path)) DocumentVersions::keepBefore(to, path);
         // The version kept is ours, not a change of somebody else's.
         m_document->store(to, to, [this](const QString &error) { finish(error); });
@@ -347,6 +348,10 @@ void DocumentSession::write()
         });
     });
 }
+
+// Whether somebody else has a file open: LibreOffice would wait for them for ever.
+// The lock of one that crashed goes with the question.
+bool DocumentSession::held(const QString &path) const { return !Places::heldBy(path, m_document->profile()).isEmpty(); }
 
 void DocumentSession::upload(const QString &from, const QUrl &to, std::function<void(const QString &)> done)
 {
@@ -403,6 +408,7 @@ void DocumentSession::exportTo(const QUrl &file, const QString &format, const QS
         else say(AppNotifier::Error, copy ? i18n("Could not save the copy “%1”", file.fileName()) : i18n("Could not export “%1”", file.fileName()),
                  file.isLocalFile() ? Places::whyNotSaved(path, error) : error);
     };
+    if (held(path)) return told(QStringLiteral("locked"));
     m_document->writeCopy(QUrl::fromLocalFile(path), copy ? FileFormats::formatFor(file, m_document->kind()) : format, options, [this, file, path, told](const QString &error) {
         if (error.isEmpty() && !file.isLocalFile()) upload(path, file, told);
         else told(error);
@@ -424,6 +430,7 @@ void DocumentSession::moveTo(const QUrl &file)
     if (file == from) return;
     // LibreOffice has it open where it is: it writes it there, and the old one goes once the new one is whole.
     m_to = file;
+    if (file.isLocalFile() && held(file.toLocalFile())) return finish(QStringLiteral("locked"));
     m_document->store(file.isLocalFile() ? file : QUrl::fromLocalFile(aside(file.fileName())), file, [this, from, file](const QString &error) {
         const auto moved = [this, from, file](const QString &problem) {
             if (problem.isEmpty()) {

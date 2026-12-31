@@ -56,7 +56,7 @@ Office.CommandRow {
         label: i18nc("@action:button more kinds of things to insert", "More")
         iconName: "insert-more-mark"
         popup: Office.CommandMenu {
-            commands: ["InsertFrame", "InsertSection", "InsertHorizontalLine", "", "InsertNonBreakingSpace", "InsertHardHyphen", "InsertSoftHyphen", "InsertNarrowNobreakSpace",
+            commands: ["InsertFrame", "InsertSection", "", "InsertNonBreakingSpace", "InsertHardHyphen", "InsertSoftHyphen", "InsertNarrowNobreakSpace",
                 "", "FontworkGalleryFloater", "InsertQrCode", "InsertSignatureLine", "InsertObject", "InsertEnvelope", "", "InsertDoc"]
         }
     }

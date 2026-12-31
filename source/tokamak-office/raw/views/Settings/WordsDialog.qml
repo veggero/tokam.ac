@@ -54,6 +54,8 @@ Kirigami.Dialog {
         ScrollView {
             Layout.fillWidth: true
             Layout.fillHeight: true
+            // The dialog leaves no more than is asked for: nothing without words, and the field scrolls away with many.
+            Layout.preferredHeight: Kirigami.Units.gridUnit * 11
             ListView {
                 id: list
                 model: dialog.words

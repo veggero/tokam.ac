@@ -75,6 +75,9 @@ public:
     // Folds or opens a group of columns or rows; all of a level and further in, with -1 for its number.
     Q_INVOKABLE void fold(bool columns, int level, int number, bool folded) { foldGroup(columns, level, number, folded); }
     std::function<void(bool, int, int, bool)> foldGroup;
+    // How wide a text without pages is, in pixels at 100%, or 0 with pages.
+    Q_INVOKABLE void keepWidth(int width);
+    static bool pageless();
 
 private:
     using Any = com::sun::star::uno::Any;

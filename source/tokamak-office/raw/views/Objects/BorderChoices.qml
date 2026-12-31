@@ -69,7 +69,8 @@ ColumnLayout {
                 implicitHeight: Office.SettingStyle.fieldHeight
                 text: modelData.text
                 ToolTip.text: text
-                on: Office.BorderPen.style === modelData
+                // By its values: a model hands out copies, never the entry itself.
+                on: Office.BorderPen.style.style === modelData.style && Office.BorderPen.style.width === modelData.width
                 onClicked: Office.BorderPen.style = modelData
                 contentItem: Office.BorderSample { line: sample.modelData; color: Kirigami.Theme.textColor }
             }

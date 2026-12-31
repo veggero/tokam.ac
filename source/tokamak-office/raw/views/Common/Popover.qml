@@ -30,6 +30,12 @@ Popup {
             .some(a => a.id !== "unwind" && Office.Keymap.matches(event, a.id))
     }
 
+    // The style says each side by itself, over what `padding` asks for.
+    topPadding: popover.padding
+    leftPadding: popover.padding
+    rightPadding: popover.padding
+    bottomPadding: popover.padding
+
     focus: true
     closePolicy: Popup.CloseOnPressOutsideParent
 

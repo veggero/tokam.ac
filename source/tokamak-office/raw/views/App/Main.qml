@@ -55,9 +55,6 @@ Kirigami.ApplicationWindow {
             id: page
             // Its LibreOffice may have started before the last change.
             onOpenedChanged: if (opened) Office.EngineSettings.apply(page.document)
-            width: documentArea.width
-            height: documentArea.height
-            visible: shown
             onCloseRequested: root.closeDocument(page)
             onChooseFileRequested: root.chooseFile()
             onCopyRequested: (file, name) => root.createFrom(file, name)
@@ -73,16 +70,12 @@ Kirigami.ApplicationWindow {
         }
     }
 
-    // `page` in front, the one shown before put aside: out of the window, so
-    // its keys and views stand down until it is back.
+    // `page` in front, the one shown before put aside.
     function showPage(page) {
         if (!page || page === root.current) return
-        const before = root.current
-        if (before) {
-            before.shown = false
-            before.parent = null
-        }
-        page.parent = documentArea
+        if (root.current) root.current.shown = false
+        const area = page.editor?.kindEditor?.area
+        documentArea.show(page, root.pages.indexOf(page), false, area && page.document.status === Office.OfficeDocument.Ready ? done => area.whenDrawn(done) : null)
         Office.AppNotifier.shownDocument = page.document
         root.current = page
         page.shown = true
@@ -117,12 +110,12 @@ Kirigami.ApplicationWindow {
         root.pages = root.pages.filter(p => p !== page)
         if (page === root.current) {
             page.shown = false
-            page.parent = null
             root.current = null
             if (next) root.showPage(next)
             else root.showWelcome()
         }
-        page.destroy()
+        // It is seen while it leaves, which may wait for the next one to be drawn.
+        page.destroy(Kirigami.Units.longDuration * 2 + 600)
     }
 
     // ---- making and opening
@@ -389,20 +382,6 @@ Kirigami.ApplicationWindow {
         welcome.open(root.current ? root.document.name : "", !!atOnce)
         if (page) welcome.choosePage(page)
     }
-    Office.WelcomeScreen {
-        id: welcome
-        parent: root.contentItem
-        anchors.fill: parent
-        z: 1000
-        actions: root.actions
-        onSettingsRequested: (category) => root.showSettings(category)
-        onCreateRequested: (kind) => root.create(kind)
-        onTemplateRequested: (file, name) => root.createFrom(file, name)
-        onRestoreRequested: (entry) => root.restore(entry)
-        onOpenRequested: (files) => root.openFiles(files)
-        // Gone, the keys are the document's again.
-        onOpenedChanged: if (!opened) Qt.callLater(() => root.current?.focusDocument())
-    }
 
     // `category` is the page to show, as SettingsWindow names them.
     function showSettings(category) {
@@ -433,26 +412,46 @@ Kirigami.ApplicationWindow {
         Kirigami.ColumnView.globalHeader: Item {}
         Kirigami.ColumnView.globalFooter: Item {}
 
-        ColumnLayout {
+        // The welcome screen, or in its place the documents.
+        Office.PageStack {
+            id: places
             anchors.fill: parent
-            spacing: 0
-            // The welcome screen is in its place, not over it.
-            opacity: 1 - welcome.opacity
-            visible: opacity > 0
+            currentIndex: 1
 
-            DocumentTabBar {
-                visible: root.pages.length > 1
-                Layout.fillWidth: true
-                pages: root.pages
-                current: root.current
-                onActivated: (page) => root.showPage(page)
-                onCloseRequested: (page) => root.closeDocument(page)
-                onMoveRequested: (page, to) => root.movePage(page, to)
+            Office.WelcomeScreen {
+                id: welcome
+                actions: root.actions
+                onSettingsRequested: (category) => root.showSettings(category)
+                onCreateRequested: (kind) => root.create(kind)
+                onTemplateRequested: (file, name) => root.createFrom(file, name)
+                onRestoreRequested: (entry) => root.restore(entry)
+                onOpenRequested: (files) => root.openFiles(files)
+                onOpenedChanged: {
+                    places.show(opened ? welcome : documents, opened ? 0 : 1, atOnce)
+                    // Gone, the keys are the document's again.
+                    if (!opened) Qt.callLater(() => root.current?.focusDocument())
+                }
             }
-            Item {
-                id: documentArea
-                Layout.fillWidth: true
-                Layout.fillHeight: true
+            ColumnLayout {
+                id: documents
+                spacing: 0
+
+                DocumentTabBar {
+                    visible: root.pages.length > 1
+                    Layout.fillWidth: true
+                    pages: root.pages
+                    current: root.current
+                    onActivated: (page) => root.showPage(page)
+                    onCloseRequested: (page) => root.closeDocument(page)
+                    onMoveRequested: (page, to) => root.movePage(page, to)
+                }
+                // Out of the window while another shows, a document's keys and views stand down.
+                Office.PageStack {
+                    id: documentArea
+                    aside: null
+                    Layout.fillWidth: true
+                    Layout.fillHeight: true
+                }
             }
         }
 

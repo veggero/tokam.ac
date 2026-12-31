@@ -21,6 +21,8 @@ Row {
     property alias status: button.status
     readonly property alias button: button
     property bool split: false
+    // Whether the arrow opens: what is under it may do where the button's own command cannot.
+    property bool choosable: button.status.enabled
     // A Menu or a Popup, made the first time it opens.
     property Component popup
     readonly property alias opened: loader.shown
@@ -59,7 +61,7 @@ Row {
         icon.height: Math.round(Kirigami.Units.iconSizes.small * 0.75)
         display: AbstractButton.IconOnly
         text: i18nc("@action:button opens the choices of the button before it", "Choices for %1", button.label)
-        enabled: button.status.enabled
+        enabled: root.choosable
         onClicked: root.toggle()
     }
 

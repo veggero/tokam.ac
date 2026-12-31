@@ -15,6 +15,7 @@ FocusScope {
 
     readonly property Office.OfficeDocument document: Office.Editing.document
     readonly property alias view: area.view
+    readonly property alias area: area
     readonly property alias panels: frame
 
     // The paragraph the caret is in, and its page.
@@ -25,6 +26,7 @@ FocusScope {
         return !locale ? "" : locale.Country ? locale.Language + "-" + locale.Country : locale.Language
     }
     readonly property var languages: languageQuery.value ?? []
+    readonly property int changes: changeQuery.value ?? 0
     readonly property var viewOptions: optionQuery.value ?? {}
     readonly property int comments: threads.count
 
@@ -51,11 +53,12 @@ FocusScope {
         placeQuery.expect({ page: page })
         root.document.call("writer.setPage", { values: values, title: title, columns: columns }, () => placeQuery.refresh())
     }
-    function setViewOption(option, on) {
+    function setViewOption(option, on, done) {
         const values = {}
         values[option] = on
         optionQuery.expect(values)
-        root.document.call("writer.setViewOptions", values, () => optionQuery.refresh())
+        if (values.pageless) root.wrapped = root.lineWidth
+        root.document.call("writer.setViewOptions", { values: values, width: values.pageless ? root.lineWidth : 0 }, () => { optionQuery.refresh(); if ("pageless" in values) moved.restart(); done?.() })
     }
 
     Settings {
@@ -72,9 +75,30 @@ FocusScope {
         { text: i18nc("@option:radio how pages are shown", "No Pages"), icon: "text-wrap", tip: i18n("The text fills the window, with no pages") }
     ]
     readonly property int currentView: root.viewOptions.pageless ? 2 : area.view.layout === Office.DocumentView.FacingPages ? 1 : 0
+    // Without pages the lines go from one side of the view to the other.
+    readonly property int lineWidth: Math.max(240, (area.view.width - 2 * area.margin) / (area.view.fit === Office.DocumentView.NoFit ? area.view.zoom : 1))
+    property int wrapped: 0
+    readonly property bool wraps: !!root.viewOptions.pageless && root.wrapped !== root.lineWidth
+    onWrapsChanged: wrapping.restart()
+    onLineWidthChanged: wrapping.restart()
+    Timer {
+        id: wrapping
+        interval: 200
+        onTriggered: {
+            if (!root.wraps) return
+            root.wrapped = root.lineWidth
+            root.document.call("writer.setViewOptions", { width: root.lineWidth }, () => moved.restart())
+        }
+    }
+    // LibreOffice moves the headings and the comments with the lines a little after, and says nothing.
+    Timer { id: moved; interval: 800; onTriggered: { root.document.contentChanged(); root.document.readComments() } }
     function pickView(index) {
-        if ((index === 2) !== !!root.viewOptions.pageless) root.setViewOption("pageless", index === 2)
-        area.view.layout = index === 1 ? Office.DocumentView.FacingPages : Office.DocumentView.SinglePage
+        if (index === root.currentView) return
+        area.change(index > root.currentView, done => {
+            area.view.layout = index === 1 ? Office.DocumentView.FacingPages : Office.DocumentView.SinglePage
+            if ((index === 2) !== !!root.viewOptions.pageless) root.setViewOption("pageless", index === 2, done)
+            else done()
+        })
     }
 
     readonly property var own: ({ InsertAnnotation: root.comment, PreviousComment: () => root.stepComment(-1), NextComment: () => root.stepComment(1), InsertObjectStarMath: root.insertFormula,
@@ -159,9 +183,9 @@ FocusScope {
     readonly property Component footer: Component {
         Office.EditorFooter {
             Office.FooterStatus {
-                text: root.viewOptions.pageless ? "" : i18n("Page <b>%1</b> of %2", root.view.page + 1, root.document.pages.length)
+                text: root.viewOptions.pageless || root.document.pages.length === 0 ? "" : i18n("Page <b>%1</b> of %2", root.view.page + 1, root.document.pages.length)
                 clickable: true
-                onClicked: root.document.run("GoToPage")
+                onClicked: root.document.run("GotoPage")
                 tip: i18n("Go to Page")
             }
             Office.FooterStatus {
@@ -173,7 +197,7 @@ FocusScope {
                 onClicked: root.document.run("WordCountDialog")
             }
             Office.FooterStatus {
-                text: changeQuery.value > 0 ? i18np("<b>%1</b> change", "<b>%1</b> changes", changeQuery.value) : ""
+                text: root.changes > 0 ? i18np("<b>%1</b> change", "<b>%1</b> changes", root.changes) : ""
                 clickable: true
                 onClicked: root.document.run("AcceptTrackedChanges")
                 tip: i18n("Manage Changes")
@@ -231,6 +255,7 @@ FocusScope {
                 Layout.fillHeight: true
                 focus: true
                 margin: Kirigami.Units.gridUnit
+                pageless: !!root.viewOptions.pageless
                 Component.onCompleted: view.fit = Office.DocumentView.Automatic
                 Binding { area.view.opensObject: root.holds === "Chart" }
                 Connections { target: area.view; function onObjectOpened() { Office.Editing.editor.editChart() } }

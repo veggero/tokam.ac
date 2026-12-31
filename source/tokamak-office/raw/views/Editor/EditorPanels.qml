@@ -89,29 +89,16 @@ SplitView {
         SplitView.fillHeight: true
 
         // Each is built the first time it is shown, and the one last shown
-        // stays while the pane slides shut; one taking another's place fades in.
-        property string last
-        onShownChanged: if (side.shown !== "") side.last = side.shown
-        Repeater {
-            model: side.list
-            Loader {
-                id: page
-                required property var modelData
-                readonly property bool current: page.modelData.name === side.last
-                property bool wanted: false
-                onCurrentChanged: if (page.current) page.wanted = true
-                Component.onCompleted: if (page.current) page.wanted = true
-                anchors.fill: parent
-                active: page.wanted
-                sourceComponent: page.modelData.content
-                enabled: page.current
-                opacity: page.current ? 1 : 0
-                visible: page.opacity > 0
-                Behavior on opacity {
-                    enabled: side.openness === 1
-                    NumberAnimation { duration: Kirigami.Units.longDuration; easing.type: Office.Motion.easing(page.current) }
-                }
-            }
+        // stays while the pane slides shut.
+        onShownChanged: side.follow()
+        Component.onCompleted: side.follow()
+        property var made: ({})
+        function follow() {
+            const at = side.list.findIndex(panel => panel.name === side.shown)
+            if (at < 0) return
+            if (!side.made[side.shown]) side.made[side.shown] = side.list[at].content.createObject(side, { visible: false })
+            stack.show(side.made[side.shown], at, side.openness < 1)
         }
+        Office.PageStack { id: stack; anchors.fill: parent; clip: true }
     }
 }

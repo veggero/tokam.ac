@@ -6,7 +6,8 @@
 #include <QStringList>
 
 // The LibreOffice user profile an engine runs in: made for it and gone with it,
-// but for the words added to the dictionary and to the autocorrection, which are the application's.
+// but for what a person adds, which is the application's: the words of the dictionary and of the autocorrection,
+// AutoText, table styles, patterns and gradients, the gallery, templates and colors.
 namespace Profile
 {
 void prepare(const QString &folder);

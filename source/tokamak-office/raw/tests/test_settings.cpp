@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include "Bench.h"
+#include "engine/Profile.h"
+#include "settings/EngineSettings.h"
 #include "settings/Replacements.h"
 
 #include <QSettings>
@@ -64,6 +66,49 @@ private Q_SLOTS:
         const QString text = typing(QStringLiteral("a teh WOrd \"b\" "));
         QSettings().remove(QStringLiteral("Editing/corrected"));
         QCOMPARE(text, QStringLiteral("a the WOrd \"b\" "));
+    }
+
+    // What a person adds outlives the engine it was added in.
+    void keepsWhatIsAdded()
+    {
+        const QString data = QStandardPaths::writableLocation(QStandardPaths::AppDataLocation);
+        QVERIFY(QDir(data).removeRecursively());
+        const auto all = [](const QString &path) { QFile file(path); return file.open(QIODevice::ReadOnly) ? file.readAll() : QByteArray(); };
+        const QString styles = QStringLiteral("/user/config/autotbl.fmt"), texts = QStringLiteral("/user/autotext/mytexts.bau"), registry = QStringLiteral("/user/registrymodifications.xcu");
+        const QByteArray color("<item oor:path=\"/org.openoffice.Office.Common/UserColors\"><prop oor:name=\"CustomColor\" oor:op=\"fuse\"><value><it>255</it></value></prop></item>\n");
+        {
+            const QTemporaryDir first;
+            Profile::prepare(first.path());
+            // LibreOffice's own, the first time.
+            QVERIFY(all(first.path() + styles).size() > 10000);
+            QVERIFY(!all(first.path() + texts).isEmpty());
+            for (const QString &name : {styles, texts}) {
+                QFile file(first.path() + name);
+                QVERIFY(file.open(QIODevice::WriteOnly));
+                file.write("mine");
+            }
+            QFile file(first.path() + registry);
+            QVERIFY(file.open(QIODevice::Append));
+            file.write(color);
+            file.close();
+            EngineSettings::keepColors(first.path());
+        }
+        const QTemporaryDir second, third;
+        Profile::prepare(second.path());
+        Profile::prepare(third.path());
+        QCOMPARE(all(second.path() + styles), QByteArray("mine"));
+        QCOMPARE(all(second.path() + texts), QByteArray("mine"));
+        QVERIFY(all(second.path() + registry).contains(color));
+        // An engine that changed no color does not undo another's.
+        QFile file(second.path() + registry);
+        QVERIFY(file.open(QIODevice::Append));
+        file.write(QByteArray(color).replace("255", "1"));
+        file.close();
+        EngineSettings::keepColors(second.path());
+        EngineSettings::keepColors(third.path());
+        QVERIFY(all(data + QStringLiteral("/colors.xcu")).contains("<it>1</it>"));
+        QCOMPARE(QDir(data).entryList({QStringLiteral("new-*")}, QDir::Dirs).size(), 0);
+        QVERIFY(QDir(data).removeRecursively());
     }
 };
 

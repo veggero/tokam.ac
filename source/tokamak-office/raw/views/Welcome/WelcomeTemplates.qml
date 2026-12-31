@@ -82,7 +82,7 @@ WelcomePageFrame {
         Layout.fillWidth: true
         Layout.topMargin: Kirigami.Units.gridUnit * 3
         visible: root.groups.length === 0
-        icon.name: "search"
+        icon.name: root.query === "" ? "document-new-from-template" : "search"
         text: root.query === "" ? i18n("No templates of this kind") : i18n("No template matches “%1”", root.query)
     }
 

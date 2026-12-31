@@ -17,11 +17,11 @@ Office.CommandRow {
         command: "TextToTable"
         labelled: true
         label: i18nc("@action:button between text and tables", "Convert")
-        popup: Office.CommandMenu { commands: ["ConvertTableText"] }
+        popup: Office.CommandMenu { commands: [{ command: "ConvertTableText", label: i18nc("@action:inmenu text to a table, or a table to text", "Text to Table or Back…") }] }
     }
     Office.CommandSeparator {}
     Office.CommandButton { command: "UpdateAll"; icon.name: "view-refresh"; labelled: true; label: i18nc("@action:button fields, indexes, links", "Update Everything") }
-    Office.CommandButton { command: "GoToPage"; icon.name: "go-jump"; labelled: true; label: i18n("Go to Page") }
+    Office.CommandButton { command: "GotoPage"; icon.name: "go-jump"; labelled: true; label: i18n("Go to Page") }
     Office.CommandSeparator {}
     Office.CommandButton { command: "RunMacro"; icon.name: "system-run"; labelled: true; label: i18n("Run Macro") }
 }

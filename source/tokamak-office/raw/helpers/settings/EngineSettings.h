@@ -31,6 +31,8 @@ public:
     static QList<Value> values();
     // The registry an engine starts with: these values, then what was changed in LibreOffice's own options.
     static void write(const QString &profile);
+    // The colors a person added in an engine that ends, for the next ones.
+    static void keepColors(const QString &profile);
 
     // The document's engine brought in step with the settings and the keys chosen for its commands.
     Q_INVOKABLE void apply(OfficeDocument *document);

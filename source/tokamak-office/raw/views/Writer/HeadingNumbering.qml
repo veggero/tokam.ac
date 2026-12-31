@@ -79,6 +79,7 @@ Office.AnswerWindow {
                     Layout.fillWidth: true
                     Layout.fillHeight: true
                     highlighted: root.same(modelData)
+                    readonly property color ink: way.highlighted ? Kirigami.Theme.highlightedTextColor : Kirigami.Theme.textColor
                     focusPolicy: Qt.StrongFocus
                     Accessible.name: numbered ? [0, 1, 2].map(i => root.label(modelData, i)).join(", ") : i18n("No numbers")
                     onClicked: root.levels = root.levels.map((level, i) => Object.assign({}, level, modelData[i]))
@@ -90,6 +91,7 @@ Office.AnswerWindow {
                                 required property int index
                                 text: (way.numbered ? root.label(way.modelData, index) + "  " : "") + i18nc("the words of a heading in an example", "Heading")
                                 leftPadding: index * Kirigami.Units.largeSpacing
+                                color: way.ink
                                 font.bold: index === 0
                                 font.pointSize: Kirigami.Theme.defaultFont.pointSize * (1.05 - index * 0.08)
                             }
@@ -126,12 +128,13 @@ Office.AnswerWindow {
                         required property int index
                         width: ListView.view.width - (ListView.view.ScrollBar.vertical?.visible ? 1 : 0)
                         highlighted: index === root.at
+                        readonly property color ink: row.highlighted ? Kirigami.Theme.highlightedTextColor : Kirigami.Theme.textColor
                         focusPolicy: Qt.NoFocus
                         text: modelData.style
                         onClicked: { root.at = index; list.forceActiveFocus(Qt.MouseFocusReason) }
                         contentItem: RowLayout {
-                            Label { Layout.fillWidth: true; text: row.text; elide: Text.ElideRight }
-                            Label { text: root.label(root.levels, row.index); opacity: 0.75 }
+                            Label { Layout.fillWidth: true; text: row.text; color: row.ink; elide: Text.ElideRight }
+                            Label { text: root.label(root.levels, row.index); color: row.ink; opacity: 0.75 }
                         }
                     }
                 }

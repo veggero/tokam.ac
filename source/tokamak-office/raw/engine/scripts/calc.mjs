@@ -134,7 +134,7 @@ export function moveSheets({ sheets, to, title }) {
     const names = sheets.map(i => all[i].Name)
     undoable(title, () => names.forEach((name, i) => {
         const from = [...all.ElementNames].indexOf(name)
-        all.moveByName(name, from < to ? to + 1 : to + i)
+        all.moveByName(name, from < to ? to : to + i)
     }))
     // Shown and selected where they went, and not what is in their places.
     controller().setActiveSheet(all.getByName(names[0]))
