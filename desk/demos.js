@@ -1,6 +1,5 @@
 // The live pictures of the features further down the page. Each one is made when it comes near the screen.
 import { EXTRA } from "./extra.js";
-import { MEMORY } from "./memory.js";
 import { start } from "./desk.js";
 
 // a small desktop with one window of the kind that is not in its launcher
@@ -8,5 +7,5 @@ const alone = (root, later, name, at) => { root.classList.add("tk", "alone"); re
 
 export const DEMOS = {
   // what each program of a session takes, on KDE Linux and on Tokamak
-  memory(root, later) { const [kde, tokamak] = root.closest("section").querySelectorAll(".mem :is(s, b)"); kde.textContent = MEMORY.kde.all; tokamak.textContent = MEMORY.tokamak.all; alone(root, later, "monitor", a => [Math.min(560, a.w * .72), a.h * .88]); },
+  memory(root, later) { alone(root, later, "monitor", a => [Math.min(560, a.w * .72), a.h * .88]); },
 };
