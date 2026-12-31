@@ -44,7 +44,7 @@ export class Panel {
   // as it is after starting the computer
   fresh(pinned = ["files", "settings", "editor"]) {
     clearTimeout(this.netT); this.pinned = pinned; this.order = []; this.unread = 0; this.used = []; this.usedAt = new WeakMap();
-    this.recent = USED.map(([p, t, m]) => { const n = fs.node(p); this.usedAt.set(n, m === undefined ? Date.now() - t * 6e4 : new Date().setHours(t - 24, m)); return n; }); this.favs = Object.keys(this.desk.apps); Object.assign(this, seed()); this.shade();
+    this.recent = USED.map(([p, t, m]) => { const n = fs.node(p); this.usedAt.set(n, m === undefined ? Date.now() - t * 6e4 : new Date().setHours(t - 24, m)); return n; }); this.favs = [...this.desk.favs ?? Object.keys(this.desk.apps)]; Object.assign(this, seed()); this.shade();
     this.sound = { out: "speakers", up: false, dev: { speakers: ["Speakers", "audio-speakers-symbolic", [65, false]], headphones: ["Headphones", "audio-headphones-symbolic", [40, false]] }, mic: [80, false], notes: [100, false] };
     this.net = { wifi: true, plane: false, at: "Home", busy: null, list: [["Home", 100, 100], ["Office", 100, 80], ["Library", 80, 62], ["Café", 60, 41]] };   // [name, bars, strength]
     this.notes = []; this.quiet = false; this.clips = ["Dinner on Friday at 8", "nora.vale@example.org", "Via Garibaldi 14, Turin"]; if (this.tray) this.status();

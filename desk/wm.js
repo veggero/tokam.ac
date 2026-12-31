@@ -93,7 +93,7 @@ export class Desk {
       <div class="k-titlebar"><span class="k-titlebar-left"><span class="k-deco-button appicon">${icon(a.icon, 18)}</span></span><span class="k-titlebar-caption ellipsis"></span>
       <span class="k-titlebar-right">${deco("minimize")}${deco("maximize")}${deco("close")}</span></div><div class="k-window-body"></div></k-window></div>`);
     win.box = el.firstElementChild; win.body = win.box.lastElementChild; win.morph = new Morph(el, this.root, { at: () => win.g, around: (...a) => this.around(win, ...a) });
-    win.under = h(`<div class="under" aria-hidden="true"><b class="fro"></b><b class="fro"></b><div class="sh"><i></i><i></i></div></div>`); win.veil = veil(); win.under.prepend(win.veil); win.sh = win.under.lastElementChild; win.fro = win.under.querySelectorAll(".fro"); led(win.veil, true, 0);
+    win.under = h(`<div class="under" aria-hidden="true"><b class="fro"></b><b class="fro"></b><div class="sh"><i></i><i></i></div></div>`); if (!STILL) win.under.prepend(win.veil = veil()); win.sh = win.under.lastElementChild; win.fro = win.under.querySelectorAll(".fro"); if (!STILL) led(win.veil, true, 0);
     const cap = win.box.querySelector(".k-titlebar-caption"), short = () => { const t = win.caption ?? ""; cap.textContent = t; for (let n = t.length - 1; n > 3 && cap.scrollWidth > cap.clientWidth; n--) cap.textContent = t.slice(0, Math.ceil(n / 2)).trimEnd() + "…" + t.slice(-Math.floor(n / 2)).trimStart(); };   // a long title loses its middle
     win.title = t => { win.caption = t; short(); win.box.setAttribute("aria-label", t); this.tell(); }; new ResizeObserver(short).observe(cap.parentNode);
     win.close = () => this.close(win); this.wins.push(win); win.title(a.name);
@@ -168,7 +168,7 @@ export class Desk {
   activate(win, up = true) {
     if (win) this.unedit?.();
     if (win && this.peeking) return this.peek(false, win); if (win && up) { this.panel?.leave(); this.unrun?.(); }   // (a popup that loses the keyboard closes)
-    const was = this.active; if (win && up && win !== this.stack()[0]) { this.raise(win); if (was && was !== win && !was.min && was.vv && !calm()) this.cover(was, win); }
+    const was = this.active; if (win && up && win !== this.stack()[0]) { this.raise(win); if (!STILL && was && was !== win && !was.min && was.vv && !calm()) this.cover(was, win); }
     if (was !== win) { this.active = win; for (const w of this.wins) { w.box.classList.toggle("inactive", w !== win); w.under.classList.toggle("on", w === win); } this.tune(); this.tell(); }
     if (win && this.ours() && !win.el.contains(document.activeElement)) this.focusIn(win);
   }
@@ -186,7 +186,7 @@ export class Desk {
   // while the page scrolls there is as much of the veil as of the active window, and the one before keeps the rest of its own
   parts() {
     const f = this.fade, a = this.active, k = w => 1 - Math.sqrt(1 - clamp(w.k ?? 1)); f.stop?.(); f.stop = f.by = null; f.p = 1; const all = [...this.wins, ...this.leaving], there = w => !w.min && !w.closing && w.mode !== "max", on = a && there(a) ? k(a) : 0;
-    for (const w of all) { w.vt = +(w === a && there(w)); const v = w === a ? on : there(w) && w.vv ? Math.min(k(w), 1 - on) : 0, none = !w.vv; if (v === w.vv) continue; w.vv = v; led(w.veil, true, v); if (none) this.dim(w); if (w.cover) { w.cover.remove(); w.cover = null; } }
+    for (const w of all) { w.vt = +(w === a && there(w)); const v = w === a ? on : there(w) && w.vv ? Math.min(k(w), 1 - on) : 0, none = !w.vv; if (v === w.vv) continue; w.vv = v; if (STILL) continue; led(w.veil, true, v); if (none) this.dim(w); if (w.cover) { w.cover.remove(); w.cover = null; } } this.share();
   }
   fading(dt) {
     const f = this.fade, part = w => w.morph.wide ? clamp(w.morph.mix.v) : 1 - Math.sqrt(1 - clamp(w.k ?? 1)); if (f.by && !f.by.morph.stop) { f.by = null; f.start = f.p; f.t = 0; }
@@ -194,16 +194,24 @@ export class Desk {
     if (f.by) f.p = Math.max(f.p, f.from === f.to ? 1 : f.start + (1 - f.start) * clamp((part(f.by) - f.from) / (f.to - f.from))); else { f.t += dt; const t = clamp(f.t / Math.max(1, 150 * (1 - f.start))); f.p = f.start + (1 - f.start) * (.5 - Math.cos(Math.PI * t) / 2); }
     this.veils(); if (f.p < 1) return true; f.stop = null; return false;
   }
-  veils() { const { p } = this.fade; for (const w of [...this.wins, ...this.leaving]) { const up = w.vt > w.v0, v = p >= 1 ? w.vt : w.v0 + (w.vt - w.v0) * (up ? 1 - (1 - p) ** 2 : p * p); if (v === w.vv && p < 1) continue; const none = !w.vv; w.vv = v; led(w.veil, true, v); if (none && v) this.dim(w); if (w.cover) { if (!v || p >= 1) { w.cover.remove(); w.cover = null; } else led(w.cover, true, v); } } }
+  veils() { const { p } = this.fade; for (const w of [...this.wins, ...this.leaving]) { const up = w.vt > w.v0, v = p >= 1 ? w.vt : w.v0 + (w.vt - w.v0) * (up ? 1 - (1 - p) ** 2 : p * p); if (v === w.vv && p < 1) continue; const none = !w.vv; w.vv = v; if (STILL) continue; led(w.veil, true, v); if (none && v) this.dim(w); if (w.cover) { if (!v || p >= 1) { w.cover.remove(); w.cover = null; } else led(w.cover, true, v); } } this.share(); }
+  // Firefox takes long to make a veil. There each desktop has one, which goes with whatever window is active: for another one of the
+  // same size it only moves, and from one window to the next it stays as strong as it is
+  share() {
+    if (!STILL) return; const all = [...this.wins, ...this.leaving]; for (const vd of this.vds) {
+      const here = all.filter(w => w.vd === vd), w = here.find(w => w.vt) ?? here.find(w => w.vv), e = vd.veil; if (!w) { if (e) { e.of = null; led(e, true, 0); } continue; }
+      const v = vd.veil ??= veil(), z = w.under.style.zIndex; if (!e) vd.prepend(v); if (v.style.zIndex !== z) v.style.zIndex = z; if (v.of !== w) { v.of = w; v.moves(w.g); this.dim(w); } led(v, true, w.vt && !w.morph.stop && here.some(o => o !== w && o.vv) ? 1 : w.vv);
+    }
+  }
   // a window that comes above the active one is still under that one's veil until it has gone
   cover(was, win) { was.cover?.remove(); const v = was.cover = veil(); v.on = win; v.style.zIndex = win.el.style.zIndex; win.el.after(v); v.put(was.g, this.W, this.H, win.g); led(v, true, was.vv); }
   // what goes with the window: where it is drawn, how large, its corners, and of its bars what one sees of them
   ring(win, b = win.g, r = win.morph.radius, s = 1) {
     const m = win.morph, st = win.sh.style, set = (e, k, v) => { if (e[k] !== v) e[k] = v; }, moving = !!m.stop, f = win.g, y = moving ? m.y : f.y, sy = moving ? m.sy : 1; set(st, "transform", `translate(${b.x}px,${b.y}px)${s === 1 ? "" : ` scale(${s})`}`); set(st, "width", b.w / s + "px"); set(st, "height", b.h / s + "px"); set(st, "borderRadius", moving ? r / s + "px" : "");
     if (!STILL) [[y, y + win.head * sy], [y + (f.h - win.foot) * sy, y + f.h * sy]].forEach(([a, z], i) => { const e = win.fro[i].style, t = Math.max(a, b.y), h = Math.min(z, b.y + b.h) - t; if (i && !win.foot || h <= 0 || win.mode === "max" && !win.gone1) return set(e, "display", "none"); set(e, "display", ""); set(e, "transform", `translate(${b.x}px,${t}px)`); set(e, "width", b.w + "px"); set(e, "height", h + "px"); const up = t <= b.y + .01 ? r : 0, low = t + h >= b.y + b.h - .01 ? r : 0; set(e, "borderRadius", `${up}px ${up}px ${low}px ${low}px`); });
-    if (win.vv || win.vt) win.veil.put(b, this.W, this.H, null, this.beside(win));
+    if (STILL ? win.vd.veil?.of === win : win.vv || win.vt) (win.veil ?? win.vd.veil).put(b, this.W, this.H, null, this.beside(win));
   }
-  dim(w) { w.veil.put(w.morph.stop ? w.morph.box : w.g, this.W, this.H, null, this.beside(w)); }
+  dim(w) { (w.veil ?? w.vd.veil).put(w.morph.stop ? w.morph.box : w.g, this.W, this.H, null, this.beside(w)); }
   // windows that are tiled next to it stay as sharp as it is
   beside(win) { return win.mode === "normal" ? null : this.stack(win.desk).filter(w => w !== win && w.mode !== "normal" && w.mode !== "max").map(w => w.g); }
   // the window as it is drawn while it morphs: the box, how strong the blur behind it is, how much is there of it, its corners,
@@ -223,7 +231,7 @@ export class Desk {
   toTask(win, open, done, o = this.panel?.taskBox(win.app)) { if (win.desk !== this.cur) { win.morph.finish(); return done?.(); } win.morph.go(open, o, { ...this.edge(o), done }); }
   edge(o) { const p = this.panel, e = p && o && !p.away ? boxIn(p.el, this.root) : null, on = e && inside(o, e), { dock: d } = this; return { clamped: false, sideways: on && d.tall, push: on ? d.push({ bottom: e.y, top: e.y + e.h, left: e.x + e.w, right: e.x }[d.side]) : undefined }; }
   // for the page that scrolls: a window that is kept for later, of which nothing is there, and one that is t of the way out of its task
-  park(win) { if (win.parked) return; win.parked = true; win.morph.finish(); this.wins = this.wins.filter(w => w !== win); if (this.active === win) this.next(win); win.vv = win.vt = 0; led(win.veil, true, 0); win.under.style.visibility = win.el.style.visibility = win.box.style.contentVisibility = "hidden"; win.el.inert = true; this.tune(); this.tell(); }
+  park(win) { if (win.parked) return; win.parked = true; win.morph.finish(); this.wins = this.wins.filter(w => w !== win); if (this.active === win) this.next(win); win.vv = win.vt = 0; if (!STILL) led(win.veil, true, 0); win.under.style.visibility = win.el.style.visibility = win.box.style.contentVisibility = "hidden"; win.el.inert = true; this.tune(); this.tell(); }
   unpark(win) { if (!win.parked) return; win.parked = false; this.wins.push(win); win.box.style.contentVisibility = ""; win.under.style.visibility = win.el.style.visibility = win.min ? "hidden" : ""; win.el.inert = !!win.min; if (win.desk < 0 || !win.on.size) this.home(win); this.tell(); }
   seek(win, t) { if (win.desk !== this.cur) return win.morph.finish(); const o = this.panel.taskBox(win.app); win.morph.seek(t, o, this.edge(o)); }
   // ---- the desktop without its windows (Meta+D): each goes to the nearest corner and is gone there. What is opened or activated, or another desktop, brings them back

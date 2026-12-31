@@ -210,7 +210,8 @@ const spot = ({ x, y, w, h, r = 0 }) => { const one = (g, a) => `<rect x="${5 - 
 export function veil({ reach = 200, hole } = {}) {
   const box = h(`<div class="veil" aria-hidden="true">${"<i></i>".repeat(N)}</div>`), was = []; box.style.setProperty("--blur", `blur(${SIGMA.toFixed(3)}px) saturate(${SAT.toFixed(3)})`);
   // Firefox: `fine` of the blurs have their mask. They get it one by one, when nothing has changed for a while
-  box.fine = 0; box.rest = (wait = 120) => { if (box.fine === N) return; clearTimeout(box.wait); box.wait = setTimeout(() => { if (!box.isConnected || box.classList.contains("off") || !box.args) return; box.fine++; box.put(...box.args); box.rest(50); }, wait); };
+  box.fine = 0; box.rest = (wait = 300) => { if (box.fine === N) return; clearTimeout(box.wait); box.wait = setTimeout(() => { if (!box.isConnected || box.classList.contains("off") || !box.args) return; box.fine++; box.put(...box.args); box.rest(50); }, wait); };
+  box.moves = g => { const a = box.args?.[0]; if (box.fine && a && (a.x !== g.x || a.y !== g.y)) { box.fine = 0; box.rest(500); } };
   box.off = () => { if (box.fine) { box.fine = 0; box.put(...box.args); } };
   box.put = (b, W, H, clip, holes) => { live.add(box); box.args = [b, W, H, clip, holes]; const v = seen(box, W, H), c = clip ?? v, L = Math.max(v.x, c.x), T = Math.max(v.y, c.y), R = Math.min(v.x + v.w, c.x + c.w), B = Math.min(v.y + v.h, c.y + c.h), sharp = [...hole ? [{ r: 8, ...hole }] : [], ...holes ?? []]; [...box.children].forEach((e, k) => {
     const { far, mask } = ramp(reach, k), s = e.style;

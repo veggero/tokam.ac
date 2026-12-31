@@ -53,8 +53,8 @@ $$(".btn").forEach(b => { let raf = 0, p; const put = () => { raf = 0; const r =
 
 // the cross-section of a plasma in a tokamak: the curves of the mark, drawn large
 { const w = 210, h = 290, N = 11, A = w * .4, K = h * .47 / A, lines = Array.from({ length: N }, (_, k) => { const r = (k + 1) / N, kap = 1.25 + (K - 1.25) * r, del = .42 * r * r, s = A * .16 * (1 - r * r); let d = ""; for (let i = 0; i <= 96; i++) { const t = i / 48 * Math.PI; d += (i ? "L" : "M") + (w * .46 + s + A * r * Math.cos(t + Math.asin(del) * Math.sin(t))).toFixed(2) + " " + (h / 2 - kap * A * r * Math.sin(t)).toFixed(2); } return `<path d="${d}Z" fill="none" stroke="currentColor" stroke-width="var(--thin, .7)"/>`; }).join(""); for (const svg of $$(".flux")) { svg.setAttribute("viewBox", `0 0 ${w} ${h}`); svg.innerHTML = lines; } }
-// Plasma Studio is in the launcher at the top, too, once there is time to get it
-big.then(desk => idle(async () => { const { APP } = await import("./desk/studio.js"); desk.apps.studio = APP; desk.panel.favs = Object.keys(desk.apps = { files: desk.apps.files, studio: APP, ...desk.apps }); }));
+// Plasma Studio, the office suite and Merkuro are in the launcher at the top, too, once there is time to get them
+big.then(desk => idle(async () => { const [{ APP }, office, pim] = await Promise.all(["studio", "office", "merkuro"].map(n => import(`./desk/${n}.js`))), { files, settings, editor, ...rest } = desk.apps; desk.apps = { files, studio: APP, ...office.APPS, ...pim.APPS, settings, editor, ...rest }; desk.favs = Object.keys(desk.apps).slice(0, 10); desk.panel.favs = [...desk.favs]; }));
 // Plasma Studio comes when it is near
 { const el = $("#studio .demo"); new IntersectionObserver(async ([e], io) => { if (!e.isIntersecting) return; io.disconnect(); await big; (await import("./desk/studio.js")).start(el); }, { rootMargin: "700px 0px" }).observe(el); }
 // and so does Merkuro. The program in front is the one that is chosen over it

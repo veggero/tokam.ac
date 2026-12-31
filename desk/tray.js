@@ -2,7 +2,7 @@
 // page is p.at ("hidden" is the overview); P is the panel, which holds the state that they show and change (seed).
 import { h, icon, esc, act, enable, slider } from "./kit.js";
 import { button, tool, tabs } from "./app.js";
-import { relist } from "./motion.js";
+import { relist, turn } from "./motion.js";
 import { state, set, calm } from "./state.js";
 import { sw, pswitch, field, follow, menu, pin, level, cap, none, settings, mutes, VOLUME, slide, node1, body, row, pct } from "./popups.js";
 const two = n => String(n).padStart(2, "0"), clock = s => `${Math.floor(s / 60)}:${two(Math.floor(s) % 60)}`;
@@ -64,7 +64,7 @@ const PAGES = {
     draw(); const s = field("Search…", v => { q = v.trim().toLowerCase(); draw(); if (q) f.first(); }); const only = tool("view-filter", "Show Only…", () => menu(P, only, ["All", "Text", "Images"].map((label, i) => ({ label, radio: !i, do() {} })))); return page({ title: "Clipboard", top: 78, tools: [clear], conf: "Configure Clipboard…", draw, field: s, follow: f }, row(s, only), b);
   },
   volume(P) {
-    const s = P.sound, box = h(`<div class="vol"></div>`); let at = 0; const t = tabs([["Devices"], ["Applications"]], k => { at = k; draw(); });
+    const s = P.sound, box = h(`<div class="vol"></div>`); let at = 0; const t = tabs([["Devices"], ["Applications"]], (k, d) => turn(box, d, () => { at = k; draw(); }));
     // (type: what it is chosen as, or a microphone, or an application)
     const dev = (name, d, { out, mic, app, at } = {}) => { const r = h(`<div class="dev ${app ? "app" : ""}">${app ? icon(app, 22) : ""}<div class="who">${out ? `<span class="x-radio"></span>` : ""}<span class="x-w">${name}</span>${at ? `<span class="sub">${at}</span>` : ""}</div><span class="x-slider"></span><b class="pct"></b></div>`), rad = r.querySelector(".x-radio"), num = r.querySelector(".pct"), use = () => { s.out = out; box.querySelectorAll(".x-radio").forEach(x => { x.classList.toggle("on", x === rad); x.setAttribute("aria-checked", x === rad); }); P.status(); }, flip = () => { d[1] = !d[1]; show(); };
       const mute = tool("audio-volume-high-symbolic", "Mute", flip), show = () => { num.textContent = pct(d[0]); mute.firstElementChild.setAttribute("name", (mic ? "microphone-sensitivity-" : "audio-volume-") + level(d) + "-symbolic"); mute.setAttribute("aria-pressed", d[1]); mute.dataset.says = d[1] ? "Unmute" : "Mute"; r.classList.toggle("mute", d[1]); P.status(); }, more = tool("overflow-menu-symbolic", "More options", () => menu(P, more, [{ label: "Mute", on: d[1], do: flip }, out && { label: "Use This Device", off: s.out === out, do: use }])); r.append(mute);

@@ -105,10 +105,23 @@ export class Morph {
 }
 // one view after another: into something (dir 1) or back (-1) the old one leaves to one side and the new one comes from the other
 // (72 px, 240 ms), elsewhere (0) they only fade. change() draws the new one; what is around the host cuts both
-export function turn(host, dir, change) {
-  if (calm() || !host.isConnected) return change();
-  const old = host.cloneNode(false), y = host.scrollTop, o = { duration: 240, easing: SPRING, fill: "both" }, x = v => `${72 * dir * v}px`; old.removeAttribute("id"); old.removeAttribute("tabindex"); old.setAttribute("aria-hidden", "true"); old.inert = true; old.style.cssText += ";position:absolute;inset:0;pointer-events:none"; old.append(...host.childNodes); host.before(old); old.scrollTop = y; change(); host.turned?.forEach(a => a.cancel());
+// copy: the host keeps what is in it (it goes on drawing there), and a picture of it leaves
+export function turn(host, dir, change, copy) {
+  if (calm() || !host.isConnected || !host.offsetWidth) return change();
+  if (copy) { const old = picture(host); host.before(old); change(); return pass([old], [host], dir, () => old.remove()); }
+  const old = host.cloneNode(false), y = host.scrollTop, o = { duration: 240, easing: SPRING, fill: "both" }, x = v => `${72 * dir * v}px`; old.removeAttribute("id"); old.removeAttribute("tabindex"); old.setAttribute("aria-hidden", "true"); old.inert = true; lay(old, host); old.append(...host.childNodes); old.querySelectorAll(".cur, .lt").forEach(e => e.matches(".lt") ? e.remove() : e.classList.remove("cur")); host.before(old); old.scrollTop = y; change(); host.turned?.forEach(a => a.cancel());
   old.animate({ opacity: [1, 0, 0], offset: [0, 2 / 3, 1] }, o); old.animate({ translate: ["0", x(-1)] }, o).finished.then(() => old.remove(), () => old.remove()); host.turned = [host.animate({ opacity: [0, 0, 1], offset: [0, 1 / 3, 1] }, { ...o, fill: "backwards" }), host.animate({ translate: [x(1), "0"] }, { ...o, fill: "backwards" })];
+}
+// over the place that something has, without a share of the room there
+const lay = (e, on) => { const s = e.style; s.position = "absolute"; s.inset = "auto"; s.left = on.offsetLeft + "px"; s.top = on.offsetTop + "px"; s.width = on.offsetWidth + "px"; s.height = on.offsetHeight + "px"; s.boxSizing = "border-box"; s.margin = 0; s.flex = "none"; s.pointerEvents = "none"; };
+const picture = host => { const old = host.cloneNode(true), was = [host, ...host.querySelectorAll("*")], now = [old, ...old.querySelectorAll("*")], down = was.map((e, i) => [e.scrollLeft, e.scrollTop, i]).filter(([x, y]) => x || y); was.forEach((e, i) => { const n = now[i]; if (e.localName === "canvas" && e.width && e.height) n.getContext("2d").drawImage(e, 0, 0); else if ("value" in e && e.localName !== "li") n.value = e.value; n.removeAttribute("id"); });
+  old.setAttribute("aria-hidden", "true"); old.inert = true; lay(old, host); requestAnimationFrame(() => down.forEach(([x, y, i]) => { now[i].scrollLeft = x; now[i].scrollTop = y; })); return old; };
+// what is there already takes the place of something else: it leaves to one side and this comes from the other
+export function pass(gone, come, dir, done) {
+  if (calm()) return done?.(); const o = { duration: 240, easing: SPRING }, x = v => `${72 * dir * v}px`; let last;
+  for (const e of gone) { e.turned?.forEach(a => a.cancel()); e.turned = [e.animate({ opacity: [1, 0, 0], offset: [0, 2 / 3, 1] }, { ...o, fill: "forwards" }), last = e.animate({ translate: ["0", x(-1)] }, { ...o, fill: "forwards" })]; }
+  for (const e of come) { e.turned?.forEach(a => a.cancel()); e.turned = [e.animate([{ opacity: 0 }, { opacity: 0, offset: 1 / 3 }, {}], o), e.animate({ translate: [x(1), "0"] }, o)]; }
+  last ? last.finished.then(done, done) : done?.();
 }
 // a list drawn anew: a row that goes shrinks and fades, the others close the gap a moment later, a new one makes room.
 // change() draws it; key(row) says which one it is. What is chosen in it fades to its new state

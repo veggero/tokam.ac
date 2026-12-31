@@ -2,7 +2,9 @@
 // A document is { title, load }, where load gives (at once or later) the class of its editor: new Editor(body, studio) fills body, a
 // .s-doc of its own that is only there while its tab is on show. What the window asks of it, all optional: focus(), key(e), gone().
 import { h, icon, act, esc } from "./kit.js";
-import { base } from "./app.js";
+import { base, mark } from "./app.js";
+import { pass, SPRING } from "./motion.js";
+import { STILL } from "./frost.js";
 import { calm } from "./state.js";
 import { follow } from "./hand.js";
 const LEAST = 96, MOST = 240;
@@ -20,13 +22,15 @@ export class Studio {
     el.addEventListener("keydown", e => { const d = { ArrowRight: 1, ArrowLeft: -1 }[e.key], to = this.open[(this.open.indexOf(t) + d + this.open.length) % this.open.length]; if (e.key === "Delete") this.close(t); else if (!d) return; else { this.show(to); to.tab.focus(); } e.preventDefault(); e.stopPropagation(); });
     this.open.push(t); this.strip.append(el); this.win.body.append(t.body); this.sizes(); return t;
   }
+  // (Firefox takes long to fade the pictures of two documents: there the new one only comes)
   show(t) {
-    if (!t || t === this.now) return; const was = this.now; this.now = t; for (const o of this.open) { const on = o === t; o.tab.classList.toggle("on", on); o.tab.setAttribute("aria-selected", on); o.tab.tabIndex = on ? 0 : -1; o.body.hidden = !on; } this.win.title(`${t.title} — Plasma Studio`);
+    if (!t || t === this.now) return; const was = this.now; this.now = t; mark(this.open.map(o => o.tab), this.open.indexOf(t)); for (const o of this.open) { const on = o === t; o.tab.tabIndex = on ? 0 : -1; o.body.hidden = !on; o.body.classList.remove("leaves", "warms"); }
+    if (was && this.open.includes(was)) { const way = Math.sign(this.open.indexOf(t) - this.open.indexOf(was)), parts = b => [...b.children], b = was.body; if (STILL) { if (!calm()) t.body.querySelector(".s-main")?.animate({ translate: [`${72 * way}px`, "0"] }, { duration: 240, easing: SPRING }); } else { b.classList.add("leaves"); b.inert = true; pass(parts(b), parts(t.body), way, () => { b.classList.remove("leaves"); b.inert = false; }); } } this.win.title(`${t.title} — Plasma Studio`);
     const make = C => { if (!t.ed && t.body.isConnected) { t.ed = new C(t.body, this); t.ready?.(); this.warm(); } }; if (!t.ed && !t.asked) { t.asked = true; const c = t.doc.load(); c.then ? c.then(make) : make(c); }
     const s = this.strip, x = t.tab.offsetLeft; if (was) s.scrollTo({ left: x < s.scrollLeft + 36 ? x - 36 : x + t.tab.offsetWidth > s.scrollLeft + s.clientWidth - 36 ? x + t.tab.offsetWidth - s.clientWidth + 36 : s.scrollLeft, behavior: calm() ? "instant" : "smooth" }); this.edges();
   }
   // the others are there at once when somebody wants them
-  warm() { if (this.warmed) return; this.warmed = true; (window.requestIdleCallback ?? (f => setTimeout(f, 1500)))(() => { for (const d of this.docs) d.load(); }); }
+  warm() { if (this.warmed) return; this.warmed = true; (window.requestIdleCallback ?? (f => setTimeout(f, 1500)))(async () => { for (const t of [...this.open]) { const C = await t.doc.load(); await new Promise(r => (window.requestIdleCallback ?? setTimeout)(r)); if (t.ed || t.asked || !t.body.isConnected || !this.open.includes(t)) continue; t.asked = true; t.body.hidden = true; t.body.classList.add("warms"); t.ed = new C(t.body, this); t.ready?.(); await new Promise(r => setTimeout(r, 900)); t.body.classList.remove("warms"); } }); }
   close(t) { const i = this.open.indexOf(t); if (i < 0) return; if (this.open.length === 1) return this.win.close(); if (t === this.now) this.show(this.open[i + 1] ?? this.open[i - 1]); this.open.splice(this.open.indexOf(t), 1); t.ed?.gone?.(); t.tab.remove(); t.body.remove(); this.sizes(); }
   // one of its documents: the tab it has, or a new one
   find(doc) { const t = this.open.find(t => t.doc === doc) ?? this.add(doc); this.show(t); return t; }

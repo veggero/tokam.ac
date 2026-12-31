@@ -4,7 +4,8 @@
 import { h, icon, act, enable, esc, slider, boxIn, veil, led } from "./kit.js";
 import { tool, button, tabs, whole, base, ask } from "./app.js";
 import { pswitch } from "./popups.js";
-import { Morph } from "./motion.js";
+import { Morph, turn, pass } from "./motion.js";
+import { calm } from "./state.js";
 import { still } from "./frost.js";
 export const near = (v, a, b) => Math.min(b, Math.max(a, v)), num = (v, d = 2) => String(+(+v).toFixed(d));
 export const FONTS = { "IBM Plex Serif": `"Plex Serif", "IBM Plex Serif", serif`, "IBM Plex Sans": `"Plex Sans", "IBM Plex Sans", sans-serif`, "Noto Sans": `"Noto Sans", sans-serif`, "Hack": `Hack, "Noto Sans Mono", monospace` };
@@ -42,7 +43,7 @@ export class Shell {
   build() {
     const { win, desk, cmds } = this, b = win.body, names = Object.keys(this.tabs);
     const head = this.head = press(h(`<div class="of-head"></div>`)), file = tool("application-menu", "File", () => this.drop(file, this.files()), true), find = this.find = this.finder(), look = tool("search", "Find a command", () => { head.classList.add("seek"); find.input.focus(); }); look.classList.add("of-look"); file.classList.add("of-file");
-    this.strip = tabs(names.map(n => [n]), k => this.row(names[k]), "of-tabs"); this.strip.setAttribute("aria-label", "Commands"); this.strip.addEventListener("keydown", e => { const all = [...this.strip.children], i = all.indexOf(e.target) + ({ ArrowRight: 1, ArrowLeft: -1 }[e.key] ?? 0); if (e.key.startsWith("Arrow") && all[i]) { e.preventDefault(); e.stopPropagation(); all[i].focus(); all[i].click(); } });
+    this.strip = tabs(names.map(n => [n]), (k, d) => this.passBar(d, () => this.row(names[k])), "of-tabs"); this.strip.setAttribute("aria-label", "Commands"); this.strip.addEventListener("keydown", e => { const all = [...this.strip.children], i = all.indexOf(e.target) + ({ ArrowRight: 1, ArrowLeft: -1 }[e.key] ?? 0); if (e.key.startsWith("Arrow") && all[i]) { e.preventDefault(); e.stopPropagation(); all[i].focus(); all[i].click(); } });
     this.heads = ["undo", "redo"].map(n => this.make(n)); head.append(file, this.strip, h(`<span class="grow"></span>`), find, look, ...this.heads, ...this.extra ?? []);
     this.bar = press(h(`<div class="of-bar" role="toolbar" aria-label="Tools"></div>`)); this.main = h(`<div class="of-main"></div>`); this.foot = press(h(`<div class="of-foot"></div>`));
     b.append(head, this.bar, ...this.under ?? [], this.main, this.foot); this.fill(this.main); this.row(names[0]);
@@ -68,6 +69,9 @@ export class Shell {
     if (c.menu && c.do) { const m = tool("arrow-down", c.more ?? `${label}: more`, () => this.drop(m, c.menu())); m.querySelector("k-icon").setAttribute("size", 12); m.classList.add("of-more"); b.more = m; const s = h(`<span class="of-split"></span>`); s.append(b, m); s.cmd = n; s.sync = b.sync; return s; }
     return b;
   }
+  // other tools in the bar, and other contents in the middle: they pass like the pages of every tab
+  passBar(d, f) { const { bar } = this, old = calm() || !bar.offsetWidth ? null : bar.cloneNode(true); if (old) { old.inert = true; old.setAttribute("aria-hidden", "true"); old.classList.add("went"); Object.assign(old.style, { top: bar.offsetTop + "px", height: bar.offsetHeight + "px" }); bar.after(old); } f(); if (old) pass([...old.children], [...bar.children], d, () => old.remove()); }
+  leaf(host, d, f) { turn(host, d, f, true); }
   row(name) {
     this.tab = name; const row = this.tabs[name].map(x => x === "-" ? h(`<i class="x-sep"></i>`) : typeof x === "string" ? this.make(x) : x); this.items = row; this.bar.replaceChildren(...row, this.rest ??= (b => (b.classList.add("of-rest"), b))(tool("overflow-menu", "More", () => this.drop(this.rest, this.hidden.map(x => x.alt?.() ?? (x.cmd ? this.item(x.cmd) : null)).filter(Boolean)))));
     whole(this.bar); this.over(); this.sync();
