@@ -1,0 +1,185 @@
+From 46b7b3353844ab05f3bbe080f8237f4fbb829cf4 Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Thu, 10 Dec 2026 09:53:33 +0000
+Subject: [PATCH] applets/pager: show each screen's current desktop with per-screen desktops
+
+With desktops switching independently per screen, the pager highlighted
+only its own screen's desktop as if every screen showed it. When screens
+are on different desktops, it now highlights each screen's area instead.
+
+BUG: 529211
+---
+diff --git a/applets/pager/pagermodel.cpp b/applets/pager/pagermodel.cpp
+index ec5da99df4de2eb664f1beba0fc3787a738491ab..33f92f78027fd785aa1428dac51697639539f0c9 100644
+--- a/applets/pager/pagermodel.cpp
++++ b/applets/pager/pagermodel.cpp
+@@ -230,6 +230,17 @@ QVariant PagerModel::data(const QModelIndex &index, int role) const
+         }
+     } else if (role == TasksModel) {
+         return QVariant::fromValue(d->windowModels.at(index.row()));
++    } else if (role == CurrentScreenRects) {
++        QVariantList rects;
++        if (d->pagerType == VirtualDesktops && !d->showOnlyCurrentScreen) {
++            const QVariant desktopId = d->virtualDesktopInfo->desktopIds().at(index.row());
++            for (const auto screens = qGuiApp->screens(); QScreen *screen : screens) {
++                if (d->virtualDesktopInfo->currentDesktopByScreenName(screen->name()) == desktopId) {
++                    rects.append(screen->geometry().translated(-d->virtualGeometry.topLeft()));
++                }
++            }
++        }
++        return rects;
+     }
+ 
+     return QVariant();
+@@ -249,6 +260,7 @@ void PagerModel::setPagerType(PagerType type)
+ 
+         Q_EMIT pagerTypeChanged();
+         Q_EMIT shouldShowPagerChanged();
++        Q_EMIT screensOnDifferentDesktopsChanged();
+     }
+ }
+ 
+@@ -321,6 +333,7 @@ void PagerModel::setShowOnlyCurrentScreen(bool show)
+         }
+ 
+         Q_EMIT showOnlyCurrentScreenChanged();
++        Q_EMIT screensOnDifferentDesktopsChanged();
+     }
+ }
+ 
+@@ -373,6 +386,19 @@ int PagerModel::currentPage() const
+     }
+ }
+ 
++bool PagerModel::screensOnDifferentDesktops() const
++{
++    const auto screens = qGuiApp->screens();
++    if (d->pagerType != VirtualDesktops || d->showOnlyCurrentScreen || screens.count() < 2) {
++        return false;
++    }
++
++    const QVariant firstDesktop = d->virtualDesktopInfo->currentDesktopByScreenName(screens.first()->name());
++    return std::any_of(screens.cbegin() + 1, screens.cend(), [this, &firstDesktop](QScreen *screen) {
++        return d->virtualDesktopInfo->currentDesktopByScreenName(screen->name()) != firstDesktop;
++    });
++}
++
+ int PagerModel::layoutRows() const
+ {
+     const int rows = std::min(d->virtualDesktopInfo->desktopLayoutRows(), d->virtualDesktopInfo->numberOfDesktops());
+@@ -646,6 +672,8 @@ void PagerModel::computePagerItemSize()
+         d->virtualGeometry = wholeScreen;
+         Q_EMIT pagerItemSizeChanged();
+     }
++
++    updateCurrentScreens();
+ }
+ 
+ void PagerModel::slotCurrentDesktopForScreenChanged(const QString &screenName)
+@@ -653,6 +681,17 @@ void PagerModel::slotCurrentDesktopForScreenChanged(const QString &screenName)
+     if (d->screenName.isEmpty() || d->screenName == screenName) {
+         Q_EMIT currentPageChanged();
+     }
++
++    updateCurrentScreens();
++}
++
++void PagerModel::updateCurrentScreens()
++{
++    if (rowCount()) {
++        Q_EMIT dataChanged(index(0, 0), index(rowCount() - 1, 0), QList<int>{CurrentScreenRects});
++    }
++
++    Q_EMIT screensOnDifferentDesktopsChanged();
+ }
+ 
+ #include "moc_pagermodel.cpp"
+diff --git a/applets/pager/pagermodel.h b/applets/pager/pagermodel.h
+index 575ebabeecfc59d60a50bda8e1f0db8601c41af6..677455763b761524eb975049e1d69d6b41711611 100644
+--- a/applets/pager/pagermodel.h
++++ b/applets/pager/pagermodel.h
+@@ -27,6 +27,7 @@ class PagerModel : public QAbstractListModel, public QQmlParserStatus
+     Q_PROPERTY(QString screenName READ screenName WRITE setScreenName NOTIFY screenNameChanged)
+     Q_PROPERTY(QRect screenGeometry READ screenGeometry WRITE setScreenGeometry NOTIFY screenGeometryChanged)
+     Q_PROPERTY(int currentPage READ currentPage NOTIFY currentPageChanged)
++    Q_PROPERTY(bool screensOnDifferentDesktops READ screensOnDifferentDesktops NOTIFY screensOnDifferentDesktopsChanged)
+     Q_PROPERTY(int layoutRows READ layoutRows NOTIFY layoutRowsChanged)
+     Q_PROPERTY(QSize pagerItemSize READ pagerItemSize NOTIFY pagerItemSizeChanged)
+ 
+@@ -39,6 +40,7 @@ public:
+ 
+     enum AdditionalRoles {
+         TasksModel = Qt::UserRole + 1,
++        CurrentScreenRects,
+     };
+     Q_ENUM(AdditionalRoles)
+ 
+@@ -73,6 +75,8 @@ public:
+ 
+     int currentPage() const;
+ 
++    bool screensOnDifferentDesktops() const;
++
+     int layoutRows() const;
+     QSize pagerItemSize() const;
+ 
+@@ -104,12 +108,14 @@ Q_SIGNALS:
+     void screenGeometryChanged() const;
+     void screenNameChanged() const;
+     void currentPageChanged() const;
++    void screensOnDifferentDesktopsChanged() const;
+     void layoutRowsChanged() const;
+     void pagerItemSizeChanged() const;
+ 
+ private Q_SLOTS:
+     void computePagerItemSize();
+     void slotCurrentDesktopForScreenChanged(const QString &screenName);
++    void updateCurrentScreens();
+ 
+ private:
+     class Private;
+diff --git a/applets/pager/qml/main.qml b/applets/pager/qml/main.qml
+index 968e0580793e481f3fa8e6902794165eb4c890a6..35806a5b732c6dc4b95c2277add8507a31d4dfe9 100644
+--- a/applets/pager/qml/main.qml
++++ b/applets/pager/qml/main.qml
+@@ -624,6 +624,7 @@ PlasmoidItem {
+                     readonly property /*WindowModel*/ var tasksModel: model.TasksModel
+                     readonly property string desktopId: (root.isActivityPager ? tasksModel?.activity : tasksModel?.virtualDesktop) ?? ""
+                     readonly property bool isCurrent: (index === pagerModel.currentPage)
++                    readonly property var currentScreenRects: model.CurrentScreenRects
+                     property PlasmaComponents3.Label label
+                 }
+ 
+@@ -723,7 +724,7 @@ PlasmoidItem {
+ 
+                     // These states match the set of SVG prefixes for the "widgets/pager" below.
+                     state: {
+-                        if (isCurrent) {
++                        if (isCurrent && !pagerModel.screensOnDifferentDesktops) {
+                             return "active";
+                         } else if ((desktopMouseArea.enabled && (desktopMouseArea.containsMouse || desktopMouseArea.activeFocus))
+                                 || (root.dragging && root.dragId === desktopId)) {
+@@ -753,6 +754,22 @@ PlasmoidItem {
+                         prefix: "normal"
+                     }
+ 
++                    Repeater {
++                        model: pagerModel.screensOnDifferentDesktops ? desktop.currentScreenRects : []
++
++                        KSvg.FrameSvgItem {
++                            required property rect modelData
++
++                            x: Math.round(modelData.x * pagerItemGrid.widthScaleFactor)
++                            y: Math.round(modelData.y * pagerItemGrid.heightScaleFactor)
++                            width: Math.round((modelData.x + modelData.width) * pagerItemGrid.widthScaleFactor) - x
++                            height: Math.round((modelData.y + modelData.height) * pagerItemGrid.heightScaleFactor) - y
++                            z: 5
++                            imagePath: "widgets/pager"
++                            prefix: "active"
++                        }
++                    }
++
+                     DnD.DropArea {
+                         id: droparea
+                         anchors.fill: parent
+

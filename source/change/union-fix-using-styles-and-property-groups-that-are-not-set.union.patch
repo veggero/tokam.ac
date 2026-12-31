@@ -1,0 +1,466 @@
+From 825aa6c1141d845eb3c1cbadd020547e147fa0eb Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Tue, 22 Dec 2026 10:53:46 +0000
+Subject: [PATCH] Fix using styles and property groups that are not set
+
+Copying a property group dereferenced the groups in it, whether they are
+set or not. Applications also crashed when they matched an element while
+no style is installed at all.
+---
+diff --git a/autotests/CMakeLists.txt b/autotests/CMakeLists.txt
+index ca02de8e1ef9c18e6a5202cdc10aa06a2c738ca8..a4c84d8b55f6b7f045e4ad75918fc9a80fdb1ced 100644
+--- a/autotests/CMakeLists.txt
++++ b/autotests/CMakeLists.txt
+@@ -7,6 +7,7 @@ ecm_add_tests(
+     TestStyleRule.cpp
+     TestSelector.cpp
+     TestStyle.cpp
++    TestElementQuery.cpp
+     TestStyleRegistry.cpp
+     TestColor.cpp
+     TestStylePackage.cpp
+diff --git a/autotests/TestElementQuery.cpp b/autotests/TestElementQuery.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..a84b4917dc3bbbcbbf83b7da93d26d55e885dc39
+--- /dev/null
++++ b/autotests/TestElementQuery.cpp
+@@ -0,0 +1,33 @@
++// SPDX-License-Identifier: LGPL-2.1-only OR LGPL-3.0-only OR LicenseRef-KDE-Accepted-LGPL
++// SPDX-FileCopyrightText: 2026 Niccolò Venerandi <niccolo@venerandi.com>
++
++#include <QTest>
++
++#include <Element.h>
++#include <ElementQuery.h>
++
++using namespace Qt::StringLiterals;
++using namespace Union;
++
++class TestElementQuery : public QObject
++{
++    Q_OBJECT
++
++private Q_SLOTS:
++    // That's what there is if neither the chosen nor the default style is installed.
++    void testWithoutStyle()
++    {
++        const auto element = Element::create();
++        element->setType(u"button"_s);
++
++        ElementQuery query{nullptr};
++        query.setElements({element});
++        QVERIFY(!query.execute());
++        QVERIFY(!query.hasMatches());
++        QVERIFY(!query.properties());
++    }
++};
++
++QTEST_GUILESS_MAIN(TestElementQuery)
++
++#include "TestElementQuery.moc"
+diff --git a/src/ElementQuery.cpp b/src/ElementQuery.cpp
+index 160992913ef3e92a4b10b628c52d5d22601a6c67..f40f11d183832f57ea09825a7453a1d8068a5335 100644
+--- a/src/ElementQuery.cpp
++++ b/src/ElementQuery.cpp
+@@ -41,6 +41,14 @@ void ElementQuery::setElements(const QList<Element::Ptr> &elements)
+ 
+ bool ElementQuery::execute()
+ {
++    if (!d->style) {
++        // Neither the style that was asked for nor the default one is installed.
++        qCInfo(UNION_QUERY) << "There is no style to match" << d->elements;
++        d->styles.clear();
++        d->properties = nullptr;
++        return false;
++    }
++
+     qCInfo(UNION_QUERY) << "Trying to match" << d->elements;
+ 
+     auto cacheKey = elementListCacheKey(d->elements, QHashSeed::globalSeed(), {qHash(d->style.get())});
+diff --git a/src/PropertiesTypes.h b/src/PropertiesTypes.h
+index e531c4268631fa8e8f545dbd37ea479ff299f868..8fb4ba5a0cf169c7a4f6242ff5832ddf60f47012 100644
+--- a/src/PropertiesTypes.h
++++ b/src/PropertiesTypes.h
+@@ -216,6 +216,10 @@ template<typename T, typename PropertyGroup, MemberFunctionPointer LookupFunctio
+     requires std::is_invocable_v<LookupFunction, PropertyGroup>
+ static inline T safePropertyLookup(const PropertyGroup *group, const T &defaultValue, LookupFunction function)
+ {
++    if (!group) {
++        return defaultValue;
++    }
++
+     auto value = (group->*function)();
+     if constexpr (std::is_pointer_v<decltype(value)>) {
+         if (value) {
+diff --git a/src/properties/BackgroundPropertyGroup.cpp b/src/properties/BackgroundPropertyGroup.cpp
+index 869768c425ce7ee31655d6d772992ce113b2c723..c263ddd8182fd04b05ad70bef6d90565d1f67c36 100644
+--- a/src/properties/BackgroundPropertyGroup.cpp
++++ b/src/properties/BackgroundPropertyGroup.cpp
+@@ -28,8 +28,9 @@ BackgroundPropertyGroup::BackgroundPropertyGroup(const BackgroundPropertyGroup &
+     : d(std::make_unique<BackgroundPropertyGroupPrivate>())
+ {
+     d->color = other.d->color;
+-    d->image = std::make_unique<ImagePropertyGroup>();
+-    *(d->image) = *(other.d->image);
++    if (other.d->image) {
++        d->image = std::make_unique<ImagePropertyGroup>(*other.d->image);
++    }
+ }
+ 
+ BackgroundPropertyGroup::BackgroundPropertyGroup(BackgroundPropertyGroup &&other)
+@@ -43,7 +44,7 @@ BackgroundPropertyGroup &BackgroundPropertyGroup::operator=(const BackgroundProp
+ {
+     if (this != &other) {
+         d->color = other.d->color;
+-        *(d->image) = *(other.d->image);
++        d->image = other.d->image ? std::make_unique<ImagePropertyGroup>(*other.d->image) : nullptr;
+     }
+     return *this;
+ }
+diff --git a/src/properties/BorderPropertyGroup.cpp b/src/properties/BorderPropertyGroup.cpp
+index 6cfea0ad79fceec77545c4cbf00a80e6e5bc416d..4d0a9bbd26c1277563efa55d5273c69a6fcb53ef 100644
+--- a/src/properties/BorderPropertyGroup.cpp
++++ b/src/properties/BorderPropertyGroup.cpp
+@@ -29,14 +29,18 @@ BorderPropertyGroup::BorderPropertyGroup()
+ BorderPropertyGroup::BorderPropertyGroup(const BorderPropertyGroup &other)
+     : d(std::make_unique<BorderPropertyGroupPrivate>())
+ {
+-    d->left = std::make_unique<LinePropertyGroup>();
+-    *(d->left) = *(other.d->left);
+-    d->right = std::make_unique<LinePropertyGroup>();
+-    *(d->right) = *(other.d->right);
+-    d->top = std::make_unique<LinePropertyGroup>();
+-    *(d->top) = *(other.d->top);
+-    d->bottom = std::make_unique<LinePropertyGroup>();
+-    *(d->bottom) = *(other.d->bottom);
++    if (other.d->left) {
++        d->left = std::make_unique<LinePropertyGroup>(*other.d->left);
++    }
++    if (other.d->right) {
++        d->right = std::make_unique<LinePropertyGroup>(*other.d->right);
++    }
++    if (other.d->top) {
++        d->top = std::make_unique<LinePropertyGroup>(*other.d->top);
++    }
++    if (other.d->bottom) {
++        d->bottom = std::make_unique<LinePropertyGroup>(*other.d->bottom);
++    }
+ }
+ 
+ BorderPropertyGroup::BorderPropertyGroup(BorderPropertyGroup &&other)
+@@ -49,10 +53,10 @@ BorderPropertyGroup::~BorderPropertyGroup() = default;
+ BorderPropertyGroup &BorderPropertyGroup::operator=(const BorderPropertyGroup &other)
+ {
+     if (this != &other) {
+-        *(d->left) = *(other.d->left);
+-        *(d->right) = *(other.d->right);
+-        *(d->top) = *(other.d->top);
+-        *(d->bottom) = *(other.d->bottom);
++        d->left = other.d->left ? std::make_unique<LinePropertyGroup>(*other.d->left) : nullptr;
++        d->right = other.d->right ? std::make_unique<LinePropertyGroup>(*other.d->right) : nullptr;
++        d->top = other.d->top ? std::make_unique<LinePropertyGroup>(*other.d->top) : nullptr;
++        d->bottom = other.d->bottom ? std::make_unique<LinePropertyGroup>(*other.d->bottom) : nullptr;
+     }
+     return *this;
+ }
+diff --git a/src/properties/CornersPropertyGroup.cpp b/src/properties/CornersPropertyGroup.cpp
+index 934a8a10dd0ac06264c370fff1f64a800ce0f5e6..f4095bf542ae8ff2862b2487506c49fa8d510671 100644
+--- a/src/properties/CornersPropertyGroup.cpp
++++ b/src/properties/CornersPropertyGroup.cpp
+@@ -29,14 +29,18 @@ CornersPropertyGroup::CornersPropertyGroup()
+ CornersPropertyGroup::CornersPropertyGroup(const CornersPropertyGroup &other)
+     : d(std::make_unique<CornersPropertyGroupPrivate>())
+ {
+-    d->topLeft = std::make_unique<CornerPropertyGroup>();
+-    *(d->topLeft) = *(other.d->topLeft);
+-    d->topRight = std::make_unique<CornerPropertyGroup>();
+-    *(d->topRight) = *(other.d->topRight);
+-    d->bottomLeft = std::make_unique<CornerPropertyGroup>();
+-    *(d->bottomLeft) = *(other.d->bottomLeft);
+-    d->bottomRight = std::make_unique<CornerPropertyGroup>();
+-    *(d->bottomRight) = *(other.d->bottomRight);
++    if (other.d->topLeft) {
++        d->topLeft = std::make_unique<CornerPropertyGroup>(*other.d->topLeft);
++    }
++    if (other.d->topRight) {
++        d->topRight = std::make_unique<CornerPropertyGroup>(*other.d->topRight);
++    }
++    if (other.d->bottomLeft) {
++        d->bottomLeft = std::make_unique<CornerPropertyGroup>(*other.d->bottomLeft);
++    }
++    if (other.d->bottomRight) {
++        d->bottomRight = std::make_unique<CornerPropertyGroup>(*other.d->bottomRight);
++    }
+ }
+ 
+ CornersPropertyGroup::CornersPropertyGroup(CornersPropertyGroup &&other)
+@@ -49,10 +53,10 @@ CornersPropertyGroup::~CornersPropertyGroup() = default;
+ CornersPropertyGroup &CornersPropertyGroup::operator=(const CornersPropertyGroup &other)
+ {
+     if (this != &other) {
+-        *(d->topLeft) = *(other.d->topLeft);
+-        *(d->topRight) = *(other.d->topRight);
+-        *(d->bottomLeft) = *(other.d->bottomLeft);
+-        *(d->bottomRight) = *(other.d->bottomRight);
++        d->topLeft = other.d->topLeft ? std::make_unique<CornerPropertyGroup>(*other.d->topLeft) : nullptr;
++        d->topRight = other.d->topRight ? std::make_unique<CornerPropertyGroup>(*other.d->topRight) : nullptr;
++        d->bottomLeft = other.d->bottomLeft ? std::make_unique<CornerPropertyGroup>(*other.d->bottomLeft) : nullptr;
++        d->bottomRight = other.d->bottomRight ? std::make_unique<CornerPropertyGroup>(*other.d->bottomRight) : nullptr;
+     }
+     return *this;
+ }
+diff --git a/src/properties/LayoutPropertyGroup.cpp b/src/properties/LayoutPropertyGroup.cpp
+index a72b5d431cff991f05415d3ea81c76e26f09ed78..348d65ebc12ada097496195d07849b990d4e45b7 100644
+--- a/src/properties/LayoutPropertyGroup.cpp
++++ b/src/properties/LayoutPropertyGroup.cpp
+@@ -32,17 +32,21 @@ LayoutPropertyGroup::LayoutPropertyGroup()
+ LayoutPropertyGroup::LayoutPropertyGroup(const LayoutPropertyGroup &other)
+     : d(std::make_unique<LayoutPropertyGroupPrivate>())
+ {
+-    d->alignment = std::make_unique<AlignmentPropertyGroup>();
+-    *(d->alignment) = *(other.d->alignment);
++    if (other.d->alignment) {
++        d->alignment = std::make_unique<AlignmentPropertyGroup>(*other.d->alignment);
++    }
+     d->width = other.d->width;
+     d->height = other.d->height;
+     d->spacing = other.d->spacing;
+-    d->padding = std::make_unique<SizePropertyGroup>();
+-    *(d->padding) = *(other.d->padding);
+-    d->inset = std::make_unique<SizePropertyGroup>();
+-    *(d->inset) = *(other.d->inset);
+-    d->margins = std::make_unique<SizePropertyGroup>();
+-    *(d->margins) = *(other.d->margins);
++    if (other.d->padding) {
++        d->padding = std::make_unique<SizePropertyGroup>(*other.d->padding);
++    }
++    if (other.d->inset) {
++        d->inset = std::make_unique<SizePropertyGroup>(*other.d->inset);
++    }
++    if (other.d->margins) {
++        d->margins = std::make_unique<SizePropertyGroup>(*other.d->margins);
++    }
+ }
+ 
+ LayoutPropertyGroup::LayoutPropertyGroup(LayoutPropertyGroup &&other)
+@@ -55,13 +59,13 @@ LayoutPropertyGroup::~LayoutPropertyGroup() = default;
+ LayoutPropertyGroup &LayoutPropertyGroup::operator=(const LayoutPropertyGroup &other)
+ {
+     if (this != &other) {
+-        *(d->alignment) = *(other.d->alignment);
++        d->alignment = other.d->alignment ? std::make_unique<AlignmentPropertyGroup>(*other.d->alignment) : nullptr;
+         d->width = other.d->width;
+         d->height = other.d->height;
+         d->spacing = other.d->spacing;
+-        *(d->padding) = *(other.d->padding);
+-        *(d->inset) = *(other.d->inset);
+-        *(d->margins) = *(other.d->margins);
++        d->padding = other.d->padding ? std::make_unique<SizePropertyGroup>(*other.d->padding) : nullptr;
++        d->inset = other.d->inset ? std::make_unique<SizePropertyGroup>(*other.d->inset) : nullptr;
++        d->margins = other.d->margins ? std::make_unique<SizePropertyGroup>(*other.d->margins) : nullptr;
+     }
+     return *this;
+ }
+diff --git a/src/properties/OutlinePropertyGroup.cpp b/src/properties/OutlinePropertyGroup.cpp
+index 239b76392727c7bc59e57f3cf28a7e486a165d08..780e3d43631895b1a2106cc2f2ac1f23f27ce321 100644
+--- a/src/properties/OutlinePropertyGroup.cpp
++++ b/src/properties/OutlinePropertyGroup.cpp
+@@ -29,14 +29,18 @@ OutlinePropertyGroup::OutlinePropertyGroup()
+ OutlinePropertyGroup::OutlinePropertyGroup(const OutlinePropertyGroup &other)
+     : d(std::make_unique<OutlinePropertyGroupPrivate>())
+ {
+-    d->left = std::make_unique<LinePropertyGroup>();
+-    *(d->left) = *(other.d->left);
+-    d->right = std::make_unique<LinePropertyGroup>();
+-    *(d->right) = *(other.d->right);
+-    d->top = std::make_unique<LinePropertyGroup>();
+-    *(d->top) = *(other.d->top);
+-    d->bottom = std::make_unique<LinePropertyGroup>();
+-    *(d->bottom) = *(other.d->bottom);
++    if (other.d->left) {
++        d->left = std::make_unique<LinePropertyGroup>(*other.d->left);
++    }
++    if (other.d->right) {
++        d->right = std::make_unique<LinePropertyGroup>(*other.d->right);
++    }
++    if (other.d->top) {
++        d->top = std::make_unique<LinePropertyGroup>(*other.d->top);
++    }
++    if (other.d->bottom) {
++        d->bottom = std::make_unique<LinePropertyGroup>(*other.d->bottom);
++    }
+ }
+ 
+ OutlinePropertyGroup::OutlinePropertyGroup(OutlinePropertyGroup &&other)
+@@ -49,10 +53,10 @@ OutlinePropertyGroup::~OutlinePropertyGroup() = default;
+ OutlinePropertyGroup &OutlinePropertyGroup::operator=(const OutlinePropertyGroup &other)
+ {
+     if (this != &other) {
+-        *(d->left) = *(other.d->left);
+-        *(d->right) = *(other.d->right);
+-        *(d->top) = *(other.d->top);
+-        *(d->bottom) = *(other.d->bottom);
++        d->left = other.d->left ? std::make_unique<LinePropertyGroup>(*other.d->left) : nullptr;
++        d->right = other.d->right ? std::make_unique<LinePropertyGroup>(*other.d->right) : nullptr;
++        d->top = other.d->top ? std::make_unique<LinePropertyGroup>(*other.d->top) : nullptr;
++        d->bottom = other.d->bottom ? std::make_unique<LinePropertyGroup>(*other.d->bottom) : nullptr;
+     }
+     return *this;
+ }
+diff --git a/src/properties/ShadowPropertyGroup.cpp b/src/properties/ShadowPropertyGroup.cpp
+index 8b263c08ac8d68eadd7cf22d7c952995e8bb4ad4..7086d167687b278cd666f18e59d5915fec97c997 100644
+--- a/src/properties/ShadowPropertyGroup.cpp
++++ b/src/properties/ShadowPropertyGroup.cpp
+@@ -29,8 +29,9 @@ ShadowPropertyGroup::ShadowPropertyGroup()
+ ShadowPropertyGroup::ShadowPropertyGroup(const ShadowPropertyGroup &other)
+     : d(std::make_unique<ShadowPropertyGroupPrivate>())
+ {
+-    d->offset = std::make_unique<OffsetPropertyGroup>();
+-    *(d->offset) = *(other.d->offset);
++    if (other.d->offset) {
++        d->offset = std::make_unique<OffsetPropertyGroup>(*other.d->offset);
++    }
+     d->color = other.d->color;
+     d->size = other.d->size;
+     d->blur = other.d->blur;
+@@ -46,7 +47,7 @@ ShadowPropertyGroup::~ShadowPropertyGroup() = default;
+ ShadowPropertyGroup &ShadowPropertyGroup::operator=(const ShadowPropertyGroup &other)
+ {
+     if (this != &other) {
+-        *(d->offset) = *(other.d->offset);
++        d->offset = other.d->offset ? std::make_unique<OffsetPropertyGroup>(*other.d->offset) : nullptr;
+         d->color = other.d->color;
+         d->size = other.d->size;
+         d->blur = other.d->blur;
+diff --git a/src/properties/StylePropertyGroup.cpp b/src/properties/StylePropertyGroup.cpp
+index 205a401045880cb6f539441989d9fcb58fd6a0da..bc8ace7fef548c656257386344a0f25923717c16 100644
+--- a/src/properties/StylePropertyGroup.cpp
++++ b/src/properties/StylePropertyGroup.cpp
+@@ -34,24 +34,33 @@ StylePropertyGroup::StylePropertyGroup()
+ StylePropertyGroup::StylePropertyGroup(const StylePropertyGroup &other)
+     : d(std::make_unique<StylePropertyGroupPrivate>())
+ {
+-    d->display = std::make_unique<DisplayPropertyGroup>();
+-    *(d->display) = *(other.d->display);
+-    d->layout = std::make_unique<LayoutPropertyGroup>();
+-    *(d->layout) = *(other.d->layout);
+-    d->text = std::make_unique<TextPropertyGroup>();
+-    *(d->text) = *(other.d->text);
+-    d->icon = std::make_unique<IconPropertyGroup>();
+-    *(d->icon) = *(other.d->icon);
+-    d->background = std::make_unique<BackgroundPropertyGroup>();
+-    *(d->background) = *(other.d->background);
+-    d->border = std::make_unique<BorderPropertyGroup>();
+-    *(d->border) = *(other.d->border);
+-    d->outline = std::make_unique<OutlinePropertyGroup>();
+-    *(d->outline) = *(other.d->outline);
+-    d->corners = std::make_unique<CornersPropertyGroup>();
+-    *(d->corners) = *(other.d->corners);
+-    d->shadow = std::make_unique<ShadowPropertyGroup>();
+-    *(d->shadow) = *(other.d->shadow);
++    if (other.d->display) {
++        d->display = std::make_unique<DisplayPropertyGroup>(*other.d->display);
++    }
++    if (other.d->layout) {
++        d->layout = std::make_unique<LayoutPropertyGroup>(*other.d->layout);
++    }
++    if (other.d->text) {
++        d->text = std::make_unique<TextPropertyGroup>(*other.d->text);
++    }
++    if (other.d->icon) {
++        d->icon = std::make_unique<IconPropertyGroup>(*other.d->icon);
++    }
++    if (other.d->background) {
++        d->background = std::make_unique<BackgroundPropertyGroup>(*other.d->background);
++    }
++    if (other.d->border) {
++        d->border = std::make_unique<BorderPropertyGroup>(*other.d->border);
++    }
++    if (other.d->outline) {
++        d->outline = std::make_unique<OutlinePropertyGroup>(*other.d->outline);
++    }
++    if (other.d->corners) {
++        d->corners = std::make_unique<CornersPropertyGroup>(*other.d->corners);
++    }
++    if (other.d->shadow) {
++        d->shadow = std::make_unique<ShadowPropertyGroup>(*other.d->shadow);
++    }
+ }
+ 
+ StylePropertyGroup::StylePropertyGroup(StylePropertyGroup &&other)
+@@ -64,15 +73,15 @@ StylePropertyGroup::~StylePropertyGroup() = default;
+ StylePropertyGroup &StylePropertyGroup::operator=(const StylePropertyGroup &other)
+ {
+     if (this != &other) {
+-        *(d->display) = *(other.d->display);
+-        *(d->layout) = *(other.d->layout);
+-        *(d->text) = *(other.d->text);
+-        *(d->icon) = *(other.d->icon);
+-        *(d->background) = *(other.d->background);
+-        *(d->border) = *(other.d->border);
+-        *(d->outline) = *(other.d->outline);
+-        *(d->corners) = *(other.d->corners);
+-        *(d->shadow) = *(other.d->shadow);
++        d->display = other.d->display ? std::make_unique<DisplayPropertyGroup>(*other.d->display) : nullptr;
++        d->layout = other.d->layout ? std::make_unique<LayoutPropertyGroup>(*other.d->layout) : nullptr;
++        d->text = other.d->text ? std::make_unique<TextPropertyGroup>(*other.d->text) : nullptr;
++        d->icon = other.d->icon ? std::make_unique<IconPropertyGroup>(*other.d->icon) : nullptr;
++        d->background = other.d->background ? std::make_unique<BackgroundPropertyGroup>(*other.d->background) : nullptr;
++        d->border = other.d->border ? std::make_unique<BorderPropertyGroup>(*other.d->border) : nullptr;
++        d->outline = other.d->outline ? std::make_unique<OutlinePropertyGroup>(*other.d->outline) : nullptr;
++        d->corners = other.d->corners ? std::make_unique<CornersPropertyGroup>(*other.d->corners) : nullptr;
++        d->shadow = other.d->shadow ? std::make_unique<ShadowPropertyGroup>(*other.d->shadow) : nullptr;
+     }
+     return *this;
+ }
+diff --git a/src/properties/TextPropertyGroup.cpp b/src/properties/TextPropertyGroup.cpp
+index a01cb7cb9aeaa3590b34ec01968c743620157b7f..9c56002c02619fb92482c409f74617ee1e28890b 100644
+--- a/src/properties/TextPropertyGroup.cpp
++++ b/src/properties/TextPropertyGroup.cpp
+@@ -30,8 +30,9 @@ TextPropertyGroup::TextPropertyGroup()
+ TextPropertyGroup::TextPropertyGroup(const TextPropertyGroup &other)
+     : d(std::make_unique<TextPropertyGroupPrivate>())
+ {
+-    d->font = std::make_unique<FontPropertyGroup>();
+-    *(d->font) = *(other.d->font);
++    if (other.d->font) {
++        d->font = std::make_unique<FontPropertyGroup>(*other.d->font);
++    }
+     d->horizontalAlignment = other.d->horizontalAlignment;
+     d->verticalAlignment = other.d->verticalAlignment;
+     d->wrapMode = other.d->wrapMode;
+@@ -48,7 +49,7 @@ TextPropertyGroup::~TextPropertyGroup() = default;
+ TextPropertyGroup &TextPropertyGroup::operator=(const TextPropertyGroup &other)
+ {
+     if (this != &other) {
+-        *(d->font) = *(other.d->font);
++        d->font = other.d->font ? std::make_unique<FontPropertyGroup>(*other.d->font) : nullptr;
+         d->horizontalAlignment = other.d->horizontalAlignment;
+         d->verticalAlignment = other.d->verticalAlignment;
+         d->wrapMode = other.d->wrapMode;
+diff --git a/tools/propertygenerator/templates/property.cpp.j2 b/tools/propertygenerator/templates/property.cpp.j2
+index 03f4c445ff28453b2a3b65bf99a7869148c66243..89f54f366a26bcbddcf5d90f3f03b82f531a6e97 100644
+--- a/tools/propertygenerator/templates/property.cpp.j2
++++ b/tools/propertygenerator/templates/property.cpp.j2
+@@ -58,8 +58,9 @@ public:
+ {
+ {% for property in children %}
+ {% if property.children %}
+-    d->{{ property.name }} = std::make_unique<{{ property.type }}>();
+-    *(d->{{ property.name }}) = *(other.d->{{ property.name }});
++    if (other.d->{{ property.name }}) {
++        d->{{ property.name }} = std::make_unique<{{ property.type }}>(*other.d->{{ property.name }});
++    }
+ {% else %}
+     d->{{ property.name }} = other.d->{{ property.name }};
+ {% endif %}
+@@ -78,7 +79,7 @@ public:
+     if (this != &other) {
+ {% for property in children %}
+ {% if property.children %}
+-        *(d->{{ property.name }}) = *(other.d->{{ property.name }});
++        d->{{ property.name }} = other.d->{{ property.name }} ? std::make_unique<{{ property.type }}>(*other.d->{{ property.name }}) : nullptr;
+ {% else %}
+         d->{{ property.name }} = other.d->{{ property.name }};
+ {% endif %}
+

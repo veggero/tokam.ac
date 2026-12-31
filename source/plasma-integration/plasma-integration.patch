@@ -1,0 +1,216 @@
+diff --git a/qt6/src/platformtheme/kdeplatformmessagedialoghelper.cpp b/qt6/src/platformtheme/kdeplatformmessagedialoghelper.cpp
+index 089051d25067bf95a8f70fc1ea0eb53de3748eb2..f8208dd1650a8a51cf4f83d90b330eb06f99bb20 100644
+--- a/qt6/src/platformtheme/kdeplatformmessagedialoghelper.cpp
++++ b/qt6/src/platformtheme/kdeplatformmessagedialoghelper.cpp
+@@ -15,6 +15,13 @@ KDEPlatformMessageDialogHelper::KDEPlatformMessageDialogHelper()
+     : QPlatformMessageDialogHelper()
+     , m_box(new QMessageBox)
+ {
++    connect(m_box, &QMessageBox::buttonClicked, this, [this](const auto &button) {
++        auto standardButton = static_cast<QPlatformDialogHelper::StandardButton>(m_box->standardButton(button));
++        if (standardButton == QPlatformDialogHelper::StandardButton::NoButton) {
++            standardButton = static_cast<QPlatformDialogHelper::StandardButton>(m_customButtonIds[button]);
++        }
++        Q_EMIT clicked(standardButton, static_cast<QPlatformDialogHelper::ButtonRole>(m_box->buttonRole(button)));
++    });
+ }
+ 
+ KDEPlatformMessageDialogHelper::~KDEPlatformMessageDialogHelper()
+@@ -63,14 +70,6 @@ bool KDEPlatformMessageDialogHelper::show(Qt::WindowFlags windowFlags, Qt::Windo
+         }
+     }
+ 
+-    connect(m_box, &QMessageBox::buttonClicked, this, [this](const auto &button) {
+-        auto standardButton = static_cast<QPlatformDialogHelper::StandardButton>(m_box->standardButton(button));
+-        if (standardButton == QPlatformDialogHelper::StandardButton::NoButton) {
+-            standardButton = static_cast<QPlatformDialogHelper::StandardButton>(m_customButtonIds[button]);
+-        }
+-        Q_EMIT clicked(standardButton, static_cast<QPlatformDialogHelper::ButtonRole>(m_box->buttonRole(button)));
+-    });
+-
+     // HACK: Delayed to work around QTBUG-144324
+     QMetaObject::invokeMethod(
+         this,
+diff --git a/qt6/src/platformtheme/kdeplatformsystemtrayicon.cpp b/qt6/src/platformtheme/kdeplatformsystemtrayicon.cpp
+index 101a042d8ee898128289c4c938e2d6aeba687860..b5fa6435df59c7dcd915ed8ffa47457663503d7b 100644
+--- a/qt6/src/platformtheme/kdeplatformsystemtrayicon.cpp
++++ b/qt6/src/platformtheme/kdeplatformsystemtrayicon.cpp
+@@ -10,6 +10,7 @@
+ #include <QIcon>
+ #include <QMenu>
+ #include <QRect>
++#include <QStyleHints>
+ #include <kstatusnotifieritem.h>
+ 
+ #include "statusnotifierwatcher_interface.h"
+@@ -313,6 +314,12 @@ void KDEPlatformSystemTrayIcon::init()
+         connect(m_sni, &KStatusNotifierItem::activateRequested, [this](bool active, const QPoint &pos) {
+             Q_UNUSED(active)
+             Q_UNUSED(pos)
++            if (m_lastTrigger.isValid() && m_lastTrigger.elapsed() < QGuiApplication::styleHints()->mouseDoubleClickInterval()) {
++                m_lastTrigger.invalidate();
++                Q_EMIT activated(QPlatformSystemTrayIcon::DoubleClick);
++                return;
++            }
++            m_lastTrigger.start();
+             Q_EMIT activated(QPlatformSystemTrayIcon::Trigger);
+         });
+         connect(m_sni, &KStatusNotifierItem::secondaryActivateRequested, [this](const QPoint &pos) {
+@@ -386,11 +393,7 @@ bool KDEPlatformSystemTrayIcon::isSystemTrayAvailable() const
+     org::kde::StatusNotifierWatcher systrayHost(QStringLiteral("org.kde.StatusNotifierWatcher"),
+                                                 QStringLiteral("/StatusNotifierWatcher"),
+                                                 QDBusConnection::sessionBus());
+-    if (systrayHost.isValid()) {
+-        return systrayHost.isStatusNotifierHostRegistered();
+-    }
+-
+-    return false;
++    return systrayHost.isValid();
+ }
+ 
+ bool KDEPlatformSystemTrayIcon::supportsMessages() const
+diff --git a/qt6/src/platformtheme/kdeplatformsystemtrayicon.h b/qt6/src/platformtheme/kdeplatformsystemtrayicon.h
+index 9bf178d82d7a0af9502d30c844853924f8494709..e4231b7af92adc44731d5371958bdf4456cca1ae 100644
+--- a/qt6/src/platformtheme/kdeplatformsystemtrayicon.h
++++ b/qt6/src/platformtheme/kdeplatformsystemtrayicon.h
+@@ -6,6 +6,7 @@
+ #ifndef KDEPLATFORMSYSTEMTRAYICON_H
+ #define KDEPLATFORMSYSTEMTRAYICON_H
+ 
++#include <QElapsedTimer>
+ #include <QVariant>
+ #include <qpa/qplatformmenu.h>
+ #include <qpa/qplatformsystemtrayicon.h>
+@@ -103,6 +104,7 @@ public:
+ 
+ private:
+     KStatusNotifierItem *m_sni = nullptr;
++    QElapsedTimer m_lastTrigger;
+ };
+ 
+ #endif
+diff --git a/qt6/src/platformtheme/kdeplatformtheme.cpp b/qt6/src/platformtheme/kdeplatformtheme.cpp
+index 12f95479cc8cab6a4e976ee486bc59675bf64feb..a0f940d6969c7a215e63eb0f2d17f06b9c5e787f 100644
+--- a/qt6/src/platformtheme/kdeplatformtheme.cpp
++++ b/qt6/src/platformtheme/kdeplatformtheme.cpp
+@@ -23,10 +23,13 @@
+ #include <QApplication>
+ #include <QDBusConnection>
+ #include <QDBusConnectionInterface>
++#include <QDBusMessage>
+ #include <QDebug>
+ #include <QFont>
+ #include <QLibraryInfo>
++#include <QMenu>
+ #include <QPalette>
++#include <QShortcutEvent>
+ #include <QString>
+ #include <QStyle>
+ #include <QVariant>
+@@ -43,11 +46,62 @@
+ #include <kstandardshortcut.h>
+ 
+ #include "qxdgdesktopportalfiledialog_p.h"
++#include <private/qdbusplatformmenu_p.h>
+ 
+ #include <KCountryFlagEmojiIconEngine>
+ 
+ using namespace Qt::StringLiterals;
+ 
++namespace
++{
++// Tells the global menu which exported menu items an action triggered by its shortcut belongs to, so it can flash the menu
++class MenuShortcutNotifier : public QObject
++{
++public:
++    using QObject::QObject;
++
++    bool eventFilter(QObject *watched, QEvent *event) override
++    {
++        if (event->type() == QEvent::Shortcut && !static_cast<QShortcutEvent *>(event)->isAmbiguous()) {
++            if (auto action = qobject_cast<QAction *>(watched)) {
++                notify(action);
++            }
++        }
++        return false;
++    }
++
++private:
++    static void notify(QAction *action)
++    {
++        // The ids of the triggered item and of the submenu items leading to it
++        QList<int> ids;
++        while (action) {
++            QAction *parentAction = nullptr;
++            const auto objects = action->associatedObjects();
++            for (QObject *object : objects) {
++                auto menu = qobject_cast<QMenu *>(object);
++                QPlatformMenu *platformMenu = menu ? menu->platformMenu() : nullptr;
++                if (!platformMenu || qstrcmp(platformMenu->metaObject()->className(), "QDBusPlatformMenu") != 0) {
++                    continue;
++                }
++                if (auto item = static_cast<QDBusPlatformMenuItem *>(platformMenu->menuItemForTag(reinterpret_cast<quintptr>(action)))) {
++                    ids.append(item->dbusID());
++                    parentAction = menu->menuAction();
++                    break;
++                }
++            }
++            action = parentAction;
++        }
++        if (ids.isEmpty()) {
++            return;
++        }
++        QDBusMessage message = QDBusMessage::createSignal(u"/MenuBar"_s, u"org.kde.MenuBar"_s, u"ShortcutActivated"_s);
++        message << QVariant::fromValue(ids);
++        QDBusConnection::sessionBus().send(message);
++    }
++};
++}
++
+ KdePlatformTheme::KdePlatformTheme()
+ {
+     loadSettings();
+@@ -362,7 +416,13 @@ QPlatformMenuBar *KdePlatformTheme::createPlatformMenuBar() const
+     if (qEnvironmentVariableIsSet("KDE_NO_GLOBAL_MENU")) {
+         return nullptr;
+     }
+-    return QGenericUnixTheme::createPlatformMenuBar();
++    QPlatformMenuBar *menuBar = QGenericUnixTheme::createPlatformMenuBar();
++    static bool shortcutNotifierInstalled = false;
++    if (menuBar && !shortcutNotifierInstalled) {
++        qApp->installEventFilter(new MenuShortcutNotifier(qApp));
++        shortcutNotifierInstalled = true;
++    }
++    return menuBar;
+ }
+ 
+ // Force QtQuickControls to use org.kde.desktop theme for QApplication,
+diff --git a/qt6/src/platformtheme/qtquickrenderersettings.cpp b/qt6/src/platformtheme/qtquickrenderersettings.cpp
+index 8d471045c8019cb6e1b7b70cb89ef44b7baea279..d3a419628679208e9df0496f51eb8dff9451ff70 100644
+--- a/qt6/src/platformtheme/qtquickrenderersettings.cpp
++++ b/qt6/src/platformtheme/qtquickrenderersettings.cpp
+@@ -8,6 +8,9 @@
+ 
+ #include "renderersettings.h"
+ 
++#include <KConfigGroup>
++#include <KSharedConfig>
++
+ #include <QGuiApplication>
+ #include <QQuickWindow>
+ 
+@@ -40,6 +43,14 @@ void initializeRendererSessions()
+             qputenv("QSG_RENDER_LOOP", "basic");
+         }
+     }
++
++    // Distance field text uses subpixel antialiasing by default, regardless of the font settings
++    if (!qEnvironmentVariableIsSet("QSG_DISTANCEFIELD_ANTIALIASING")) {
++        const KConfigGroup general(KSharedConfig::openConfig(QStringLiteral("kdeglobals")), QStringLiteral("General"));
++        if (!general.readEntry("XftAntialias", true) || general.readEntry("XftSubPixel") == QLatin1String("none")) {
++            qputenv("QSG_DISTANCEFIELD_ANTIALIASING", "gray");
++        }
++    }
+ }
+ 
+ // Because this file gets loaded in the platform plugin, the QGuiApplication already exists

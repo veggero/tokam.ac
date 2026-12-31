@@ -1,0 +1,248 @@
+From 9cb80da502a28b85326e4c578ecb02b0a52b6a38 Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Tue, 22 Dec 2026 15:10:29 +0000
+Subject: [PATCH] Widgets: Tell widgets how their parts come and go
+
+Some widgets show one page or another on their own, like the view of a
+file manager. They can ask for the distance, the duration and the curves
+that the style has for the next and the previous page of the element they
+are.
+---
+diff --git a/doc/elements.qdoc b/doc/elements.qdoc
+index 652c6d3702926573a5bc2a48e0e7b4e8b17a4294..1603d32361281a158c18879f032513e5fb7df8da 100644
+--- a/doc/elements.qdoc
++++ b/doc/elements.qdoc
+@@ -3101,8 +3101,10 @@ A stack of pages with the top-most page visible.
+ 
+ A stack of pages in QtWidgets.
+ 
+-The only thing that is used is the \c{transition} of \c{opacity}. The last page fades out
+-on top of the current one.
++The only things that are used are the \c{transition} of \c{opacity} and the parts
++\c{next} and \c{previous}. The latter are like those of a StackView, for widgets that
++know in which direction they go. Without a direction, the last page fades out on top
++of the current one.
+ 
+ 
+ \table
+diff --git a/src/output/qtwidgets/CMakeLists.txt b/src/output/qtwidgets/CMakeLists.txt
+index 862e79903c69bb52d5fdae003d894c11dd8dd54b..4c008724bd4f997f7ae2bd33615f425859733694 100644
+--- a/src/output/qtwidgets/CMakeLists.txt
++++ b/src/output/qtwidgets/CMakeLists.txt
+@@ -16,6 +16,7 @@ target_sources(UnionWidgetsStyle PRIVATE
+         DragEventFilter.cpp
+         Layout.cpp
+         PageFade.cpp
++        PartTransition.cpp
+         PaintedItem.cpp
+         PointerLight.cpp
+         PopupOrigin.cpp
+@@ -96,6 +97,7 @@ target_sources(UnionWidgetsStyle PUBLIC
+         DragEventFilter.h
+         Layout.h
+         PageFade.h
++        PartTransition.h
+         PaintedBoxes.h
+         PaintedItem.h
+         PointerLight.h
+diff --git a/src/output/qtwidgets/CustomElements.h b/src/output/qtwidgets/CustomElements.h
+index c70d44f03eae476bdc83b134c16006463e3325f7..c96ab3354a37e00afd60d68bcc9ad8f7c3c04d0e 100644
+--- a/src/output/qtwidgets/CustomElements.h
++++ b/src/output/qtwidgets/CustomElements.h
+@@ -29,6 +29,12 @@ constexpr auto SE_WidgetContents = static_cast<QStyle::SubElement>(0xff000013);
+ constexpr auto SH_Text_Color = static_cast<QStyle::StyleHint>(0xff000006);
+ constexpr auto SH_Subtitle_Color = static_cast<QStyle::StyleHint>(0xff00000a);
+ 
++// How a part of a widget comes and goes, like the pages of a view: how many milliseconds that
++// takes. The variant of a QStyleHintReturnVariant is a list of how many pixels it moves, and of
++// a QEasingCurve for the movement and one for the opacity.
++constexpr auto SH_Part_Enter = static_cast<QStyle::StyleHint>(0xff000014);
++constexpr auto SH_Part_Leave = static_cast<QStyle::StyleHint>(0xff000015);
++
+ // The rest is only between a single application and its styles, and starts with its name.
+ 
+ // The header of a section of the places of KIO, described by a QStyleOptionViewItem.
+diff --git a/src/output/qtwidgets/PartTransition.cpp b/src/output/qtwidgets/PartTransition.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..fc8148353a601d289100b4fd22109125459314eb
+--- /dev/null
++++ b/src/output/qtwidgets/PartTransition.cpp
+@@ -0,0 +1,94 @@
++// SPDX-License-Identifier: LGPL-2.1-only OR LGPL-3.0-only OR LicenseRef-KDE-Accepted-LGPL
++// SPDX-FileCopyrightText: 2026 Niccolò Venerandi <niccolo@venerandi.com>
++
++#include "PartTransition.h"
++
++#include <algorithm>
++#include <cmath>
++#include <functional>
++
++#include <QEasingCurve>
++#include <QStyleOption>
++
++#include <ElementQuery.h>
++#include <PlatformPlugin.h>
++#include <StyleRegistry.h>
++#include <Transition.h>
++
++using namespace Union;
++using namespace Union::Properties;
++using namespace Qt::StringLiterals;
++
++// QEasingCurve can't be a function that knows anything, but it can go through some points of one. It only has room for ten
++// curves and doesn't check that, so they have the slopes of the function where they meet.
++static QEasingCurve toEasingCurve(const std::function<qreal(qreal)> &function)
++{
++    constexpr int Count = 10;
++    constexpr qreal Step = 1.0 / Count;
++    const auto slopeAt = [&function](qreal x) {
++        constexpr qreal Distance = Step / 50.0;
++        const auto from = std::max(x - Distance, 0.0);
++        const auto to = std::min(x + Distance, 1.0);
++        return (function(to) - function(from)) / (to - from);
++    };
++
++    QEasingCurve result{QEasingCurve::BezierSpline};
++    QPointF previous{0.0, 0.0};
++    QPointF previousTangent{Step / 3.0, slopeAt(0.0) * Step / 3.0};
++    for (int i = 1; i <= Count; ++i) {
++        const auto x = i < Count ? i * Step : 1.0;
++        const QPointF next{x, i < Count ? function(x) : 1.0};
++        const QPointF tangent{Step / 3.0, slopeAt(x) * Step / 3.0};
++        result.addCubicBezierSegment(previous + previousTangent, next - tangent, next);
++        previous = next;
++        previousTangent = tangent;
++    }
++    return result;
++}
++
++int Union::Widgets::partTransition(ElementList path, qreal width, bool enters, QStyleHintReturn *returnData)
++{
++    const auto part = Element::create();
++    part->setSubElement(enters ? u"next"_s : u"previous"_s);
++    path.append(part);
++    ElementQuery query{StyleRegistry::instance()->defaultStyle()};
++    query.setElements(path);
++    query.execute();
++
++    const auto properties = query.properties();
++    const auto translation = safePropertyLookup(properties.get(), Length{}, &StylePropertyGroup::display, &DisplayPropertyGroup::translateX);
++    const auto distance = std::abs(translation.resolve(width));
++    const auto hidden = safePropertyLookup(properties.get(), 1.0, &StylePropertyGroup::display, &DisplayPropertyGroup::opacity);
++    if (distance == 0.0 && hidden == 1.0) {
++        return 0;
++    }
++
++    const auto movement = Transition::find(properties.get(), "translate");
++    const auto fade = Transition::find(properties.get(), "opacity");
++    const auto duration = [](const Transition &transition) {
++        return transition.duration.count() * transition.easing.end();
++    };
++    const auto total = std::max(duration(movement), duration(fade));
++    if (total <= 0.0) {
++        return 0;
++    }
++
++    if (const auto variant = qstyleoption_cast<QStyleHintReturnVariant *>(returnData)) {
++        const auto value = [total](const Transition &transition, qreal progress) {
++            return transition.duration.count() > 0 ? transition.easing.value(progress * total / transition.duration.count()) : 1.0;
++        };
++        variant->variant = QVariantList{
++            distance,
++            toEasingCurve([&](qreal progress) {
++                return value(movement, progress);
++            }),
++            toEasingCurve([&](qreal progress) {
++                // Something can be invisible for some time, or not start or end there.
++                const auto amount = value(fade, progress);
++                const auto opacity = std::clamp(enters ? std::lerp(hidden, 1.0, amount) : std::lerp(1.0, hidden, amount), 0.0, 1.0);
++                return enters ? opacity : 1.0 - opacity;
++            }),
++        };
++    }
++    return qRound(total * StyleRegistry::instance()->platform()->animationSpeedMultiplier());
++}
+diff --git a/src/output/qtwidgets/PartTransition.h b/src/output/qtwidgets/PartTransition.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..49294d55c82175f7d493bdafea90d11498240145
+--- /dev/null
++++ b/src/output/qtwidgets/PartTransition.h
+@@ -0,0 +1,25 @@
++// SPDX-License-Identifier: LGPL-2.1-only OR LGPL-3.0-only OR LicenseRef-KDE-Accepted-LGPL
++// SPDX-FileCopyrightText: 2026 Niccolò Venerandi <niccolo@venerandi.com>
++
++#pragma once
++
++#include <QStyle>
++
++#include <Element.h>
++
++namespace Union
++{
++namespace Widgets
++{
++
++/*!
++ * How a part of a widget comes or goes, like the page of a view, for SH_Part_Enter and SH_Part_Leave.
++ *
++ * This is what the style says about the parts "next" and "previous" of the element with \a path.
++ * Percentages are relative to the \a width of the widget. Returns how many milliseconds it takes. The rest is in \a returnData if that is a
++ * QStyleHintReturnVariant.
++ */
++int partTransition(ElementList path, qreal width, bool enters, QStyleHintReturn *returnData);
++
++}
++}
+diff --git a/src/output/qtwidgets/UnionStyle.cpp b/src/output/qtwidgets/UnionStyle.cpp
+index 9dedd3dd0a2b6f2c7aed5f1de71d6a56319864af..2248228768c8c2ef27dcb3308c76c516217b8484 100644
+--- a/src/output/qtwidgets/UnionStyle.cpp
++++ b/src/output/qtwidgets/UnionStyle.cpp
+@@ -23,6 +23,7 @@
+ #include <StyleRegistry.h>
+ 
+ #include "PageFade.h"
++#include "PartTransition.h"
+ #include "PopupOrigin.h"
+ #include "SharedNames.h"
+ #include "StyleUtils.h"
+@@ -540,6 +541,8 @@ int UnionStyle::styleHint(StyleHint hint, const QStyleOption *option, const QWid
+             {u"SE_WidgetContents"_s, SE_WidgetContents},
+             {u"SH_Text_Color"_s, SH_Text_Color},
+             {u"SH_Subtitle_Color"_s, SH_Subtitle_Color},
++            {u"SH_Part_Enter"_s, SH_Part_Enter},
++            {u"SH_Part_Leave"_s, SH_Part_Leave},
+             {u"kio.CE_ListSectionHeader"_s, CE_ListSectionHeader},
+             {u"kio.SH_ListSectionHeader_Height"_s, SH_ListSectionHeader_Height},
+             {u"dolphin.CE_ItemNameBackground"_s, CE_ItemNameBackground},
+@@ -569,6 +572,13 @@ int UnionStyle::styleHint(StyleHint hint, const QStyleOption *option, const QWid
+         }
+         return 0;
+     }
++    case SH_Part_Enter:
++    case SH_Part_Leave:
++        if (const auto described = element(widget, option)) {
++            described->update(option);
++            return partTransition(described->path(), widget->width(), hint == SH_Part_Enter, returnData);
++        }
++        return 0;
+     default:
+         break;
+     }
+diff --git a/tools/elementdocgenerator/05_application.yml b/tools/elementdocgenerator/05_application.yml
+index 3d1af9d16e85563d92180b7a331b493a09df7ff8..4f0f0c988a72b791152e06ca62fdbd1833ee7689 100644
+--- a/tools/elementdocgenerator/05_application.yml
++++ b/tools/elementdocgenerator/05_application.yml
+@@ -466,8 +466,10 @@
+     description: |
+         A stack of pages in QtWidgets.
+ 
+-        The only thing that is used is the \c{transition} of \c{opacity}. The last page fades out
+-        on top of the current one.
++        The only things that are used are the \c{transition} of \c{opacity} and the parts
++        \c{next} and \c{previous}. The latter are like those of a StackView, for widgets that
++        know in which direction they go. Without a direction, the last page fades out on top
++        of the current one.
+ 
+     type: StackedWidget
+ 
+

@@ -1,0 +1,74 @@
+From 1da3fc6f1fd2e1f7d4c0c013892053db3d0b0603 Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Sat, 21 Nov 2026 13:29:04 +0000
+Subject: [PATCH] sqlite: Don't bring back scores of resources that were just forgotten
+
+When stats were deleted while a score update for the same resource was
+still queued, the update ran right after and recreated the cache entry,
+so the forgotten file came back in recent lists. Drop such queued updates.
+
+BUG: 444393
+---
+diff --git a/src/service/plugins/sqlite/ResourceScoreMaintainer.cpp b/src/service/plugins/sqlite/ResourceScoreMaintainer.cpp
+index 7ebb2c96c3bf42d993ed6e1b0a360e95cc5ea593..97b0ad56220ef5dfd6be2784516d92cf2014e55e 100644
+--- a/src/service/plugins/sqlite/ResourceScoreMaintainer.cpp
++++ b/src/service/plugins/sqlite/ResourceScoreMaintainer.cpp
+@@ -17,6 +17,7 @@
+ #include <utils/d_ptr_implementation.h>
+ 
+ // Local
++#include "Database.h"
+ #include "ResourceScoreCache.h"
+ #include "StatsPlugin.h"
+ 
+@@ -123,3 +124,24 @@ void ResourceScoreMaintainer::processResource(const QString &resource, const QSt
+ 
+     d->processResourcesTimer.start();
+ }
++
++void ResourceScoreMaintainer::cancelProcessing(const QString &activity, const QString &application, const QString &resourcePattern)
++{
++    const auto pattern = Common::starPatternToRegex(resourcePattern);
++
++    for (auto activityIt = d->scheduledResources.begin(); activityIt != d->scheduledResources.end(); ++activityIt) {
++        if (!activity.isEmpty() && activityIt.key() != activity) {
++            continue;
++        }
++
++        for (auto applicationIt = activityIt->begin(); applicationIt != activityIt->end(); ++applicationIt) {
++            if (!application.isEmpty() && applicationIt.key() != application) {
++                continue;
++            }
++
++            applicationIt->removeIf([&pattern](const QString &resource) {
++                return pattern.match(resource).hasMatch();
++            });
++        }
++    }
++}
+diff --git a/src/service/plugins/sqlite/ResourceScoreMaintainer.h b/src/service/plugins/sqlite/ResourceScoreMaintainer.h
+index b564cd77c40768033a9bb36def2e28d4f99baf5f..415c351e4679dd97d65df97722f99061672b04ea 100644
+--- a/src/service/plugins/sqlite/ResourceScoreMaintainer.h
++++ b/src/service/plugins/sqlite/ResourceScoreMaintainer.h
+@@ -25,6 +25,7 @@ public:
+     ~ResourceScoreMaintainer() override;
+ 
+     void processResource(const QString &resource, const QString &application);
++    void cancelProcessing(const QString &activity, const QString &application, const QString &resourcePattern);
+ 
+ private:
+     ResourceScoreMaintainer();
+diff --git a/src/service/plugins/sqlite/StatsPlugin.cpp b/src/service/plugins/sqlite/StatsPlugin.cpp
+index d1117d3e069f7cdd7e92c06e31afce1b140b3cac..01ff4401e35a8d266669d9bf25b92e628cf66c9c 100644
+--- a/src/service/plugins/sqlite/StatsPlugin.cpp
++++ b/src/service/plugins/sqlite/StatsPlugin.cpp
+@@ -557,6 +557,8 @@ void StatsPlugin::DeleteStatsForResource(const QString &activity, const QString
+         "AND initiatingAgent = COALESCE(:initiatingAgent, initiatingAgent) "
+         "AND targettedResource LIKE :targettedResource ESCAPE '\\'");
+ 
++    ResourceScoreMaintainer::self()->cancelProcessing(usedActivity.toString(), initiatingAgent.toString(), resource);
++
+     const auto pattern = Common::starPatternToLike(resource);
+ 
+     Utils::exec(*resourcesDatabase(), Utils::FailOnError, removeResourceInfoQuery, ":targettedResource", pattern);
+

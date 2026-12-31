@@ -1,0 +1,645 @@
+From 4dca4ec89db1b74a5b09d42382ded67564d493d3 Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Thu, 24 Dec 2026 20:08:34 +0000
+Subject: [PATCH] greeter, kcm: add a PIN authenticator backed by its own PAM service
+
+The screen could only be unlocked with the full account password. A new
+PIN authenticator uses the kde-pin PAM service, whose module keeps the
+PIN hash and counts wrong tries; the Screen Locking page sets the PIN.
+
+BUG: 411698
+---
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index ab5accc3c7348d1335a1a3e5f2475f942589b639..e1c618c167a27dda53684f5130ed71d1b63d99ad 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -94,6 +94,11 @@ endmacro(define_pam_service)
+ 
+ define_pam_service(KScreenLocker)
+ 
++find_package(PkgConfig)
++pkg_check_modules(LIBXCRYPT IMPORTED_TARGET libxcrypt)
++add_feature_info("Unlock PIN" LIBXCRYPT_FOUND "Needs libxcrypt. Lets users set a PIN that unlocks the screen, checked by the pam_kscreenlocker_pin module.")
++set(HAVE_LIBXCRYPT ${LIBXCRYPT_FOUND})
++
+ set(CMAKE_EXTRA_INCLUDE_FILES sys/socket.h)
+ 
+ configure_file(config-unix.h.cmake ${CMAKE_CURRENT_BINARY_DIR}/config-unix.h )
+diff --git a/README.pam b/README.pam
+index 9c11a7ae1164c47b2a95619bf78a06639ac4cb87..fb9bf92d551e16ea25acf5b76206f3c8f65b77bc 100644
+--- a/README.pam
++++ b/README.pam
+@@ -54,3 +54,17 @@ See the Linux PAM Administrators guide, which is part of the PAM
+ distribution, for more details. 
+ 
+ 
++Unlocking with a PIN
++--------------------
++
++Users can set a PIN in the Screen Locking settings that unlocks the screen
++in place of their password. The settings only offer it when the PAM service
++"kde-pin" exists (override with -DKSCREENLOCKER_PAM_PIN_SERVICE=<service>,
++'disabled' turns the PIN off). That service decides whether a PIN may unlock
++at all; kscreenlocker ships the pam_kscreenlocker_pin module for it, which
++checks the PIN against the hash the settings store in the user's home and
++refuses the PIN for five minutes after five wrong ones in a row:
++
++  auth  required  pam_kscreenlocker_pin.so
++
++Wrong PINs go to this service only, so they never count against the password.
+diff --git a/config-kscreenlocker.h.cmake b/config-kscreenlocker.h.cmake
+index e67e3d51c414babca872d04fca3e92363d126ae9..c09b273e95b2f00141a3f6ced82b3d902979fa59 100644
+--- a/config-kscreenlocker.h.cmake
++++ b/config-kscreenlocker.h.cmake
+@@ -2,3 +2,4 @@
+ #cmakedefine01 HAVE_PR_SET_DUMPABLE
+ #cmakedefine01 HAVE_SYS_PROCCTL_H
+ #cmakedefine01 HAVE_PROC_TRACE_CTL
++#cmakedefine01 HAVE_LIBXCRYPT
+diff --git a/greeter/CMakeLists.txt b/greeter/CMakeLists.txt
+index 49c27af94e9073a08111045a39d144239276e3bd..9e5ad635e5d023cd224a5e23534bb3bdf39c3b56 100644
+--- a/greeter/CMakeLists.txt
++++ b/greeter/CMakeLists.txt
+@@ -7,6 +7,9 @@ include_directories(
+ )
+ 
+ add_subdirectory(worker)
++if(HAVE_LIBXCRYPT)
++    add_subdirectory(pin)
++endif()
+ 
+ set(kscreenlocker_authenticator_SRCS
+     pamauthenticators.cpp
+diff --git a/greeter/Messages.sh b/greeter/Messages.sh
+index 9748719a783a074ace61bcf44f71a0bec7d287ab..ee9030a05acdf8758cb8bd69e92dbff4cb562724 100644
+--- a/greeter/Messages.sh
++++ b/greeter/Messages.sh
+@@ -7,7 +7,7 @@
+ # shellcheck disable=SC2046
+ podir=${podir:?} # ensure it is defined
+ 
+-$XGETTEXT $(find . -name \*.cpp -o -name \*.h) -o "$podir"/kscreenlocker_greet.pot
++$XGETTEXT $(find . -name \*.cpp -o -name \*.h -o -name \*.c) -o "$podir"/kscreenlocker_greet.pot
+ # Extract JavaScripty files as what they are, otherwise for example template literals won't work correctly (by default we extract as C++).
+ # https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Template_literals
+ $XGETTEXT --join-existing --language=JavaScript $(find . -name \*.qml -o -name \*.js) -o "$podir"/kscreenlocker_greet.pot
+diff --git a/greeter/pamauthenticatormodel.cpp b/greeter/pamauthenticatormodel.cpp
+index 838ff4723e057673b36021ca24f06d82374341fd..9b40e30a4d6d4cf5d2cd00d649be633cb6cf112d 100644
+--- a/greeter/pamauthenticatormodel.cpp
++++ b/greeter/pamauthenticatormodel.cpp
+@@ -37,6 +37,7 @@ namespace
+     constexpr auto faceEnabled = isStaticallyEnabled(KSCREENLOCKER_PAM_FACE_SERVICE);
+     constexpr auto universal2factorEnabled = isStaticallyEnabled(KSCREENLOCKER_PAM_UNIVERSAL2FACTOR_SERVICE);
+     constexpr auto smartcardEnabled = isStaticallyEnabled(KSCREENLOCKER_PAM_SMARTCARD_SERVICE);
++    constexpr auto pinEnabled = isStaticallyEnabled(KSCREENLOCKER_PAM_PIN_SERVICE);
+ 
+     KConfig config(u"kscreenlockerrc"_s);
+     const auto authenticators = config.group(u"Authenticators"_s);
+@@ -52,6 +53,13 @@ namespace
+                                                      // This is holding on to old behavior where we don't show a prompt for the regular authenticator.
+                                                      // Rationale being that it is 99% of the time simply a password and we have a password field for that.
+                                                      ui.readEntry("ShowPromptInRegularAuthenticator", false)),
++        std::make_shared<PAMAuthenticatorDescriptor>(pinEnabled && authenticators.readEntry("Pin", false),
++                                                     PamAuthenticators::Authenticator::Pin,
++                                                     u"input-dialpad-symbolic"_s,
++                                                     true,
++                                                     true,
++                                                     i18nc("authentication type in unlock dialogs", "PIN"),
++                                                     true),
+         std::make_shared<PAMAuthenticatorDescriptor>(smartcardEnabled && authenticators.readEntry("Smartcard", false),
+                                                      PamAuthenticators::Authenticator::Smartcard,
+                                                      u"secure-card-symbolic"_s,
+diff --git a/greeter/pamauthenticators.cpp b/greeter/pamauthenticators.cpp
+index 1d6262dd14f62327773226932fcbae44fa298821..28437a36d645c8ea9fdd1293b72ed1f92b26bd39 100644
+--- a/greeter/pamauthenticators.cpp
++++ b/greeter/pamauthenticators.cpp
+@@ -204,6 +204,8 @@ void PamAuthenticators::onAuthenticatorChanged()
+             return make_unique(KSCREENLOCKER_PAM_FACE_SERVICE, PamAuthenticator::Face);
+         case Authenticator::Universal2Factor:
+             return make_unique(KSCREENLOCKER_PAM_UNIVERSAL2FACTOR_SERVICE, PamAuthenticator::Universal2Factor);
++        case Authenticator::Pin:
++            return make_unique(KSCREENLOCKER_PAM_PIN_SERVICE, PamAuthenticator::None);
+         }
+         Q_ASSERT_X(false, Q_FUNC_INFO, "unhandled authenticator type");
+         return std::unique_ptr<PamAuthenticator>{};
+diff --git a/greeter/pamauthenticators.h b/greeter/pamauthenticators.h
+index a12105d5db0019446cae092d00075a03f4e6e3a4..3f2234bab642bbc1c0be59951e943b225e24c1dd 100644
+--- a/greeter/pamauthenticators.h
++++ b/greeter/pamauthenticators.h
+@@ -53,6 +53,7 @@ public:
+         Smartcard,
+         Face,
+         Universal2Factor,
++        Pin,
+     };
+     Q_ENUM(Authenticator)
+ 
+diff --git a/greeter/pin/CMakeLists.txt b/greeter/pin/CMakeLists.txt
+new file mode 100644
+index 0000000000000000000000000000000000000000..adc557e7a158bff52823e7c86699f097d9f6dc1d
+--- /dev/null
++++ b/greeter/pin/CMakeLists.txt
+@@ -0,0 +1,8 @@
++# SPDX-License-Identifier: BSD-2-Clause
++# SPDX-FileCopyrightText: 2026 Niccolò Venerandi <niccolo@venerandi.com>
++
++add_library(pam_kscreenlocker_pin MODULE pam_kscreenlocker_pin.c)
++set_target_properties(pam_kscreenlocker_pin PROPERTIES PREFIX "" C_VISIBILITY_PRESET default)
++target_compile_definitions(pam_kscreenlocker_pin PRIVATE LOCALE_DIR="${KDE_INSTALL_FULL_LOCALEDIR}")
++target_link_libraries(pam_kscreenlocker_pin PRIVATE ${PAM_LIBRARIES} PkgConfig::LIBXCRYPT)
++install(TARGETS pam_kscreenlocker_pin DESTINATION ${KDE_INSTALL_LIBDIR}/security)
+diff --git a/greeter/pin/kscreenlocker_pin.h b/greeter/pin/kscreenlocker_pin.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..035d113e48aa311ea74b5be2d39f688990d84bba
+--- /dev/null
++++ b/greeter/pin/kscreenlocker_pin.h
+@@ -0,0 +1,10 @@
++// SPDX-License-Identifier: LGPL-2.1-only OR LGPL-3.0-only OR LicenseRef-KDE-Accepted-LGPL
++// SPDX-FileCopyrightText: 2026 Niccolò Venerandi <niccolo@venerandi.com>
++
++#pragma once
++
++// Relative to the user's home directory. The PIN file holds the crypt(3) hash of the PIN, written by the Screen Locking settings.
++// The failures file holds the number of wrong PINs in a row and the time of the last one, written by pam_kscreenlocker_pin.
++#define KSCREENLOCKER_PIN_DIR ".local/share/kscreenlocker"
++#define KSCREENLOCKER_PIN_FILE KSCREENLOCKER_PIN_DIR "/pin"
++#define KSCREENLOCKER_PIN_FAILURES_FILE KSCREENLOCKER_PIN_DIR "/pin-failures"
+diff --git a/greeter/pin/pam_kscreenlocker_pin.c b/greeter/pin/pam_kscreenlocker_pin.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..41529cd36c59eafa277050e231e79214cb246481
+--- /dev/null
++++ b/greeter/pin/pam_kscreenlocker_pin.c
+@@ -0,0 +1,151 @@
++// SPDX-License-Identifier: LGPL-2.1-only OR LGPL-3.0-only OR LicenseRef-KDE-Accepted-LGPL
++// SPDX-FileCopyrightText: 2026 Niccolò Venerandi <niccolo@venerandi.com>
++
++#define PAM_SM_AUTH
++
++#include <crypt.h>
++#include <fcntl.h>
++#include <libintl.h>
++#include <limits.h>
++#include <pwd.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/stat.h>
++#include <time.h>
++#include <unistd.h>
++
++#include <security/pam_ext.h>
++#include <security/pam_modules.h>
++
++#include "kscreenlocker_pin.h"
++
++#define i18n(text) dgettext(TRANSLATION_DOMAIN, text)
++
++enum {
++    MaxFailures = 5, // wrong PINs in a row before the PIN is refused for LockoutSeconds
++    LockoutSeconds = 5 * 60,
++};
++
++static int openInHome(const struct passwd *pw, const char *file, int flags)
++{
++    char path[PATH_MAX];
++    if (snprintf(path, sizeof(path), "%s/%s", pw->pw_dir, file) >= (int)sizeof(path)) {
++        return -1;
++    }
++    return open(path, flags | O_NOFOLLOW | O_CLOEXEC, 0600);
++}
++
++// Only a hash that belongs to the user and that nobody else can change counts
++static int readHash(const struct passwd *pw, char *hash, size_t size)
++{
++    const int fd = openInHome(pw, KSCREENLOCKER_PIN_FILE, O_RDONLY);
++    if (fd < 0) {
++        return 0;
++    }
++    struct stat st;
++    ssize_t length = -1;
++    if (fstat(fd, &st) == 0 && st.st_uid == pw->pw_uid && !(st.st_mode & (S_IWGRP | S_IWOTH))) {
++        length = read(fd, hash, size - 1);
++    }
++    close(fd);
++    if (length <= 0) {
++        return 0;
++    }
++    hash[length] = '\0';
++    hash[strcspn(hash, "\n")] = '\0';
++    return hash[0] != '\0';
++}
++
++static void readFailures(const struct passwd *pw, int *count, long long *last)
++{
++    *count = 0;
++    *last = 0;
++    const int fd = openInHome(pw, KSCREENLOCKER_PIN_FAILURES_FILE, O_RDONLY);
++    if (fd < 0) {
++        return;
++    }
++    char buffer[64];
++    const ssize_t length = read(fd, buffer, sizeof(buffer) - 1);
++    close(fd);
++    if (length <= 0) {
++        return;
++    }
++    buffer[length] = '\0';
++    if (sscanf(buffer, "%d %lld", count, last) != 2) {
++        *count = 0;
++        *last = 0;
++    }
++}
++
++static void writeFailures(const struct passwd *pw, int count, long long last)
++{
++    const int fd = openInHome(pw, KSCREENLOCKER_PIN_FAILURES_FILE, O_WRONLY | O_CREAT | O_TRUNC);
++    if (fd < 0) {
++        return;
++    }
++    dprintf(fd, "%d %lld\n", count, last);
++    close(fd);
++}
++
++PAM_EXTERN int pam_sm_authenticate(pam_handle_t *pamh, int flags, int argc, const char **argv)
++{
++    (void)flags;
++    (void)argc;
++    (void)argv;
++
++    const char *user = NULL;
++    if (pam_get_user(pamh, &user, NULL) != PAM_SUCCESS || !user) {
++        return PAM_USER_UNKNOWN;
++    }
++    const struct passwd *pw = getpwnam(user);
++    if (!pw) {
++        return PAM_USER_UNKNOWN;
++    }
++
++    char hash[CRYPT_OUTPUT_SIZE];
++    if (!readHash(pw, hash, sizeof(hash))) {
++        return PAM_AUTHINFO_UNAVAIL;
++    }
++
++    bindtextdomain(TRANSLATION_DOMAIN, LOCALE_DIR);
++    const char *pin = NULL;
++    int result = pam_get_authtok(pamh, PAM_AUTHTOK, &pin, i18n("PIN:"));
++    if (result != PAM_SUCCESS) {
++        return result;
++    }
++
++    int failures = 0;
++    long long lastFailure = 0;
++    readFailures(pw, &failures, &lastFailure);
++    const long long now = time(NULL);
++    if (failures >= MaxFailures && now - lastFailure < LockoutSeconds) {
++        pam_error(pamh, "%s", i18n("Too many wrong PINs. Use your password, or try again in a few minutes."));
++        return PAM_MAXTRIES;
++    }
++
++    struct crypt_data *data = calloc(1, sizeof(struct crypt_data));
++    if (!data) {
++        return PAM_BUF_ERR;
++    }
++    const char *candidate = crypt_r(pin, hash, data);
++    const int matches = candidate && candidate[0] != '*' && strcmp(candidate, hash) == 0;
++    explicit_bzero(data, sizeof(struct crypt_data));
++    free(data);
++
++    if (matches) {
++        writeFailures(pw, 0, 0);
++        return PAM_SUCCESS;
++    }
++    writeFailures(pw, failures >= MaxFailures ? 1 : failures + 1, now);
++    return PAM_AUTH_ERR;
++}
++
++PAM_EXTERN int pam_sm_setcred(pam_handle_t *pamh, int flags, int argc, const char **argv)
++{
++    (void)pamh;
++    (void)flags;
++    (void)argc;
++    (void)argv;
++    return PAM_SUCCESS;
++}
+diff --git a/greeter/worker/CMakeLists.txt b/greeter/worker/CMakeLists.txt
+index 5d65e80e3a5b229d69ee48b7c1673b8d997ca60a..8e7e770ba15bea1b73a84bd6979d268e58834516 100644
+--- a/greeter/worker/CMakeLists.txt
++++ b/greeter/worker/CMakeLists.txt
+@@ -7,6 +7,10 @@ if(CMAKE_VERSION VERSION_GREATER_EQUAL 4.2)
+         TYPE STRING
+         HELP "The PAM service to use for password authentication. CANNOT be disabled!"
+         VALUE "kde")
++    set(CACHE{KSCREENLOCKER_PAM_PIN_SERVICE}
++        TYPE STRING
++        HELP "The PAM service to use for PIN authentication. 'disabled' to disable"
++        VALUE "kde-pin")
+     set(CACHE{KSCREENLOCKER_PAM_FINGERPRINT_SERVICE}
+         TYPE STRING
+         HELP "The PAM service to use for fingerprint authentication. 'disabled' to disable"
+@@ -26,6 +30,7 @@ if(CMAKE_VERSION VERSION_GREATER_EQUAL 4.2)
+ else()
+     # This can be dropped once our FreeBSD CI has 4.2+ (which should be around Plasma 6.9)
+     set(KSCREENLOCKER_PAM_PASSWORD_SERVICE "kde" CACHE STRING "The PAM service to use for password authentication. CANNOT be disabled!")
++    set(KSCREENLOCKER_PAM_PIN_SERVICE "kde-pin" CACHE STRING "The PAM service to use for PIN authentication. 'disabled' to disable")
+     set(KSCREENLOCKER_PAM_FINGERPRINT_SERVICE "kde-fingerprint" CACHE STRING "The PAM service to use for fingerprint authentication. 'disabled' to disable")
+     set(KSCREENLOCKER_PAM_SMARTCARD_SERVICE "kde-smartcard" CACHE STRING "The PAM service to use for smartcard authentication. 'disabled' to disable")
+     set(KSCREENLOCKER_PAM_FACE_SERVICE "kde-face" CACHE STRING "The PAM service to use for face authentication. 'disabled' to disable")
+diff --git a/greeter/worker/config-worker.h.in b/greeter/worker/config-worker.h.in
+index df26e934cd9ee8384d3b45a1ab287007d328658e..47d70021d78aa1e33a5ca4eb818e3b0392b8ca04 100644
+--- a/greeter/worker/config-worker.h.in
++++ b/greeter/worker/config-worker.h.in
+@@ -8,6 +8,9 @@
+ constexpr auto KSCREENLOCKER_PAM_PASSWORD_SERVICE = QLatin1String("@KSCREENLOCKER_PAM_PASSWORD_SERVICE@");
+ static_assert(!KSCREENLOCKER_PAM_PASSWORD_SERVICE.isEmpty(), "KSCREENLOCKER_PAM_PASSWORD_SERVICE must be defined");
+ 
++constexpr auto KSCREENLOCKER_PAM_PIN_SERVICE = QLatin1String("@KSCREENLOCKER_PAM_PIN_SERVICE@");
++static_assert(!KSCREENLOCKER_PAM_PIN_SERVICE.isEmpty(), "KSCREENLOCKER_PAM_PIN_SERVICE must be defined");
++
+ constexpr auto KSCREENLOCKER_PAM_FINGERPRINT_SERVICE = QLatin1String("@KSCREENLOCKER_PAM_FINGERPRINT_SERVICE@");
+ static_assert(!KSCREENLOCKER_PAM_FINGERPRINT_SERVICE.isEmpty(), "KSCREENLOCKER_PAM_FINGERPRINT_SERVICE must be defined");
+ 
+diff --git a/kcm/CMakeLists.txt b/kcm/CMakeLists.txt
+index 4254d44b06c30a12d168b6e1cc23435e2b6a3105..7f35dce7bf745db7018f25d55f81b8206bdc90a7 100644
+--- a/kcm/CMakeLists.txt
++++ b/kcm/CMakeLists.txt
+@@ -19,4 +19,8 @@ target_link_libraries(kcm_screenlocker PRIVATE
+     KF6::KCMUtilsQuick # KQuickManagedConfigModule
+     KF6::I18n
+     KF6::GlobalAccel
++    WorkerInterface
+ )
++if(HAVE_LIBXCRYPT)
++    target_link_libraries(kcm_screenlocker PRIVATE PkgConfig::LIBXCRYPT)
++endif()
+diff --git a/kcm/kcm.cpp b/kcm/kcm.cpp
+index 64b439375e33fa7226f71921a376bedd099aae61..f5a03379bafe8786afaaaa2b276d50f7b3a1e8e1 100644
+--- a/kcm/kcm.cpp
++++ b/kcm/kcm.cpp
+@@ -7,15 +7,20 @@ SPDX-License-Identifier: GPL-2.0-or-later
+ */
+ #include "kcm.h"
+ #include "appearancesettings.h"
++#include "config-kscreenlocker.h"
++#include "config-worker.h"
++#include "greeter/pin/kscreenlocker_pin.h"
+ #include "kscreenlockerdata.h"
+ #include "screenlocker_interface.h"
+ #include "shell_integration.h"
+ 
++#include <KConfigGroup>
+ #include <KConfigLoader>
+ #include <KConfigPropertyMap>
+ #include <KGlobalAccel>
+ #include <KLocalizedString>
+ #include <KPluginFactory>
++#include <KSharedConfig>
+ 
+ #include <QDBusArgument>
+ #include <QDBusConnection>
+@@ -25,7 +30,16 @@ SPDX-License-Identifier: GPL-2.0-or-later
+ #include <QDBusPendingCallWatcher>
+ #include <QDBusPendingReply>
+ #include <QDBusVariant>
++#include <QDir>
++#include <QFile>
+ #include <QList>
++#include <QSaveFile>
++
++#if HAVE_LIBXCRYPT
++#include <crypt.h>
++#endif
++
++using namespace Qt::StringLiterals;
+ 
+ using NMVariantMapMap = QMap<QString, QVariantMap>;
+ Q_DECLARE_METATYPE(NMVariantMapMap)
+@@ -34,6 +48,19 @@ static const QString s_nmService = QStringLiteral("org.freedesktop.NetworkManage
+ 
+ K_PLUGIN_FACTORY_WITH_JSON(ScreenLockerKcmFactory, "kcm_screenlocker.json", registerPlugin<ScreenLockerKcm>(); registerPlugin<KScreenLockerData>();)
+ 
++namespace
++{
++KConfigGroup authenticatorsGroup()
++{
++    return KSharedConfig::openConfig(u"kscreenlockerrc"_s)->group(u"Authenticators"_s);
++}
++
++QString pinPath(const char *file)
++{
++    return QDir::home().filePath(QString::fromLatin1(file));
++}
++}
++
+ ScreenLockerKcm::ScreenLockerKcm(QObject *parent, const KPluginMetaData &data)
+     : KQuickManagedConfigModule(parent, data)
+     , m_appearanceSettings(new AppearanceSettings(this))
+@@ -216,6 +243,60 @@ KConfigPropertyMap *ScreenLockerKcm::shellConfiguration() const
+     return m_appearanceSettings->shellConfiguration();
+ }
+ 
++bool ScreenLockerKcm::isPinSupported() const
++{
++#if HAVE_LIBXCRYPT
++    // Only offer the PIN when the system has set up the PAM service that checks it
++    return QFile::exists(u"/etc/pam.d/"_s + KSCREENLOCKER_PAM_PIN_SERVICE) || QFile::exists(u"/usr/lib/pam.d/"_s + KSCREENLOCKER_PAM_PIN_SERVICE);
++#else
++    return false;
++#endif
++}
++
++bool ScreenLockerKcm::hasPin() const
++{
++    return authenticatorsGroup().readEntry("Pin", false);
++}
++
++void ScreenLockerKcm::setPin(const QString &pin)
++{
++#if HAVE_LIBXCRYPT
++    char setting[CRYPT_GENSALT_OUTPUT_SIZE];
++    auto data = std::make_unique<crypt_data>();
++    const char *hash = crypt_gensalt_rn(nullptr, 0, nullptr, 0, setting, sizeof(setting)) ? crypt_r(pin.toUtf8().constData(), setting, data.get()) : nullptr;
++    if (!hash || hash[0] == '*') {
++        qWarning() << "Could not hash the PIN";
++        return;
++    }
++
++    QDir::home().mkpath(QString::fromLatin1(KSCREENLOCKER_PIN_DIR));
++    QSaveFile file(pinPath(KSCREENLOCKER_PIN_FILE));
++    if (!file.open(QIODevice::WriteOnly) || !file.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner) || file.write(hash) < 0 || !file.commit()) {
++        qWarning() << "Could not save the PIN:" << file.errorString();
++        return;
++    }
++    QFile::remove(pinPath(KSCREENLOCKER_PIN_FAILURES_FILE));
++
++    auto group = authenticatorsGroup();
++    group.writeEntry("Pin", true);
++    group.sync();
++    Q_EMIT hasPinChanged();
++#else
++    Q_UNUSED(pin)
++#endif
++}
++
++void ScreenLockerKcm::removePin()
++{
++    QFile::remove(pinPath(KSCREENLOCKER_PIN_FILE));
++    QFile::remove(pinPath(KSCREENLOCKER_PIN_FAILURES_FILE));
++
++    auto group = authenticatorsGroup();
++    group.deleteEntry("Pin");
++    group.sync();
++    Q_EMIT hasPinChanged();
++}
++
+ KScreenSaverSettings *ScreenLockerKcm::settings() const
+ {
+     return &KScreenSaverSettings::getInstance();
+diff --git a/kcm/kcm.h b/kcm/kcm.h
+index 2e6a318dc76017b096e8aed49eed6975e4fb5f78..e31772482ebd83a108c0ec446189fc76fa3e514b 100644
+--- a/kcm/kcm.h
++++ b/kcm/kcm.h
+@@ -39,12 +39,18 @@ public:
+     Q_PROPERTY(QString currentWallpaper READ currentWallpaper NOTIFY currentWallpaperChanged)
+     Q_PROPERTY(bool isDefaultsAppearance READ isDefaultsAppearance NOTIFY isDefaultsAppearanceChanged)
+     Q_PROPERTY(QVariantList networks READ networks NOTIFY networksChanged)
++    Q_PROPERTY(bool pinSupported READ isPinSupported CONSTANT)
++    Q_PROPERTY(bool hasPin READ hasPin NOTIFY hasPinChanged)
+ 
+     Q_INVOKABLE QList<WallpaperInfo> availableWallpaperPlugins()
+     {
+         return KScreenSaverSettings::getInstance().availableWallpaperPlugins();
+     }
+ 
++    // The PIN is written right away, like a password change, and checked by the PIN PAM service
++    Q_INVOKABLE void setPin(const QString &pin);
++    Q_INVOKABLE void removePin();
++
+     KScreenSaverSettings *settings() const;
+     QUrl shellConfigFile() const;
+     QUrl wallpaperConfigFile() const;
+@@ -52,6 +58,8 @@ public:
+     QString currentWallpaper() const;
+     bool isDefaultsAppearance() const;
+     QVariantList networks() const;
++    bool isPinSupported() const;
++    bool hasPin() const;
+ 
+ public Q_SLOTS:
+     void load() override;
+@@ -71,6 +79,7 @@ Q_SIGNALS:
+     void isDefaultsAppearanceChanged();
+ 
+     void networksChanged();
++    void hasPinChanged();
+ 
+     /**
+      * Emitted when the load function is called.
+diff --git a/kcm/ui/UnlockPinDialog.qml b/kcm/ui/UnlockPinDialog.qml
+new file mode 100644
+index 0000000000000000000000000000000000000000..212acef4e8c69068f90090423c5f6d9660f979a6
+--- /dev/null
++++ b/kcm/ui/UnlockPinDialog.qml
+@@ -0,0 +1,57 @@
++/*
++    SPDX-FileCopyrightText: 2026 Niccolò Venerandi <niccolo@venerandi.com>
++
++    SPDX-License-Identifier: GPL-2.0-only OR GPL-3.0-only OR LicenseRef-KDE-Accepted-GPL
++*/
++
++import QtQuick
++import QtQuick.Layouts
++import QtQuick.Controls as QQC2
++import org.kde.kirigami as Kirigami
++
++Kirigami.Dialog {
++    id: root
++
++    readonly property string pin: pinField.text
++    readonly property bool acceptable: pinField.text.length > 0 && pinField.text === confirmField.text
++
++    title: i18nc("@title:window", "Set Unlock PIN")
++    padding: Kirigami.Units.largeSpacing
++    preferredWidth: Kirigami.Units.gridUnit * 20
++    standardButtons: Kirigami.Dialog.Ok | Kirigami.Dialog.Cancel
++    showCloseButton: false
++
++    onOpened: {
++        pinField.clear();
++        confirmField.clear();
++        pinField.forceActiveFocus();
++    }
++
++    Component.onCompleted: standardButton(Kirigami.Dialog.Ok).enabled = Qt.binding(() => root.acceptable)
++
++    Kirigami.FormLayout {
++        Kirigami.PasswordField {
++            id: pinField
++            Kirigami.FormData.label: i18nc("@label:textbox", "PIN:")
++            placeholderText: ""
++            Keys.onReturnPressed: confirmField.forceActiveFocus()
++        }
++        Kirigami.PasswordField {
++            id: confirmField
++            Kirigami.FormData.label: i18nc("@label:textbox", "Confirm PIN:")
++            placeholderText: ""
++            Keys.onReturnPressed: {
++                if (root.acceptable) {
++                    root.accept();
++                }
++            }
++        }
++        QQC2.Label {
++            Layout.fillWidth: true
++            visible: confirmField.text.length >= pinField.text.length && confirmField.text.length > 0 && !root.acceptable
++            text: i18nc("@info", "The PINs do not match.")
++            color: Kirigami.Theme.negativeTextColor
++            wrapMode: Text.Wrap
++        }
++    }
++}
+diff --git a/kcm/ui/main.qml b/kcm/ui/main.qml
+index 1f56eb7d29f06c12e7ee4f064523763105dbd2d5..45e192d8aca27a97634a66c7b90044bd57326e46 100644
+--- a/kcm/ui/main.qml
++++ b/kcm/ui/main.qml
+@@ -286,6 +286,40 @@ KCM.SimpleKCM {
+                     }
+                 }
+             }
++
++            Kirigami.FormEntry {
++                visible: kcm.pinSupported
++                title: i18nc("@label", "Unlock PIN:")
++                subtitle: i18nc("@info", "Unlocks the screen instead of your password, which keeps working too.")
++                contentItem: RowLayout {
++                    spacing: Kirigami.Units.smallSpacing
++
++                    QQC2.Button {
++                        text: kcm.hasPin ? i18nc("@action:button", "Change PIN…") : i18nc("@action:button", "Set PIN…")
++                        icon.name: "input-dialpad-symbolic"
++                        onClicked: {
++                            customDurationPromptDialogLoader.load(unlockPinDialogComponent);
++                            customDurationPromptDialogLoader.item.open();
++                        }
++
++                        Component {
++                            id: unlockPinDialogComponent
++
++                            UnlockPinDialog {
++                                parent: QQC2.Overlay.overlay
++                                onAccepted: kcm.setPin(pin)
++                            }
++                        }
++                    }
++
++                    QQC2.Button {
++                        visible: kcm.hasPin
++                        text: i18nc("@action:button", "Remove PIN")
++                        icon.name: "edit-delete-remove-symbolic"
++                        onClicked: kcm.removePin()
++                    }
++                }
++            }
+         }
+ 
+         Kirigami.FormGroup {
+

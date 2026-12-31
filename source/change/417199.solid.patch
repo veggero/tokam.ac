@@ -1,0 +1,65 @@
+From 42a9abacb80583e618365e18399acbab1f2cac93 Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Fri, 25 Dec 2026 21:29:53 +0000
+Subject: [PATCH] udisks: refresh block and drive properties when a filesystem appears
+
+When a disc was burned without ejecting it, udisks announced its new
+filesystem before the changed label and blank state, so the disc was
+re-added as a blank disc. Re-read Block and the drive's state first.
+
+BUG: 417199
+---
+diff --git a/src/solid/devices/backends/udisks2/udisksmanager.cpp b/src/solid/devices/backends/udisks2/udisksmanager.cpp
+index 717bab858844eb39154c529f8a329020da9d5c2b..38faabca3a4bed4e8bbf5c31e0bfa89f77387036 100644
+--- a/src/solid/devices/backends/udisks2/udisksmanager.cpp
++++ b/src/solid/devices/backends/udisks2/udisksmanager.cpp
+@@ -213,9 +213,8 @@ void Manager::slotInterfacesAdded(const QDBusObjectPath &object_path, const Vari
+ 
+     // We need to re-fetch all existing interfaces to ensure by the time we emit "add" for FileSystem
+     // the rest is up to date (e.g. if Loop gets updated after we gained FileSystem) some propertes aren't updated yet.
+-    // We'll skip Block as every device we are interested in will be a Block device.
+-    QStringList oldInterfaces = cachedIt->keys();
+-    oldInterfaces.removeOne(QStringLiteral(UD2_DBUS_INTERFACE_BLOCK));
++    // This includes Block, e.g. the label of a disc that was just burned.
++    const QStringList oldInterfaces = cachedIt->keys();
+ 
+     for (auto it = interfaces_and_properties.begin(), end = interfaces_and_properties.end(); it != end; ++it) {
+         // Filters generic DBus interfaces.
+@@ -225,19 +224,29 @@ void Manager::slotInterfacesAdded(const QDBusObjectPath &object_path, const Vari
+         cachedIt->insert(it.key(), Utils::sanitizeValue(it.value()));
+     }
+ 
+-    for (const QString &interface : oldInterfaces) {
+-        QDBusMessage call = QDBusMessage::createMethodCall(QStringLiteral(UD2_DBUS_SERVICE), udi, QStringLiteral(DBUS_INTERFACE_PROPS), QStringLiteral("GetAll"));
+-        call.setArguments({interface});
+-        QDBusReply<QVariantMap> reply = QDBusConnection::systemBus().call(call);
+-        if (reply.isValid()) {
+-            cachedIt->insert(interface, Utils::sanitizeValue(reply.value()));
++    const auto refetchInterfaces = [this](const QString &path, const QStringList &interfaces) {
++        for (const QString &interface : interfaces) {
++            QDBusMessage call =
++                QDBusMessage::createMethodCall(QStringLiteral(UD2_DBUS_SERVICE), path, QStringLiteral(DBUS_INTERFACE_PROPS), QStringLiteral("GetAll"));
++            call.setArguments({interface});
++            QDBusReply<QVariantMap> reply = QDBusConnection::systemBus().call(call);
++            if (reply.isValid()) {
++                m_cache[path].insert(interface, Utils::sanitizeValue(reply.value()));
++            }
+         }
++    };
++
++    refetchInterfaces(udi, oldInterfaces);
++
++    // Whether an optical disc is blank and what it contains are properties of its drive, refresh them as well.
++    Device device(this, udi);
++    if (device.mightBeOpticalDisc()) {
++        refetchInterfaces(device.drivePath(), {QStringLiteral(UD2_DBUS_INTERFACE_DRIVE)});
+     }
+ 
+     bool isNewDevice = !m_devices.contains(udi);
+     if (isNewDevice) {
+         // Check if it is an empty optical drive, and if so, ignore it.
+-        Device device(this, udi);
+         if (device.mightBeOpticalDisc() && !device.isOpticalDisc()) {
+             qCDebug(UDISKS2) << "\tIt's a new empty optical drive, ignoring";
+             isNewDevice = false;
+

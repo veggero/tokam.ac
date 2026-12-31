@@ -1,0 +1,984 @@
+From 3a37c02dfc9a19617a2a45d0bc1cf5a68711f4d5 Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Thu, 24 Dec 2026 12:20:39 +0000
+Subject: [PATCH] KWindowEffects: Use one filter for what is behind and around a window
+
+setVeil() could only blur what is around a window and change its saturation, and
+setBackgroundFilter() only had three color functions in a fixed order. Now both
+have a blur and a matrix for the colors, which can be all color functions of CSS
+in any order. setVeil() is called setSurroundingFilter(), as it isn't always a
+veil.
+
+This also removes setOriginPicture(). A picture of an item for every frame in
+which it changes is a lot of effort for the few pixels around an icon.
+---
+diff --git a/autotests/kwindoweffects_plugin_test.cpp b/autotests/kwindoweffects_plugin_test.cpp
+index b30d3278aa665312938a8d8ec712b6cd5ec71157..520c70a4694bf94a2a99349899ac869a7bfbb37b 100644
+--- a/autotests/kwindoweffects_plugin_test.cpp
++++ b/autotests/kwindoweffects_plugin_test.cpp
+@@ -71,9 +71,9 @@ void KWindowEffectsPluginTest::testNewFunctions()
+ 
+     // It doesn't know about the description of windows.
+     KWindowEffects::setShape(&window, KWindowEffects::RoundedRect{.rect = QRectF(0, 0, 10, 10)});
+-    KWindowEffects::setBackgroundFilter(&window, KWindowEffects::BackgroundFilter{.blurRadius = 40});
++    KWindowEffects::setBackgroundFilter(&window, KWindowEffects::Filter{.blurRadius = 40});
+     KWindowEffects::setOrigin(&window, KWindowEffects::RoundedRect{.rect = QRectF(10, 20, 30, 40)});
+-    KWindowEffects::setVeil(&window, KWindowEffects::Veil{.reach = 100});
++    KWindowEffects::setSurroundingFilter(&window, KWindowEffects::Filter{.blurRadius = 2}, 100);
+     QCOMPARE(s_slideCount, 1);
+     QCOMPARE(s_otherCount, 0);
+ }
+diff --git a/autotests/kwindoweffects_wayland_test.cpp b/autotests/kwindoweffects_wayland_test.cpp
+index 95bdb384982bca80f3ac381073bdd03a77b2b39a..e915bad38850b7b3f3637bec0b38aa8304698575 100644
+--- a/autotests/kwindoweffects_wayland_test.cpp
++++ b/autotests/kwindoweffects_wayland_test.cpp
+@@ -17,6 +17,7 @@
+ 
+ #include <algorithm>
+ #include <array>
++#include <cstring>
+ #include <memory>
+ #include <optional>
+ #include <ranges>
+@@ -31,25 +32,16 @@
+ 
+ using namespace Qt::StringLiterals;
+ 
+-using KWindowEffects::BackgroundFilter;
++using KWindowEffects::Filter;
+ using KWindowEffects::RoundedRect;
+-using KWindowEffects::Veil;
+-
+-struct OriginPicture {
+-    QRectF rect;
+-    QSize size;
+-    QRgb color = 0;
+-
+-    bool operator==(const OriginPicture &other) const = default;
+-};
+ 
+ // What a client has told about a surface
+ struct Description {
+     std::optional<RoundedRect> shape;
+-    std::optional<BackgroundFilter> backgroundFilter;
++    std::optional<Filter> backgroundFilter;
+     std::optional<RoundedRect> origin;
+-    std::optional<Veil> veil;
+-    std::optional<OriginPicture> originPicture; // of a popup on this surface
++    std::optional<Filter> surroundingFilter;
++    qreal surroundingReach = 0;
+ 
+     bool operator==(const Description &other) const = default;
+ };
+@@ -64,7 +56,7 @@ struct Shadow {
+ 
+ /*!
+  * Just enough of a compositor for a Qt client to map windows, and for the test to see how
+- * the windows are described. It runs in its own thread, as Qt blocks waiting for it.
++ * the popups are described. It runs in its own thread, as Qt blocks waiting for it.
+  */
+ class MockCompositor
+ {
+@@ -72,12 +64,11 @@ public:
+     MockCompositor();
+     ~MockCompositor();
+ 
+-    // The descriptions of the mapped windows, as of their last commit
++    // The descriptions of the mapped popups, as of their last commit
+     QList<Description> popups() const;
+-    QList<Description> toplevels() const;
+     int surfaceEffectsObjectCount() const;
+-    // How often a veil was set or unset, for all surfaces
+-    int veilRequestCount() const;
++    // How often a surrounding filter was set or unset, for all surfaces
++    int surroundingFilterRequestCount() const;
+     // The last committed shadow
+     std::optional<Shadow> shadow() const;
+ 
+@@ -94,7 +85,7 @@ private:
+         Description pending = {};
+         Description current = {};
+         wl_resource *surfaceEffects = nullptr;
+-        int veilRequests = 0;
++        int surroundingFilterRequests = 0;
+     };
+ 
+     template<typename T>
+@@ -115,7 +106,6 @@ private:
+     }
+ 
+     void commit(Surface *surface);
+-    QList<Description> descriptions(bool popups) const;
+ 
+     static const struct wl_compositor_interface s_compositor;
+     static const struct wl_surface_interface s_surface;
+@@ -312,6 +302,19 @@ static RoundedRect roundedRect(wl_resource *resource, const std::array<wl_fixed_
+     };
+ }
+ 
++static Filter filterFrom(wl_fixed_t radius, const wl_array *colors)
++{
++    std::array<float, 16> matrix{};
++    matrix[15] = 1;
++    if (colors->size == 12 * sizeof(float)) {
++        std::memcpy(matrix.data(), colors->data, colors->size);
++    }
++    return Filter{
++        .blurRadius = wl_fixed_to_double(radius),
++        .colors = QMatrix4x4(matrix.data()),
++    };
++}
++
+ const struct org_kde_plasma_surface_effects_v1_interface MockCompositor::s_surfaceEffects = {
+     .destroy = destroyResource,
+     .set_shape =
+@@ -323,13 +326,8 @@ const struct org_kde_plasma_surface_effects_v1_interface MockCompositor::s_surfa
+             get<Surface>(resource)->pending.shape.reset();
+         },
+     .set_background_filter =
+-        [](wl_client *, wl_resource *resource, wl_fixed_t radius, wl_fixed_t saturation, wl_fixed_t contrast, wl_fixed_t brightness) {
+-            get<Surface>(resource)->pending.backgroundFilter = BackgroundFilter{
+-                .blurRadius = wl_fixed_to_double(radius),
+-                .saturation = wl_fixed_to_double(saturation),
+-                .contrast = wl_fixed_to_double(contrast),
+-                .brightness = wl_fixed_to_double(brightness),
+-            };
++        [](wl_client *, wl_resource *resource, wl_fixed_t radius, wl_array *colors) {
++            get<Surface>(resource)->pending.backgroundFilter = filterFrom(radius, colors);
+         },
+     .unset_background_filter =
+         [](wl_client *, wl_resource *resource) {
+@@ -347,37 +345,17 @@ const struct org_kde_plasma_surface_effects_v1_interface MockCompositor::s_surfa
+         [](wl_client *, wl_resource *resource) {
+             get<Surface>(resource)->pending.origin.reset();
+         },
+-    .set_veil =
+-        [](wl_client *, wl_resource *resource, wl_fixed_t reach, wl_fixed_t blurRadius, wl_fixed_t saturation) {
+-            ++get<Surface>(resource)->veilRequests;
+-            get<Surface>(resource)->pending.veil = Veil{
+-                .reach = wl_fixed_to_double(reach),
+-                .blurRadius = wl_fixed_to_double(blurRadius),
+-                .saturation = wl_fixed_to_double(saturation),
+-            };
++    .set_surrounding_filter =
++        [](wl_client *, wl_resource *resource, wl_fixed_t reach, wl_fixed_t radius, wl_array *colors) {
++            ++get<Surface>(resource)->surroundingFilterRequests;
++            get<Surface>(resource)->pending.surroundingFilter = filterFrom(radius, colors);
++            get<Surface>(resource)->pending.surroundingReach = wl_fixed_to_double(reach);
+         },
+-    .unset_veil =
++    .unset_surrounding_filter =
+         [](wl_client *, wl_resource *resource) {
+-            ++get<Surface>(resource)->veilRequests;
+-            get<Surface>(resource)->pending.veil.reset();
+-        },
+-    .set_origin_picture =
+-        [](wl_client *, wl_resource *resource, wl_resource *originOf, wl_resource *buffer, wl_fixed_t x, wl_fixed_t y, wl_fixed_t width, wl_fixed_t height) {
+-            if (get<Surface>(resource)->popup || !get<Surface>(originOf)->popup) {
+-                wl_resource_post_error(resource, WL_DISPLAY_ERROR_INVALID_METHOD, "the popups of this test belong to a toplevel");
+-                return;
+-            }
+-            auto &picture = get<Surface>(resource)->pending.originPicture;
+-            if (!buffer) {
+-                picture.reset();
+-                return;
+-            }
+-            wl_shm_buffer *shmBuffer = wl_shm_buffer_get(buffer);
+-            picture = OriginPicture{
+-                .rect = QRectF(wl_fixed_to_double(x), wl_fixed_to_double(y), wl_fixed_to_double(width), wl_fixed_to_double(height)),
+-                .size = QSize(wl_shm_buffer_get_width(shmBuffer), wl_shm_buffer_get_height(shmBuffer)),
+-                .color = *static_cast<QRgb *>(wl_shm_buffer_get_data(shmBuffer)),
+-            };
++            ++get<Surface>(resource)->surroundingFilterRequests;
++            get<Surface>(resource)->pending.surroundingFilter.reset();
++            get<Surface>(resource)->pending.surroundingReach = 0;
+         },
+ };
+ 
+@@ -513,21 +491,11 @@ void MockCompositor::commit(Surface *surface)
+ }
+ 
+ QList<Description> MockCompositor::popups() const
+-{
+-    return descriptions(true);
+-}
+-
+-QList<Description> MockCompositor::toplevels() const
+-{
+-    return descriptions(false);
+-}
+-
+-QList<Description> MockCompositor::descriptions(bool popups) const
+ {
+     QMutexLocker lock(&m_mutex);
+     QList<Description> ret;
+     for (const Surface *surface : m_surfaces) {
+-        if (surface->popup == popups && surface->mapped) {
++        if (surface->popup && surface->mapped) {
+             ret.append(surface->current);
+         }
+     }
+@@ -542,12 +510,12 @@ int MockCompositor::surfaceEffectsObjectCount() const
+     });
+ }
+ 
+-int MockCompositor::veilRequestCount() const
++int MockCompositor::surroundingFilterRequestCount() const
+ {
+     QMutexLocker lock(&m_mutex);
+     int ret = 0;
+     for (const Surface *surface : m_surfaces) {
+-        ret += surface->veilRequests;
++        ret += surface->surroundingFilterRequests;
+     }
+     return ret;
+ }
+@@ -585,9 +553,6 @@ private Q_SLOTS:
+     void testUnset();
+     void testUnchanged();
+     void testOffscreenParent();
+-    void testOriginPicture();
+-    void testOriginPictureOnPreviousParent();
+-    void testOriginPictureNotNeeded();
+     void testShadow_data();
+     void testShadow();
+ 
+@@ -635,8 +600,8 @@ static const RoundedRect s_shape{
+     .bottomLeftRadius = 7.5,
+ };
+ static const RoundedRect s_origin{.rect = QRectF(10, 20.5, 30, 40), .topLeftRadius = 6};
+-static const BackgroundFilter s_filter{.blurRadius = 40, .saturation = 1.5, .contrast = 1.25, .brightness = 0.75};
+-static const Veil s_veil{.reach = 200, .blurRadius = 2, .saturation = 0.75};
++static const Filter s_filter{.blurRadius = 40, .colors = QMatrix4x4(0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1.1, 1.2, -1.3, 0, 0, 0, 1)};
++static const Filter s_surroundingFilter{.blurRadius = 2, .colors = QMatrix4x4(0.5, 0, 0, 0.1, 0, 0.5, 0, 0.2, 0, 0, 0.5, 0.3, 0, 0, 0, 1)};
+ 
+ void KWindowEffectsWaylandTest::testBeforeShow()
+ {
+@@ -646,9 +611,9 @@ void KWindowEffectsWaylandTest::testBeforeShow()
+     KWindowEffects::setShape(m_popup.get(), s_shape);
+     KWindowEffects::setBackgroundFilter(m_popup.get(), s_filter);
+     KWindowEffects::setOrigin(m_popup.get(), s_origin);
+-    KWindowEffects::setVeil(m_popup.get(), s_veil);
++    KWindowEffects::setSurroundingFilter(m_popup.get(), s_surroundingFilter, 200);
+     m_popup->show();
+-    QTRY_COMPARE(s_mockCompositor->popups(), QList<Description>({Description{s_shape, s_filter, s_origin, s_veil}}));
++    QTRY_COMPARE(s_mockCompositor->popups(), QList<Description>({Description{s_shape, s_filter, s_origin, s_surroundingFilter, 200}}));
+ }
+ 
+ void KWindowEffectsWaylandTest::testWhileVisible()
+@@ -673,11 +638,11 @@ void KWindowEffectsWaylandTest::testWhileVisible()
+ 
+     KWindowEffects::setOrigin(m_popup.get(), std::nullopt);
+     KWindowEffects::setBackgroundFilter(m_popup.get(), std::nullopt);
+-    KWindowEffects::setVeil(m_popup.get(), Veil{.reach = 100, .blurRadius = 1});
++    KWindowEffects::setSurroundingFilter(m_popup.get(), Filter{.blurRadius = 1}, 100);
+     m_popup->update();
+-    QTRY_COMPARE(s_mockCompositor->popups(), QList<Description>({Description{.veil = Veil{.reach = 100, .blurRadius = 1}}}));
++    QTRY_COMPARE(s_mockCompositor->popups(), QList<Description>({Description{.surroundingFilter = Filter{.blurRadius = 1}, .surroundingReach = 100}}));
+ 
+-    KWindowEffects::setVeil(m_popup.get(), std::nullopt);
++    KWindowEffects::setSurroundingFilter(m_popup.get(), std::nullopt);
+     m_popup->update();
+     QTRY_COMPARE(s_mockCompositor->popups(), QList<Description>({Description{}}));
+     QTRY_COMPARE(s_mockCompositor->surfaceEffectsObjectCount(), 0);
+@@ -702,14 +667,14 @@ void KWindowEffectsWaylandTest::testInvalidValues()
+ {
+     // these would be a protocol error
+     KWindowEffects::setShape(m_popup.get(), RoundedRect{.rect = QRectF(0, 0, 0.001, 40), .topRightRadius = -1, .bottomLeftRadius = 3});
+-    KWindowEffects::setBackgroundFilter(m_popup.get(), BackgroundFilter{.blurRadius = -1, .saturation = -1, .contrast = -1, .brightness = -1});
+-    KWindowEffects::setVeil(m_popup.get(), Veil{.reach = -1, .blurRadius = -1, .saturation = -1});
++    KWindowEffects::setBackgroundFilter(m_popup.get(), Filter{.blurRadius = -1});
++    KWindowEffects::setSurroundingFilter(m_popup.get(), Filter{.blurRadius = -1}, -1);
+     m_popup->show();
+ 
+     const Description expected{
+         .shape = RoundedRect{.rect = QRectF(0, 0, 1.0 / 256, 40), .bottomLeftRadius = 3},
+-        .backgroundFilter = BackgroundFilter{.blurRadius = 0, .saturation = 0, .contrast = 0, .brightness = 0},
+-        .veil = Veil{.reach = 0, .blurRadius = 0, .saturation = 0},
++        .backgroundFilter = Filter{},
++        .surroundingFilter = Filter{},
+     };
+     QTRY_COMPARE(s_mockCompositor->popups(), QList<Description>({expected}));
+ }
+@@ -720,7 +685,7 @@ void KWindowEffectsWaylandTest::testUnset()
+     KWindowEffects::setShape(m_popup.get(), RoundedRect{});
+     KWindowEffects::setOrigin(m_popup.get(), RoundedRect{});
+     KWindowEffects::setBackgroundFilter(m_popup.get(), std::nullopt);
+-    KWindowEffects::setVeil(m_popup.get(), std::nullopt);
++    KWindowEffects::setSurroundingFilter(m_popup.get(), std::nullopt);
+     KWindowEffects::setShape(nullptr, std::nullopt);
+     m_popup->show();
+     QTRY_COMPARE(s_mockCompositor->popups(), QList<Description>({Description{}}));
+@@ -730,33 +695,20 @@ void KWindowEffectsWaylandTest::testUnset()
+ void KWindowEffectsWaylandTest::testUnchanged()
+ {
+     KWindowEffects::setShape(m_popup.get(), s_shape);
+-    KWindowEffects::setVeil(m_popup.get(), s_veil);
++    KWindowEffects::setSurroundingFilter(m_popup.get(), s_surroundingFilter, 200);
+     m_popup->show();
+-    QTRY_COMPARE(s_mockCompositor->popups(), QList<Description>({Description{.shape = s_shape, .veil = s_veil}}));
+-    const int count = s_mockCompositor->veilRequestCount();
++    QTRY_COMPARE(s_mockCompositor->popups(),
++                 QList<Description>({Description{.shape = s_shape, .surroundingFilter = s_surroundingFilter, .surroundingReach = 200}}));
++    const int count = s_mockCompositor->surroundingFilterRequestCount();
+ 
+     // styles set everything again when one thing changes, what is the same isn't sent again
+     KWindowEffects::setShape(m_popup.get(), s_shape);
+     KWindowEffects::setBackgroundFilter(m_popup.get(), std::nullopt);
+-    KWindowEffects::setVeil(m_popup.get(), s_veil);
+-    KWindowEffects::setVeil(m_popup.get(), std::nullopt);
++    KWindowEffects::setSurroundingFilter(m_popup.get(), s_surroundingFilter, 200);
++    KWindowEffects::setSurroundingFilter(m_popup.get(), std::nullopt);
+     m_popup->update();
+     QTRY_COMPARE(s_mockCompositor->popups(), QList<Description>({Description{.shape = s_shape}}));
+-    QCOMPARE(s_mockCompositor->veilRequestCount(), count + 1);
+-}
+-
+-static QImage originPicture(const QColor &color)
+-{
+-    // the first pixel is what the test looks at
+-    QImage image(QSize(15, 30), QImage::Format_ARGB32_Premultiplied);
+-    image.setDevicePixelRatio(1.5);
+-    image.fill(color);
+-    return image;
+-}
+-
+-static void setOriginPicture(QWindow *window, const QColor &color)
+-{
+-    KWindowEffects::setOriginPicture(window, originPicture(color), QPointF(10.5, 20));
++    QCOMPARE(s_mockCompositor->surroundingFilterRequestCount(), count + 1);
+ }
+ 
+ void KWindowEffectsWaylandTest::testOffscreenParent()
+@@ -767,116 +719,11 @@ void KWindowEffectsWaylandTest::testOffscreenParent()
+     m_popup->setTransientParent(&offscreen);
+ 
+     KWindowEffects::setOrigin(m_popup.get(), s_origin);
+-    KWindowEffects::setVeil(m_popup.get(), s_veil);
+     m_popup->show();
+-    QTRY_COMPARE(s_mockCompositor->popups(), QList<Description>({Description{.origin = s_origin, .veil = s_veil}}));
+-
+-    setOriginPicture(m_popup.get(), Qt::red);
+-    m_parent->update();
+-    QTRY_VERIFY(s_mockCompositor->toplevels().first().originPicture);
++    QTRY_COMPARE(s_mockCompositor->popups(), QList<Description>({Description{.origin = s_origin}}));
+     m_popup->destroy();
+ }
+ 
+-void KWindowEffectsWaylandTest::testOriginPicture()
+-{
+-    KWindowEffects::setOrigin(m_popup.get(), s_origin);
+-    KWindowEffects::setVeil(m_popup.get(), s_veil);
+-    m_popup->show();
+-    QTRY_COMPARE(s_mockCompositor->popups().size(), 1);
+-
+-    const QColor color(200, 100, 0, 128);
+-    const OriginPicture expected{.rect = QRectF(10.5, 20, 10, 20), .size = QSize(15, 30), .color = qPremultiply(color.rgba())};
+-    setOriginPicture(m_popup.get(), color);
+-    // it belongs to the next frame of the parent
+-    QTest::qWait(50);
+-    QCOMPARE(s_mockCompositor->toplevels(), QList<Description>({Description{}}));
+-    m_parent->update();
+-    QTRY_COMPARE(s_mockCompositor->toplevels(), QList<Description>({Description{.originPicture = expected}}));
+-
+-    // the parent can have a description of its own that comes and goes
+-    KWindowEffects::setShape(m_parent.get(), s_shape);
+-    m_parent->update();
+-    QTRY_COMPARE(s_mockCompositor->toplevels(), QList<Description>({Description{.shape = s_shape, .originPicture = expected}}));
+-    KWindowEffects::setShape(m_parent.get(), std::nullopt);
+-    m_parent->update();
+-    QTRY_COMPARE(s_mockCompositor->toplevels(), QList<Description>({Description{.originPicture = expected}}));
+-
+-    KWindowEffects::setOriginPicture(m_popup.get(), QImage(), QPointF());
+-    m_parent->update();
+-    QTRY_COMPARE(s_mockCompositor->toplevels(), QList<Description>({Description{}}));
+-
+-    // it's gone together with the popup
+-    setOriginPicture(m_popup.get(), color);
+-    m_parent->update();
+-    QTRY_COMPARE(s_mockCompositor->toplevels(), QList<Description>({Description{.originPicture = expected}}));
+-    m_popup->destroy();
+-    QTRY_COMPARE(s_mockCompositor->surfaceEffectsObjectCount(), 0);
+-    setOriginPicture(m_popup.get(), color);
+-    m_parent->update();
+-    QTRY_COMPARE(s_mockCompositor->toplevels(), QList<Description>({Description{}}));
+-
+-    // and it doesn't matter if the parent goes first
+-    m_popup->show();
+-    QTRY_COMPARE(s_mockCompositor->surfaceEffectsObjectCount(), 2);
+-    m_parent->destroy();
+-    QTRY_VERIFY(s_mockCompositor->toplevels().isEmpty());
+-    setOriginPicture(m_popup.get(), color);
+-}
+-
+-void KWindowEffectsWaylandTest::testOriginPictureOnPreviousParent()
+-{
+-    // both parents have something to describe on their own, so they keep their objects
+-    KWindowEffects::setShape(m_parent.get(), s_shape);
+-    m_parent->update();
+-    QRasterWindow otherParent;
+-    otherParent.resize(m_parent->size());
+-    KWindowEffects::setShape(&otherParent, s_shape);
+-    otherParent.show();
+-    QTRY_COMPARE(s_mockCompositor->toplevels(), QList<Description>({Description{.shape = s_shape}, Description{.shape = s_shape}}));
+-
+-    KWindowEffects::setOrigin(m_popup.get(), s_origin);
+-    KWindowEffects::setVeil(m_popup.get(), s_veil);
+-    m_popup->show();
+-    QTRY_COMPARE(s_mockCompositor->popups().size(), 1);
+-
+-    const QColor color(200, 100, 0, 128);
+-    const OriginPicture expected{.rect = QRectF(10.5, 20, 10, 20), .size = QSize(15, 30), .color = qPremultiply(color.rgba())};
+-    setOriginPicture(m_popup.get(), color);
+-    m_parent->update();
+-    QTRY_COMPARE(s_mockCompositor->toplevels(), QList<Description>({Description{.shape = s_shape, .originPicture = expected}, Description{.shape = s_shape}}));
+-
+-    m_popup->setTransientParent(&otherParent);
+-    KWindowEffects::setOrigin(m_popup.get(), KWindowEffects::RoundedRect{.rect = QRectF(1, 2, 3, 4)});
+-    setOriginPicture(m_popup.get(), color);
+-    m_parent->update();
+-    otherParent.update();
+-    QTRY_COMPARE(s_mockCompositor->toplevels(), QList<Description>({Description{.shape = s_shape}, Description{.shape = s_shape, .originPicture = expected}}));
+-
+-    KWindowEffects::setVeil(m_popup.get(), std::nullopt);
+-    otherParent.update();
+-    QTRY_COMPARE(s_mockCompositor->toplevels(), QList<Description>({Description{.shape = s_shape}, Description{.shape = s_shape}}));
+-}
+-
+-void KWindowEffectsWaylandTest::testOriginPictureNotNeeded()
+-{
+-    // there is nothing behind the item that changes without a veil
+-    KWindowEffects::setOrigin(m_popup.get(), s_origin);
+-    m_popup->show();
+-    QTRY_COMPARE(s_mockCompositor->popups().size(), 1);
+-    setOriginPicture(m_popup.get(), Qt::red);
+-    setOriginPicture(m_parent.get(), Qt::red);
+-    m_parent->update();
+-    QTest::qWait(50);
+-    QCOMPARE(s_mockCompositor->toplevels(), QList<Description>({Description{}}));
+-    QCOMPARE(s_mockCompositor->surfaceEffectsObjectCount(), 1);
+-
+-    // nor is there an item without an origin
+-    KWindowEffects::setVeil(m_popup.get(), s_veil);
+-    QTRY_COMPARE(s_mockCompositor->surfaceEffectsObjectCount(), 2);
+-    KWindowEffects::setOrigin(m_popup.get(), std::nullopt);
+-    QTRY_COMPARE(s_mockCompositor->surfaceEffectsObjectCount(), 1);
+-}
+-
+ void KWindowEffectsWaylandTest::testShadow_data()
+ {
+     QTest::addColumn<qreal>("devicePixelRatio");
+diff --git a/src/kwindoweffects.cpp b/src/kwindoweffects.cpp
+index c0d035ddf70271f85ccdc11025c62179ec0398ae..0584bc3aafded81a94fc51371c1dfb14d7fa03be 100644
+--- a/src/kwindoweffects.cpp
++++ b/src/kwindoweffects.cpp
+@@ -45,7 +45,7 @@ void setShape(QWindow *window, const std::optional<RoundedRect> &shape)
+     }
+ }
+ 
+-void setBackgroundFilter(QWindow *window, const std::optional<BackgroundFilter> &filter)
++void setBackgroundFilter(QWindow *window, const std::optional<Filter> &filter)
+ {
+     if (auto dv2 = dynamic_cast<KWindowEffectsPrivateV2 *>(KWindowSystemPluginWrapper::self().effects())) {
+         dv2->setBackgroundFilter(window, filter);
+@@ -59,17 +59,10 @@ void setOrigin(QWindow *window, const std::optional<RoundedRect> &origin)
+     }
+ }
+ 
+-void setOriginPicture(QWindow *window, const QImage &picture, const QPointF &position)
++void setSurroundingFilter(QWindow *window, const std::optional<Filter> &filter, qreal reach)
+ {
+     if (auto dv2 = dynamic_cast<KWindowEffectsPrivateV2 *>(KWindowSystemPluginWrapper::self().effects())) {
+-        dv2->setOriginPicture(window, picture, position);
+-    }
+-}
+-
+-void setVeil(QWindow *window, const std::optional<Veil> &veil)
+-{
+-    if (auto dv2 = dynamic_cast<KWindowEffectsPrivateV2 *>(KWindowSystemPluginWrapper::self().effects())) {
+-        dv2->setVeil(window, veil);
++        dv2->setSurroundingFilter(window, filter, reach);
+     }
+ }
+ }
+diff --git a/src/kwindoweffects.h b/src/kwindoweffects.h
+index ed57833532a67bddbde7afd6d7809c614e91cc06..40c7fcdd97fea36467279b56620822cb80162918 100644
+--- a/src/kwindoweffects.h
++++ b/src/kwindoweffects.h
+@@ -13,11 +13,10 @@
+ #include <QWidgetList> // for WId, etc.
+ 
+ #include <QColor>
++#include <QMatrix4x4>
+ #include <QRectF>
+ #include <QRegion>
+ 
+-class QImage;
+-
+ /*!
+  * \namespace KWindowEffects
+  * \inmodule KWindowSystem
+@@ -143,52 +142,31 @@ struct RoundedRect {
+ };
+ 
+ /*!
+- * \class KWindowEffects::BackgroundFilter
++ * \class KWindowEffects::Filter
+  * \inmodule KWindowSystem
+  * \inheaderfile KWindowEffects
+- * \brief The look of the blurred background of a window.
++ * \brief A filter for what is behind or around a window.
+  *
+- * The parameters are the ones of the CSS filter functions with the same names, and the filters
+- * are applied in this order. A factor of 1 leaves the background unchanged.
++ * The background is blurred first, and the colors are changed afterwards.
+  *
+  * \since 6.34
+  */
+-struct BackgroundFilter {
++struct Filter {
+     /*!
+      * The standard deviation of the blur, in logical pixels
+      */
+     qreal blurRadius = 0;
+-    qreal saturation = 1;
+-    qreal contrast = 1;
+-    qreal brightness = 1;
+-
+-    bool operator==(const BackgroundFilter &other) const = default;
+-};
+-
+-/*!
+- * \class KWindowEffects::Veil
+- * \inmodule KWindowSystem
+- * \inheaderfile KWindowEffects
+- * \brief A blur around a window, that takes the emphasis off everything else.
+- *
+- * \since 6.34
+- */
+-struct Veil {
+     /*!
+-     * How far the veil reaches around the window, in logical pixels. The radius of the blur falls
+-     * off linearly up to there.
++     * What happens to the colors. It maps the red, green and blue of a pixel in the sRGB encoding, from 0
++     * to 1, to the new ones, which are clamped to the same range. The last row isn't used.
++     *
++     * All color functions of CSS are such a matrix, for example saturate() or contrast(), and so is
++     * mixing with a color. Several of them are the product of their matrices, the one that is applied
++     * first on the right.
+      */
+-    qreal reach = 0;
+-    /*!
+-     * The standard deviation of the blur next to the window, in logical pixels
+-     */
+-    qreal blurRadius = 0;
+-    /*!
+-     * The factor for the saturation next to the window, 1 leaves it unchanged
+-     */
+-    qreal saturation = 1;
++    QMatrix4x4 colors;
+ 
+-    bool operator==(const Veil &other) const = default;
++    bool operator==(const Filter &other) const = default;
+ };
+ 
+ /*!
+@@ -231,12 +209,16 @@ KWINDOWSYSTEM_EXPORT void setShape(QWindow *window, const std::optional<RoundedR
+  *
+  * \since 6.34
+  */
+-KWINDOWSYSTEM_EXPORT void setBackgroundFilter(QWindow *window, const std::optional<BackgroundFilter> &filter);
++KWINDOWSYSTEM_EXPORT void setBackgroundFilter(QWindow *window, const std::optional<Filter> &filter);
+ 
+ /*!
+  * Tells the window manager which item a menu, a tooltip or another popup was opened from.
+  * \c std::nullopt unsets it.
+  *
++ * Most popups don't need it. The window manager knows the rectangle that a popup is placed next to,
++ * like the button of a menu. This is for items with rounded corners, for popups that are placed at the
++ * pointer, like context menus and tooltips, and for windows that aren't popups for the window system.
++ *
+  * The window manager can use it to relate the two, for example to keep the item in focus together
+  * with its popup, or to animate the popup out of it.
+  *
+@@ -259,54 +241,28 @@ KWINDOWSYSTEM_EXPORT void setBackgroundFilter(QWindow *window, const std::option
+ KWINDOWSYSTEM_EXPORT void setOrigin(QWindow *window, const std::optional<RoundedRect> &origin);
+ 
+ /*!
+- * Tells the window manager what the item looks like that is set with setOrigin(). A null image
+- * unsets it.
++ * Sets how everything around and below a window looks, for example blurred or darker, to take the
++ * emphasis off it. \c std::nullopt unsets it.
+  *
+- * With it, the window manager can put the item on top of the veil of \a window, while everything
+- * behind the item is below the veil. Without it, everything inside of the shape of the item stays
+- * out of the veil. That looks the same if the item is opaque, so it doesn't need a picture then.
++ * The filter has its full strength next to the window, see setShape(). With the distance, the blur
++ * and the change of the colors get weaker until there is nothing left of them.
+  *
+- * The picture has to be exactly what is painted onto the transient parent of \a window for the item:
+- * in the device pixel ratio of the transient parent, with its pixels on those of the parent, without
+- * the background behind the item, and transparent where the item is clipped or covered. If that
+- * isn't possible, for example because the item is rotated, don't set a picture.
+- *
+- * It is applied together with the next frame of the transient parent, and only has to be set again
+- * if the item looks different or moves.
+- *
+- * It does nothing if \a window isn't visible, or if it has no origin or no veil. The picture
+- * doesn't have to be unset when \a window is hidden.
+- *
+- * This is only implemented on Wayland, and does nothing on other platforms.
+- *
+- * \a window The window that was opened from the item
+- *
+- * \a picture The item, with premultiplied alpha. Its device pixel ratio defines how big it is.
+- *
+- * \a position The position of the picture, in the coordinates of the transient parent of \a window
+- *
+- * \since 6.34
+- */
+-KWINDOWSYSTEM_EXPORT void setOriginPicture(QWindow *window, const QImage &picture, const QPointF &position);
+-
+-/*!
+- * Asks the window manager to take the emphasis off everything around a window with a blur that
+- * falls off with the distance. \c std::nullopt unsets it.
+- *
+- * Windows that can be active only have a veil while they are, others while they are visible. The
+- * item that is set with setOrigin() isn't covered by it.
++ * Windows that can be active only have it while they are, others while they are visible. The
++ * item that is set with setOrigin() doesn't change.
+  *
+  * If the window is already visible, the change is applied together with its next frame.
+  *
+  * This is only implemented on Wayland, and does nothing on other platforms.
+  *
+- * \a window The window that the veil is around
++ * \a window The window whose surroundings change
+  *
+- * \a veil The look of the veil
++ * \a filter The filter next to the window
++ *
++ * \a reach The distance at which there is nothing left of the filter, in logical pixels
+  *
+  * \since 6.34
+  */
+-KWINDOWSYSTEM_EXPORT void setVeil(QWindow *window, const std::optional<Veil> &veil);
++KWINDOWSYSTEM_EXPORT void setSurroundingFilter(QWindow *window, const std::optional<Filter> &filter, qreal reach = 0);
+ }
+ 
+ #endif
+diff --git a/src/kwindoweffects_p.h b/src/kwindoweffects_p.h
+index 9ecf0bd3b015799d6013e9f50ffc8c2ad1396348..f9f30866d92b15455f95fa32d4798a3b89e0c28c 100644
+--- a/src/kwindoweffects_p.h
++++ b/src/kwindoweffects_p.h
+@@ -30,9 +30,8 @@ class KWINDOWSYSTEM_EXPORT KWindowEffectsPrivateV2 : public KWindowEffectsPrivat
+ {
+ public:
+     virtual void setShape(QWindow *window, const std::optional<KWindowEffects::RoundedRect> &shape) = 0;
+-    virtual void setBackgroundFilter(QWindow *window, const std::optional<KWindowEffects::BackgroundFilter> &filter) = 0;
++    virtual void setBackgroundFilter(QWindow *window, const std::optional<KWindowEffects::Filter> &filter) = 0;
+     virtual void setOrigin(QWindow *window, const std::optional<KWindowEffects::RoundedRect> &origin) = 0;
+-    virtual void setVeil(QWindow *window, const std::optional<KWindowEffects::Veil> &veil) = 0;
+-    virtual void setOriginPicture(QWindow *window, const QImage &picture, const QPointF &position) = 0;
++    virtual void setSurroundingFilter(QWindow *window, const std::optional<KWindowEffects::Filter> &filter, qreal reach) = 0;
+ };
+ #endif
+diff --git a/src/platforms/wayland/windoweffects.cpp b/src/platforms/wayland/windoweffects.cpp
+index f926703967fc682aa2413cca3b415752562729d0..13c1dbb8c2799f67663e2862261b3c7760ab6f84 100644
+--- a/src/platforms/wayland/windoweffects.cpp
++++ b/src/platforms/wayland/windoweffects.cpp
+@@ -23,12 +23,9 @@
+ #include "qwayland-slide.h"
+ 
+ #include "helpers.h"
+-#include "shm.h"
+ 
+ #include <wayland-client-protocol.h>
+ 
+-#include <algorithm>
+-
+ static wl_region *createRegion(const QRegion &region)
+ {
+     auto native = qGuiApp->nativeInterface<QNativeInterface::QWaylandApplication>();
+@@ -260,7 +257,6 @@ WindowEffects::WindowEffects()
+ 
+     connect(m_surfaceEffectsManager.get(), &SurfaceEffectsManager::activeChanged, this, [this]() {
+         if (!m_surfaceEffectsManager->isActive()) {
+-            m_originSurfaces.clear();
+             m_surfaceEffects.clear();
+             return;
+         }
+@@ -298,8 +294,8 @@ void WindowEffects::trackWindow(QWindow *window)
+             resetContrast(window);
+             m_backgroundConstrastRegions.remove(window);
+             m_slideMap.remove(window);
++            m_surfaceEffects.erase(window);
+             m_descriptions.remove(window);
+-            destroySurfaceEffects(window);
+             m_windowDestroyedWatchers.remove(window);
+             m_surfaceDestroyedWatchers.remove(window);
+         });
+@@ -310,7 +306,7 @@ void WindowEffects::trackWindow(QWindow *window)
+             m_surfaceDestroyedWatchers[window] = connect(waylandWindow, &QNativeInterface::Private::QWaylandWindow::surfaceDestroyed, this, [this, window]() {
+                 resetBlur(window);
+                 resetContrast(window);
+-                destroySurfaceEffects(window);
++                m_surfaceEffects.erase(window);
+             });
+         }
+     }
+@@ -318,8 +314,7 @@ void WindowEffects::trackWindow(QWindow *window)
+ 
+ void WindowEffects::releaseWindow(QWindow *window)
+ {
+-    if (!m_blurRegions.contains(window) && !m_backgroundConstrastRegions.contains(window) && !m_slideMap.contains(window) && !m_descriptions.contains(window)
+-        && !isOriginSurface(window)) {
++    if (!m_blurRegions.contains(window) && !m_backgroundConstrastRegions.contains(window) && !m_slideMap.contains(window) && !m_descriptions.contains(window)) {
+         if (auto it = m_windowDestroyedWatchers.find(window); it != m_windowDestroyedWatchers.end()) {
+             disconnect(*it);
+             m_windowDestroyedWatchers.erase(it);
+@@ -400,7 +395,7 @@ bool WindowEffects::eventFilter(QObject *watched, QEvent *event)
+         m_surfaceDestroyedWatchers[window] = connect(waylandWindow, &QNativeInterface::Private::QWaylandWindow::surfaceDestroyed, this, [this, window]() {
+             resetBlur(window);
+             resetContrast(window);
+-            destroySurfaceEffects(window);
++            m_surfaceEffects.erase(window);
+         });
+     }
+     return false;
+@@ -641,7 +636,7 @@ void WindowEffects::setShape(QWindow *window, const std::optional<KWindowEffects
+     setDescription(window, description);
+ }
+ 
+-void WindowEffects::setBackgroundFilter(QWindow *window, const std::optional<KWindowEffects::BackgroundFilter> &filter)
++void WindowEffects::setBackgroundFilter(QWindow *window, const std::optional<KWindowEffects::Filter> &filter)
+ {
+     auto description = m_descriptions.value(window);
+     description.backgroundFilter = filter;
+@@ -655,47 +650,19 @@ void WindowEffects::setOrigin(QWindow *window, const std::optional<KWindowEffect
+     setDescription(window, description);
+ }
+ 
+-void WindowEffects::setVeil(QWindow *window, const std::optional<KWindowEffects::Veil> &veil)
++void WindowEffects::setSurroundingFilter(QWindow *window, const std::optional<KWindowEffects::Filter> &filter, qreal reach)
+ {
+     auto description = m_descriptions.value(window);
+-    description.veil = veil;
++    description.surroundingFilter = filter;
++    description.surroundingReach = filter ? reach : 0;
+     setDescription(window, description);
+ }
+ 
+-void WindowEffects::setOriginPicture(QWindow *window, const QImage &picture, const QPointF &position)
+-{
+-    QWindow *parent = m_originSurfaces.value(window);
+-    if (!parent) {
+-        return;
+-    }
+-    ::org_kde_plasma_surface_effects_v1 *effects = m_surfaceEffects.at(window)->object();
+-    const auto &parentEffects = m_surfaceEffects.at(parent);
+-
+-    const auto buffer = Shm::instance()->createBuffer(picture.convertToFormat(QImage::Format_ARGB32_Premultiplied));
+-    if (!buffer) {
+-        parentEffects->set_origin_picture(effects, nullptr, 0, 0, 0, 0);
+-        return;
+-    }
+-    const QMargins margins = parent->frameMargins();
+-    const QPointF topLeft = position + QPointF(margins.left(), margins.top());
+-    const QSizeF size = picture.deviceIndependentSize();
+-    parentEffects->set_origin_picture(effects,
+-                                      buffer->object(),
+-                                      wl_fixed_from_double(topLeft.x()),
+-                                      wl_fixed_from_double(topLeft.y()),
+-                                      wl_fixed_from_double(size.width()),
+-                                      wl_fixed_from_double(size.height()));
+-}
+-
+ void WindowEffects::setDescription(QWindow *window, const WindowDescription &description)
+ {
+     if (description == WindowDescription{}) {
+         if (m_descriptions.remove(window)) {
+-            if (isOriginSurface(window)) {
+-                installDescription(window);
+-            } else {
+-                destroySurfaceEffects(window);
+-            }
++            m_surfaceEffects.erase(window);
+             releaseWindow(window);
+         }
+         return;
+@@ -715,6 +682,14 @@ static wl_fixed_t toFixed(qreal value)
+     return wl_fixed_from_double(std::max(0.0, value));
+ }
+ 
++// The first three rows of the matrix, one after the other.
++static QByteArray toArray(const QMatrix4x4 &matrix)
++{
++    float values[16];
++    matrix.copyDataTo(values);
++    return QByteArray(reinterpret_cast<const char *>(values), 12 * sizeof(float));
++}
++
+ // Calls the given function with the arguments that a rounded rectangle has in the protocol.
+ template<typename Function>
+ static void sendRoundedRect(const KWindowEffects::RoundedRect &shape, QWindow *window, Function function)
+@@ -733,47 +708,6 @@ static void sendRoundedRect(const KWindowEffects::RoundedRect &shape, QWindow *w
+              toFixed(shape.bottomLeftRadius));
+ }
+ 
+-SurfaceEffects *WindowEffects::createSurfaceEffects(QWindow *window, wl_surface *surface)
+-{
+-    auto &effects = m_surfaceEffects[window];
+-    if (!effects) {
+-        effects = std::make_unique<SurfaceEffects>(m_surfaceEffectsManager->get_surface_effects(surface));
+-    }
+-    return effects.get();
+-}
+-
+-void WindowEffects::destroySurfaceEffects(QWindow *window)
+-{
+-    setOriginSurface(window, nullptr);
+-    m_originSurfaces.removeIf([window](const auto &item) {
+-        return item.value() == window;
+-    });
+-    m_surfaceEffects.erase(window);
+-}
+-
+-// Remembers for setOriginPicture() on which surface it has to be set, or that there is none.
+-void WindowEffects::setOriginSurface(QWindow *window, QWindow *parent)
+-{
+-    QWindow *previousParent = m_originSurfaces.take(window);
+-    if (parent) {
+-        trackWindow(parent);
+-        createSurfaceEffects(parent, surfaceForWindow(parent));
+-        m_originSurfaces.insert(window, parent);
+-    }
+-
+-    if (previousParent && !isOriginSurface(previousParent)) {
+-        if (!m_descriptions.contains(previousParent)) {
+-            destroySurfaceEffects(previousParent);
+-        }
+-        releaseWindow(previousParent);
+-    }
+-}
+-
+-bool WindowEffects::isOriginSurface(QWindow *window) const
+-{
+-    return m_originSurfaces.key(window) != nullptr;
+-}
+-
+ void WindowEffects::installDescription(QWindow *window)
+ {
+     if (!m_surfaceEffectsManager->isActive()) {
+@@ -785,11 +719,15 @@ void WindowEffects::installDescription(QWindow *window)
+         return;
+     }
+ 
+-    SurfaceEffects *effects = createSurfaceEffects(window, surface);
++    auto &effects = m_surfaceEffects[window];
++    if (!effects) {
++        effects = std::make_unique<SurfaceEffects>(m_surfaceEffectsManager->get_surface_effects(surface));
++    }
++
+     const WindowDescription description = m_descriptions.value(window);
+ 
+     if (description.shape) {
+-        sendRoundedRect(*description.shape, window, [effects](auto... arguments) {
++        sendRoundedRect(*description.shape, window, [&effects](auto... arguments) {
+             effects->set_shape(arguments...);
+         });
+     } else {
+@@ -797,7 +735,7 @@ void WindowEffects::installDescription(QWindow *window)
+     }
+ 
+     if (const auto &filter = description.backgroundFilter) {
+-        effects->set_background_filter(toFixed(filter->blurRadius), toFixed(filter->saturation), toFixed(filter->contrast), toFixed(filter->brightness));
++        effects->set_background_filter(toFixed(filter->blurRadius), toArray(filter->colors));
+     } else {
+         effects->unset_background_filter();
+     }
+@@ -810,25 +748,18 @@ void WindowEffects::installDescription(QWindow *window)
+         parentSurface = surfaceForWindow(parent);
+     }
+     if (description.origin && parentSurface) {
+-        sendRoundedRect(*description.origin, parent, [effects, parentSurface](auto... arguments) {
++        sendRoundedRect(*description.origin, parent, [&effects, parentSurface](auto... arguments) {
+             effects->set_origin(parentSurface, arguments...);
+         });
+     } else {
+         effects->unset_origin();
+     }
+ 
+-    if (const auto &veil = description.veil) {
+-        effects->set_veil(toFixed(veil->reach), toFixed(veil->blurRadius), toFixed(veil->saturation));
++    if (const auto &filter = description.surroundingFilter) {
++        effects->set_surrounding_filter(toFixed(description.surroundingReach), toFixed(filter->blurRadius), toArray(filter->colors));
+     } else {
+-        effects->unset_veil();
++        effects->unset_surrounding_filter();
+     }
+-
+-    QWindow *originParent = description.origin && description.veil && parentSurface ? parent : nullptr;
+-    if (QWindow *previousParent = m_originSurfaces.value(window); previousParent && previousParent != originParent) {
+-        // The previous parent may stay visible, but nobody needs the picture on it anymore
+-        m_surfaceEffects.at(previousParent)->set_origin_picture(effects->object(), nullptr, 0, 0, 0, 0);
+-    }
+-    setOriginSurface(window, originParent);
+ }
+ 
+ #include "moc_windoweffects.cpp"
+diff --git a/src/platforms/wayland/windoweffects.h b/src/platforms/wayland/windoweffects.h
+index e4110763787ad2a056b4e2751dc280f8b2c393ff..73add4155245c1ba9143ce92b1806f546c3407d7 100644
+--- a/src/platforms/wayland/windoweffects.h
++++ b/src/platforms/wayland/windoweffects.h
+@@ -22,7 +22,6 @@ class BackgroundEffectManager;
+ class BackgroundEffect;
+ class SurfaceEffectsManager;
+ class SurfaceEffects;
+-struct wl_surface;
+ 
+ class WindowEffects : public QObject, public KWindowEffectsPrivateV2
+ {
+@@ -45,17 +44,17 @@ public:
+                                   qreal saturation = 1,
+                                   const QRegion &region = QRegion()) override;
+     void setShape(QWindow *window, const std::optional<KWindowEffects::RoundedRect> &shape) override;
+-    void setBackgroundFilter(QWindow *window, const std::optional<KWindowEffects::BackgroundFilter> &filter) override;
++    void setBackgroundFilter(QWindow *window, const std::optional<KWindowEffects::Filter> &filter) override;
+     void setOrigin(QWindow *window, const std::optional<KWindowEffects::RoundedRect> &origin) override;
+-    void setVeil(QWindow *window, const std::optional<KWindowEffects::Veil> &veil) override;
+-    void setOriginPicture(QWindow *window, const QImage &picture, const QPointF &position) override;
++    void setSurroundingFilter(QWindow *window, const std::optional<KWindowEffects::Filter> &filter, qreal reach) override;
+ 
+ private:
+     struct WindowDescription {
+         std::optional<KWindowEffects::RoundedRect> shape;
+-        std::optional<KWindowEffects::BackgroundFilter> backgroundFilter;
++        std::optional<KWindowEffects::Filter> backgroundFilter;
+         std::optional<KWindowEffects::RoundedRect> origin;
+-        std::optional<KWindowEffects::Veil> veil;
++        std::optional<KWindowEffects::Filter> surroundingFilter;
++        qreal surroundingReach = 0;
+ 
+         bool operator==(const WindowDescription &other) const = default;
+     };
+@@ -65,10 +64,6 @@ private:
+     void installSlide(QWindow *window, KWindowEffects::SlideFromLocation location, int offset);
+     void setDescription(QWindow *window, const WindowDescription &description);
+     void installDescription(QWindow *window);
+-    SurfaceEffects *createSurfaceEffects(QWindow *window, wl_surface *surface);
+-    void destroySurfaceEffects(QWindow *window);
+-    void setOriginSurface(QWindow *window, QWindow *parent);
+-    bool isOriginSurface(QWindow *window) const;
+ 
+     void resetBlur(QWindow *window, Blur *blur = nullptr);
+     void resetContrast(QWindow *window, Contrast *contrast = nullptr);
+@@ -102,7 +97,6 @@ private:
+     std::unordered_map<QWindow *, std::unique_ptr<BackgroundEffect>> m_backgroundEffects;
+     std::unique_ptr<SurfaceEffectsManager> m_surfaceEffectsManager;
+     std::unordered_map<QWindow *, std::unique_ptr<SurfaceEffects>> m_surfaceEffects;
+-    QHash<QWindow *, QWindow *> m_originSurfaces;
+ };
+ 
+ #endif
+

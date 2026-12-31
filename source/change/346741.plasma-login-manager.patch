@@ -1,0 +1,251 @@
+From febcd09e178653c4d41d95d7b7296c426b50fcfe Mon Sep 17 00:00:00 2001
+From: Oliver Beard <olib141@outlook.com>
+Date: Sat, 28 Nov 2026 11:23:26 +0000
+Subject: [PATCH] autologin: add option to lock the session after logging in
+
+Automatic login always opened an unlocked session. A new option in the
+KCM, off by default, makes the daemon mark the autologin session locked
+through logind, so the user boots straight to the lock screen.
+
+BUG: 346741
+---
+diff --git a/data/interfaces/org.freedesktop.login1.Session.xml b/data/interfaces/org.freedesktop.login1.Session.xml
+index eb450d1eab62c31664390cc770317c198e04cec2..aed58e405d75bcc055bddda0e9f6efbef2ec5df5 100644
+--- a/data/interfaces/org.freedesktop.login1.Session.xml
++++ b/data/interfaces/org.freedesktop.login1.Session.xml
+@@ -73,6 +73,11 @@
+   </property>
+   <property name="IdleSinceHintMonotonic" type="t" access="read">
+   </property>
++  <property name="CanLock" type="b" access="read">
++   <annotation name="org.freedesktop.DBus.Property.EmitsChangedSignal" value="const"/>
++  </property>
++  <property name="LockedHint" type="b" access="read">
++  </property>
+   <method name="Terminate">
+    <annotation name="org.freedesktop.systemd1.Privileged" value="true"/>
+   </method>
+@@ -88,6 +93,9 @@
+   </method>
+   <method name="SetIdleHint">
+    <arg type="b" direction="in"/>
++  </method>
++    <method name="SetLockedHint">
++   <arg type="b" name="locked" direction="in"/>
+   </method>
+   <method name="Kill">
+    <arg type="s" direction="in"/>
+@@ -129,4 +137,3 @@
+   </signal>
+  </interface>
+ </node>
+-
+diff --git a/src/common/mainconfig.kcfg b/src/common/mainconfig.kcfg
+index 0e6a75ef8b8e6d10dd2585216dafb9b993893d17..3360beafd7e1eba639b4f7a8354f3fd11d4ec1b3 100644
+--- a/src/common/mainconfig.kcfg
++++ b/src/common/mainconfig.kcfg
+@@ -34,6 +34,9 @@
+     <entry name="AutologinRelogin" key="Relogin" type="Bool">
+       <default>false</default>
+     </entry>
++    <entry name="AutologinLock" key="Lock" type="Bool">
++      <default>false</default>
++    </entry>
+   </group>
+ 
+   <group name="General">
+diff --git a/src/daemon/Display.cpp b/src/daemon/Display.cpp
+index f4d07d0997116279b8766186c4e4c9cd8d8d4782..5db11d8ed5800fa649b4000ef388a6ab44e7a4a2 100644
+--- a/src/daemon/Display.cpp
++++ b/src/daemon/Display.cpp
+@@ -362,6 +362,14 @@ bool Display::startAuth(const QString &user, const QString &password, const Sess
+         qWarning() << "User session startup finished with exit code" << exitCode;
+     });
+ 
++    if (m_autologinSession.isValid() && PlasmaLogin::config()->autologinLock()) {
++        connect(m_session.get(), &RunnableSession::started, this, [this, user](int exitCode, QProcess::ExitStatus exitStatus) {
++            if (exitStatus == QProcess::NormalExit && exitCode == 0) {
++                lockAutologinSession(user, 10);
++            }
++        });
++    }
++
+     m_auth->setUser(user);
+     m_auth->setSession(session.exec());
+     m_auth->insertEnvironment(env);
+@@ -444,6 +452,25 @@ void Display::slotRequestChanged()
+         m_auth->request()->done();
+     }
+ }
++
++void Display::lockAutologinSession(const QString &user, int attempts)
++{
++    // systemd-run returns once the unit is forked, logind may not know the session yet
++    const QString sessionId = seat()->reusableSessionId(user);
++    if (sessionId.isEmpty()) {
++        if (attempts > 0) {
++            QTimer::singleShot(500ms, this, [this, user, attempts] {
++                lockAutologinSession(user, attempts - 1);
++            });
++        } else {
++            qWarning() << "Could not find the autologin session of" << user << "to lock";
++        }
++        return;
++    }
++
++    qDebug() << "Locking session" << sessionId << "after starting with autologin";
++    seat()->lockSession(sessionId);
++}
+ }
+ 
+ #include "moc_Display.cpp"
+diff --git a/src/daemon/Display.h b/src/daemon/Display.h
+index f1c60f0122f631567b8c00f6bfa13f54da550596..c3e231af9eb2438a3cd043fa44f46d52038c9a77 100644
+--- a/src/daemon/Display.h
++++ b/src/daemon/Display.h
+@@ -74,6 +74,7 @@ private:
+     bool startAuth(const QString &user, const QString &password, const Session &session);
+ 
+     void startSocketServerAndGreeter();
++    void lockAutologinSession(const QString &user, int attempts);
+ 
+     bool m_started{false};
+ 
+diff --git a/src/daemon/Seat.cpp b/src/daemon/Seat.cpp
+index 58e88cadc2af67a08cb49063968ab6bf9ee5a0c2..fb5214582cbd7e363946aebadd42cc25c716ff8a 100644
+--- a/src/daemon/Seat.cpp
++++ b/src/daemon/Seat.cpp
+@@ -160,6 +160,21 @@ void Seat::unlockAndActivateSession(const QString &sessionId) const
+     manager.ActivateSession(sessionId);
+ }
+ 
++void Seat::lockSession(const QString &sessionId) const
++{
++    if (sessionId.isEmpty()) {
++        return;
++    }
++
++    OrgFreedesktopLogin1ManagerInterface manager(Logind::serviceName(), Logind::managerPath(), QDBusConnection::systemBus());
++    auto sessionReply = manager.GetSession(sessionId);
++    sessionReply.waitForFinished();
++
++    OrgFreedesktopLogin1SessionInterface session(Logind::serviceName(), sessionReply.value().path(), QDBusConnection::systemBus());
++    session.SetLockedHint(true);
++    session.Lock();
++}
++
+ bool Seat::activateExistingGreeter()
+ {
+     if (auto greeterSession = m_seatManager->greeterSessionForSeat(m_name); greeterSession) {
+diff --git a/src/daemon/Seat.h b/src/daemon/Seat.h
+index b984192172f6d153f46e1c68257de95bc1a6c543..5ef60e13c29c6b1eb158f7690cde166af984f3d6 100644
+--- a/src/daemon/Seat.h
++++ b/src/daemon/Seat.h
+@@ -46,6 +46,7 @@ public:
+     bool activateExistingGreeter();
+     void switchToGreeter();
+     [[nodiscard]] bool hasGreeter() const;
++    void lockSession(const QString &sessionId) const;
+ 
+ private slots:
+     void displayStopped();
+diff --git a/src/frontend/kcm/ui/main.qml b/src/frontend/kcm/ui/main.qml
+index 90cff34eeee4466a0905a33c9281f3ab9d38b948..00b218d901de0b1551e53784bcf738c83592a386 100644
+--- a/src/frontend/kcm/ui/main.qml
++++ b/src/frontend/kcm/ui/main.qml
+@@ -218,6 +218,20 @@ To avoid this, you can change the wallet to have a blank password. Note that thi
+                     }
+                 }
+             }
++
++            Kirigami.FormEntry {
++                contentItem: QQC2.CheckBox {
++                    text: i18nc("@option:check", "Lock after automatically logging in")
++                    checked: kcm.settings.lock
++                    onToggled: kcm.settings.lock = checked
++
++                    KCM.SettingStateBinding {
++                        configObject: kcm.settings
++                        settingName: "Lock"
++                        extraEnabledConditions: autologinBox.checked
++                    }
++                }
++            }
+         }
+ 
+         Kirigami.FormGroup {
+diff --git a/src/frontend/settings/plasmaloginsettingsbase.kcfg b/src/frontend/settings/plasmaloginsettingsbase.kcfg
+index 0280200e108e355c03f697dac6fdd935125801cb..d582f2a097d442dee686cf3036a9f050c93282f3 100644
+--- a/src/frontend/settings/plasmaloginsettingsbase.kcfg
++++ b/src/frontend/settings/plasmaloginsettingsbase.kcfg
+@@ -14,6 +14,9 @@
+     <entry name="Relogin" type="Bool">
+       <default code="true">defaultRelogin()</default>
+     </entry>
++    <entry name="Lock" type="Bool">
++      <default code="true">defaultLock()</default>
++    </entry>
+   </group>
+   <group name="Greeter">
+     <entry name="PreselectedUser" type="String">
+diff --git a/src/frontend/settings/plasmaloginsettingsdefaults.cpp b/src/frontend/settings/plasmaloginsettingsdefaults.cpp
+index 47c58a860caa99b34271e357f795b3d7564a2f0a..82c8716fb4e2be57dad06006cb0c0c44848413e7 100644
+--- a/src/frontend/settings/plasmaloginsettingsdefaults.cpp
++++ b/src/frontend/settings/plasmaloginsettingsdefaults.cpp
+@@ -11,6 +11,7 @@
+ QString PlasmaLoginSettingsDefaults::s_defaultUser;
+ QString PlasmaLoginSettingsDefaults::s_defaultSession;
+ bool PlasmaLoginSettingsDefaults::s_defaultRelogin;
++bool PlasmaLoginSettingsDefaults::s_defaultLock;
+ QString PlasmaLoginSettingsDefaults::s_defaultPreselectedUser;
+ QString PlasmaLoginSettingsDefaults::s_defaultPreselectedSession;
+ bool PlasmaLoginSettingsDefaults::s_defaultShowClock;
+@@ -23,6 +24,7 @@ PlasmaLoginSettingsDefaults::PlasmaLoginSettingsDefaults(KSharedConfigPtr config
+     s_defaultUser = defaultConfig->group(QStringLiteral("AutoLogin")).readEntry("User", "");
+     s_defaultSession = defaultConfig->group(QStringLiteral("AutoLogin")).readEntry("Session", "");
+     s_defaultRelogin = defaultConfig->group(QStringLiteral("AutoLogin")).readEntry("Relogin", false);
++    s_defaultLock = defaultConfig->group(QStringLiteral("AutoLogin")).readEntry("Lock", false);
+     s_defaultPreselectedUser = defaultConfig->group(QStringLiteral("Greeter")).readEntry("PreselectedUser", "");
+     s_defaultPreselectedSession = defaultConfig->group(QStringLiteral("Greeter")).readEntry("PreselectedSession", "");
+     s_defaultShowClock = defaultConfig->group(QStringLiteral("Greeter")).readEntry("ShowClock", true);
+@@ -44,6 +46,11 @@ bool PlasmaLoginSettingsDefaults::defaultRelogin()
+     return s_defaultRelogin;
+ }
+ 
++bool PlasmaLoginSettingsDefaults::defaultLock()
++{
++    return s_defaultLock;
++}
++
+ QString PlasmaLoginSettingsDefaults::defaultPreselectedUser()
+ {
+     return s_defaultPreselectedUser;
+diff --git a/src/frontend/settings/plasmaloginsettingsdefaults.h b/src/frontend/settings/plasmaloginsettingsdefaults.h
+index d320c6864f27c651bef56b1a63a1936f30db4929..5ea5fa305769c896f1743501c95abf279d84035d 100644
+--- a/src/frontend/settings/plasmaloginsettingsdefaults.h
++++ b/src/frontend/settings/plasmaloginsettingsdefaults.h
+@@ -15,6 +15,7 @@ class PlasmaLoginSettingsDefaults : public KConfigSkeleton
+     Q_PROPERTY(QString defaultUser READ defaultUser CONSTANT)
+     Q_PROPERTY(QString defaultSession READ defaultSession CONSTANT)
+     Q_PROPERTY(bool defaultRelogin READ defaultRelogin CONSTANT)
++    Q_PROPERTY(bool defaultLock READ defaultLock CONSTANT)
+     Q_PROPERTY(QString defaultPreselectedUser READ defaultPreselectedUser CONSTANT)
+     Q_PROPERTY(QString defaultPreselectedSession READ defaultPreselectedSession CONSTANT)
+     Q_PROPERTY(bool defaultShowClock READ defaultShowClock CONSTANT)
+@@ -26,6 +27,7 @@ public:
+     static QString defaultUser();
+     static QString defaultSession();
+     static bool defaultRelogin();
++    static bool defaultLock();
+     static QString defaultPreselectedUser();
+     static QString defaultPreselectedSession();
+     static bool defaultShowClock();
+@@ -35,6 +37,7 @@ private:
+     static QString s_defaultUser;
+     static QString s_defaultSession;
+     static bool s_defaultRelogin;
++    static bool s_defaultLock;
+     static QString s_defaultPreselectedUser;
+     static QString s_defaultPreselectedSession;
+     static bool s_defaultShowClock;
+

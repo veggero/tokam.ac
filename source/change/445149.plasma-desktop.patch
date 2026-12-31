@@ -1,0 +1,194 @@
+From ce5332a252cfb63d81b71025c1777eb722189459 Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Wed, 25 Nov 2026 21:49:11 +0000
+Subject: [PATCH] applets/taskmanager: add a menu to choose an app's audio output device
+
+The context menu of a task playing audio only offered muting it, so moving
+an app to other speakers or headphones meant opening the audio applet. Add
+a "Play Audio Using" submenu next to Mute that lists the output devices.
+
+BUG: 445149
+---
+diff --git a/applets/taskmanager/audioinfo.cpp b/applets/taskmanager/audioinfo.cpp
+index 9baae84eb5b4d45e3f82d82169152d86b875d8f7..30da2f4058638ab44cab429ccf6920b2898355c1 100644
+--- a/applets/taskmanager/audioinfo.cpp
++++ b/applets/taskmanager/audioinfo.cpp
+@@ -11,6 +11,8 @@
+ 
+ #include <PulseAudioQt/Client>
+ #include <PulseAudioQt/Context>
++#include <PulseAudioQt/Port>
++#include <PulseAudioQt/Sink>
+ #include <PulseAudioQt/SinkInput>
+ 
+ #include <processcore/processes.h>
+@@ -29,7 +31,14 @@ AudioInfo::AudioInfo()
+         connect(stream, &PulseAudioQt::SinkInput::clientChanged, this, &AudioInfo::update);
+         connect(stream, &PulseAudioQt::SinkInput::corkedChanged, this, &AudioInfo::update);
+         connect(stream, &PulseAudioQt::SinkInput::volumeChanged, this, &AudioInfo::volumeChanged);
++        connect(stream, &PulseAudioQt::SinkInput::deviceIndexChanged, this, &AudioInfo::deviceIndexChanged);
+     });
++    connect(PulseAudioQt::Context::instance(), &PulseAudioQt::Context::sinkAdded, this, [this](PulseAudioQt::Sink *sink) {
++        connect(sink, &PulseAudioQt::Sink::portsChanged, this, &AudioInfo::sinksChanged);
++        connect(sink, &PulseAudioQt::Sink::virtualDeviceChanged, this, &AudioInfo::sinksChanged);
++        Q_EMIT sinksChanged();
++    });
++    connect(PulseAudioQt::Context::instance(), &PulseAudioQt::Context::sinkRemoved, this, &AudioInfo::sinksChanged);
+     connect(PulseAudioQt::Context::instance(), &PulseAudioQt::Context::sinkInputAdded, this, &AudioInfo::update);
+     connect(PulseAudioQt::Context::instance(), &PulseAudioQt::Context::sinkInputRemoved, this, &AudioInfo::update);
+     connect(this, &AudioInfo::windowTitlesChanged, this, [this] {
+@@ -147,6 +156,44 @@ void AudioInfo::setVolume(qint64 v)
+     }
+ }
+ 
++QList<QObject *> AudioInfo::sinks() const
++{
++    QList<QObject *> ret;
++    const auto sinks = PulseAudioQt::Context::instance()->sinks();
++    for (auto *sink : sinks) {
++        // Like the audio applet, leave out the dummy output, virtual devices and devices whose only port is unplugged
++        const auto ports = sink->ports();
++        if (sink->name() == u"auto_null"_s || sink->isVirtualDevice()
++            || (ports.size() == 1 && ports.first()->availability() == PulseAudioQt::Port::Unavailable)) {
++            continue;
++        }
++        ret << sink;
++    }
++    return ret;
++}
++
++qint64 AudioInfo::deviceIndex() const
++{
++    if (m_streams.isEmpty()) {
++        return -1;
++    }
++
++    const quint32 index = m_streams.first()->deviceIndex();
++    return std::ranges::all_of(m_streams,
++                               [index](const auto *stream) {
++                                   return stream->deviceIndex() == index;
++                               })
++        ? index
++        : -1;
++}
++
++void AudioInfo::setDeviceIndex(qint64 deviceIndex)
++{
++    for (auto *stream : std::as_const(m_streams)) {
++        stream->setDeviceIndex(deviceIndex);
++    }
++}
++
+ void AudioInfo::update()
+ {
+     m_streams.clear();
+@@ -185,6 +232,7 @@ void AudioInfo::update()
+     Q_EMIT updated();
+     Q_EMIT volumeChanged();
+     Q_EMIT mutedChanged();
++    Q_EMIT deviceIndexChanged();
+ }
+ 
+ QList<PulseAudioQt::SinkInput *> AudioInfo::streamsForAppId(const QString &appId) const
+diff --git a/applets/taskmanager/audioinfo.h b/applets/taskmanager/audioinfo.h
+index 265f482522efe6e4f8e47e050d85bb5bf5317260..90101844c68ffe1d4e71f94a5dbeca544c14862d 100644
+--- a/applets/taskmanager/audioinfo.h
++++ b/applets/taskmanager/audioinfo.h
+@@ -32,6 +32,9 @@ class AudioInfo : public QObject, public QQmlParserStatus
+     Q_PROPERTY(bool playingAudio READ playingAudio NOTIFY updated FINAL)
+     Q_PROPERTY(bool muted READ muted WRITE setMuted NOTIFY mutedChanged FINAL)
+     Q_PROPERTY(qint64 volume READ volume WRITE setVolume NOTIFY volumeChanged FINAL) // normalized to 0-100
++    // output devices the streams can be moved to, and the one they all play on (-1 if they differ)
++    Q_PROPERTY(QList<QObject *> sinks READ sinks NOTIFY sinksChanged FINAL)
++    Q_PROPERTY(qint64 deviceIndex READ deviceIndex WRITE setDeviceIndex NOTIFY deviceIndexChanged FINAL)
+ 
+ public:
+     AudioInfo();
+@@ -62,6 +65,13 @@ public:
+     void setVolume(qint64 volume);
+     Q_SIGNAL void volumeChanged();
+ 
++    QList<QObject *> sinks() const;
++    Q_SIGNAL void sinksChanged();
++
++    qint64 deviceIndex() const;
++    void setDeviceIndex(qint64 deviceIndex);
++    Q_SIGNAL void deviceIndexChanged();
++
+     Q_SIGNAL void updated();
+ 
+     void classBegin() override;
+diff --git a/applets/taskmanager/qml/ContextMenu.qml b/applets/taskmanager/qml/ContextMenu.qml
+index 536ae0068c9e109b370ffead1e9342b2a420820d..b87d76afa8124cba1b5d886f51bb709156dba7cf 100644
+--- a/applets/taskmanager/qml/ContextMenu.qml
++++ b/applets/taskmanager/qml/ContextMenu.qml
+@@ -260,10 +260,55 @@ PlasmaExtras.Menu {
+             muteItem.icon = "audio-volume-muted" + (Application.layoutDirection === Qt.RightToLeft ? "-rtl" : "");
+             menu.addMenuItem(muteItem, startNewInstanceItem);
+ 
++            menu.addMenuItem(audioDevicesMenuItem, startNewInstanceItem);
++
+             menu.addMenuItem(newSeparator(menu), startNewInstanceItem);
+         }
+     }
+ 
++    PlasmaExtras.MenuItem {
++        id: audioDevicesMenuItem
++
++        visible: ((menu.visualParent as Task)?.hasAudioStream ?? false) && audioDevicesInstantiator.count > 1
++        enabled: visible
++
++        text: i18nc("@action:inmenu", "Play Audio Using")
++        icon: "audio-card"
++
++        readonly property PlasmaCore.ActionGroup _audioDevicesActionGroup: PlasmaCore.ActionGroup {
++            id: audioDevicesActionGroup
++        }
++
++        readonly property PlasmaExtras.Menu _audioDevicesMenu: PlasmaExtras.Menu {
++            id: audioDevicesMenu
++            visualParent: audioDevicesMenuItem.action
++        }
++
++        readonly property Instantiator _audioDevicesInstantiator: Instantiator {
++            id: audioDevicesInstantiator
++
++            model: (menu.visualParent as Task)?.audioDevices ?? null
++
++            delegate: PlasmaExtras.MenuItem {
++                id: audioDeviceMenuItem
++                required property QtObject modelData
++
++                parent: audioDevicesMenu
++                action: PlasmaCore.Action {
++                    text: audioDeviceMenuItem.modelData.description
++                    actionGroup: audioDevicesActionGroup
++                    checkable: true
++                }
++
++                checked: (menu.visualParent as Task)?.audioDeviceIndex === audioDeviceMenuItem.modelData.index
++
++                onClicked: {
++                    (menu.visualParent as Task).audioDeviceIndex = audioDeviceMenuItem.modelData.index;
++                }
++            }
++        }
++    }
++
+     PlasmaExtras.MenuItem {
+         id: startNewInstanceItem
+         visible: menu.get(TaskManager.AbstractTasksModel.CanLaunchNewInstance)
+diff --git a/applets/taskmanager/qml/Task.qml b/applets/taskmanager/qml/Task.qml
+index de184d9dbbb337d42049942c8ff66103a54802f3..b5a1d522b2ee7d9b9fcbd2cdcf19b9946d2c0e17 100644
+--- a/applets/taskmanager/qml/Task.qml
++++ b/applets/taskmanager/qml/Task.qml
+@@ -76,6 +76,8 @@ PlasmaCore.ToolTipArea {
+     readonly property bool playingAudio: audioInfo.playingAudio
+     property alias muted: audioInfo.muted
+     property alias volume: audioInfo.volume
++    readonly property var audioDevices: audioInfo.sinks
++    property alias audioDeviceIndex: audioInfo.deviceIndex
+     // With borderless maximized windows the active window has no titlebar, so offer its buttons here
+     readonly property bool showWindowButtons: !inPopup && !tasksRoot.iconsOnly && backend.borderlessMaximizedWindows
+         && model.IsWindow && !model.IsGroupParent && model.IsActive && model.IsMaximized
+

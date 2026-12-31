@@ -1,0 +1,103 @@
+From f6f457db766b873b6cc2b944ffbb4fcb5737e674 Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Thu, 24 Dec 2026 21:02:12 +0000
+Subject: [PATCH] libnotificationmanager: Detect mirroring from output replication
+
+KWin mirrors a screen by replicating one output onto another, which apps
+see as a single screen, so the overlapping screens check never enabled
+do not disturb. Check KScreen outputs for a replication source instead.
+
+CCBUG: 495738
+---
+diff --git a/libnotificationmanager/mirroredscreenstracker.cpp b/libnotificationmanager/mirroredscreenstracker.cpp
+index bb0f085ae85ad2e0a7e5d8a90c2dc7696ea16e8e..c39e52c85be4f248ec7e2f3acaee3298b61de5dd 100644
+--- a/libnotificationmanager/mirroredscreenstracker.cpp
++++ b/libnotificationmanager/mirroredscreenstracker.cpp
+@@ -6,9 +6,9 @@
+ 
+ #include "mirroredscreenstracker_p.h"
+ 
+-#include <QGuiApplication>
+-#include <QRect>
+-#include <QScreen>
++#include <KScreen/ConfigMonitor>
++#include <KScreen/GetConfigOperation>
++#include <KScreen/Output>
+ 
+ #include "debug.h"
+ 
+@@ -17,17 +17,16 @@ using namespace NotificationManager;
+ MirroredScreensTracker::MirroredScreensTracker()
+     : QObject(nullptr)
+ {
+-    checkScreensMirrored();
+-    const QList<QScreen *> screens = qApp->screens();
+-    for (const QScreen *screen : screens) {
+-        connect(screen, &QScreen::geometryChanged, this, &MirroredScreensTracker::checkScreensMirrored);
+-    }
++    connect(new KScreen::GetConfigOperation(KScreen::GetConfigOperation::NoEDID),
++            &KScreen::ConfigOperation::finished,
++            this,
++            [this](KScreen::ConfigOperation *op) {
++                m_screenConfiguration = qobject_cast<KScreen::GetConfigOperation *>(op)->config();
++                checkScreensMirrored();
+ 
+-    connect(qApp, &QGuiApplication::screenAdded, this, [this](QScreen *screen) {
+-        connect(screen, &QScreen::geometryChanged, this, &MirroredScreensTracker::checkScreensMirrored);
+-        checkScreensMirrored();
+-    });
+-    connect(qApp, &QGuiApplication::screenRemoved, this, &MirroredScreensTracker::checkScreensMirrored);
++                KScreen::ConfigMonitor::instance()->addConfig(m_screenConfiguration);
++                connect(KScreen::ConfigMonitor::instance(), &KScreen::ConfigMonitor::configurationChanged, this, &MirroredScreensTracker::checkScreensMirrored);
++            });
+ }
+ 
+ MirroredScreensTracker::~MirroredScreensTracker() = default;
+@@ -58,23 +57,18 @@ void MirroredScreensTracker::setScreensMirrored(bool mirrored)
+ 
+ void MirroredScreensTracker::checkScreensMirrored()
+ {
+-    const QList<QScreen *> screens = qApp->screens();
++    const auto outputs = m_screenConfiguration->outputs();
++    const bool mirrored = std::any_of(outputs.begin(), outputs.end(), [this](const KScreen::OutputPtr &output) {
++        const auto source = m_screenConfiguration->output(output->replicationSource());
++        return output->isEnabled() && source && source->isEnabled();
++    });
+ 
+-    for (const QScreen *screen : screens) {
+-        for (const QScreen *checkScreen : screens) {
+-            if (screen == checkScreen) {
+-                continue;
+-            }
+-            if (screen->geometry().contains(checkScreen->geometry()) || checkScreen->geometry().contains(screen->geometry())) {
+-                qCDebug(NOTIFICATIONMANAGER) << "Screen geometry" << checkScreen->geometry() << "and" << screen->geometry()
+-                                             << "are completely overlapping - considering them to be mirrored";
+-                setScreensMirrored(true);
+-                return;
+-            }
+-        }
++    // Don't undo the user turning off do not disturb on unrelated output changes
++    if (m_outputsMirrored != mirrored) {
++        m_outputsMirrored = mirrored;
++        qCDebug(NOTIFICATIONMANAGER) << "Screens mirrored changed to" << mirrored;
++        setScreensMirrored(mirrored);
+     }
+-
+-    setScreensMirrored(false);
+ }
+ 
+ #include "moc_mirroredscreenstracker_p.cpp"
+diff --git a/libnotificationmanager/mirroredscreenstracker_p.h b/libnotificationmanager/mirroredscreenstracker_p.h
+index 81a2185fac8c6d02b00a4c4b35228210360a9264..495150ea894411dc6e879168324628f451c50efd 100644
+--- a/libnotificationmanager/mirroredscreenstracker_p.h
++++ b/libnotificationmanager/mirroredscreenstracker_p.h
+@@ -44,6 +44,8 @@ private:
+ 
+     void checkScreensMirrored();
+ 
++    KScreen::ConfigPtr m_screenConfiguration;
++    bool m_outputsMirrored = false;
+     bool m_screensMirrored = false;
+ };
+ 
+

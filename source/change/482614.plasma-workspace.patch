@@ -1,0 +1,619 @@
+From 5087f9fecad47b7bbed148892cc57a6d0d2b8a82 Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Thu, 24 Dec 2026 22:54:51 +0000
+Subject: [PATCH] applets/cameraindicator: show cameras opened directly by apps
+
+The indicator only knew PipeWire's camera streams, so apps like Chrome
+or ffplay that open /dev/video* themselves went unnoticed. Watch the
+capture devices and mark a camera active while a user's app holds it.
+
+BUG: 482614
+---
+diff --git a/applets/cameraindicator/CMakeLists.txt b/applets/cameraindicator/CMakeLists.txt
+index 3b8f0419f3b2de32826081b51c26c06e617888cf..5b590f30bd165bc0c29714f85432d7fe8518900f 100644
+--- a/applets/cameraindicator/CMakeLists.txt
++++ b/applets/cameraindicator/CMakeLists.txt
+@@ -5,9 +5,14 @@ plasma_add_applet(org.kde.plasma.cameraindicator
+     QML_SOURCES
+         qml/main.qml
+         qml/FullRepresentation.qml
++    CPP_SOURCES
++        cameradevices.cpp
++        cameramodel.cpp
+     GENERATE_APPLET_CLASS
+ )
+ 
++target_link_libraries(org.kde.plasma.cameraindicator PRIVATE Qt::Concurrent Qt::Qml UDev::UDev)
++
+ if (BUILD_TESTING)
+     add_subdirectory(autotests)
+ endif()
+diff --git a/applets/cameraindicator/cameradevices.cpp b/applets/cameraindicator/cameradevices.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..f6c327657d000b10df2d3565e57095a7b9e8c1e7
+--- /dev/null
++++ b/applets/cameraindicator/cameradevices.cpp
+@@ -0,0 +1,187 @@
++/*
++    SPDX-FileCopyrightText: 2026 Niccolò Venerandi <niccolo@venerandi.com>
++
++    SPDX-License-Identifier: GPL-2.0-or-later
++*/
++
++#include "cameradevices.h"
++
++#include <QDirIterator>
++#include <QFile>
++#include <QFuture>
++#include <QSet>
++#include <QSocketNotifier>
++#include <QtConcurrentRun>
++
++#include <libudev.h>
++#include <sys/inotify.h>
++#include <unistd.h>
++
++using namespace Qt::StringLiterals;
++
++namespace
++{
++// PipeWire opens the devices for its own clients, which MediaMonitor already shows
++bool isPipeWire(const QString &procDir)
++{
++    QFile file(procDir + u"/comm");
++    if (!file.open(QIODevice::ReadOnly)) {
++        return false;
++    }
++    const QByteArray comm = file.readAll().trimmed();
++    return comm == "pipewire" || comm == "wireplumber";
++}
++
++QSet<QString> findOpenDevices(const QSet<QString> &devices)
++{
++    QSet<QString> openDevices;
++    QDirIterator processes(u"/proc"_s, QDir::Dirs | QDir::NoDotAndDotDot | QDir::NoSymLinks);
++    while (processes.hasNext()) {
++        const QString procDir = processes.next();
++        QSet<QString> processDevices;
++        // Fails for other users' processes
++        QDirIterator fds(procDir + u"/fd"_s, QDir::System | QDir::NoDotAndDotDot);
++        while (fds.hasNext()) {
++            if (const QString target = QFile::symLinkTarget(fds.next()); devices.contains(target)) {
++                processDevices.insert(target);
++            }
++        }
++        if (!processDevices.isEmpty() && !isPipeWire(procDir)) {
++            openDevices.unite(processDevices);
++        }
++    }
++    return openDevices;
++}
++}
++
++CameraDevices::CameraDevices(QObject *parent)
++    : QObject(parent)
++    , m_udev(udev_new())
++    , m_inotifyFd(inotify_init1(IN_NONBLOCK | IN_CLOEXEC))
++{
++    if (!m_udev || m_inotifyFd < 0) {
++        return;
++    }
++    m_inotifyNotifier = new QSocketNotifier(m_inotifyFd, QSocketNotifier::Read, this);
++    connect(m_inotifyNotifier, &QSocketNotifier::activated, this, &CameraDevices::readInotifyEvents);
++
++    m_udevMonitor = udev_monitor_new_from_netlink(m_udev, "udev");
++    if (m_udevMonitor) {
++        udev_monitor_filter_add_match_subsystem_devtype(m_udevMonitor, "video4linux", nullptr);
++        udev_monitor_enable_receiving(m_udevMonitor);
++        m_udevNotifier = new QSocketNotifier(udev_monitor_get_fd(m_udevMonitor), QSocketNotifier::Read, this);
++        connect(m_udevNotifier, &QSocketNotifier::activated, this, &CameraDevices::readUdevEvents);
++    }
++
++    udev_enumerate *enumerate = udev_enumerate_new(m_udev);
++    udev_enumerate_add_match_subsystem(enumerate, "video4linux");
++    udev_enumerate_scan_devices(enumerate);
++    udev_list_entry *entry;
++    udev_list_entry_foreach(entry, udev_enumerate_get_list_entry(enumerate))
++    {
++        if (udev_device *device = udev_device_new_from_syspath(m_udev, udev_list_entry_get_name(entry))) {
++            addDevice(device);
++            udev_device_unref(device);
++        }
++    }
++    udev_enumerate_unref(enumerate);
++
++    scan();
++}
++
++CameraDevices::~CameraDevices()
++{
++    delete m_udevNotifier;
++    delete m_inotifyNotifier;
++    if (m_udevMonitor) {
++        udev_monitor_unref(m_udevMonitor);
++    }
++    if (m_udev) {
++        udev_unref(m_udev);
++    }
++    if (m_inotifyFd >= 0) {
++        close(m_inotifyFd);
++    }
++}
++
++QHash<QString, QString> CameraDevices::openDevices() const
++{
++    return m_openDevices;
++}
++
++void CameraDevices::addDevice(udev_device *device)
++{
++    // Same check as PipeWire's V4L2 monitor, which leaves out metadata nodes, codecs and video outputs
++    const char *node = udev_device_get_devnode(device);
++    const char *capabilities = udev_device_get_property_value(device, "ID_V4L_CAPABILITIES");
++    if (!node || !capabilities || !strstr(capabilities, ":capture:")) {
++        return;
++    }
++    const int wd = inotify_add_watch(m_inotifyFd, node, IN_OPEN | IN_CLOSE);
++    if (wd >= 0) {
++        m_devices.insert(wd, {QFile::decodeName(node), QString::fromUtf8(udev_device_get_property_value(device, "ID_V4L_PRODUCT"))});
++    }
++}
++
++void CameraDevices::readUdevEvents()
++{
++    udev_device *device = udev_monitor_receive_device(m_udevMonitor);
++    if (!device) {
++        return;
++    }
++    if (qstrcmp(udev_device_get_action(device), "add") == 0) {
++        addDevice(device);
++        scan();
++    }
++    udev_device_unref(device);
++}
++
++void CameraDevices::readInotifyEvents()
++{
++    alignas(inotify_event) char buffer[4096];
++    ssize_t length;
++    while ((length = read(m_inotifyFd, buffer, sizeof(buffer))) > 0) {
++        for (char *ptr = buffer; ptr < buffer + length;) {
++            const auto event = reinterpret_cast<const inotify_event *>(ptr);
++            ptr += sizeof(inotify_event) + event->len;
++            // The device was removed
++            if (event->mask & IN_IGNORED) {
++                m_devices.remove(event->wd);
++            }
++        }
++    }
++    scan();
++}
++
++void CameraDevices::scan()
++{
++    if (m_scanning) {
++        m_rescan = true;
++        return;
++    }
++    m_scanning = true;
++
++    QSet<QString> paths;
++    for (const Device &device : std::as_const(m_devices)) {
++        paths.insert(device.path);
++    }
++    QtConcurrent::run(findOpenDevices, paths).then(this, [this](const QSet<QString> &openPaths) {
++        m_scanning = false;
++        if (std::exchange(m_rescan, false)) {
++            scan();
++        }
++
++        QHash<QString, QString> openDevices;
++        for (const Device &device : std::as_const(m_devices)) {
++            if (openPaths.contains(device.path)) {
++                openDevices.insert(device.path, device.name);
++            }
++        }
++        if (openDevices != m_openDevices) {
++            m_openDevices = openDevices;
++            Q_EMIT openDevicesChanged();
++        }
++    });
++}
++
++#include "moc_cameradevices.cpp"
+diff --git a/applets/cameraindicator/cameradevices.h b/applets/cameraindicator/cameradevices.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..e8e96d8ff1c2e62be158452a9da8e3245f7d4896
+--- /dev/null
++++ b/applets/cameraindicator/cameradevices.h
+@@ -0,0 +1,57 @@
++/*
++    SPDX-FileCopyrightText: 2026 Niccolò Venerandi <niccolo@venerandi.com>
++
++    SPDX-License-Identifier: GPL-2.0-or-later
++*/
++
++#pragma once
++
++#include <QHash>
++#include <QObject>
++
++class QSocketNotifier;
++struct udev;
++struct udev_device;
++struct udev_monitor;
++
++/**
++ * Finds the V4L2 capture devices that the user's apps hold open directly,
++ * without going through PipeWire.
++ */
++class CameraDevices : public QObject
++{
++    Q_OBJECT
++
++public:
++    explicit CameraDevices(QObject *parent = nullptr);
++    ~CameraDevices() override;
++
++    /**
++     * Device nodes of the open capture devices, with their names
++     */
++    QHash<QString, QString> openDevices() const;
++
++Q_SIGNALS:
++    void openDevicesChanged();
++
++private:
++    struct Device {
++        QString path;
++        QString name;
++    };
++
++    void addDevice(udev_device *device);
++    void readUdevEvents();
++    void readInotifyEvents();
++    void scan();
++
++    udev *m_udev = nullptr;
++    udev_monitor *m_udevMonitor = nullptr;
++    QSocketNotifier *m_udevNotifier = nullptr;
++    int m_inotifyFd = -1;
++    QSocketNotifier *m_inotifyNotifier = nullptr;
++    QHash<int, Device> m_devices;
++    QHash<QString, QString> m_openDevices;
++    bool m_scanning = false;
++    bool m_rescan = false;
++};
+diff --git a/applets/cameraindicator/cameramodel.cpp b/applets/cameraindicator/cameramodel.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..7515bf43ec379a7cf8cf89fe370eb935088d0084
+--- /dev/null
++++ b/applets/cameraindicator/cameramodel.cpp
+@@ -0,0 +1,150 @@
++/*
++    SPDX-FileCopyrightText: 2026 Niccolò Venerandi <niccolo@venerandi.com>
++
++    SPDX-License-Identifier: GPL-2.0-or-later
++*/
++
++#include "cameramodel.h"
++
++#include <QSet>
++
++namespace
++{
++// NodeState in KPipeWire's MediaMonitor
++constexpr int s_idleState = 2;
++constexpr int s_runningState = 3;
++}
++
++CameraModel::CameraModel(QObject *parent)
++    : QAbstractListModel(parent)
++{
++    connect(&m_devices, &CameraDevices::openDevicesChanged, this, &CameraModel::update);
++}
++
++QVariant CameraModel::data(const QModelIndex &index, int role) const
++{
++    if (!checkIndex(index, CheckIndexOption::IndexIsValid | CheckIndexOption::ParentIsInvalid)) {
++        return {};
++    }
++    const Camera &camera = m_cameras.at(index.row());
++    switch (role) {
++    case Qt::DisplayRole:
++        return camera.name;
++    case StateRole:
++        return camera.state;
++    case DevicePathRole:
++        return camera.path;
++    default:
++        return {};
++    }
++}
++
++int CameraModel::rowCount(const QModelIndex &parent) const
++{
++    return parent.isValid() ? 0 : m_cameras.size();
++}
++
++QHash<int, QByteArray> CameraModel::roleNames() const
++{
++    return {
++        {Qt::DisplayRole, QByteArrayLiteral("display")},
++        {StateRole, QByteArrayLiteral("state")},
++        {DevicePathRole, QByteArrayLiteral("devicePath")},
++    };
++}
++
++QAbstractItemModel *CameraModel::sourceModel() const
++{
++    return m_sourceModel;
++}
++
++void CameraModel::setSourceModel(QAbstractItemModel *sourceModel)
++{
++    if (m_sourceModel == sourceModel) {
++        return;
++    }
++    if (m_sourceModel) {
++        disconnect(m_sourceModel, nullptr, this, nullptr);
++    }
++    m_sourceModel = sourceModel;
++    if (m_sourceModel) {
++        connect(m_sourceModel, &QAbstractItemModel::rowsInserted, this, &CameraModel::update);
++        connect(m_sourceModel, &QAbstractItemModel::rowsRemoved, this, &CameraModel::update);
++        connect(m_sourceModel, &QAbstractItemModel::modelReset, this, &CameraModel::update);
++        connect(m_sourceModel, &QAbstractItemModel::dataChanged, this, &CameraModel::update);
++    }
++    update();
++    Q_EMIT sourceModelChanged();
++}
++
++int CameraModel::runningCount() const
++{
++    return m_runningCount;
++}
++
++int CameraModel::idleCount() const
++{
++    return m_idleCount;
++}
++
++void CameraModel::update()
++{
++    const QHash<QString, QString> openDevices = m_devices.openDevices();
++    QList<Camera> cameras;
++    QSet<QString> listedPaths;
++
++    if (m_sourceModel) {
++        const QHash<int, QByteArray> roles = m_sourceModel->roleNames();
++        const int stateRole = roles.key(QByteArrayLiteral("state"), -1);
++        const int pathRole = roles.key(QByteArrayLiteral("devicePath"), -1);
++        for (int row = 0; row < m_sourceModel->rowCount(); ++row) {
++            const QModelIndex index = m_sourceModel->index(row, 0);
++            Camera camera{index.data(Qt::DisplayRole).toString(), index.data(pathRole).toString(), index.data(stateRole).toInt()};
++            if (!camera.path.isEmpty()) {
++                listedPaths.insert(camera.path);
++                if (openDevices.contains(camera.path)) {
++                    camera.state = s_runningState;
++                }
++            }
++            cameras.append(camera);
++        }
++    }
++    for (const auto &[path, name] : openDevices.asKeyValueRange()) {
++        if (!listedPaths.contains(path)) {
++            cameras.append({name, path, s_runningState});
++        }
++    }
++
++    const bool sameRows = std::ranges::equal(cameras, m_cameras, [](const Camera &a, const Camera &b) {
++        return a.path == b.path && a.name == b.name;
++    });
++    if (sameRows) {
++        for (int row = 0; row < cameras.size(); ++row) {
++            if (cameras.at(row).state != m_cameras.at(row).state) {
++                m_cameras[row].state = cameras.at(row).state;
++                Q_EMIT dataChanged(index(row, 0), index(row, 0), {StateRole});
++            }
++        }
++    } else {
++        const bool countChanged = cameras.size() != m_cameras.size();
++        beginResetModel();
++        m_cameras = cameras;
++        endResetModel();
++        if (countChanged) {
++            Q_EMIT this->countChanged();
++        }
++    }
++
++    const int runningCount = std::ranges::count(m_cameras, s_runningState, &Camera::state);
++    const int idleCount = std::ranges::count(m_cameras, s_idleState, &Camera::state);
++    if (runningCount != m_runningCount) {
++        m_runningCount = runningCount;
++        Q_EMIT runningCountChanged();
++    }
++    if (idleCount != m_idleCount) {
++        m_idleCount = idleCount;
++        Q_EMIT idleCountChanged();
++    }
++}
++
++#include "moc_cameramodel.cpp"
+diff --git a/applets/cameraindicator/cameramodel.h b/applets/cameraindicator/cameramodel.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..8ec6423843e95f1525f7d2ae6340ae64752b15f7
+--- /dev/null
++++ b/applets/cameraindicator/cameramodel.h
+@@ -0,0 +1,71 @@
++/*
++    SPDX-FileCopyrightText: 2026 Niccolò Venerandi <niccolo@venerandi.com>
++
++    SPDX-License-Identifier: GPL-2.0-or-later
++*/
++
++#pragma once
++
++#include <QAbstractListModel>
++#include <QPointer>
++
++#include <qqmlregistration.h>
++
++#include "cameradevices.h"
++
++/**
++ * The cameras of a PipeWire MediaMonitor, also marked as running while an app
++ * holds their device open directly, followed by the open devices PipeWire
++ * doesn't list.
++ */
++class CameraModel : public QAbstractListModel
++{
++    Q_OBJECT
++    QML_ELEMENT
++
++    Q_PROPERTY(QAbstractItemModel *sourceModel READ sourceModel WRITE setSourceModel NOTIFY sourceModelChanged)
++    Q_PROPERTY(int count READ rowCount NOTIFY countChanged)
++    Q_PROPERTY(int runningCount READ runningCount NOTIFY runningCountChanged)
++    Q_PROPERTY(int idleCount READ idleCount NOTIFY idleCountChanged)
++
++public:
++    // Same roles and states as MediaMonitor
++    enum Role {
++        StateRole = Qt::UserRole + 1,
++        DevicePathRole,
++    };
++    Q_ENUM(Role)
++
++    explicit CameraModel(QObject *parent = nullptr);
++
++    QVariant data(const QModelIndex &index, int role) const override;
++    int rowCount(const QModelIndex &parent = QModelIndex()) const override;
++    QHash<int, QByteArray> roleNames() const override;
++
++    QAbstractItemModel *sourceModel() const;
++    void setSourceModel(QAbstractItemModel *sourceModel);
++
++    int runningCount() const;
++    int idleCount() const;
++
++Q_SIGNALS:
++    void sourceModelChanged();
++    void countChanged();
++    void runningCountChanged();
++    void idleCountChanged();
++
++private:
++    struct Camera {
++        QString name;
++        QString path;
++        int state;
++    };
++
++    void update();
++
++    QPointer<QAbstractItemModel> m_sourceModel;
++    CameraDevices m_devices;
++    QList<Camera> m_cameras;
++    int m_runningCount = 0;
++    int m_idleCount = 0;
++};
+diff --git a/applets/cameraindicator/qml/FullRepresentation.qml b/applets/cameraindicator/qml/FullRepresentation.qml
+index 248e3454e2dc58cffadd9429a46edc861833de30..075a810c3122d079f4e9c3bf56e865d162d7dfe5 100644
+--- a/applets/cameraindicator/qml/FullRepresentation.qml
++++ b/applets/cameraindicator/qml/FullRepresentation.qml
+@@ -33,14 +33,14 @@ PlasmaComponents.Page {
+     PlasmaExtras.PlaceholderMessage {
+         anchors.centerIn: parent
+ 
+-        visible: monitor.count === 0
++        visible: cameras.count === 0
+         width: parent.width - (Kirigami.Units.gridUnit * 4)
+         iconName: Plasmoid.icon
+         text: root.toolTipSubText;
+     }
+ 
+     Repeater {
+-        model: monitor
++        model: cameras
+ 
+         PlasmaExtras.PlaceholderMessage {
+             anchors.centerIn: parent
+@@ -48,7 +48,7 @@ PlasmaComponents.Page {
+             required property string display
+             required property var model
+ 
+-            visible: monitor.count === 1
++            visible: cameras.count === 1
+             width: parent.width - (Kirigami.Units.gridUnit * 4)
+             iconName: Plasmoid.icon
+             text: {
+@@ -70,7 +70,7 @@ PlasmaComponents.Page {
+             id: cameraList
+ 
+             focus: visible
+-            model: monitor
++            model: cameras
+ 
+             visible: count > 1
+ 
+diff --git a/applets/cameraindicator/qml/main.qml b/applets/cameraindicator/qml/main.qml
+index afea846f185c325fd1260e61acd31130275cd5f3..de4fdd2ebae16cce0925511cf607efb2019bc9de 100644
+--- a/applets/cameraindicator/qml/main.qml
++++ b/applets/cameraindicator/qml/main.qml
+@@ -14,6 +14,8 @@ import org.kde.kirigami as Kirigami
+ import org.kde.pipewire.monitor as Monitor
+ import org.kde.plasma.workspace.dbus as DBus
+ 
++import plasma.applet.org.kde.plasma.cameraindicator
++
+ PlasmoidItem {
+     id: root
+ 
+@@ -24,32 +26,37 @@ PlasmoidItem {
+     readonly property bool cameraBlocked: Boolean(lockdown.properties["disable-camera"])
+     readonly property alias toggleCameraAction: toggleCameraAction
+ 
+-    toolTipSubText: if (!monitor.detectionAvailable) {
++    toolTipSubText: if (cameras.runningCount) {
++        return i18ncp("@info:tooltip", "A camera is in use", "%1 cameras are in use", cameras.runningCount);
++    } else if (!monitor.detectionAvailable) {
+         return i18nc("@info:tooltip", "Camera indicator is unavailable");
+-    } else if (monitor.runningCount) {
+-        return i18ncp("@info:tooltip", "A camera is in use", "%1 cameras are in use", monitor.runningCount);
+     } else if (cameraBlocked) {
+         return i18nc("@info:tooltip", "Camera access is blocked");
+     } else {
+         return i18nc("@info:tooltip", "No camera is in use");
+     }
+ 
+-    Plasmoid.icon: if (!monitor.detectionAvailable) {
+-        return "network-disconnect-symbolic";
+-    } else if (monitor.idleCount > 0 && monitor.runningCount === 0) {
+-        return "camera-ready-symbolic";
+-    } else if (monitor.runningCount > 0) {
++    Plasmoid.icon: if (cameras.runningCount > 0) {
+         return "camera-on-symbolic";
++    } else if (!monitor.detectionAvailable) {
++        return "network-disconnect-symbolic";
++    } else if (cameras.idleCount > 0) {
++        return "camera-ready-symbolic";
+     } else {
+         return "camera-off-symbolic";
+     }
+-    Plasmoid.status: (monitor.idleCount > 0 || monitor.runningCount > 0 || cameraBlocked) ? PlasmaCore.Types.ActiveStatus : inEmbeddedContainment ?  PlasmaCore.Types.HiddenStatus : PlasmaCore.Types.PassiveStatus
++    Plasmoid.status: (cameras.idleCount > 0 || cameras.runningCount > 0 || cameraBlocked) ? PlasmaCore.Types.ActiveStatus : inEmbeddedContainment ?  PlasmaCore.Types.HiddenStatus : PlasmaCore.Types.PassiveStatus
+ 
+     Monitor.MediaMonitor {
+         id: monitor
+         role: Monitor.MediaRole.Camera
+     }
+ 
++    CameraModel {
++        id: cameras
++        sourceModel: monitor
++    }
++
+     // Apps asking for the camera through the desktop portal are refused while "disable-camera" is set
+     DBus.Properties {
+         id: lockdown
+

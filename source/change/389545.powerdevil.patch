@@ -1,0 +1,301 @@
+From fa3d5f983fee197f9473877466b9af763f393a75 Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Thu, 26 Nov 2026 19:24:07 +0000
+Subject: [PATCH] daemon: warn when the computer is close to overheating
+
+At a thermal zone's critical trip point the kernel turns the computer
+off with no warning, so work is lost and the user doesn't know why.
+PowerDevil now watches those zones and warns with a notification first.
+
+BUG: 389545
+---
+diff --git a/daemon/CMakeLists.txt b/daemon/CMakeLists.txt
+index 7daaaec0a0fc57641ef0f3bd9333186f3d69e298..29aa3f37e87bd2ba6782011a60d0ce00559ae5f2 100644
+--- a/daemon/CMakeLists.txt
++++ b/daemon/CMakeLists.txt
+@@ -24,6 +24,7 @@ set(powerdevilcore_SRCS
+     controllers/lidcontroller.cpp controllers/lidcontroller.h
+     controllers/batterycontroller.cpp controllers/batterycontroller.h
+     controllers/suspendcontroller.cpp controllers/suspendcontroller.h
++    controllers/thermalcontroller.cpp controllers/thermalcontroller.h
+     controllers/keyboardbrightnesscontroller.cpp controllers/keyboardbrightnesscontroller.h
+     controllers/screenbrightnesscontroller.cpp controllers/screenbrightnesscontroller.h
+     controllers/displaybrightness.cpp controllers/displaybrightness.h
+diff --git a/daemon/controllers/thermalcontroller.cpp b/daemon/controllers/thermalcontroller.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..17cc7147fb28e3ccad4ce3561bf98f9339041726
+--- /dev/null
++++ b/daemon/controllers/thermalcontroller.cpp
+@@ -0,0 +1,126 @@
++/*
++ *   SPDX-FileCopyrightText: 2026 Niccolò Venerandi <niccolo@venerandi.com>
++ *
++ *   SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "thermalcontroller.h"
++
++#include <QDir>
++#include <QFile>
++
++#include <powerdevil_debug.h>
++
++#include <chrono>
++#include <optional>
++
++using namespace std::chrono_literals;
++using namespace Qt::StringLiterals;
++
++inline constexpr QLatin1StringView THERMAL_SYSFS_PATH("/sys/class/thermal/");
++
++// Warn this many millidegrees before the critical trip point, and stop warning this far below the warning temperature
++static constexpr int s_criticalMargin = 5000;
++static constexpr int s_hysteresis = 5000;
++// Check rarely while every zone is more than this many millidegrees below its warning temperature
++static constexpr int s_nearMargin = 15000;
++
++static std::optional<int> readMillidegrees(const QString &path)
++{
++    QFile file(path);
++    if (!file.open(QIODevice::ReadOnly)) {
++        return std::nullopt;
++    }
++    bool ok = false;
++    const int value = file.readAll().trimmed().toInt(&ok);
++    if (!ok) {
++        return std::nullopt;
++    }
++    return value;
++}
++
++static QString readType(const QString &path)
++{
++    QFile file(path);
++    if (!file.open(QIODevice::ReadOnly)) {
++        return QString();
++    }
++    return QString::fromLatin1(file.readAll().trimmed());
++}
++
++ThermalController::ThermalController()
++    : QObject()
++{
++    const QStringList zoneNames = QDir(THERMAL_SYSFS_PATH).entryList({u"thermal_zone*"_s}, QDir::Dirs | QDir::NoDotAndDotDot);
++    for (const QString &zoneName : zoneNames) {
++        const QString zonePath = THERMAL_SYSFS_PATH + zoneName + u'/';
++        std::optional<int> criticalTemperature;
++        std::optional<int> hotTemperature;
++
++        const QStringList tripTypes = QDir(zonePath).entryList({u"trip_point_*_type"_s}, QDir::Files);
++        for (const QString &tripType : tripTypes) {
++            const QString type = readType(zonePath + tripType);
++            if (type != "critical"_L1 && type != "hot"_L1) {
++                continue;
++            }
++            const auto temperature = readMillidegrees(zonePath + QStringView(tripType).chopped(4) + u"temp");
++            if (!temperature || *temperature <= 0) {
++                continue;
++            }
++            (type == "critical"_L1 ? criticalTemperature : hotTemperature) = *temperature;
++        }
++
++        if (!criticalTemperature) {
++            continue;
++        }
++        int warningTemperature = *criticalTemperature - s_criticalMargin;
++        if (hotTemperature && *hotTemperature < warningTemperature) {
++            warningTemperature = *hotTemperature;
++        }
++        qCDebug(POWERDEVIL) << "Watching" << zoneName << "critical temperature" << *criticalTemperature << "warning at" << warningTemperature;
++        m_zones.append({zonePath + u"temp", warningTemperature});
++    }
++
++    if (m_zones.isEmpty()) {
++        return;
++    }
++
++    connect(&m_timer, &QTimer::timeout, this, &ThermalController::checkTemperatures);
++    checkTemperatures();
++}
++
++bool ThermalController::isOverheating() const
++{
++    return m_isOverheating;
++}
++
++void ThermalController::checkTemperatures()
++{
++    bool overheating = false;
++    bool near = false;
++    for (const ThermalZone &zone : std::as_const(m_zones)) {
++        const auto temperature = readMillidegrees(zone.temperaturePath);
++        if (!temperature) {
++            continue;
++        }
++        const int threshold = m_isOverheating ? zone.warningTemperature - s_hysteresis : zone.warningTemperature;
++        if (*temperature >= threshold) {
++            overheating = true;
++        }
++        if (*temperature >= zone.warningTemperature - s_nearMargin) {
++            near = true;
++        }
++    }
++
++    const auto interval = near ? 5s : 30s;
++    if (!m_timer.isActive() || m_timer.intervalAsDuration() != interval) {
++        m_timer.start(interval);
++    }
++
++    if (overheating != m_isOverheating) {
++        m_isOverheating = overheating;
++        Q_EMIT overheatingChanged(m_isOverheating);
++    }
++}
++
++#include "moc_thermalcontroller.cpp"
+diff --git a/daemon/controllers/thermalcontroller.h b/daemon/controllers/thermalcontroller.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..091932e6adf341e97da658c5f037d33c303fcebf
+--- /dev/null
++++ b/daemon/controllers/thermalcontroller.h
+@@ -0,0 +1,41 @@
++/*
++ *   SPDX-FileCopyrightText: 2026 Niccolò Venerandi <niccolo@venerandi.com>
++ *
++ *   SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#pragma once
++
++#include <QList>
++#include <QObject>
++#include <QString>
++#include <QTimer>
++
++#include "powerdevilcore_export.h"
++
++class POWERDEVILCORE_EXPORT ThermalController : public QObject
++{
++    Q_OBJECT
++public:
++    ThermalController();
++
++    /**
++     * @returns whether any thermal zone is close to the temperature at which the kernel shuts the system down
++     */
++    bool isOverheating() const;
++
++Q_SIGNALS:
++    void overheatingChanged(bool overheating);
++
++private:
++    struct ThermalZone {
++        QString temperaturePath;
++        int warningTemperature; // millidegrees Celsius
++    };
++
++    void checkTemperatures();
++
++    QList<ThermalZone> m_zones;
++    QTimer m_timer;
++    bool m_isOverheating = false;
++};
+diff --git a/daemon/powerdevilcore.cpp b/daemon/powerdevilcore.cpp
+index 9ddabf4f7ddb2667f8c0b51f65e8e97302794cf4..0a61405a113d00d91a26fc452b6f63c9dd59efff 100644
+--- a/daemon/powerdevilcore.cpp
++++ b/daemon/powerdevilcore.cpp
+@@ -126,6 +126,9 @@ void Core::onControllersReady()
+     connect(m_batteryController.get(), &BatteryController::batteryRemainingTimeChanged, this, &Core::onBatteryRemainingTimeChanged);
+     connect(m_batteryController.get(), &BatteryController::smoothedBatteryRemainingTimeChanged, this, &Core::onSmoothedBatteryRemainingTimeChanged);
+     connect(m_lidController.get(), &LidController::lidClosedChanged, this, &Core::onLidClosedChanged);
++    m_thermalController = std::make_unique<ThermalController>();
++    connect(m_thermalController.get(), &ThermalController::overheatingChanged, this, &Core::onOverheatingChanged);
++    onOverheatingChanged(m_thermalController->isOverheating());
+     connect(m_suspendController.get(), &SuspendController::aboutToSuspend, this, &Core::onAboutToSuspend);
+     connect(KIdleTime::instance(), &KIdleTime::timeoutReached, this, &Core::onKIdleTimeoutReached);
+     connect(KIdleTime::instance(), &KIdleTime::resumingFromIdle, this, &Core::onResumingFromIdle);
+@@ -874,6 +877,27 @@ void Core::onKIdleTimeoutReached(int identifier, int msec)
+     }
+ }
+ 
++void Core::onOverheatingChanged(bool overheating)
++{
++    if (!overheating) {
++        if (m_overheatingNotification) {
++            m_overheatingNotification->close();
++        }
++        return;
++    }
++    if (m_overheatingNotification) {
++        return;
++    }
++
++    m_overheatingNotification = new KNotification(QStringLiteral("overheating"), KNotification::Persistent, nullptr);
++    m_overheatingNotification->setComponentName(QStringLiteral("powerdevil"));
++    m_overheatingNotification->setTitle(i18nc("@title:notifications", "Computer Overheating"));
++    m_overheatingNotification->setText(i18n(
++        "The computer is close to its critical temperature and will turn off if it gets any hotter. Save your work and make sure its vents are not blocked."));
++    m_overheatingNotification->setUrgency(KNotification::CriticalUrgency);
++    m_overheatingNotification->sendEvent();
++}
++
+ void Core::onLidClosedChanged(bool closed)
+ {
+     Q_EMIT lidClosedChanged(closed);
+diff --git a/daemon/powerdevilcore.h b/daemon/powerdevilcore.h
+index 95c8341eba956e832a3b46561a61d00cfd609c32..b3cbf7a245ce029b50e06e9d21cd4599afe10a99 100644
+--- a/daemon/powerdevilcore.h
++++ b/daemon/powerdevilcore.h
+@@ -24,6 +24,7 @@
+ #include "controllers/lidcontroller.h"
+ #include "controllers/screenbrightnesscontroller.h"
+ #include "controllers/suspendcontroller.h"
++#include "controllers/thermalcontroller.h"
+ #include "powerdevilcore_export.h"
+ 
+ namespace KActivities
+@@ -162,6 +163,7 @@ private:
+     std::unique_ptr<LidController> m_lidController;
+     std::unique_ptr<KeyboardBrightnessController> m_keyboardBrightnessController;
+     std::unique_ptr<ScreenBrightnessController> m_screenBrightnessController;
++    std::unique_ptr<ThermalController> m_thermalController;
+ 
+     QDBusServiceWatcher *m_notificationsWatcher = nullptr;
+     bool m_notificationsReady = false;
+@@ -180,6 +182,7 @@ private:
+     QPointer<KNotification> m_criticalBatteryNotification;
+     QPointer<KNotification> m_powerCordPluggedInNotification;
+     QPointer<KNotification> m_powerCordUnpluggedNotification;
++    QPointer<KNotification> m_overheatingNotification;
+ 
+     KActivities::Consumer *const m_activityConsumer;
+ 
+@@ -215,6 +218,7 @@ private Q_SLOTS:
+     void onNotificationTimeout();
+     void onServiceRegistered(const QString &service);
+     void onLidClosedChanged(bool closed);
++    void onOverheatingChanged(bool overheating);
+     void onAboutToSuspend();
+     // handlers for handling wakeup dbus call
+     void resetAndScheduleNextWakeup();
+diff --git a/powerdevil.notifyrc b/powerdevil.notifyrc
+index f3bdcfbcc3f48e6f1b7016d63a909e36c014817e..79ba5c5d9e99c80e26c02252f28570ab785bf085 100644
+--- a/powerdevil.notifyrc
++++ b/powerdevil.notifyrc
+@@ -474,6 +474,15 @@ Comment[uz]=Favqulodda holat haqida xabar beradi
+ Comment[zh_CN]=极低电量事件通知
+ Comment[zh_TW]=通知緊急事件
+ 
++[Event/overheating]
++Name=Overheating
++Comment=The computer is close to the temperature at which it turns off to protect itself
++Contexts=warningnot
++Sound=dialog-warning
++Action=Sound|Popup
++IconName=dialog-warning
++Urgency=Critical
++
+ [Event/lowbattery]
+ Name=Battery Low
+ Name[ar]=البطارية منخفضة
+

@@ -1,0 +1,340 @@
+From 4aaac6229a0929a198835668f9bbd8d9632a4745 Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Wed, 30 Dec 2026 21:49:26 +0000
+Subject: [PATCH] mail: Make the folder list work after new folders arrive and with the keyboard
+
+DelegateChooser's role kDescendantExpandable changes when the first folder
+arrives below another. QQmlDelegateModel then resets the index of the
+delegate, but the view keeps it, so clicking on it opened nothing until a
+restart. Use one delegate for both kinds of folders instead.
+
+Also let Tab reach the list, open folders with Return, and collapse and
+expand them with Left and Right.
+---
+diff --git a/src/mail/qml/mailboxselector/MailBoxList.qml b/src/mail/qml/mailboxselector/MailBoxList.qml
+index ccb2dc05ee3ccdbca94f225365777314c1659d71..ecbbec0eb4d882d5bd82d8b3c206907ca86caf59 100644
+--- a/src/mail/qml/mailboxselector/MailBoxList.qml
++++ b/src/mail/qml/mailboxselector/MailBoxList.qml
+@@ -8,8 +8,6 @@ import QtQuick
+ import QtQuick.Controls as QQC2
+ import QtQuick.Layouts
+ 
+-import Qt.labs.qmlmodels
+-
+ import org.kde.kirigami as Kirigami
+ import org.kde.akonadi as Akonadi
+ import org.kde.kirigamiaddons.delegates as Delegates
+@@ -60,6 +58,36 @@ ListView {
+         }
+     }
+ 
++    activeFocusOnTab: true
++    onActiveFocusChanged: if (activeFocus && currentIndex === -1) {
++        currentIndex = 0;
++    }
++
++    // Left and Right also are shortcuts for the previous and the next message
++    Keys.onShortcutOverride: event => event.accepted = event.key === Qt.Key_Left || event.key === Qt.Key_Right
++    Keys.onLeftPressed: mirrored ? expandCurrentItem() : collapseCurrentItem()
++    Keys.onRightPressed: mirrored ? collapseCurrentItem() : expandCurrentItem()
++    Keys.onReturnPressed: invokeTrigger(currentItem)
++    Keys.onEnterPressed: invokeTrigger(currentItem)
++
++    readonly property bool mirrored: Application.layoutDirection === Qt.RightToLeft
++
++    function expandCurrentItem(): void {
++        foldersModel.expandChildren(currentIndex);
++    }
++
++    function collapseCurrentItem(): void {
++        const item = currentItem as Delegates.RoundedTreeDelegate;
++        if (item?.kDescendantExpanded) {
++            foldersModel.collapseChildren(currentIndex);
++            return;
++        }
++        const parentIndex = foldersModel.mapToSource(foldersModel.index(currentIndex, 0)).parent;
++        if (parentIndex.valid) {
++            currentIndex = foldersModel.mapFromSource(parentIndex).row;
++        }
++    }
++
+     onCurrentIndexChanged: stateSaver.currentIndex = currentIndex
+     onModelChanged: currentIndex = -1
+ 
+@@ -76,201 +104,104 @@ ListView {
+     signal folderChosen
+ 
+     function invokeTrigger(item: var): void {
+-        item.trigger();
++        item?.trigger();
+     }
+ 
+     function moveItemToCollection(source: var, collection: var): void {
+         source.moveToCollection(collection);
+     }
+ 
+-    delegate: DelegateChooser {
+-        role: 'kDescendantExpandable'
++    // Not a DelegateChooser for kDescendantExpandable: the delegates it keeps when that role changes don't know their index anymore
++    delegate: Delegates.RoundedTreeDelegate {
++        id: controlRoot
+ 
+-        DelegateChoice {
+-            roleValue: true
++        required property string displayName
++        required property var collection
++        required property var model
++        required property int unreadCount
+ 
+-            Delegates.RoundedTreeDelegate {
+-                id: categoryHeader
++        property bool chosen: false
++        property bool showSelected: (controlRoot.pressed === true || (controlRoot.highlighted === true && mailList.appWindow.wideScreen))
+ 
+-                required property string displayName
+-                required property var collection
+-                required property var model
++        text: displayName
++        dropAreaHovered: folderDropArea.containsDrag
++        onClicked: trigger()
+ 
+-                property bool chosen: false
+-                property bool showSelected: (categoryHeader.pressed === true || (categoryHeader.highlighted === true && mailList.appWindow.wideScreen))
++        function trigger(): void {
++            model.checkState = model.checkState === 0 ? 2 : 0;
++            MailManager.loadMailCollection(foldersModel.mapToSource(foldersModel.index(model.index, 0)));
+ 
+-                function trigger(): void {
+-                    model.checkState = model.checkState === 0 ? 2 : 0;
+-                    const index = foldersModel.index(model.index, 0);
+-                    MailManager.loadMailCollection(foldersModel.mapToSource(index));
++            chosen = true;
++            mailList.folderChosen();
++            mailList.currentIndex = index;
++        }
+ 
+-                    chosen = true;
+-                    mailList.folderChosen();
+-                    mailList.currentIndex = model.index;
+-                }
++        QQC2.ContextMenu.onRequested: {
++            mailList.collectionId = foldersModel.mapToSource(foldersModel.index(controlRoot.model.index, 0));
++            mailList.name = controlRoot.displayName;
++            mailList.resourceIdentifier = MailManager.resourceIdentifier(mailList.collectionId);
++            mailList.mailActionsPopup.popup();
++        }
+ 
+-                QQC2.ContextMenu.onRequested: {
+-                    mailList.collectionId = foldersModel.mapToSource(foldersModel.index(categoryHeader.model.index, 0));
+-                    mailList.name = categoryHeader.displayName;
+-                    mailList.resourceIdentifier = MailManager.resourceIdentifier(mailList.collectionId);
+-                    mailList.mailActionsPopup.popup();
+-                }
++        Connections {
++            target: mailList
+ 
+-                text: displayName
+-                dropAreaHovered: categoryDropArea.containsDrag
+-
+-                contentItem: RowLayout {
+-                    spacing: Kirigami.Units.smallSpacing
+-
+-                    Kirigami.Icon {
+-                        implicitWidth: Kirigami.Units.iconSizes.smallMedium
+-                        implicitHeight: Kirigami.Units.iconSizes.smallMedium
+-                        source: categoryHeader.model.decoration
+-                    }
+-
+-                    QQC2.Label {
+-                        color: Kirigami.Theme.textColor
+-                        font.weight: Font.DemiBold
+-                        text: categoryHeader.displayName
+-                        Layout.fillWidth: true
+-                        Accessible.ignored: true
+-                    }
+-                }
+-
+-                Connections {
+-                    target: mailList
+-
+-                    function onFolderChosen(): void {
+-                        if (categoryHeader.chosen) {
+-                            categoryHeader.chosen = false;
+-                            categoryHeader.highlighted = true;
+-                        } else {
+-                            categoryHeader.highlighted = false;
+-                        }
+-                    }
+-                }
+-
+-                MouseArea {
+-                    anchors.fill: parent
+-                    acceptedButtons: Qt.LeftButton
+-                    onClicked: mouse => {
+-                        categoryHeader.trigger();
+-                    }
+-                }
+-
+-                DropArea {
+-                    id: categoryDropArea
+-
+-                    anchors.fill: parent
+-                    onDropped: (drop) => {
+-                        mailList.moveItemToCollection(drop.source, categoryHeader.collection);
+-                    }
++            function onFolderChosen(): void {
++                if (controlRoot.chosen) {
++                    controlRoot.chosen = false;
++                    controlRoot.highlighted = true;
++                } else {
++                    controlRoot.highlighted = false;
+                 }
+             }
+         }
+ 
+-        DelegateChoice {
+-            roleValue: false
++        contentItem: RowLayout {
++            Kirigami.Icon {
++                Layout.alignment: Qt.AlignVCenter
++                source: controlRoot.model.decoration
++                Layout.preferredHeight: controlRoot.kDescendantExpandable ? Kirigami.Units.iconSizes.smallMedium : Kirigami.Units.iconSizes.small
++                Layout.preferredWidth: Layout.preferredHeight
++            }
+ 
+-            Delegates.RoundedTreeDelegate {
+-                id: controlRoot
++            QQC2.Label {
++                leftPadding: controlRoot.mirrored ? (controlRoot.indicator ? controlRoot.indicator.width : 0) + controlRoot.spacing : 0
++                rightPadding: !controlRoot.mirrored ? (controlRoot.indicator ? controlRoot.indicator.width : 0) + controlRoot.spacing : 0
+ 
+-                required property string displayName
+-                required property var collection
+-                required property var model
+-                required property int unreadCount
++                text: controlRoot.text
++                font.weight: controlRoot.kDescendantExpandable ? Font.DemiBold : Font.Normal
++                color: Kirigami.Theme.textColor
++                elide: Text.ElideRight
++                visible: controlRoot.text
++                horizontalAlignment: Text.AlignLeft
++                verticalAlignment: Text.AlignVCenter
++                Layout.alignment: Qt.AlignLeft
++                Layout.fillWidth: true
++            }
+ 
+-                property bool chosen: false
+-                property bool showSelected: (controlRoot.pressed === true || (controlRoot.highlighted === true && mailList.appWindow.wideScreen))
+-
+-                text: displayName
+-                dropAreaHovered: folderDropArea.containsDrag
+-
+-                function trigger(): void {
+-                    model.checkState = model.checkState === 0 ? 2 : 0;
+-                    MailManager.loadMailCollection(foldersModel.mapToSource(foldersModel.index(model.index, 0)));
+-
+-                    chosen = true;
+-                    mailList.folderChosen();
+-                    mailList.currentIndex = index;
++            QQC2.Label {
++                text: controlRoot.unreadCount > 0 ? controlRoot.unreadCount : ''
++                padding: Kirigami.Units.smallSpacing
++                color: Kirigami.Theme.textColor
++                font: Kirigami.Theme.smallFont
++                visible: !controlRoot.kDescendantExpandable
++                Layout.minimumWidth: height
++                horizontalAlignment: Text.AlignHCenter
++                background: Rectangle {
++                    visible: controlRoot.unreadCount > 0
++                    color: Kirigami.Theme.highlightColor
++                    opacity: 0.3
++                    radius: width
+                 }
++            }
++        }
+ 
+-                QQC2.ContextMenu.onRequested: {
+-                    mailList.collectionId = foldersModel.mapToSource(foldersModel.index(controlRoot.model.index, 0));
+-                    mailList.name = controlRoot.displayName;
+-                    mailList.resourceIdentifier = MailManager.resourceIdentifier(mailList.collectionId);
+-                    mailList.mailActionsPopup.popup();
+-                }
++        DropArea {
++            id: folderDropArea
+ 
+-                Connections {
+-                    target: mailList
+-
+-                    function onFolderChosen(): void {
+-                        if (controlRoot.chosen) {
+-                            controlRoot.chosen = false;
+-                            controlRoot.highlighted = true;
+-                        } else {
+-                            controlRoot.highlighted = false;
+-                        }
+-                    }
+-                }
+-
+-
+-                contentItem: RowLayout {
+-                    Kirigami.Icon {
+-                        Layout.alignment: Qt.AlignVCenter
+-                        source: controlRoot.model.decoration
+-                        Layout.preferredHeight: Kirigami.Units.iconSizes.small
+-                        Layout.preferredWidth: Layout.preferredHeight
+-                    }
+-
+-                    QQC2.Label {
+-                        leftPadding: controlRoot.mirrored ? (controlRoot.indicator ? controlRoot.indicator.width : 0) + controlRoot.spacing : 0
+-                        rightPadding: !controlRoot.mirrored ? (controlRoot.indicator ? controlRoot.indicator.width : 0) + controlRoot.spacing : 0
+-
+-                        text: controlRoot.text
+-                        font: controlRoot.font
+-                        color: Kirigami.Theme.textColor
+-                        elide: Text.ElideRight
+-                        visible: controlRoot.text
+-                        horizontalAlignment: Text.AlignLeft
+-                        verticalAlignment: Text.AlignVCenter
+-                        Layout.alignment: Qt.AlignLeft
+-                        Layout.fillWidth: true
+-                    }
+-
+-                    QQC2.Label {
+-                        text: controlRoot.unreadCount > 0 ? controlRoot.unreadCount : ''
+-                        padding: Kirigami.Units.smallSpacing
+-                        color: Kirigami.Theme.textColor
+-                        font: Kirigami.Theme.smallFont
+-                        Layout.minimumWidth: height
+-                        horizontalAlignment: Text.AlignHCenter
+-                        background: Rectangle {
+-                            visible: controlRoot.unreadCount > 0
+-                            color: Kirigami.Theme.highlightColor
+-                            opacity: 0.3
+-                            radius: width
+-                        }
+-                    }
+-                }
+-
+-                MouseArea {
+-                    anchors.fill: parent
+-                    acceptedButtons: Qt.LeftButton
+-                    onClicked: mouse => {
+-                        controlRoot.trigger();
+-                    }
+-                }
+-
+-                DropArea {
+-                    id: folderDropArea
+-
+-                    anchors.fill: parent
+-                    onDropped: (drop) => {
+-                        mailList.moveItemToCollection(drop.source, controlRoot.collection);
+-                    }
+-                }
++            anchors.fill: parent
++            onDropped: (drop) => {
++                mailList.moveItemToCollection(drop.source, controlRoot.collection);
+             }
+         }
+     }
+

@@ -1,0 +1,653 @@
+From e47a46a770d64c090f408f7f6c6c93da218ea74e Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Tue, 22 Dec 2026 12:22:01 +0000
+Subject: [PATCH] Widgets: Match elements again when what they are part of changes
+
+The rules for an element can depend on the type, hints and states of its
+parents, which did not work in all cases:
+
+- Widgets without an element had no parent themselves, so elements inside
+  of them were not matched by what is around that.
+- Elements only told their children about a change if their own properties
+  changed.
+- The items of views were updated with the option of the entire view
+  first, so all of them were hovered for a moment.
+- Parts were not matched by what is around them until they had been
+  painted.
+
+Elements also tell more about themselves. The default button is
+highlighted, a single tab is both the first and the last, and buttons of
+which only one can be checked have the hint "exclusive".
+---
+diff --git a/autotests/output/widgets/TestWidgets.cpp b/autotests/output/widgets/TestWidgets.cpp
+index e25f834b51d063b074c985499a184c68e0e612a6..f912dedf562c2a6b2cb66103fd31d198089aa1b5 100644
+--- a/autotests/output/widgets/TestWidgets.cpp
++++ b/autotests/output/widgets/TestWidgets.cpp
+@@ -3,6 +3,10 @@
+ 
+ #include <memory>
+ 
++#include <QAbstractButton>
++#include <QAction>
++#include <QActionGroup>
++#include <QButtonGroup>
+ #include <QCheckBox>
+ #include <QCommonStyle>
+ #include <QCompleter>
+@@ -18,6 +22,8 @@
+ #include <QStylePlugin>
+ #include <QTabBar>
+ #include <QTest>
++#include <QToolButton>
++#include <QToolTip>
+ #include <QWindow>
+ 
+ #include <WindowBackdrop.h>
+@@ -65,6 +71,43 @@ private Q_SLOTS:
+         QApplication::setStyle(style);
+     }
+ 
++    void testExclusiveButtons()
++    {
++        // Only one that is a choice is red while it is checked
++        const auto isChoice = [](QAbstractButton &button) {
++            button.setChecked(true);
++            button.resize(20, 20);
++            return button.grab().toImage().pixelColor(2, 2) == QColor(Qt::red);
++        };
++        QPushButton pushButton;
++        QToolButton toolButton;
++        for (const auto button : std::initializer_list<QAbstractButton *>{&pushButton, &toolButton}) {
++            button->setCheckable(true);
++            QVERIFY(!isChoice(*button));
++
++            button->setAutoExclusive(true);
++            QVERIFY(isChoice(*button));
++
++            QButtonGroup group;
++            group.setExclusive(false);
++            group.addButton(button);
++            QVERIFY(!isChoice(*button));
++            group.setExclusive(true);
++            QVERIFY(isChoice(*button));
++        }
++
++        QActionGroup group{nullptr};
++        QAction action;
++        action.setCheckable(true);
++        QToolButton actionButton;
++        actionButton.setDefaultAction(&action);
++        QVERIFY(!isChoice(actionButton));
++        group.addAction(&action);
++        QVERIFY(isChoice(actionButton));
++        group.setExclusionPolicy(QActionGroup::ExclusionPolicy::None);
++        QVERIFY(!isChoice(actionButton));
++    }
++
+     void testTabCloseButton()
+     {
+         QTabBar tabBar;
+@@ -85,6 +128,23 @@ private Q_SLOTS:
+         QCOMPARE_LE(color.green(), 129);
+     }
+ 
++    void testToolTipBackground()
++    {
++        QToolTip::showText({}, u"Tool tip"_s);
++        const auto widgets = QApplication::topLevelWidgets();
++        const auto toolTip = std::ranges::find_if(widgets, [](const QWidget *widget) {
++            return widget->windowType() == Qt::ToolTip && widget->isVisible();
++        });
++        QVERIFY(toolTip != widgets.cend());
++
++        // Its label says that it has no frame, which is not about this.
++        const auto image = (*toolTip)->grab().toImage();
++        QCOMPARE(image.pixelColor(1, 1), QColor(Qt::blue));
++
++        QToolTip::hideText();
++        QTRY_VERIFY(!QToolTip::isVisible());
++    }
++
+     void testCompletionPopup()
+     {
+         QLineEdit lineEdit;
+diff --git a/autotests/output/widgets/TestWidgetsData/test/contents/css/style.css b/autotests/output/widgets/TestWidgetsData/test/contents/css/style.css
+index 4d951b8ac64bf54a9c7aa1ef8cecfd66e7c97936..857bfad5a78c5a098eec95cbffa9b5ca1f026476 100644
+--- a/autotests/output/widgets/TestWidgetsData/test/contents/css/style.css
++++ b/autotests/output/widgets/TestWidgetsData/test/contents/css/style.css
+@@ -167,6 +167,14 @@ splitter {
+     background-color: #ff0000;
+ }
+ 
++/* testExclusiveButtons */
++
++/* A shadow, as the background of checked buttons has a transition for another test */
++button.exclusive:checked,
++toolbutton.exclusive:checked {
++    box-shadow: inset 0px 0px 0px 10px #ff0000;
++}
++
+ /* testCurrentTab, testMultiTabBar */
+ 
+ tabbar {
+@@ -275,3 +283,13 @@ tooltip.inline {
+     padding: 0px 3px 0px 9px;
+     color: rgb(7, 8, 9);
+ }
++/* testToolTipBackground */
++
++tooltip {
++    background-color: #0000ff;
++
++    &[shape="no-frame"] {
++        background-color: transparent;
++    }
++}
++
+diff --git a/doc/elements.qdoc b/doc/elements.qdoc
+index 3e2e08d0dc996e3d5133d996c31648fb5b13411b..e762d6ab82b32f333d00b5ae5542aadabb114ece 100644
+--- a/doc/elements.qdoc
++++ b/doc/elements.qdoc
+@@ -102,7 +102,7 @@ A Button.
+     \li{2, 1} Highlighted
+ 
+ \row
+-    \li{1, 5} \b{Hints}
++    \li{1, 6} \b{Hints}
+     \li \b with-icon
+     \li Set whenever the button has an icon set.
+ \row
+@@ -114,6 +114,9 @@ A Button.
+ \row
+     \li \b changed
+     \li Set whenever the button should visualize a changed state.
++\row
++    \li \b exclusive
++    \li Set whenever only one button of a group can be checked, so that checking another one unchecks it.
+ \row
+     \li \b command-link-button
+     \li Set if button is a QCommandLinkButton.
+@@ -198,7 +201,7 @@ similar locations.
+     \li{2, 1} Highlighted
+ 
+ \row
+-    \li{1, 6} \b{Hints}
++    \li{1, 7} \b{Hints}
+     \li \b raised
+     \li Set whenever the button should use a raised appearance.
+ \row
+@@ -207,6 +210,9 @@ similar locations.
+ \row
+     \li \b changed
+     \li Set whenever the button should visualize a changed state.
++\row
++    \li \b exclusive
++    \li Set whenever only one button of a group can be checked, so that checking another one unchecks it.
+ \row
+     \li \b with-menu-button
+     \li Set whenever the menu has a separate button (subcontrol) for the menu popup. Used mostly by QWidgets.
+@@ -408,12 +414,15 @@ A button that is usually displayed in a circular manner.
+     \li{2, 1} Highlighted
+ 
+ \row
+-    \li{1, 2} \b{Hints}
++    \li{1, 3} \b{Hints}
+     \li \b flat
+     \li Set whenever the button should use a flat appearance.
+ \row
+     \li \b changed
+     \li Set whenever the button should visualize a changed state.
++\row
++    \li \b exclusive
++    \li Set whenever only one button of a group can be checked, so that checking another one unchecks it.
+ 
+ \row
+     \li{1, 1} \b{Attributes}
+diff --git a/src/output/qtwidgets/Layout.cpp b/src/output/qtwidgets/Layout.cpp
+index d327bbea5d27c5c945b46409cef05063f9948172..0e30784fd203703495a468649489b88777891679 100644
+--- a/src/output/qtwidgets/Layout.cpp
++++ b/src/output/qtwidgets/Layout.cpp
+@@ -16,8 +16,7 @@ using namespace Union::Properties;
+ 
+ void WidgetsLayouter::update(AbstractElement *parent, const QRectF &rect)
+ {
+-
+-    if (!parent || !parent->properties()) {
++    if (!parent) {
+         return;
+     }
+ 
+@@ -165,8 +164,10 @@ QList<Union::Layouter::LayoutItem> WidgetsLayouter::createItems(AbstractElement
+             }
+             elementRect = fontMetrics.boundingRect(rect.toRect(), textFlags, optionText);
+         } else {
+-            elementRect.setWidth(properties->safePropertyLookup(0.0, &StylePropertyGroup::layout, &LayoutPropertyGroup::width));
+-            elementRect.setHeight(properties->safePropertyLookup(0.0, &StylePropertyGroup::layout, &LayoutPropertyGroup::height));
++            // The padding of a part is around its width and height, as in Qt Quick.
++            const auto padding = propertyWrapper.padding();
++            elementRect.setWidth(propertyWrapper.width() + padding.left() + padding.right());
++            elementRect.setHeight(propertyWrapper.height() + padding.top() + padding.bottom());
+         }
+         Layouter::LayoutItem item = Layouter::LayoutItem();
+         item.object = qobject_cast<QObject *>(subElement.get());
+diff --git a/src/output/qtwidgets/StyleUtils.cpp b/src/output/qtwidgets/StyleUtils.cpp
+index 871b993b6f28403621d3ecd445effeee23130cc0..f8a7879778c9b2e6e5490d624851e42e558dedf9 100644
+--- a/src/output/qtwidgets/StyleUtils.cpp
++++ b/src/output/qtwidgets/StyleUtils.cpp
+@@ -3,6 +3,10 @@
+ 
+ #include "StyleUtils.h"
+ 
++#include <QAbstractButton>
++#include <QAction>
++#include <QActionGroup>
++#include <QButtonGroup>
+ #include <QCheckBox>
+ #include <QListView>
+ #include <QPushButton>
+@@ -10,6 +14,7 @@
+ #include <QStyleOptionFrame>
+ #include <QTableView>
+ #include <QTextOption>
++#include <QToolButton>
+ #include <QTreeView>
+ 
+ #include "SharedNames.h"
+@@ -207,6 +212,20 @@ QSizeF Union::Widgets::iconSizeFromOption(const QStyleOption *opt)
+     return QSizeF(-1, -1);
+ }
+ 
++bool Union::Widgets::isExclusive(const QWidget *widget)
++{
++    const auto button = qobject_cast<const QAbstractButton *>(widget);
++    if (!button || !button->isCheckable()) {
++        return false;
++    }
++    if (const auto toolButton = qobject_cast<const QToolButton *>(button); toolButton && toolButton->defaultAction()) {
++        const auto group = toolButton->defaultAction()->actionGroup();
++        return group && group->isExclusive();
++    }
++    const auto group = button->group();
++    return group ? group->exclusive() : button->autoExclusive();
++}
++
+ QRectF Union::Widgets::centerRect(const QRectF &rect, qreal width, qreal height)
+ {
+     return {rect.left() + (rect.width() - width) / 2, rect.top() + (rect.height() - height) / 2, width, height};
+@@ -243,4 +262,4 @@ QSize Union::Widgets::iconSizeForSize(QSizeF size, const QIcon &icon)
+     } else {
+         return *smallest;
+     }
+-}
+\ No newline at end of file
++}
+diff --git a/src/output/qtwidgets/StyleUtils.h b/src/output/qtwidgets/StyleUtils.h
+index d7b5533e74891d8a49ff05f0c4679aaaa11d2910..2524f357767a6668ef04dbebda9b7ee6390c375b 100644
+--- a/src/output/qtwidgets/StyleUtils.h
++++ b/src/output/qtwidgets/StyleUtils.h
+@@ -48,6 +48,11 @@ QSizeF iconSizeFromOption(const QStyleOption *opt);
+  */
+ int textFlagsFromProperties(const Union::StylePropertyGroupPtr &properties);
+ 
++/*!
++ * \brief Whether a widget is a button that is one of several choices, of which only one can be checked.
++ */
++bool isExclusive(const QWidget *widget);
++
+ /*!
+  * \brief Centers a rectangle depending on width and height. Copied from Breeze.
+  */
+diff --git a/src/output/qtwidgets/UnionStyle.cpp b/src/output/qtwidgets/UnionStyle.cpp
+index f33f190f46ed03ca7bee9aa5e243e1b05d32475f..fd3d6fc04d097a1fdbdbea503dbd7b5277132bbe 100644
+--- a/src/output/qtwidgets/UnionStyle.cpp
++++ b/src/output/qtwidgets/UnionStyle.cpp
+@@ -245,10 +245,10 @@ void UnionStyle::drawPrimitive(QStyle::PrimitiveElement primitive, const QStyleO
+     QCommonStyle::drawPrimitive(primitive, option, painter, widget);
+ }
+ 
+-void UnionStyle::drawIcon(QPainter *painter, const QRectF &rect, const QIcon &icon, bool enabled) const
++void UnionStyle::drawIcon(QPainter *painter, const QRectF &rect, const QIcon &icon, bool enabled, const QSizeF &size) const
+ {
+     const qreal dpr = painter->device() ? painter->device()->devicePixelRatioF() : qApp->devicePixelRatio();
+-    auto iconSize = rect.size();
++    const auto iconSize = size.isEmpty() ? rect.size() : rect.size().boundedTo(size);
+     const QPixmap pixmap = icon.pixmap(iconSize.toSize(), dpr, enabled ? QIcon::Normal : QIcon::Disabled);
+     painter->save();
+     drawItemPixmap(painter, rect, Qt::AlignCenter, pixmap);
+@@ -689,7 +689,8 @@ QIcon UnionStyle::unionIcon(const Union::StylePropertyGroupPtr &properties, cons
+         if (!color.isValid()) {
+             color = standardPalette().text().color();
+         }
+-        return Union::StyleRegistry::instance()->platform()->platformIcon(name, color);
++        const auto accentColor = safePropertyLookup(properties, Union::Color{}, &StylePropertyGroup::icon, &IconPropertyGroup::accentColor).toQColor();
++        return Union::StyleRegistry::instance()->platform()->platformIcon(name, color, accentColor);
+     }
+     return QIcon::fromTheme(defaultName);
+ }
+diff --git a/src/output/qtwidgets/UnionStyle.h b/src/output/qtwidgets/UnionStyle.h
+index 8f958717f9c2a3ed1476c765459cba503d0b255d..2449855cc9368eaf95b62e401d128e4bb07812c2 100644
+--- a/src/output/qtwidgets/UnionStyle.h
++++ b/src/output/qtwidgets/UnionStyle.h
+@@ -135,7 +135,10 @@ public:
+ 
+     QIcon unionIcon(const Union::StylePropertyGroupPtr &properties, const QString &defaultName) const;
+ 
+-    void drawIcon(QPainter *painter, const QRectF &rect, const QIcon &icon, bool enabled) const;
++    /*!
++     * Draw \a icon at the center of \a rect, as large as \a size if that fits and as \a rect otherwise.
++     */
++    void drawIcon(QPainter *painter, const QRectF &rect, const QIcon &icon, bool enabled, const QSizeF &size = {}) const;
+ 
+ private:
+     void setMnemonics(bool enabled);
+diff --git a/src/output/qtwidgets/elements/AbstractElement.cpp b/src/output/qtwidgets/elements/AbstractElement.cpp
+index 29a25caf0094d7e5a2c6cc034dd9ac4efe480233..e5c91cb41ede701f8e1e79adcd3187a70a209708 100644
+--- a/src/output/qtwidgets/elements/AbstractElement.cpp
++++ b/src/output/qtwidgets/elements/AbstractElement.cpp
+@@ -126,11 +126,18 @@ AbstractElement::Ptr Union::Widgets::AbstractElement::parentElement() const
+ {
+     if (auto parent = m_parentElement.lock()) {
+         return parent;
+-    } else if (widget() && widget()->parentWidget()) {
+-        return style()->element(widget()->parentWidget(), nullptr);
+-    } else {
+-        return nullptr;
+     }
++
++    // Not every widget has an element, plain QWidgets that are only used for
++    // layout for example do not. Skip those, so that an element can still be
++    // matched by what contains it.
++    for (auto parent = widget() ? widget()->parentWidget() : nullptr; parent; parent = parent->parentWidget()) {
++        if (auto element = style()->element(parent, nullptr)) {
++            return element;
++        }
++    }
++
++    return nullptr;
+ }
+ 
+ QList<AbstractElement::Ptr> AbstractElement::childElements() const
+@@ -212,6 +219,22 @@ bool AbstractElement::isDirty() const
+ void AbstractElement::markDirty()
+ {
+     m_changed = true;
++    m_matchChanged = true;
++}
++
++void AbstractElement::markWidgetDirty(const UnionStyle *style, const QWidget *widget)
++{
++    if (const auto element = style->element(widget, nullptr)) {
++        element->markDirty();
++        return;
++    }
++
++    const auto children = widget->children();
++    for (const auto child : children) {
++        if (const auto childWidget = qobject_cast<QWidget *>(child)) {
++            markWidgetDirty(style, childWidget);
++        }
++    }
+ }
+ 
+ void AbstractElement::update(const QStyleOption *option)
+@@ -231,12 +254,25 @@ void AbstractElement::update(const QStyleOption *option)
+         // Since the changes to this element may cause the style rules that apply
+         // to a child element to change, we need to force all child elements and
+         // child widgets with an element to be updated, regardless of if they
+-        // have any changes themselves.
++        // have any changes themselves. This does not depend on the properties
++        // of this element, as there may be rules that only match its children.
++        const auto matchChanged = std::exchange(m_matchChanged, false) || propertiesChanged;
+         for (const auto &child : std::as_const(m_childElements)) {
+-            if (propertiesChanged) {
++            if (matchChanged) {
+                 child->markDirty();
+             }
+-            child->update(option);
++            // Views can have many of these, and the option is not theirs.
++            if (!child->isFlagSet(AbstractElementFlag::Item)) {
++                child->update(option);
++            }
++        }
++
++        if (matchChanged && m_widget) {
++            for (const auto child : m_widget->children()) {
++                if (const auto childWidget = qobject_cast<QWidget *>(child)) {
++                    markWidgetDirty(style(), childWidget);
++                }
++            }
+         }
+ 
+         if (!propertiesChanged) {
+@@ -247,15 +283,6 @@ void AbstractElement::update(const QStyleOption *option)
+             return;
+         }
+ 
+-        if (m_widget) {
+-            const auto children = m_widget->children();
+-            for (const auto &child : children) {
+-                if (auto element = style()->element(qobject_cast<QWidget *>(child), nullptr)) {
+-                    element->markDirty();
+-                }
+-            }
+-        }
+-
+         doLayout();
+ 
+         if (m_widget && isFlagSet(AbstractElementFlag::OutsideOfWidget)) {
+@@ -350,7 +377,7 @@ std::optional<QIcon> AbstractElement::standardPixmap([[maybe_unused]] const QSty
+ bool AbstractElement::eventFilter(QObject *target, QEvent *event)
+ {
+     if (event->type() == ElementChangedEvent::s_type) {
+-        m_changed = true;
++        markDirty();
+     }
+ 
+     return QObject::eventFilter(target, event);
+@@ -407,7 +434,7 @@ void AbstractElement::setElement(const Union::Element::Ptr &element)
+         m_element->installEventFilter(this);
+     }
+ 
+-    m_changed = true;
++    markDirty();
+     m_layoutDirty = true;
+ }
+ 
+@@ -418,7 +445,7 @@ void AbstractElement::setParentElement(const AbstractElement::Ptr &newParentElem
+     }
+ 
+     m_parentElement = newParentElement;
+-    m_changed = true;
++    markDirty();
+ }
+ 
+ void AbstractElement::drawBackground(QPainter *painter, UnionPainter::Parts parts) const
+diff --git a/src/output/qtwidgets/elements/AbstractElement.h b/src/output/qtwidgets/elements/AbstractElement.h
+index 9e608e6e0736de138fd0367ddb77dd0103c6050a..8a80eb838923234184326ae075dcdd275722df46 100644
+--- a/src/output/qtwidgets/elements/AbstractElement.h
++++ b/src/output/qtwidgets/elements/AbstractElement.h
+@@ -119,6 +119,10 @@ public:
+ 
+     bool isDirty() const;
+     void markDirty();
++    /*!
++     * Mark the element of a widget as dirty, or those of its closest descendants if it has none.
++     */
++    static void markWidgetDirty(const UnionStyle *style, const QWidget *widget);
+ 
+     virtual void update(const QStyleOption *option);
+ 
+@@ -241,6 +245,8 @@ private:
+     QRectF m_rect;
+     Qt::LayoutDirection m_direction = Qt::LayoutDirectionAuto;
+     bool m_changed = true;
++    // Whether something changed that decides which rules match this element.
++    bool m_matchChanged = true;
+     bool m_layoutDirty = true;
+     mutable bool m_drawing = false;
+     std::optional<bool> m_explicitVisible = std::nullopt;
+diff --git a/src/output/qtwidgets/elements/ButtonElement.cpp b/src/output/qtwidgets/elements/ButtonElement.cpp
+index b74ff649407e6b52e77c1b9914247ff1c3b6418c..80cdd62c7078462b665b7de1404a7b8afcab605b 100644
+--- a/src/output/qtwidgets/elements/ButtonElement.cpp
++++ b/src/output/qtwidgets/elements/ButtonElement.cpp
+@@ -46,13 +46,9 @@ void ButtonElement::update(const QStyleOption *option)
+         return AbstractElement::update(option);
+     }
+ 
+-    if (buttonOption->features.testFlag(QStyleOptionButton::ButtonFeature::DefaultButton)
+-        || buttonOption->features.testFlag(QStyleOptionButton::ButtonFeature::AutoDefaultButton)) {
+-        e->setState(Union::Element::State::Highlighted, true);
+-    }
+-
+     e->setHint(u"with-icon"_s, !buttonOption->icon.isNull());
+     e->setHint(u"flat"_s, buttonOption->features.testFlag(QStyleOptionButton::Flat));
++    e->setHint(u"exclusive"_s, isExclusive(widget()));
+     e->setHint(u"with-menu"_s, buttonOption->features.testFlag(QStyleOptionButton::HasMenu));
+     e->setHint(u"command-link-button"_s, buttonOption->features.testFlag(QStyleOptionButton::CommandLinkButton));
+ 
+@@ -172,3 +168,15 @@ std::optional<qreal> ButtonElement::pixelMetric([[maybe_unused]] const QStyleOpt
+     }
+     return std::nullopt;
+ }
++
++Union::Element::States ButtonElement::states(const QStyleOption *option) const
++{
++    auto states = AbstractElement::states(option);
++    if (auto buttonOption = qstyleoption_cast<const QStyleOptionButton *>(option)) {
++        // The button that Enter presses, not every button that could become it. Flat buttons
++        // are only text, no matter what Enter does.
++        states.setFlag(Union::Element::State::Highlighted,
++                       buttonOption->features.testFlag(QStyleOptionButton::DefaultButton) && !buttonOption->features.testFlag(QStyleOptionButton::Flat));
++    }
++    return states;
++}
+diff --git a/src/output/qtwidgets/elements/ButtonElement.h b/src/output/qtwidgets/elements/ButtonElement.h
+index f6b7b2ba02bb233701a8f96949bc1617f9cc9b99..58fac3e9451a1a18595b0c08060e9b3d2fd3e7e7 100644
+--- a/src/output/qtwidgets/elements/ButtonElement.h
++++ b/src/output/qtwidgets/elements/ButtonElement.h
+@@ -26,6 +26,7 @@ public:
+     std::optional<QRectF> subElementRect(const QStyleOption *option, QStyle::SubElement element) const override;
+     std::optional<QSizeF> contentsSize(const QStyleOption *option, QSizeF contentsSizeFromStyle, QStyle::ContentsType contentsType) const override;
+     std::optional<qreal> pixelMetric(const QStyleOption *option, QStyle::PixelMetric pixelMetric) const override;
++    Union::Element::States states(const QStyleOption *option) const override;
+ 
+ private:
+     std::shared_ptr<IconSubElement> m_iconElement;
+diff --git a/src/output/qtwidgets/elements/IndicatorSubElement.cpp b/src/output/qtwidgets/elements/IndicatorSubElement.cpp
+index f4e1bfbca53850555a1e1027910a3eaee5fb0070..9ae9f3e319650a683703c6a9ce4415ef7152a66b 100644
+--- a/src/output/qtwidgets/elements/IndicatorSubElement.cpp
++++ b/src/output/qtwidgets/elements/IndicatorSubElement.cpp
+@@ -53,6 +53,7 @@ bool IndicatorSubElement::drawAtRect(QPainter *painter, const QRectF &rect) cons
+     if (unionIcon.isNull()) {
+         return true;
+     }
++    style()->drawIcon(painter, rect.marginsRemoved(propertyWrapper().padding()), unionIcon, m_enabled, propertyWrapper().size());
+     style()->drawIcon(painter, rect, unionIcon, m_enabled);
+ 
+     return true;
+diff --git a/src/output/qtwidgets/elements/ItemViewElement.cpp b/src/output/qtwidgets/elements/ItemViewElement.cpp
+index 04dd36c7214e0ae17b2a264131acf1677d56faf2..1483e41bfcf0b92b53e0dcd98ded815073f74722 100644
+--- a/src/output/qtwidgets/elements/ItemViewElement.cpp
++++ b/src/output/qtwidgets/elements/ItemViewElement.cpp
+@@ -37,6 +37,7 @@ ItemViewElement::ItemViewElement(const UnionStyle *style, QWidget *widget)
+     : AbstractElement(style, widget)
+ {
+     setFlag(AbstractElementFlag::ContentsSizeIncludesAveragePadding);
++    setFlag(AbstractElementFlag::Item);
+ }
+ 
+ void ItemViewElement::update(const QStyleOption *option)
+diff --git a/src/output/qtwidgets/elements/MenuBarItemElement.cpp b/src/output/qtwidgets/elements/MenuBarItemElement.cpp
+index 1af213281c4a1c3c275ad49e043abbee2288a93e..85b6e705054645feca3bec5cfe5addfe0812009b 100644
+--- a/src/output/qtwidgets/elements/MenuBarItemElement.cpp
++++ b/src/output/qtwidgets/elements/MenuBarItemElement.cpp
+@@ -17,6 +17,7 @@ static TypeMapping::Registration menuBarItemRegistration{[] {
+ MenuBarItemElement::MenuBarItemElement(const UnionStyle *style, QWidget *widget)
+     : AbstractElement(style, widget)
+ {
++    setFlag(AbstractElementFlag::Item);
+ }
+ 
+ void MenuBarItemElement::update(const QStyleOption *option)
+diff --git a/src/output/qtwidgets/elements/MenuItemElement.cpp b/src/output/qtwidgets/elements/MenuItemElement.cpp
+index 7bb1c9a16aa4900ed30f7cba1d3eb79cc50efa87..b0ef682587bf7419bb633caf61ccc83938b953be 100644
+--- a/src/output/qtwidgets/elements/MenuItemElement.cpp
++++ b/src/output/qtwidgets/elements/MenuItemElement.cpp
+@@ -24,6 +24,7 @@ MenuItemElement::MenuItemElement(const UnionStyle *style, QWidget *widget, bool
+     , m_hasCheckableItems(hasCheckableItems)
+ {
+     setFlag(AbstractElementFlag::DrawMnemonics);
++    setFlag(AbstractElementFlag::Item);
+ }
+ 
+ void MenuItemElement::update(const QStyleOption *option)
+diff --git a/src/output/qtwidgets/elements/TabElement.cpp b/src/output/qtwidgets/elements/TabElement.cpp
+index eea80c4a279e8fb91d4fdf76551454e6c54b46c5..2ab13975ac44298a71ed9e2ddbeae1a1981cbed3 100644
+--- a/src/output/qtwidgets/elements/TabElement.cpp
++++ b/src/output/qtwidgets/elements/TabElement.cpp
+@@ -76,8 +76,8 @@ void TabElement::update(const QStyleOption *option)
+             m_iconElement->resetVisible();
+         }
+ 
+-        e->setHint(u"first"_s, tabOption->position == QStyleOptionTab::Beginning);
+-        e->setHint(u"last"_s, tabOption->position == QStyleOptionTab::End);
++        e->setHint(u"first"_s, tabOption->position == QStyleOptionTab::Beginning || tabOption->position == QStyleOptionTab::OnlyOneTab);
++        e->setHint(u"last"_s, tabOption->position == QStyleOptionTab::End || tabOption->position == QStyleOptionTab::OnlyOneTab);
+ 
+         m_leftButtonSize = tabOption->leftButtonSize;
+         m_rightButtonSize = tabOption->rightButtonSize;
+diff --git a/src/output/qtwidgets/elements/ToolButtonElement.cpp b/src/output/qtwidgets/elements/ToolButtonElement.cpp
+index 9dea674761fc4ca0cb100d61c4bbd55995b457e3..f180ec2c910a89a51834573c7b5e1ab4923d51ca 100644
+--- a/src/output/qtwidgets/elements/ToolButtonElement.cpp
++++ b/src/output/qtwidgets/elements/ToolButtonElement.cpp
+@@ -39,6 +39,7 @@ void ToolButtonElement::update(const QStyleOption *option)
+     }
+ 
+     e->setHint(u"raised"_s, !option->state.testFlag(QStyle::State_AutoRaise));
++    e->setHint(u"exclusive"_s, isExclusive(widget()));
+     e->setHint(u"menu-open"_s, option->state.testFlags({QStyle::State_Sunken, QStyle::State_Raised}));
+ 
+     const bool hasIndicator = toolOption->features.testFlag(QStyleOptionToolButton::HasMenu) || toolOption->features.testFlag(QStyleOptionToolButton::Menu);
+diff --git a/src/output/qtwidgets/elements/ToolTipElement.cpp b/src/output/qtwidgets/elements/ToolTipElement.cpp
+index 68eefb54c475815246b601f3570733f81dca528d..315c1784723695dfc064fdd42803ad8bb93ce73c 100644
+--- a/src/output/qtwidgets/elements/ToolTipElement.cpp
++++ b/src/output/qtwidgets/elements/ToolTipElement.cpp
+@@ -31,8 +31,8 @@ void ToolTipElement::update(const QStyleOption *option)
+     e->setType(ElementNames::ToolTip);
+ 
+     if (auto frameOption = qstyleoption_cast<const QStyleOptionFrame *>(option)) {
++        // Without its attributes: QToolTip's label is a QFrame that never has a frame, but this is its panel.
+         e->setHints(FrameElement::frameHintsFor(frameOption));
+-        e->setAttributes(FrameElement::frameAttributesFor(frameOption, widget()));
+     }
+ 
+     AbstractElement::update(option);
+diff --git a/tools/elementdocgenerator/00_buttons.yml b/tools/elementdocgenerator/00_buttons.yml
+index 82f4cc5300a42935848f8f13337071d17469f94b..c18a60ab3814197a344e598a15ee0aab4673c8e7 100644
+--- a/tools/elementdocgenerator/00_buttons.yml
++++ b/tools/elementdocgenerator/00_buttons.yml
+@@ -21,6 +21,7 @@
+         flat: Set whenever the button should use a flat appearance.
+         with-menu: Set whenever the button has a menu attached to it.
+         changed: Set whenever the button should visualize a changed state.
++        exclusive: Set whenever only one button of a group can be checked, so that checking another one unchecks it.
+         command-link-button: Set if button is a QCommandLinkButton.
+     attributes:
+         display:
+@@ -64,6 +65,7 @@
+         raised: Set whenever the button should use a raised appearance.
+         with-menu: Set whenever the button has a menu attached to it.
+         changed: Set whenever the button should visualize a changed state.
++        exclusive: Set whenever only one button of a group can be checked, so that checking another one unchecks it.
+         with-menu-button: Set whenever the menu has a separate button (subcontrol) for the menu popup. Used mostly by QWidgets.
+         with-inline-arrow: Set whenever the ToolButton has an inline-arrow, used with delayed menus.
+         menu-open: Set whenever the subcontrol button is clicked. Used mostly by QWidgets.
+@@ -157,6 +159,7 @@
+     hints:
+         flat: Set whenever the button should use a flat appearance.
+         changed: Set whenever the button should visualize a changed state.
++        exclusive: Set whenever only one button of a group can be checked, so that checking another one unchecks it.
+     attributes:
+         display:
+             description: A hint indicating what sub-controls should be visible.
+

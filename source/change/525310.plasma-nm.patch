@@ -1,0 +1,214 @@
+From 87398d6ac245717e0bf9869815933a7235a9f9ee Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Fri, 25 Dec 2026 01:52:10 +0000
+Subject: [PATCH] handler: allow a hotspot on a Wi-Fi device not carrying the uplink
+
+The hotspot was unavailable when all Wi-Fi devices were connected and
+Wi-Fi was the primary uplink. Check and creation now share one lookup
+that can take a non-primary device, rechecked on device state changes.
+
+BUG: 525310
+---
+diff --git a/libs/handler.cpp b/libs/handler.cpp
+index d38c79d2868a3524643a761c47e44db93fdc61e6..b2e620bb3c8095ee899a3847f246e8cf95507803 100644
+--- a/libs/handler.cpp
++++ b/libs/handler.cpp
+@@ -121,8 +121,21 @@ Handler::Handler(QObject *parent)
+     connect(NetworkManager::notifier(), &NetworkManager::Notifier::activeConnectionsChanged, this, &Handler::updateUsbTethering);
+ 
+     if (NetworkManager::checkVersion(1, 16, 0)) {
+-        connect(NetworkManager::notifier(), &NetworkManager::Notifier::primaryConnectionTypeChanged, this, &Handler::primaryConnectionTypeChanged);
+-        connect(NetworkManager::notifier(), &NetworkManager::Notifier::wirelessEnabledChanged, this, &Handler::wirelessEnabledChanged);
++        auto watchDevice = [this](const NetworkManager::Device::Ptr &device) {
++            if (device && device->type() == NetworkManager::Device::Wifi) {
++                connect(device.data(), &NetworkManager::Device::stateChanged, this, &Handler::updateHotspotSupported);
++            }
++        };
++        for (const NetworkManager::Device::Ptr &device : NetworkManager::networkInterfaces()) {
++            watchDevice(device);
++        }
++        connect(NetworkManager::notifier(), &NetworkManager::Notifier::deviceAdded, this, [this, watchDevice](const QString &uni) {
++            watchDevice(NetworkManager::findNetworkInterface(uni));
++            updateHotspotSupported();
++        });
++        connect(NetworkManager::notifier(), &NetworkManager::Notifier::deviceRemoved, this, &Handler::updateHotspotSupported);
++        connect(NetworkManager::notifier(), &NetworkManager::Notifier::primaryConnectionChanged, this, &Handler::updateHotspotSupported);
++        connect(NetworkManager::notifier(), &NetworkManager::Notifier::wirelessEnabledChanged, this, &Handler::updateHotspotSupported);
+     }
+ 
+     connect(NetworkManager::notifier(), &NetworkManager::Notifier::isConnectivityCheckAvailableChanged, this, &Handler::connectivityCheckAvailableChanged);
+@@ -950,6 +963,35 @@ void Handler::watchWifiScanCompletion(const NetworkManager::WirelessDevice::Ptr
+     }
+ }
+ 
++// Prefer an unused device, then one that can be an access point. A device carrying a connection other
++// than the primary one can be taken over without losing internet connectivity.
++static NetworkManager::WirelessDevice::Ptr findHotspotDevice()
++{
++    const NetworkManager::ActiveConnection::Ptr primaryConnection = NetworkManager::primaryConnection();
++    NetworkManager::WirelessDevice::Ptr hotspotDevice;
++    std::pair<bool, bool> hotspotRank;
++
++    for (const NetworkManager::Device::Ptr &device : NetworkManager::networkInterfaces()) {
++        const NetworkManager::WirelessDevice::Ptr wifiDev = device.objectCast<NetworkManager::WirelessDevice>();
++        if (!wifiDev) {
++            continue;
++        }
++
++        const bool unused = wifiDev->state() == NetworkManager::Device::Disconnected;
++        if (!unused && (!wifiDev->isActive() || (primaryConnection && primaryConnection->devices().contains(wifiDev->uni())))) {
++            continue;
++        }
++
++        const std::pair<bool, bool> rank(unused, wifiDev->wirelessCapabilities().testFlag(NetworkManager::WirelessDevice::ApCap));
++        if (!hotspotDevice || rank > hotspotRank) {
++            hotspotDevice = wifiDev;
++            hotspotRank = rank;
++        }
++    }
++
++    return hotspotDevice;
++}
++
+ void Handler::createHotspot()
+ {
+     createHotspotInternal();
+@@ -957,48 +999,21 @@ void Handler::createHotspot()
+ 
+ QCoro::Task<> Handler::createHotspotInternal()
+ {
+-    bool foundInactive = false;
+-    bool useApMode = false;
+-    NetworkManager::WirelessDevice::Ptr wifiDev;
+-
+-    NetworkManager::ConnectionSettings::Ptr connectionSettings;
+-    connectionSettings = NetworkManager::ConnectionSettings::Ptr(new NetworkManager::ConnectionSettings(NetworkManager::ConnectionSettings::Wireless));
+-
+-    NetworkManager::WirelessSetting::Ptr wifiSetting =
+-        connectionSettings->setting(NetworkManager::Setting::Wireless).dynamicCast<NetworkManager::WirelessSetting>();
+-    wifiSetting->setMode(NetworkManager::WirelessSetting::Adhoc);
+-    wifiSetting->setSsid(Configuration::self().hotspotName().toUtf8());
+-
+-    for (const NetworkManager::Device::Ptr &device : NetworkManager::networkInterfaces()) {
+-        if (device->type() == NetworkManager::Device::Wifi) {
+-            wifiDev = device.objectCast<NetworkManager::WirelessDevice>();
+-            if (wifiDev) {
+-                if (!wifiDev->isActive()) {
+-                    foundInactive = true;
+-                } else {
+-                    // Prefer previous device if it was inactive
+-                    if (foundInactive) {
+-                        break;
+-                    }
+-                }
+-
+-                if (wifiDev->wirelessCapabilities().testFlag(NetworkManager::WirelessDevice::ApCap)) {
+-                    useApMode = true;
+-                }
+-
+-                // We prefer inactive wireless card with AP capabilities
+-                if (foundInactive && useApMode) {
+-                    break;
+-                }
+-            }
+-        }
+-    }
++    const NetworkManager::WirelessDevice::Ptr wifiDev = findHotspotDevice();
+ 
+     if (!wifiDev) {
+         qCWarning(PLASMA_NM_LIBS_LOG) << "Failed to create hotspot: missing wireless device";
+         co_return;
+     }
+ 
++    const bool useApMode = wifiDev->wirelessCapabilities().testFlag(NetworkManager::WirelessDevice::ApCap);
++
++    NetworkManager::ConnectionSettings::Ptr connectionSettings;
++    connectionSettings = NetworkManager::ConnectionSettings::Ptr(new NetworkManager::ConnectionSettings(NetworkManager::ConnectionSettings::Wireless));
++
++    NetworkManager::WirelessSetting::Ptr wifiSetting =
++        connectionSettings->setting(NetworkManager::Setting::Wireless).dynamicCast<NetworkManager::WirelessSetting>();
++    wifiSetting->setSsid(Configuration::self().hotspotName().toUtf8());
+     wifiSetting->setInitialized(true);
+     wifiSetting->setMode(useApMode ? NetworkManager::WirelessSetting::Ap : NetworkManager::WirelessSetting::Adhoc);
+ 
+@@ -1219,36 +1234,16 @@ bool Handler::checkRequestScanRateLimit(const NetworkManager::WirelessDevice::Pt
+ 
+ bool Handler::checkHotspotSupported()
+ {
+-    if (NetworkManager::checkVersion(1, 16, 0)) {
+-        bool unusedWifiFound = false;
+-        bool wifiFound = false;
++    return NetworkManager::checkVersion(1, 16, 0) && findHotspotDevice();
++}
+ 
+-        for (const NetworkManager::Device::Ptr &device : NetworkManager::networkInterfaces()) {
+-            if (device->type() == NetworkManager::Device::Wifi) {
+-                wifiFound = true;
+-
+-                NetworkManager::WirelessDevice::Ptr wifiDev = device.objectCast<NetworkManager::WirelessDevice>();
+-                if (wifiDev && wifiDev->state() == NetworkManager::WirelessDevice::Disconnected) {
+-                    unusedWifiFound = true;
+-                }
+-            }
+-        }
+-
+-        if (!wifiFound) {
+-            return false;
+-        }
+-
+-        if (unusedWifiFound) {
+-            return true;
+-        }
+-
+-        // Check if the primary connection which is used for internet connectivity is not using WiFi
+-        if (NetworkManager::primaryConnectionType() != NetworkManager::ConnectionSettings::Wireless && NetworkManager::isWirelessEnabled()) {
+-            return true;
+-        }
++void Handler::updateHotspotSupported()
++{
++    const bool hotspotSupported = checkHotspotSupported();
++    if (hotspotSupported != m_hotspotSupported) {
++        m_hotspotSupported = hotspotSupported;
++        Q_EMIT hotspotSupportedChanged(m_hotspotSupported);
+     }
+-
+-    return false;
+ }
+ 
+ void Handler::scheduleRequestScan(const QString &interface, int timeout)
+@@ -1289,20 +1284,6 @@ void Handler::secretAgentError(const QString &connectionPath, const QString &mes
+     Q_EMIT connectionActivationFailed(connectionPath, message);
+ }
+ 
+-void Handler::primaryConnectionTypeChanged(NetworkManager::ConnectionSettings::ConnectionType type)
+-{
+-    Q_UNUSED(type)
+-    m_hotspotSupported = checkHotspotSupported();
+-    Q_EMIT hotspotSupportedChanged(m_hotspotSupported);
+-}
+-
+-void Handler::wirelessEnabledChanged(bool wirelessEnabled)
+-{
+-    Q_UNUSED(wirelessEnabled)
+-    m_hotspotSupported = checkHotspotSupported();
+-    Q_EMIT hotspotSupportedChanged(m_hotspotSupported);
+-}
+-
+ void Handler::unlockRequiredChanged(MMModemLock modemLock)
+ {
+     if (modemLock == MM_MODEM_LOCK_NONE) {
+diff --git a/libs/handler.h b/libs/handler.h
+index 283b07fa2697375dbe4781d67cd9a50bbb32861f..cb383af5b07507fe10c04ff69408d03e470988e1 100644
+--- a/libs/handler.h
++++ b/libs/handler.h
+@@ -178,8 +178,7 @@ public Q_SLOTS:
+ 
+ private Q_SLOTS:
+     void secretAgentError(const QString &connectionPath, const QString &message);
+-    void primaryConnectionTypeChanged(NetworkManager::ConnectionSettings::ConnectionType type);
+-    void wirelessEnabledChanged(bool wirelessEnabled);
++    void updateHotspotSupported();
+     void unlockRequiredChanged(MMModemLock modemLock);
+ 
+ Q_SIGNALS:
+

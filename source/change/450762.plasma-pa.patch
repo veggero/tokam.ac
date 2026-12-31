@@ -1,0 +1,311 @@
+From 6fc84ed21c59f5c9a3bc7801abb34c833893140f Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Tue, 24 Nov 2026 23:05:55 +0000
+Subject: [PATCH] kded: add shortcuts to change the volume of the active application
+
+Volume shortcuts could only change the output device, so adjusting one
+application meant opening the applet. Add unbound shortcuts for the
+focused window's streams, which only track windows while one is bound.
+
+BUG: 450762
+---
+diff --git a/.kde-ci.yml b/.kde-ci.yml
+index 19ababc985476833db44eb380c9a893fced74b7c..17d15a542157994b9f90868861e60b92fad7b937 100644
+--- a/.kde-ci.yml
++++ b/.kde-ci.yml
+@@ -17,6 +17,7 @@ Dependencies:
+     'libraries/kirigami-addons': '@latest-kf6'
+     'libraries/pulseaudio-qt': '@latest-kf6'
+     'plasma/libplasma': '@same'
++    'plasma/plasma-workspace': '@same'
+ 
+ RuntimeDependencies:
+  - 'on': ['Linux']
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 5648429114aba9aa188e02a0e7087df6445b5fc5..63c7bfcbb412539edd60da70a8c81112b57ca617 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -57,6 +57,7 @@ find_package(KF6 ${KF6_MIN_VERSION} REQUIRED COMPONENTS
+ )
+ 
+ find_package(Plasma ${PROJECT_DEP_VERSION} REQUIRED)
++find_package(LibTaskManager ${PROJECT_DEP_VERSION} CONFIG REQUIRED)
+ 
+ find_package(Canberra REQUIRED)
+ find_package(KF6PulseAudioQt 1.10.0 REQUIRED)
+diff --git a/src/kded/CMakeLists.txt b/src/kded/CMakeLists.txt
+index b6d369a8dbc5abb466191fc7a7d15e838fcf4e6e..def85d7fb6978fa40757b3ac065847c1287ff728 100644
+--- a/src/kded/CMakeLists.txt
++++ b/src/kded/CMakeLists.txt
+@@ -27,6 +27,7 @@ target_link_libraries(audioshortcutsservice
+                         KF6::ConfigGui
+                         KF6::DBusAddons
+                         KF6::PulseAudioQt
++                        PW::LibTaskManager
+                         PkgConfig::LIBPULSE
+                         PkgConfig::LIBPULSE_MAINLOOP)
+ 
+diff --git a/src/kded/audioshortcutsservice.cpp b/src/kded/audioshortcutsservice.cpp
+index 05af103924db6e4a617e59145d80886ac2254d5e..f8f1c53a2a564639df2cca3656bef0110c999da6 100644
+--- a/src/kded/audioshortcutsservice.cpp
++++ b/src/kded/audioshortcutsservice.cpp
+@@ -11,7 +11,9 @@
+ #include <QDBusConnection>
+ #include <QDBusMessage>
+ #include <QDateTime>
++#include <QFile>
+ #include <QGuiApplication>
++#include <QIcon>
+ #include <QStringBuilder>
+ 
+ #include <KGlobalAccel>
+@@ -21,8 +23,12 @@
+ #include <PulseAudioQt/Device>
+ #include <PulseAudioQt/Server>
+ #include <PulseAudioQt/Sink>
++#include <PulseAudioQt/SinkInput>
+ #include <PulseAudioQt/Source>
+ 
++#include <abstracttasksmodel.h>
++#include <windowtasksmodel.h>
++
+ #include "jackdeviceselector.h"
+ #include "mutedmicrophonereminder.h"
+ #include "preferreddevice.h"
+@@ -232,6 +238,28 @@ AudioShortcutsService::AudioShortcutsService(QObject *parent, const QList<QVaria
+         }
+     });
+ 
++    QAction *appVolumeUpAction = new QAction(this);
++    actions.append(appVolumeUpAction);
++    appVolumeUpAction->setObjectName(u"increase_active_application_volume"_s);
++    appVolumeUpAction->setText(i18n("Increase Volume of Active Application"));
++    connect(appVolumeUpAction, &QAction::triggered, this, [this]() {
++        changeActiveApplicationVolume(m_globalConfig->volumeStep());
++    });
++
++    QAction *appVolumeDownAction = new QAction(this);
++    actions.append(appVolumeDownAction);
++    appVolumeDownAction->setObjectName(u"decrease_active_application_volume"_s);
++    appVolumeDownAction->setText(i18n("Decrease Volume of Active Application"));
++    connect(appVolumeDownAction, &QAction::triggered, this, [this]() {
++        changeActiveApplicationVolume(-m_globalConfig->volumeStep());
++    });
++
++    QAction *appMuteAction = new QAction(this);
++    actions.append(appMuteAction);
++    appMuteAction->setObjectName(u"mute_active_application"_s);
++    appMuteAction->setText(i18n("Mute Active Application"));
++    connect(appMuteAction, &QAction::triggered, this, &AudioShortcutsService::toggleActiveApplicationMute);
++
+     QAction *pushToTalkAction = new QAction(this);
+     actions.append(pushToTalkAction);
+     pushToTalkAction->setObjectName(u"push_to_talk"_s);
+@@ -246,6 +274,25 @@ AudioShortcutsService::AudioShortcutsService(QObject *parent, const QList<QVaria
+         action->setProperty("componentDisplayName", i18n("Audio Volume"));
+         KGlobalAccel::setGlobalShortcut(action, action->shortcuts());
+     }
++
++    // Only track windows while the active application actions can be triggered
++    const QList<QAction *> activeApplicationActions{appVolumeUpAction, appVolumeDownAction, appMuteAction};
++    auto updateWindowTasksModel = [this, activeApplicationActions]() {
++        const bool hasShortcut = std::any_of(activeApplicationActions.cbegin(), activeApplicationActions.cend(), [](QAction *action) {
++            return !KGlobalAccel::self()->shortcut(action).isEmpty();
++        });
++        if (hasShortcut && !m_windowTasksModel) {
++            m_windowTasksModel = std::make_unique<TaskManager::WindowTasksModel>();
++        } else if (!hasShortcut) {
++            m_windowTasksModel.reset();
++        }
++    };
++    connect(KGlobalAccel::self(), &KGlobalAccel::globalShortcutChanged, this, [activeApplicationActions, updateWindowTasksModel](QAction *action) {
++        if (activeApplicationActions.contains(action)) {
++            updateWindowTasksModel();
++        }
++    });
++    updateWindowTasksModel();
+ }
+ 
+ qint64 AudioShortcutsService::boundVolume(qint64 volume, int maxVolume)
+@@ -275,7 +322,7 @@ QString AudioShortcutsService::nameForDevice(const PulseAudioQt::Device *device)
+     return i18n("Device name not found");
+ }
+ 
+-int AudioShortcutsService::changeVolumePercent(PulseAudioQt::Device *device, int deltaPercent)
++int AudioShortcutsService::changeVolumePercent(PulseAudioQt::VolumeObject *device, int deltaPercent)
+ {
+     const qint64 oldVolume = device->volume();
+     const int oldPercent = volumePercent(oldVolume);
+@@ -309,6 +356,122 @@ void AudioShortcutsService::changeAllSinksVolumePercent(int deltaPercent)
+     playFeedback(-1);
+ }
+ 
++static bool isSameOrChildProcess(qint64 pid, qint64 ancestorPid)
++{
++    // Applications often play audio from a helper process (browsers, terminals running a player…)
++    for (int depth = 0; pid > 1 && depth < 16; ++depth) {
++        if (pid == ancestorPid) {
++            return true;
++        }
++        QFile stat(u"/proc/%1/stat"_s.arg(pid));
++        if (!stat.open(QIODevice::ReadOnly)) {
++            return false;
++        }
++        const QByteArray data = stat.readAll();
++        // The process name can contain spaces and parentheses, the parent PID is the second field after it
++        const QList<QByteArray> fields = data.mid(data.lastIndexOf(')') + 2).split(' ');
++        if (fields.size() < 2) {
++            return false;
++        }
++        pid = fields.at(1).toLongLong();
++    }
++    return false;
++}
++
++AudioShortcutsService::ActiveApplication AudioShortcutsService::activeApplication() const
++{
++    ActiveApplication application;
++    if (!m_windowTasksModel) {
++        return application;
++    }
++
++    QModelIndex activeTask;
++    for (int i = 0; i < m_windowTasksModel->rowCount(); ++i) {
++        const QModelIndex index = m_windowTasksModel->index(i, 0);
++        if (index.data(TaskManager::AbstractTasksModel::IsActive).toBool()) {
++            activeTask = index;
++            break;
++        }
++    }
++    if (!activeTask.isValid()) {
++        return application;
++    }
++
++    const qint64 pid = activeTask.data(TaskManager::AbstractTasksModel::AppPid).toLongLong();
++    const QString appId = activeTask.data(TaskManager::AbstractTasksModel::AppId).toString();
++    application.name = activeTask.data(TaskManager::AbstractTasksModel::AppName).toString();
++    application.iconName = activeTask.data(Qt::DecorationRole).value<QIcon>().name();
++
++    const auto sinkInputs = PulseAudioQt::Context::instance()->sinkInputs();
++    for (PulseAudioQt::SinkInput *sinkInput : sinkInputs) {
++        const QVariantMap properties = sinkInput->properties();
++        const qint64 streamPid = properties.value(u"application.process.id"_s).toLongLong();
++        const QString portalAppId = properties.value(u"pipewire.access.portal.app_id"_s).toString();
++        if ((pid > 0 && isSameOrChildProcess(streamPid, pid)) || (!appId.isEmpty() && portalAppId == appId)) {
++            application.streams.append(sinkInput);
++        }
++    }
++
++    if (!application.streams.isEmpty()) {
++        if (application.name.isEmpty()) {
++            application.name = application.streams.constFirst()->name();
++        }
++        if (application.iconName.isEmpty()) {
++            application.iconName = application.streams.constFirst()->iconName();
++        }
++    }
++    if (application.iconName.isEmpty()) {
++        application.iconName = u"audio-volume-high"_s;
++    }
++
++    return application;
++}
++
++void AudioShortcutsService::changeActiveApplicationVolume(int deltaPercent)
++{
++    const ActiveApplication application = activeApplication();
++    if (application.streams.isEmpty()) {
++        showActiveApplicationNotPlaying(application);
++        return;
++    }
++
++    int percent = 0;
++    for (PulseAudioQt::SinkInput *sinkInput : application.streams) {
++        percent = changeVolumePercent(sinkInput, deltaPercent);
++    }
++    if (m_globalConfig->volumeOsd()) {
++        m_osdDBusInterface->mediaPlayerVolumeChanged(percent, application.name, application.iconName);
++    }
++}
++
++void AudioShortcutsService::toggleActiveApplicationMute()
++{
++    const ActiveApplication application = activeApplication();
++    if (application.streams.isEmpty()) {
++        showActiveApplicationNotPlaying(application);
++        return;
++    }
++
++    const bool mute = std::any_of(application.streams.cbegin(), application.streams.cend(), [](PulseAudioQt::SinkInput *sinkInput) {
++        return !sinkInput->isMuted();
++    });
++    for (PulseAudioQt::SinkInput *sinkInput : application.streams) {
++        sinkInput->setMuted(mute);
++    }
++    if (m_globalConfig->muteOsd()) {
++        const int percent = mute ? 0 : volumePercent(application.streams.constFirst()->volume());
++        m_osdDBusInterface->mediaPlayerVolumeChanged(percent, application.name, application.iconName);
++    }
++}
++
++void AudioShortcutsService::showActiveApplicationNotPlaying(const ActiveApplication &application)
++{
++    if (application.name.isEmpty() || !m_globalConfig->volumeOsd()) {
++        return;
++    }
++    m_osdDBusInterface->showText(application.iconName, i18nc("@info:status OSD, %1 is an application name", "%1 is not playing audio", application.name));
++}
++
+ void AudioShortcutsService::handleDefaultSinkChange()
+ {
+     const PulseAudioQt::Sink *defaultSink = PulseAudioQt::Context::instance()->server()->defaultSink();
+diff --git a/src/kded/audioshortcutsservice.h b/src/kded/audioshortcutsservice.h
+index 13f139436940f4edb4227d51373561094b11e9c8..0463262892babb6679f91b3f8f8eb9e4c24149be 100644
+--- a/src/kded/audioshortcutsservice.h
++++ b/src/kded/audioshortcutsservice.h
+@@ -29,8 +29,15 @@ class MutedMicrophoneReminder;
+ namespace PulseAudioQt
+ {
+ class Device;
++class SinkInput;
++class VolumeObject;
+ } // namespace PulseAudioQt
+ 
++namespace TaskManager
++{
++class WindowTasksModel;
++} // namespace TaskManager
++
+ using namespace Qt::Literals::StringLiterals;
+ 
+ // DEFAULT_SINK_NAME in module-always-sink.c
+@@ -59,10 +66,20 @@ private Q_SLOTS:
+     void handlePrepareForSleep(bool sleep);
+ 
+ private:
++    struct ActiveApplication {
++        QString name;
++        QString iconName;
++        QList<PulseAudioQt::SinkInput *> streams;
++    };
++
+     static qint64 boundVolume(qint64 volume, int maxVolume);
+     static int volumePercent(qint64 volume);
+-    int changeVolumePercent(PulseAudioQt::Device *device, int deltaPercent);
++    int changeVolumePercent(PulseAudioQt::VolumeObject *device, int deltaPercent);
+     void changeAllSinksVolumePercent(int deltaPercent);
++    ActiveApplication activeApplication() const;
++    void changeActiveApplicationVolume(int deltaPercent);
++    void toggleActiveApplicationMute();
++    void showActiveApplicationNotPlaying(const ActiveApplication &application);
+     void handleDefaultSinkChange();
+     void muteVolume();
+     void playFeedback(int sinkIdx);
+@@ -104,5 +121,6 @@ private:
+     QTimer m_quietHoursTimer;
+     KSystemClockSkewNotifier m_clockSkewNotifier;
+     bool m_quietHours = false;
++    std::unique_ptr<TaskManager::WindowTasksModel> m_windowTasksModel;
+     KDBusPropertiesChangedAdaptor m_adaptor = {QStringLiteral("/modules/audioshortcutsservice"), this};
+ };
+

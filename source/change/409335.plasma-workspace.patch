@@ -1,0 +1,301 @@
+From 80e28efd4d9de0be3ea176cd66a7ad2af5d8eddc Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Wed, 09 Dec 2026 18:02:37 +0000
+Subject: [PATCH] gmenu-dbusmenu-proxy: open the global menu with the app's mnemonics
+
+GTK apps keep handling the mnemonics of their hidden menu bar, so Alt+F
+opened GIMP's own menu in the window corner. We now grab these keys for
+the active window and ask the global menu to open that menu instead.
+
+BUG: 409335
+---
+diff --git a/gmenu-dbusmenu-proxy/menuproxy.cpp b/gmenu-dbusmenu-proxy/menuproxy.cpp
+index 6f32d73ff0c4a1f56bb344e46ef05503fb947f09..32e0494196f2bfec882afde818f19240e792db27 100644
+--- a/gmenu-dbusmenu-proxy/menuproxy.cpp
++++ b/gmenu-dbusmenu-proxy/menuproxy.cpp
+@@ -16,6 +16,7 @@
+ #include <QDBusServiceWatcher>
+ #include <QDir>
+ #include <QFileInfo>
++#include <QGuiApplication>
+ #include <QStandardPaths>
+ #include <QTimer>
+ 
+@@ -56,6 +57,12 @@ static const QByteArray s_kdeNetWmAppMenuObjectPath = QByteArrayLiteral("_KDE_NE
+ static const QString s_gtkModules = QStringLiteral("gtk-modules");
+ static const QString s_appMenuGtkModule = QStringLiteral("appmenu-gtk-module");
+ 
++// Alt, also with Caps Lock and Num Lock on
++static const uint16_t s_mnemonicModifiers[] = {XCB_MOD_MASK_1,
++                                               XCB_MOD_MASK_1 | XCB_MOD_MASK_LOCK,
++                                               XCB_MOD_MASK_1 | XCB_MOD_MASK_2,
++                                               XCB_MOD_MASK_1 | XCB_MOD_MASK_LOCK | XCB_MOD_MASK_2};
++
+ K_PLUGIN_CLASS_WITH_JSON(MenuProxy, "gmenudbusmenuproxy.json")
+ 
+ MenuProxy::MenuProxy(QObject *parent, const QList<QVariant> &)
+@@ -105,6 +112,8 @@ MenuProxy::MenuProxy(QObject *parent, const QList<QVariant> &)
+     connect(m_gtk2RcWatch, &KDirWatch::created, this, startGtk2SettingsTimer);
+     connect(m_gtk2RcWatch, &KDirWatch::dirty, this, startGtk2SettingsTimer);
+     m_gtk2RcWatch->addFile(gtkRc2Path());
++
++    qApp->installNativeEventFilter(this);
+ }
+ 
+ MenuProxy::~MenuProxy()
+@@ -123,6 +132,7 @@ bool MenuProxy::init()
+ 
+     connect(KX11Extras::self(), &KX11Extras::windowAdded, this, &MenuProxy::onWindowAdded);
+     connect(KX11Extras::self(), &KX11Extras::windowRemoved, this, &MenuProxy::onWindowRemoved);
++    connect(KX11Extras::self(), &KX11Extras::activeWindowChanged, this, &MenuProxy::updateMnemonicGrabs);
+ 
+     const auto windows = KX11Extras::windows();
+     for (WId id : windows) {
+@@ -144,6 +154,9 @@ void MenuProxy::teardown()
+ 
+     disconnect(KX11Extras::self(), &KX11Extras::windowAdded, this, &MenuProxy::onWindowAdded);
+     disconnect(KX11Extras::self(), &KX11Extras::windowRemoved, this, &MenuProxy::onWindowRemoved);
++    disconnect(KX11Extras::self(), &KX11Extras::activeWindowChanged, this, &MenuProxy::updateMnemonicGrabs);
++
++    ungrabMnemonics();
+ 
+     qDeleteAll(m_windows);
+     m_windows.clear();
+@@ -326,6 +339,11 @@ void MenuProxy::onWindowAdded(WId id)
+         writeWindowProperty(window->winId(), s_kdeNetWmAppMenuServiceName, QByteArray());
+         writeWindowProperty(window->winId(), s_kdeNetWmAppMenuObjectPath, QByteArray());
+     });
++    connect(window, &Window::LayoutUpdated, this, [this, id] {
++        if (KX11Extras::activeWindow() == id) {
++            updateMnemonicGrabs();
++        }
++    });
+ 
+     window->init();
+ }
+@@ -333,7 +351,100 @@ void MenuProxy::onWindowAdded(WId id)
+ void MenuProxy::onWindowRemoved(WId id)
+ {
+     // no need to cleanup() (which removes window properties) when the window is gone, delete right away
+-    delete m_windows.take(id);
++    Window *window = m_windows.take(id);
++    if (window && window == m_mnemonicsWindow) {
++        ungrabMnemonics();
++    }
++    delete window;
++}
++
++void MenuProxy::updateMnemonicGrabs()
++{
++    ungrabMnemonics();
++
++    Window *window = m_windows.value(KX11Extras::activeWindow());
++    if (!window) {
++        return;
++    }
++
++    const QHash<QChar, int> mnemonics = window->menuBarMnemonics();
++    if (mnemonics.isEmpty()) {
++        return;
++    }
++
++    const xcb_setup_t *setup = xcb_get_setup(m_xConnection);
++    const int keycodeCount = setup->max_keycode - setup->min_keycode + 1;
++    UniqueCPointer<xcb_get_keyboard_mapping_reply_t> mapping(
++        xcb_get_keyboard_mapping_reply(m_xConnection, xcb_get_keyboard_mapping(m_xConnection, setup->min_keycode, keycodeCount), nullptr));
++    if (!mapping) {
++        return;
++    }
++
++    const xcb_keysym_t *keysyms = xcb_get_keyboard_mapping_keysyms(mapping.get());
++    const int keysymsPerKeycode = mapping->keysyms_per_keycode;
++    const xcb_window_t rootWindow = QX11Info::appRootWindow();
++
++    for (auto it = mnemonics.cbegin(); it != mnemonics.cend(); ++it) {
++        const char16_t unicode = it.key().unicode();
++        // Latin-1 keysyms match their code point, all other characters are mapped directly
++        const xcb_keysym_t keysym = unicode < 0x100 ? unicode : 0x01000000 | unicode;
++
++        for (int i = 0; i < keycodeCount * keysymsPerKeycode; ++i) {
++            if (keysyms[i] != keysym) {
++                continue;
++            }
++
++            const xcb_keycode_t keycode = setup->min_keycode + i / keysymsPerKeycode;
++            for (const uint16_t modifiers : s_mnemonicModifiers) {
++                xcb_grab_key(m_xConnection, false, rootWindow, modifiers, keycode, XCB_GRAB_MODE_ASYNC, XCB_GRAB_MODE_ASYNC);
++            }
++            m_mnemonicKeys.insert(keycode, it.value());
++            break;
++        }
++    }
++
++    m_mnemonicsWindow = window;
++    xcb_flush(m_xConnection);
++}
++
++void MenuProxy::ungrabMnemonics()
++{
++    const xcb_window_t rootWindow = QX11Info::appRootWindow();
++    for (auto it = m_mnemonicKeys.cbegin(); it != m_mnemonicKeys.cend(); ++it) {
++        for (const uint16_t modifiers : s_mnemonicModifiers) {
++            xcb_ungrab_key(m_xConnection, it.key(), rootWindow, modifiers);
++        }
++    }
++    m_mnemonicKeys.clear();
++    m_mnemonicsWindow = nullptr;
++    xcb_flush(m_xConnection);
++}
++
++bool MenuProxy::nativeEventFilter(const QByteArray &eventType, void *message, qintptr *result)
++{
++    Q_UNUSED(result)
++
++    if (eventType != "xcb_generic_event_t" || !m_mnemonicsWindow) {
++        return false;
++    }
++
++    auto *ev = static_cast<xcb_generic_event_t *>(message);
++    if ((ev->response_type & ~0x80) != XCB_KEY_PRESS) {
++        return false;
++    }
++
++    const auto *keyEvent = reinterpret_cast<xcb_key_press_event_t *>(ev);
++    const auto it = m_mnemonicKeys.constFind(keyEvent->detail);
++    if (it == m_mnemonicKeys.cend()) {
++        return false;
++    }
++
++    // let the global menu take the keyboard to show the menu
++    xcb_ungrab_keyboard(m_xConnection, keyEvent->time);
++    xcb_flush(m_xConnection);
++
++    m_mnemonicsWindow->requestActivation(*it, keyEvent->time);
++    return true;
+ }
+ 
+ QByteArray MenuProxy::getWindowPropertyString(WId id, const QByteArray &name)
+diff --git a/gmenu-dbusmenu-proxy/menuproxy.h b/gmenu-dbusmenu-proxy/menuproxy.h
+index de545d4e5daf5b13b4f405b0fded2a3c3cf28c49..1a621c09c213bec75d6f5573408625381238f446 100644
+--- a/gmenu-dbusmenu-proxy/menuproxy.h
++++ b/gmenu-dbusmenu-proxy/menuproxy.h
+@@ -6,6 +6,7 @@
+ 
+ #pragma once
+ 
++#include <QAbstractNativeEventFilter>
+ #include <QByteArray>
+ #include <QHash>
+ #include <QWindow> // for WId
+@@ -21,7 +22,7 @@ class KDirWatch;
+ 
+ class Window;
+ 
+-class MenuProxy : public KDEDModule
++class MenuProxy : public KDEDModule, public QAbstractNativeEventFilter
+ {
+     Q_OBJECT
+ 
+@@ -29,9 +30,12 @@ public:
+     MenuProxy(QObject *parent, const QList<QVariant> &args);
+     ~MenuProxy() override;
+ 
++    bool nativeEventFilter(const QByteArray &eventType, void *message, qintptr *result) override;
++
+ private Q_SLOTS:
+     void onWindowAdded(WId id);
+     void onWindowRemoved(WId id);
++    void updateMnemonicGrabs();
+ 
+ private:
+     bool init();
+@@ -47,6 +51,8 @@ private:
+ 
+     void addOrRemoveAppMenuGtkModule(QStringList &list);
+ 
++    void ungrabMnemonics();
++
+     xcb_connection_t *m_xConnection;
+ 
+     QByteArray getWindowPropertyString(WId id, const QByteArray &name);
+@@ -55,6 +61,10 @@ private:
+ 
+     QHash<WId, Window *> m_windows;
+ 
++    // GTK keeps handling the mnemonics of its hidden menu bar, grab them to open the global menu instead
++    Window *m_mnemonicsWindow = nullptr;
++    QHash<xcb_keycode_t, int> m_mnemonicKeys;
++
+     QDBusServiceWatcher *m_serviceWatcher;
+ 
+     KDirWatch *m_gtk2RcWatch;
+diff --git a/gmenu-dbusmenu-proxy/window.cpp b/gmenu-dbusmenu-proxy/window.cpp
+index fc17db70e250d4b23ac8a0f0864a3eeec3f619b6..5a6d5d2fc2d55697019bd9fedb1b0c60e9934cbe 100644
+--- a/gmenu-dbusmenu-proxy/window.cpp
++++ b/gmenu-dbusmenu-proxy/window.cpp
+@@ -191,6 +191,41 @@ QString Window::proxyObjectPath() const
+     return m_proxyObjectPath;
+ }
+ 
++QHash<QChar, int> Window::menuBarMnemonics()
++{
++    QHash<QChar, int> mnemonics;
++
++    if (!m_currentMenu || m_currentMenu != m_menuBar || !m_currentMenu->hasSubscription(0)) {
++        return mnemonics;
++    }
++
++    DBusMenuLayoutItem root;
++    GetLayout(0, 1, {}, root);
++
++    for (const auto &item : std::as_const(root.children)) {
++        const QString label = item.properties.value(QStringLiteral("label")).toString();
++        for (int i = 0; i < label.length() - 1; ++i) {
++            if (label.at(i) != QLatin1Char('_')) {
++                continue;
++            }
++            const QChar mnemonic = label.at(++i);
++            if (mnemonic != QLatin1Char('_')) {
++                if (!mnemonics.contains(mnemonic.toLower())) {
++                    mnemonics.insert(mnemonic.toLower(), item.id);
++                }
++                break;
++            }
++        }
++    }
++
++    return mnemonics;
++}
++
++void Window::requestActivation(int id, uint timestamp)
++{
++    Q_EMIT ItemActivationRequested(id, timestamp);
++}
++
+ void Window::initMenu()
+ {
+     if (m_menuInited) {
+diff --git a/gmenu-dbusmenu-proxy/window.h b/gmenu-dbusmenu-proxy/window.h
+index 436c924888a6e9e8b8bef4d732fa795740ffa074..c2de21fa14bc27f092cd0d3ee10fad648de7172f 100644
+--- a/gmenu-dbusmenu-proxy/window.h
++++ b/gmenu-dbusmenu-proxy/window.h
+@@ -7,6 +7,7 @@
+ #pragma once
+ 
+ #include <QDBusContext>
++#include <QHash>
+ #include <QList>
+ #include <QMultiHash>
+ #include <QObject>
+@@ -61,6 +62,10 @@ public:
+ 
+     QString proxyObjectPath() const;
+ 
++    // Menu bar entries that have a mnemonic, by their lower case mnemonic character
++    QHash<QChar, int> menuBarMnemonics();
++    void requestActivation(int id, uint timestamp);
++
+     // DBus
+     bool AboutToShow(int id);
+     void Event(int id, const QString &eventId, const QDBusVariant &data, uint timestamp);
+

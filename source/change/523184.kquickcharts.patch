@@ -1,0 +1,267 @@
+From 0ef838ffa195c68a6958ca8590d8720097c24676 Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Sat, 26 Dec 2026 11:16:35 +0000
+Subject: [PATCH] LineChart: draw lines with the software scene graph backend
+
+Line charts drew nothing with the software Qt Quick backend, which
+Plasma falls back to when OpenGL fails, so System Monitor graphs stayed
+empty. In that case they are now painted with QPainter in a render node.
+
+BUG: 523184
+---
+diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
+index 3658cd596572fd4bafc0d15bf0e2fc656f94e990..9918e66d037031613b7fca5cc415181d960aa5c3 100644
+--- a/src/CMakeLists.txt
++++ b/src/CMakeLists.txt
+@@ -52,6 +52,8 @@ target_sources(QuickCharts PRIVATE
+     scenegraph/LineChartMaterial.h
+     scenegraph/LineChartNode.cpp
+     scenegraph/LineChartNode.h
++    scenegraph/LineChartSoftwareNode.cpp
++    scenegraph/LineChartSoftwareNode.h
+     scenegraph/LineSegmentNode.cpp
+     scenegraph/LineSegmentNode.h
+     scenegraph/PieChartMaterial.cpp
+diff --git a/src/LineChart.cpp b/src/LineChart.cpp
+index 99316b33957c8104fe8acab44e4157869b9201f7..64359e4f266066d31742a17362c3d99273526487 100644
+--- a/src/LineChart.cpp
++++ b/src/LineChart.cpp
+@@ -273,7 +273,12 @@ QSGNode *LineChart::updatePaintNode(QSGNode *node, QQuickItem::UpdatePaintNodeDa
+     Q_UNUSED(data);
+ 
+     if (!node) {
+-        node = new QSGNode();
++        // Until qtdeclarative 1c259ef483, the software renderer draws nodes added later below a plain QSGNode at the window origin.
++        if (window()->rendererInterface()->graphicsApi() == QSGRendererInterface::Software) {
++            node = new QSGTransformNode();
++        } else {
++            node = new QSGNode();
++        }
+     }
+ 
+     const auto highlightIndex = highlight();
+@@ -281,7 +286,7 @@ QSGNode *LineChart::updatePaintNode(QSGNode *node, QQuickItem::UpdatePaintNodeDa
+     for (int i = 0; i < sources.size(); ++i) {
+         int childIndex = sources.size() - 1 - i;
+         while (childIndex >= node->childCount()) {
+-            node->appendChildNode(new LineChartNode{});
++            node->appendChildNode(new LineChartNode{window()});
+         }
+         auto lineNode = static_cast<LineChartNode *>(node->childAtIndex(childIndex));
+         auto color = colorSource() ? colorSource()->item(i).value<QColor>() : Qt::black;
+diff --git a/src/scenegraph/LineChartNode.cpp b/src/scenegraph/LineChartNode.cpp
+index cd8006251b21597ff899bb170c2c61e7e91ed528..8fdf176bf1d893011c0ef124506ce4fb6eb45c01 100644
+--- a/src/scenegraph/LineChartNode.cpp
++++ b/src/scenegraph/LineChartNode.cpp
+@@ -7,9 +7,11 @@
+ 
+ #include "LineChartNode.h"
+ 
++#include <QQuickWindow>
+ #include <QtMath>
+ 
+ #include "LineChartMaterial.h"
++#include "LineChartSoftwareNode.h"
+ #include "LineSegmentNode.h"
+ 
+ static const int MaxPointsInSegment = 6;
+@@ -26,8 +28,12 @@ qreal calculateNormalizedLineWidth(qreal pixelWidth, const QRectF &rect)
+     return pixelWidth * 0.5 / rect.width();
+ }
+ 
+-LineChartNode::LineChartNode()
++LineChartNode::LineChartNode(QQuickWindow *window)
+ {
++    if (window && window->rendererInterface()->graphicsApi() == QSGRendererInterface::Software) {
++        m_softwareNode = new LineChartSoftwareNode{window};
++        appendChildNode(m_softwareNode);
++    }
+ }
+ 
+ LineChartNode::~LineChartNode()
+@@ -86,6 +92,11 @@ void LineChartNode::updatePoints()
+         return;
+     }
+ 
++    if (m_softwareNode) {
++        m_softwareNode->update(m_rect, m_lineWidth, m_lineColor, m_fillColor, m_values);
++        return;
++    }
++
+     auto segmentCount = qCeil(qreal(m_values.count()) / MaxPointsInSegment);
+ 
+     auto currentX = m_rect.left();
+diff --git a/src/scenegraph/LineChartNode.h b/src/scenegraph/LineChartNode.h
+index dcd43cae9936a0d74bf192f8742ff2654ecd3e56..2c1b12041bd33ff8506b6daf802c8967a8fccae7 100644
+--- a/src/scenegraph/LineChartNode.h
++++ b/src/scenegraph/LineChartNode.h
+@@ -11,8 +11,10 @@
+ #include <QColor>
+ #include <QSGNode>
+ 
++class QQuickWindow;
+ class QRectF;
+ class LineChartMaterial;
++class LineChartSoftwareNode;
+ class LineSegmentNode;
+ 
+ /**
+@@ -21,7 +23,7 @@ class LineSegmentNode;
+ class LineChartNode : public QSGNode
+ {
+ public:
+-    LineChartNode();
++    explicit LineChartNode(QQuickWindow *window);
+ 
+     /**
+      * Destructor
+@@ -43,6 +45,7 @@ private:
+     QColor m_lineColor;
+     QColor m_fillColor;
+     QList<QVector2D> m_values;
++    LineChartSoftwareNode *m_softwareNode = nullptr;
+ };
+ 
+ #endif // LINECHARTNODE_H
+diff --git a/src/scenegraph/LineChartSoftwareNode.cpp b/src/scenegraph/LineChartSoftwareNode.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..a447a6b66626249f109b7eb0438dd97f9ade0651
+--- /dev/null
++++ b/src/scenegraph/LineChartSoftwareNode.cpp
+@@ -0,0 +1,87 @@
++/*
++ * This file is part of KQuickCharts
++ * SPDX-FileCopyrightText: 2026 Niccolò Venerandi <niccolo@venerandi.com>
++ *
++ * SPDX-License-Identifier: LGPL-2.1-only OR LGPL-3.0-only OR LicenseRef-KDE-Accepted-LGPL
++ */
++
++#include "LineChartSoftwareNode.h"
++
++#include <QPainter>
++#include <QQuickWindow>
++
++// The colors are premultiplied for the line chart shader, QPainter wants them straight.
++static QColor unpremultiplied(const QColor &color)
++{
++    const float alpha = color.alphaF();
++    if (qFuzzyIsNull(alpha)) {
++        return Qt::transparent;
++    }
++
++    return QColor::fromRgbF(std::min(1.0f, color.redF() / alpha), std::min(1.0f, color.greenF() / alpha), std::min(1.0f, color.blueF() / alpha), alpha);
++}
++
++LineChartSoftwareNode::LineChartSoftwareNode(QQuickWindow *window)
++    : m_window(window)
++{
++}
++
++void LineChartSoftwareNode::update(const QRectF &rect, float lineWidth, const QColor &lineColor, const QColor &fillColor, const QList<QVector2D> &values)
++{
++    m_rect = rect;
++    // Let lines along the top and bottom edges show their full width, like the shader does.
++    m_bounds = rect.adjusted(0.0, -lineWidth / 2.0, 0.0, lineWidth / 2.0);
++    m_pen = QPen(unpremultiplied(lineColor), lineWidth);
++    m_fillColor = unpremultiplied(fillColor);
++
++    m_line.clear();
++    m_line.reserve(values.size());
++    for (const auto &value : values) {
++        m_line.append(QPointF(value.x(), rect.bottom() - value.y() * rect.height()));
++    }
++
++    markDirty(QSGNode::DirtyMaterial);
++}
++
++void LineChartSoftwareNode::render(const RenderState *state)
++{
++    auto painter = static_cast<QPainter *>(m_window->rendererInterface()->getResource(m_window, QSGRendererInterface::PainterResource));
++    if (!painter || m_line.isEmpty()) {
++        return;
++    }
++
++    const QRegion *clipRegion = state->clipRegion();
++    if (clipRegion && !clipRegion->isEmpty()) {
++        painter->setClipRegion(*clipRegion, Qt::ReplaceClip);
++    }
++
++    painter->setTransform(matrix()->toTransform());
++    painter->setOpacity(inheritedOpacity());
++    painter->setRenderHint(QPainter::Antialiasing);
++    painter->setClipRect(m_bounds, Qt::IntersectClip);
++
++    if (m_fillColor.alpha() > 0) {
++        auto fill = m_line;
++        fill.append(QPointF(m_line.last().x(), m_rect.bottom()));
++        fill.append(QPointF(m_line.first().x(), m_rect.bottom()));
++        painter->setPen(Qt::NoPen);
++        painter->setBrush(m_fillColor);
++        painter->drawPolygon(fill);
++    }
++
++    if (m_pen.widthF() > 0.0) {
++        painter->setPen(m_pen);
++        painter->setBrush(Qt::NoBrush);
++        painter->drawPolyline(m_line);
++    }
++}
++
++QSGRenderNode::RenderingFlags LineChartSoftwareNode::flags() const
++{
++    return BoundedRectRendering;
++}
++
++QRectF LineChartSoftwareNode::rect() const
++{
++    return m_bounds;
++}
+diff --git a/src/scenegraph/LineChartSoftwareNode.h b/src/scenegraph/LineChartSoftwareNode.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..33061542a0c43b922936cb3481498b5fab6c7f3a
+--- /dev/null
++++ b/src/scenegraph/LineChartSoftwareNode.h
+@@ -0,0 +1,42 @@
++/*
++ * This file is part of KQuickCharts
++ * SPDX-FileCopyrightText: 2026 Niccolò Venerandi <niccolo@venerandi.com>
++ *
++ * SPDX-License-Identifier: LGPL-2.1-only OR LGPL-3.0-only OR LicenseRef-KDE-Accepted-LGPL
++ */
++
++#ifndef LINECHARTSOFTWARENODE_H
++#define LINECHARTSOFTWARENODE_H
++
++#include <QColor>
++#include <QPen>
++#include <QPolygonF>
++#include <QSGRenderNode>
++#include <QVector2D>
++
++class QQuickWindow;
++
++/**
++ * Draws a line chart with QPainter, for the software scene graph backend.
++ */
++class LineChartSoftwareNode : public QSGRenderNode
++{
++public:
++    explicit LineChartSoftwareNode(QQuickWindow *window);
++
++    void update(const QRectF &rect, float lineWidth, const QColor &lineColor, const QColor &fillColor, const QList<QVector2D> &values);
++
++    void render(const RenderState *state) override;
++    RenderingFlags flags() const override;
++    QRectF rect() const override;
++
++private:
++    QQuickWindow *m_window = nullptr;
++    QRectF m_rect;
++    QRectF m_bounds;
++    QPen m_pen;
++    QColor m_fillColor;
++    QPolygonF m_line;
++};
++
++#endif // LINECHARTSOFTWARENODE_H
+

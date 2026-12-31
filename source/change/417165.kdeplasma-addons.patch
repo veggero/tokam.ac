@@ -1,0 +1,424 @@
+From 263ea215cbc17ae091176b55bcbaf9dcbe8565a2 Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Sun, 27 Dec 2026 01:34:20 +0000
+Subject: [PATCH] applets/notes: allow keeping a note in a file of your choice
+
+Notes could only live in a private folder, so a note could not be shared
+between computers. A new Sync page picks a plain text or Markdown file
+that the note reads and writes back after edits, or keeps it locally.
+
+BUG: 417165
+---
+diff --git a/applets/notes/CMakeLists.txt b/applets/notes/CMakeLists.txt
+index cf03e52a57adac47f33cb2623eae9604352033c7..a17b85b4cfc607a4d360e4982af77b7b57893b8e 100644
+--- a/applets/notes/CMakeLists.txt
++++ b/applets/notes/CMakeLists.txt
+@@ -6,6 +6,7 @@ plasma_add_applet(org.kde.plasma.notes GENERATE_APPLET_CLASS
+         qml/ShortcutMenuItem.qml
+         qml/TintedNote.qml
+         qml/configAppearance.qml
++        qml/configSync.qml
+         qml/config.qml
+     CPP_SOURCES
+         abstractnoteloader.cpp
+diff --git a/applets/notes/abstractnoteloader.h b/applets/notes/abstractnoteloader.h
+index 5dd3321529da2055574211b990e55ff6377cfd26..6034a267437e999182e64ebd934c93307d00eeae 100644
+--- a/applets/notes/abstractnoteloader.h
++++ b/applets/notes/abstractnoteloader.h
+@@ -19,7 +19,7 @@ public:
+     virtual ~AbstractNoteLoader();
+ 
+     virtual QStringList allNoteIds() = 0;
+-    virtual Note *loadNote(const QString &id, uint appletId) = 0;
++    virtual Note *loadNote(const QString &id, uint appletId, const QString &syncPath) = 0;
+     virtual void deleteNoteResources(const QString &id) = 0;
+ 
+ private:
+diff --git a/applets/notes/filesystemnoteloader.cpp b/applets/notes/filesystemnoteloader.cpp
+index bd691599d50fc02da13fa82cbd9bc1281cb223fe..3bd3455bd8b2076ed44bc879f52f3137a3e82253 100644
+--- a/applets/notes/filesystemnoteloader.cpp
++++ b/applets/notes/filesystemnoteloader.cpp
+@@ -11,6 +11,8 @@
+ 
+ #include <QDebug>
+ #include <QStandardPaths>
++#include <QTextDocument>
++#include <QTextDocumentFragment>
+ #include <QUuid>
+ 
+ #include <KDirWatch>
+@@ -20,13 +22,18 @@ class FileNote : public Note
+ {
+     Q_OBJECT
+ public:
+-    FileNote(const QString &path, const QString &id);
++    FileNote(const QString &path, const QString &id, const QString &localPath = QString());
+     void load();
+     void save(const QString &text) override;
+ 
+ private:
+     void fileSystemChanged(const QString &path);
++    QString toNoteText(const QString &contents) const;
++    QString toFileContents(const QString &text) const;
+     QString m_path;
++    QString m_localPath;
++    bool m_plainText = false;
++    bool m_markdown = false;
+     KDirWatch *m_watcher;
+ };
+ 
+@@ -53,7 +60,7 @@ void FileSystemNoteLoader::deleteNoteResources(const QString &id)
+     m_idToApplet.remove(id);
+ }
+ 
+-Note *FileSystemNoteLoader::loadNote(const QString &id, uint appletId)
++Note *FileSystemNoteLoader::loadNote(const QString &id, uint appletId, const QString &syncPath)
+ {
+     QString idToUse = id;
+ 
+@@ -78,12 +85,25 @@ Note *FileSystemNoteLoader::loadNote(const QString &id, uint appletId)
+         }
+     }
+ 
++    if (!syncPath.isEmpty()) {
++        FileNote *note = new FileNote(syncPath, idToUse, m_notesDir.absoluteFilePath(idToUse));
++        // Start an empty or new sync file with what the note had so far
++        QFile localFile(m_notesDir.absoluteFilePath(idToUse));
++        if (QFileInfo(syncPath).size() == 0 && localFile.open(QIODevice::ReadOnly)) {
++            note->save(QString::fromUtf8(localFile.readAll()));
++        }
++        return note;
++    }
++
+     return new FileNote(m_notesDir.absoluteFilePath(idToUse), idToUse);
+ }
+ 
+-FileNote::FileNote(const QString &path, const QString &id)
++FileNote::FileNote(const QString &path, const QString &id, const QString &localPath)
+     : Note(id)
+     , m_path(path)
++    , m_localPath(localPath)
++    , m_plainText(!localPath.isEmpty())
++    , m_markdown(!localPath.isEmpty() && path.endsWith(QLatin1String(".md"), Qt::CaseInsensitive))
+     , m_watcher(new KDirWatch(this))
+ {
+     m_watcher->addFile(path);
+@@ -98,13 +118,38 @@ void FileNote::load()
+ {
+     QFile file(m_path);
+     if (file.open(QIODevice::ReadOnly | QIODevice::Text)) {
+-        setNoteText(QString::fromUtf8(file.readAll()));
++        const QString text = QString::fromUtf8(file.readAll());
++        // A sync file is usually plain text or Markdown shared with other programs, keep it that way
++        m_plainText = !m_localPath.isEmpty() && (m_markdown || !Qt::mightBeRichText(text));
++        setNoteText(toNoteText(text));
+     }
+ }
+ 
++QString FileNote::toNoteText(const QString &contents) const
++{
++    if (m_markdown) {
++        QTextDocument document;
++        document.setMarkdown(contents);
++        return document.toHtml();
++    }
++    return m_plainText ? QTextDocumentFragment::fromPlainText(contents).toHtml() : contents;
++}
++
++QString FileNote::toFileContents(const QString &text) const
++{
++    if (m_markdown) {
++        QTextDocument document;
++        document.setHtml(text);
++        return document.toMarkdown();
++    }
++    return m_plainText ? QTextDocumentFragment::fromHtml(text).toPlainText() : text;
++}
++
+ void FileNote::save(const QString &text)
+ {
+-    if (text == noteText()) {
++    const QString contents = toFileContents(text);
++    const QString newNoteText = toNoteText(contents);
++    if (newNoteText == noteText()) {
+         return;
+     }
+ 
+@@ -112,11 +157,16 @@ void FileNote::save(const QString &text)
+ 
+     QFile file(m_path);
+     if (file.open(QIODevice::WriteOnly | QIODevice::Text)) {
+-        file.write(text.toUtf8());
++        file.write(contents.toUtf8());
+     } else {
+         qWarning() << "Could not write notes to file" << m_path;
++        // Keep the note in its own file so nothing typed is lost
++        QFile localFile(m_localPath);
++        if (!m_localPath.isEmpty() && localFile.open(QIODevice::WriteOnly | QIODevice::Text)) {
++            localFile.write(newNoteText.toUtf8());
++        }
+     }
+-    setNoteText(text);
++    setNoteText(newNoteText);
+ 
+     m_watcher->addFile(m_path);
+ }
+diff --git a/applets/notes/filesystemnoteloader.h b/applets/notes/filesystemnoteloader.h
+index 9cf25dc1fdbb1f1620e3fb275799d6ec0364e1df..c4b88a3b828432c5e2aad95006a8ad3d3e9f8eba 100644
+--- a/applets/notes/filesystemnoteloader.h
++++ b/applets/notes/filesystemnoteloader.h
+@@ -18,7 +18,7 @@ class FileSystemNoteLoader : public AbstractNoteLoader
+ public:
+     explicit FileSystemNoteLoader();
+     QStringList allNoteIds() override;
+-    Note *loadNote(const QString &id, uint appletId) override;
++    Note *loadNote(const QString &id, uint appletId, const QString &syncPath) override;
+     void deleteNoteResources(const QString &id) override;
+ 
+ private:
+diff --git a/applets/notes/main.xml b/applets/notes/main.xml
+index 26a79245f9d76306b038be8778cc497fc3d2727d..c3fae679364128e5f3846cba3085b616f069a8e9 100644
+--- a/applets/notes/main.xml
++++ b/applets/notes/main.xml
+@@ -33,6 +33,10 @@
+       <default></default>
+     </entry>
+ 
++    <entry name="syncFile" type="String">
++      <default></default>
++    </entry>
++
+     <entry name="scrollX" type="Double">
+       <default>0</default>
+     </entry>
+diff --git a/applets/notes/notemanager.cpp b/applets/notes/notemanager.cpp
+index 6b89e71c425c411b37c09a54674fc7ba55ad49c7..65df51641b1412be4a122058f79b99587331901f 100644
+--- a/applets/notes/notemanager.cpp
++++ b/applets/notes/notemanager.cpp
+@@ -20,9 +20,9 @@ NoteManager::NoteManager(QObject *parent)
+ {
+ }
+ 
+-Note *NoteManager::loadNote(const QString &id, uint appletId)
++Note *NoteManager::loadNote(const QString &id, uint appletId, const QString &syncPath)
+ {
+-    Note *note = m_backend->loadNote(id, appletId);
++    Note *note = m_backend->loadNote(id, appletId, syncPath);
+     QQmlEngine::setObjectOwnership(note, QQmlEngine::JavaScriptOwnership);
+     return note;
+ }
+diff --git a/applets/notes/notemanager.h b/applets/notes/notemanager.h
+index 9df49fe96df278e3d1687cff2d755cb23df4813e..edb8a0b58532dc6e283e210e2dd69bbfe40a51b4 100644
+--- a/applets/notes/notemanager.h
++++ b/applets/notes/notemanager.h
+@@ -26,9 +26,10 @@ public:
+ 
+     /**
+      * Loads the note for the ID given
++     * If syncPath is set, the note is read from and saved to that file instead
+      * Ownership is passed to the QML context
+      */
+-    Q_INVOKABLE Note *loadNote(const QString &id, uint appletId);
++    Q_INVOKABLE Note *loadNote(const QString &id, uint appletId, const QString &syncPath = QString());
+ 
+     /**
+      * Remove any resources associated with the note ID
+diff --git a/applets/notes/noteshelper.cpp b/applets/notes/noteshelper.cpp
+index 0c826dc5127e3f44a65d87efa759197befa15682..caacc9cb53d28553e36edb186d806951b4fb52cc 100644
+--- a/applets/notes/noteshelper.cpp
++++ b/applets/notes/noteshelper.cpp
+@@ -7,7 +7,9 @@
+ 
+ #include "noteshelper.h"
+ 
++#include <QDir>
+ #include <QFile>
++#include <QFileInfo>
+ #include <QIconEngine>
+ #include <QUrl>
+ 
+@@ -32,6 +34,11 @@ QString NotesHelper::fileContents(const QString &path) const
+     return QString::fromUtf8(file.readAll());
+ }
+ 
++bool NotesHelper::folderExists(const QString &filePath) const
++{
++    return QFileInfo(filePath).absoluteDir().exists();
++}
++
+ QIcon NotesHelper::noteIcon(const QString &color) const
+ {
+     return QIcon{new NoteIconEngine{color}};
+diff --git a/applets/notes/noteshelper.h b/applets/notes/noteshelper.h
+index 2d8549f4cbab211598c8c3509c30f9a90fdcc994..14950cc111bf0b9ebfff7e6f29cec798436a25d7 100644
+--- a/applets/notes/noteshelper.h
++++ b/applets/notes/noteshelper.h
+@@ -24,5 +24,7 @@ public:
+ 
+     Q_INVOKABLE QString fileContents(const QString &path) const;
+ 
++    Q_INVOKABLE bool folderExists(const QString &filePath) const;
++
+     Q_INVOKABLE QIcon noteIcon(const QString &color) const;
+ };
+diff --git a/applets/notes/qml/config.qml b/applets/notes/qml/config.qml
+index fa4a10bf07e2ded17d468e278fc881aca5f217c5..619a69d309592192d469237ad2e82321223fae4f 100644
+--- a/applets/notes/qml/config.qml
++++ b/applets/notes/qml/config.qml
+@@ -14,4 +14,9 @@ ConfigModel {
+          icon: "knotes"
+          source: "configAppearance.qml"
+     }
++    ConfigCategory {
++         name: i18nc("@title", "Sync")
++         icon: "folder-sync"
++         source: "configSync.qml"
++    }
+ }
+diff --git a/applets/notes/qml/configSync.qml b/applets/notes/qml/configSync.qml
+new file mode 100644
+index 0000000000000000000000000000000000000000..7fec0902ceae5ad98216539dc9ae2a588311a659
+--- /dev/null
++++ b/applets/notes/qml/configSync.qml
+@@ -0,0 +1,81 @@
++/*
++ * SPDX-FileCopyrightText: 2026 Niccolò Venerandi <niccolo@venerandi.com>
++ *
++ * SPDX-License-Identifier: GPL-2.0-only OR GPL-3.0-only OR LicenseRef-KDE-Accepted-GPL
++ */
++
++import QtQuick
++import QtCore
++import QtQuick.Controls as QQC2
++import QtQuick.Layouts
++import QtQuick.Dialogs as QtDialogs
++
++import org.kde.kcmutils as KCM
++import org.kde.kirigami as Kirigami
++
++KCM.SimpleKCM {
++    property alias cfg_syncFile: syncFileTextField.text
++
++    Kirigami.FormLayout {
++        RowLayout {
++            Kirigami.FormData.label: i18nc("@label:textbox", "Keep note in file:")
++
++            Kirigami.ActionTextField {
++                id: syncFileTextField
++
++                Layout.fillWidth: true
++                Layout.minimumWidth: Kirigami.Units.gridUnit * 15
++                placeholderText: i18nc("@info:placeholder", "No file chosen")
++
++                rightActions: [
++                    Kirigami.Action {
++                        icon.name: "edit-clear"
++                        visible: syncFileTextField.text.length !== 0
++                        onTriggered: syncFileTextField.text = "";
++                    }
++                ]
++            }
++
++            QQC2.Button {
++                icon.name: "document-open"
++                text: i18nc("@action:button", "Choose file…")
++                display: QQC2.Button.IconOnly
++                QQC2.ToolTip.text: text
++                QQC2.ToolTip.visible: hovered
++                QQC2.ToolTip.delay: Kirigami.Units.toolTipDelay
++
++                onClicked: syncFilePicker.open()
++
++                QtDialogs.FileDialog {
++                    id: syncFilePicker
++
++                    title: i18nc("@title:window", "Choose a File for This Note")
++                    fileMode: QtDialogs.FileDialog.SaveFile
++                    acceptLabel: i18nc("@action:button", "Choose")
++                    options: QtDialogs.FileDialog.DontConfirmOverwrite
++                    currentFolder: StandardPaths.standardLocations(StandardPaths.DocumentsLocation)[0]
++
++                    onAccepted: {
++                        syncFileTextField.text = decodeURIComponent(selectedFile.toString().replace("file://", ""))
++                    }
++                }
++            }
++        }
++
++        Kirigami.InlineMessage {
++            Layout.fillWidth: true
++            type: Kirigami.MessageType.Error
++            text: i18nc("@info", "This folder does not exist. The note will only be kept on this computer.")
++            visible: syncFileTextField.text.length !== 0 && !NotesHelper.folderExists(syncFileTextField.text)
++        }
++
++        QQC2.Label {
++            Layout.fillWidth: true
++            Layout.maximumWidth: Kirigami.Units.gridUnit * 20
++            text: i18nc("@info", "Choose a file in a folder synced with Nextcloud, Syncthing or similar to share this note with other computers. Other notes using the same file show the same text. A .md file keeps formatting as Markdown.")
++            textFormat: Text.PlainText
++            wrapMode: Text.Wrap
++            font: Kirigami.Theme.smallFont
++        }
++    }
++}
+diff --git a/applets/notes/qml/main.qml b/applets/notes/qml/main.qml
+index b295715446867abf8aada28e2220c34e77e0d76d..a2394e9cd4a58cb80c4baf2b90a37b7bde5af1ea 100644
+--- a/applets/notes/qml/main.qml
++++ b/applets/notes/qml/main.qml
+@@ -44,7 +44,7 @@ PlasmoidItem {
+     // In a panel when it is translucent, the panel background is used, so we use the normal text color, and remove any margins.
+     property bool noBackground: false // binding in onCompleted to avoid binding loop
+ 
+-    property Note note: noteManager.loadNote(Plasmoid.configuration.noteId, Plasmoid.id);
++    property Note note: noteManager.loadNote(Plasmoid.configuration.noteId, Plasmoid.id, Plasmoid.configuration.syncFile);
+ 
+     readonly property bool customColor: Plasmoid.configuration.color === "custom"
+ 
+@@ -74,6 +74,7 @@ PlasmoidItem {
+         // otherwise we take the external data verbatim
+         let contents = NotesHelper.fileContents(data) || data
+         mainTextArea.text = String(contents).replace(/\n/g, "<br>") // what about richtext?
++        mainTextArea.textDocument.modified = true
+ 
+         // place cursor at the end of text
+         mainTextArea.cursorPosition = mainTextArea.length
+@@ -90,10 +91,15 @@ PlasmoidItem {
+         id: throttledTextSaver
+         interval: 10000
+         repeat: false
+-        // Trigger once after being created, to ensure any newly-pasted notes
+-        // have their text saved
+-        running: true
+-        onTriggered: root.note.save(root.mainTextArea.text)
++        onTriggered: root.saveNote()
++    }
++
++    // Only write the note when its text was changed here, so loading it never rewrites the file
++    function saveNote() {
++        if (mainTextArea?.textDocument.modified) {
++            note.save(mainTextArea.text);
++            mainTextArea.textDocument.modified = false;
++        }
+     }
+ 
+     Connections {
+@@ -112,7 +118,7 @@ PlasmoidItem {
+         if (scheduledForDestruction) {
+             noteManager.deleteNoteResources(note.id);
+         } else {
+-            note.save(mainTextArea.text);
++            saveNote();
+         }
+     }
+ 
+@@ -376,7 +382,7 @@ PlasmoidItem {
+                             Plasmoid.status = PlasmaCore.Types.AcceptingInputStatus
+                         } else if (!activeFocus) {
+                             Plasmoid.status = PlasmaCore.Types.ActiveStatus
+-                            root.note.save(text);
++                            root.saveNote();
+                         }
+                     }
+ 
+

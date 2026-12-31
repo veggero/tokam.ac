@@ -1,0 +1,833 @@
+diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
+index 114affbc71c8e7a4ca9553c7cf6b06e506374211..1fdb529e645b5913bb07e87b1ab1d2f077c5befb 100644
+--- a/src/CMakeLists.txt
++++ b/src/CMakeLists.txt
+@@ -24,10 +24,14 @@ target_sources(KF6Runner PRIVATE
+     dbusrunner.cpp
+     dbusrunner_p.h
+     dbusutils_p.h
++    hostedrunner.cpp
++    hostedrunner_p.h
+     querymatch.cpp
+     querymatch.h
+     runnercontext.cpp
+     runnercontext.h
++    runnercrashguard.cpp
++    runnercrashguard_p.h
+     runnermanager.cpp
+     runnermanager.h
+     runnersyntax.cpp
+@@ -61,6 +65,8 @@ ecm_generate_export_header(KF6Runner
+     EXCLUDE_DEPRECATED_BEFORE_AND_AT ${EXCLUDE_DEPRECATED_BEFORE_AND_AT}
+ )
+ 
++target_compile_definitions(KF6Runner PRIVATE KRUNNER_RUNNERHOST="${KDE_INSTALL_FULL_LIBEXECDIR_KF}/krunner-runnerhost")
++
+ target_include_directories(KF6Runner INTERFACE "$<INSTALL_INTERFACE:${KDE_INSTALL_INCLUDEDIR_KF}/KRunner>")
+ 
+ target_link_libraries(KF6Runner
+@@ -95,6 +101,16 @@ ecm_generate_headers(KRunner_CamelCase_HEADERS
+     RELATIVE model
+ )
+ 
++add_executable(krunner-runnerhost runnerhost/main.cpp)
++target_link_libraries(krunner-runnerhost
++    Qt6::DBus
++    Qt6::Gui
++    KF6::ConfigCore
++    KF6::Runner
++    KF6::WindowSystem
++)
++install(TARGETS krunner-runnerhost DESTINATION ${KDE_INSTALL_LIBEXECDIR_KF})
++
+ # Install files
+ 
+ install(TARGETS KF6Runner
+diff --git a/src/abstractrunner.cpp b/src/abstractrunner.cpp
+index e75a26c48fd553945188c49fd8dca26965a4c090..c229f1b0fc7f390ba42816f16b9d4e399e456674 100644
+--- a/src/abstractrunner.cpp
++++ b/src/abstractrunner.cpp
+@@ -7,6 +7,7 @@
+ 
+ #include "abstractrunner.h"
+ #include "abstractrunner_p.h"
++#include "runnercrashguard_p.h"
+ 
+ #include <QMimeData>
+ #include <QRegularExpression>
+@@ -169,6 +170,7 @@ bool AbstractRunner::hasMatchRegex() const
+ void AbstractRunner::matchInternal(KRunner::RunnerContext context)
+ {
+     if (context.isValid()) { // Otherwise, we would just waste resources
++        RunnerCrashGuard::Scope guard(id());
+         match(context);
+     }
+     Q_EMIT matchInternalFinished(context.runnerJobId(this));
+diff --git a/src/data/org.kde.krunner1.xml b/src/data/org.kde.krunner1.xml
+index 842c977d6156627af77a1e8bfee18b73e3c15861..ef3966f7ee07452893482eae44b136c4237edb87 100644
+--- a/src/data/org.kde.krunner1.xml
++++ b/src/data/org.kde.krunner1.xml
+@@ -90,7 +90,7 @@
+             - urls (StringList)
+             - category
+             - subtext
+-            - actions (StringList of RemoteAction's IDs). In case you don't want to display any actions set this to an empty list.
++            - actions (StringList of RemoteAction's IDs, or the actions themselves as a(sss) like in Actions). In case you don't want to display any actions set this to an empty list.
+               Otherwise all the actions will be shown for compatibility with the previous versions of the D-Bus API.
+               When the actions only need to be fetched once you can set the X-Plasma-Request-Actions-Once property of
+               the service file to true.
+diff --git a/src/dbusrunner.cpp b/src/dbusrunner.cpp
+index 5195074c57f7ef80d7fead544dc8b1400fef724d..f1b2bda64a72d001d525da0b7ea78d2444870c07 100644
+--- a/src/dbusrunner.cpp
++++ b/src/dbusrunner.cpp
+@@ -215,6 +215,9 @@ QList<QueryMatch> DBusRunner::convertMatches(const QString &service, const Remot
+         const KRunner::Actions actionList = m_actions.value(service);
+         if (actionsIt == match.properties.cend()) {
+             m.setActions(actionList);
++        } else if (actionsIt->metaType() == QMetaType::fromType<QDBusArgument>()
++                   && actionsIt->value<QDBusArgument>().currentSignature() == QLatin1String("a(sss)")) {
++            m.setActions(qdbus_cast<KRunner::Actions>(actionsIt->value<QDBusArgument>()));
+         } else {
+             KRunner::Actions requestedActions;
+             const QStringList actionIds = actionsIt.value().toStringList();
+diff --git a/src/hostedrunner.cpp b/src/hostedrunner.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..88b6e6b7f62ac7c48161cc36a24f387ac3c1f546
+--- /dev/null
++++ b/src/hostedrunner.cpp
+@@ -0,0 +1,102 @@
++/*
++    SPDX-FileCopyrightText: 2026 Niccolò Venerandi <niccolo@venerandi.com>
++
++    SPDX-License-Identifier: LGPL-2.0-or-later
++*/
++
++#include "hostedrunner_p.h"
++
++#include <QCoreApplication>
++#include <QDBusConnection>
++#include <QDBusServiceWatcher>
++#include <QJsonObject>
++#include <QProcess>
++
++#include "krunner_debug.h"
++
++namespace KRunner
++{
++// Give up on a plugin that keeps crashing its host, instead of restarting it for every query session
++static constexpr int s_maxHostCrashes = 3;
++
++KPluginMetaData HostedRunner::hostMetaData(const KPluginMetaData &pluginMetaData)
++{
++    static int instance = 0;
++    QString pluginId = pluginMetaData.pluginId();
++    for (QChar &c : pluginId) {
++        if (!c.isLetterOrNumber() || c.unicode() > 127) {
++            c = QLatin1Char('_');
++        }
++    }
++    const QString service = QStringLiteral("org.kde.KRunnerHost.p%1.r%2_%3").arg(QCoreApplication::applicationPid()).arg(pluginId).arg(++instance);
++
++    QJsonObject json = pluginMetaData.rawData();
++    json.insert(QStringLiteral("X-Plasma-API"), QStringLiteral("DBus2"));
++    json.insert(QStringLiteral("X-Plasma-DBusRunner-Service"), service);
++    json.insert(QStringLiteral("X-Plasma-DBusRunner-Path"), QStringLiteral("/runner"));
++    return KPluginMetaData(json, pluginMetaData.fileName());
++}
++
++HostedRunner::HostedRunner(QObject *parent, const KPluginMetaData &pluginMetaData)
++    : DBusRunner(parent, hostMetaData(pluginMetaData))
++    , m_service(metadata().value(QStringLiteral("X-Plasma-DBusRunner-Service")))
++    , m_pluginFile(pluginMetaData.fileName())
++{
++    m_process = new QProcess(this);
++    m_process->setProcessChannelMode(QProcess::ForwardedChannels);
++    connect(m_process, &QProcess::finished, this, [this](int exitCode, QProcess::ExitStatus exitStatus) {
++        if (exitStatus == QProcess::CrashExit || exitCode != 0) {
++            ++m_crashCount;
++            qCWarning(KRUNNER) << "The process running" << id() << "exited unexpectedly" << exitCode << exitStatus;
++        }
++        // Wait for the restarted host before matching again
++        suspendMatching(true);
++        m_configPending = true;
++    });
++
++    auto watcher = new QDBusServiceWatcher(m_service, QDBusConnection::sessionBus(), QDBusServiceWatcher::WatchForOwnerChange, this);
++    connect(watcher, &QDBusServiceWatcher::serviceRegistered, this, [this] {
++        m_registered = true;
++        if (m_configPending) {
++            m_configPending = false;
++            DBusRunner::reloadConfiguration();
++        }
++    });
++    connect(watcher, &QDBusServiceWatcher::serviceUnregistered, this, [this] {
++        m_registered = false;
++    });
++
++    connect(this, &AbstractRunner::prepare, this, [this] {
++        if (m_process->state() == QProcess::NotRunning && m_crashCount < s_maxHostCrashes) {
++            startHost();
++        }
++    });
++
++    startHost();
++}
++
++HostedRunner::~HostedRunner()
++{
++    m_process->disconnect(this);
++    delete m_process;
++}
++
++void HostedRunner::startHost()
++{
++    m_configPending = true;
++    suspendMatching(true);
++    m_process->start(QStringLiteral(KRUNNER_RUNNERHOST), {m_pluginFile, m_service, QDBusConnection::sessionBus().baseService()});
++}
++
++void HostedRunner::reloadConfiguration()
++{
++    if (m_registered) {
++        DBusRunner::reloadConfiguration();
++    } else {
++        m_configPending = true;
++        suspendMatching(true);
++    }
++}
++}
++
++#include "moc_hostedrunner_p.cpp"
+diff --git a/src/hostedrunner_p.h b/src/hostedrunner_p.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..bbdd70c38010ba5141e6e5baa1d590c9c08c0c46
+--- /dev/null
++++ b/src/hostedrunner_p.h
+@@ -0,0 +1,40 @@
++/*
++    SPDX-FileCopyrightText: 2026 Niccolò Venerandi <niccolo@venerandi.com>
++
++    SPDX-License-Identifier: LGPL-2.0-or-later
++*/
++
++#pragma once
++
++#include "dbusrunner_p.h"
++
++class QProcess;
++
++namespace KRunner
++{
++/*
++ * Runs a C++ runner plugin in a krunner-runnerhost process and talks to it like to a D-Bus runner,
++ * so that the plugin crashing can't take down the process using the RunnerManager.
++ */
++class HostedRunner : public DBusRunner
++{
++    Q_OBJECT
++
++public:
++    explicit HostedRunner(QObject *parent, const KPluginMetaData &pluginMetaData);
++    ~HostedRunner() override;
++
++    void reloadConfiguration() override;
++
++private:
++    static KPluginMetaData hostMetaData(const KPluginMetaData &pluginMetaData);
++    void startHost();
++
++    const QString m_service;
++    const QString m_pluginFile;
++    QProcess *m_process = nullptr;
++    int m_crashCount = 0;
++    bool m_registered = false;
++    bool m_configPending = false;
++};
++}
+diff --git a/src/model/resultsmodel.cpp b/src/model/resultsmodel.cpp
+index 855fdc74c0b5c659bd558cc1a23b7f06f3ba9252..f169223aab00eaa5c51255aaa1126348fdc331c7 100644
+--- a/src/model/resultsmodel.cpp
++++ b/src/model/resultsmodel.cpp
+@@ -65,7 +65,19 @@ protected:
+ 
+             const int typeA = sourceA.data(ResultsModel::CategoryRelevanceRole).toInt();
+             const int typeB = sourceB.data(ResultsModel::CategoryRelevanceRole).toInt();
+-            return typeA < typeB;
++            if (typeA != typeB) {
++                return typeA < typeB;
++            }
++
++            const qreal relevanceA = sourceA.data(ResultsModel::RelevanceRole).toReal();
++            const qreal relevanceB = sourceB.data(ResultsModel::RelevanceRole).toReal();
++            if (!qFuzzyCompare(relevanceA, relevanceB)) {
++                return relevanceA < relevanceB;
++            }
++
++            // The source model has the categories in a random order, but searching for the same thing again, or in another
++            // application, should not look different. As the best ones come first, this is the wrong way around.
++            return QString::localeAwareCompare(sourceA.data().toString(), sourceB.data().toString()) > 0;
+         }
+ 
+         const qreal relevanceA = sourceA.data(ResultsModel::RelevanceRole).toReal();
+diff --git a/src/runnercrashguard.cpp b/src/runnercrashguard.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..e35954ac33f1afe6374c150d74479549e20946c1
+--- /dev/null
++++ b/src/runnercrashguard.cpp
+@@ -0,0 +1,207 @@
++/*
++    SPDX-FileCopyrightText: 2026 Niccolò Venerandi <niccolo@venerandi.com>
++
++    SPDX-License-Identifier: LGPL-2.0-or-later
++*/
++
++#include "runnercrashguard_p.h"
++
++#include <QCoreApplication>
++#include <QDir>
++#include <QFileInfo>
++#include <QStandardPaths>
++
++#include <KConfigGroup>
++#include <KPluginMetaData>
++#include <KSharedConfig>
++
++#include <cstring>
++#include <iterator>
++
++#ifdef Q_OS_UNIX
++#include <cerrno>
++#include <signal.h>
++#endif
++
++#include "krunner_debug.h"
++
++namespace KRunner
++{
++Q_GLOBAL_STATIC(RunnerCrashGuard, s_crashGuard)
++
++// The runner the current thread is busy with
++static thread_local RunnerCrashGuard::Slot *t_currentSlot = nullptr;
++
++#ifdef Q_OS_UNIX
++static constexpr int s_crashSignals[] = {SIGSEGV, SIGBUS, SIGFPE, SIGILL, SIGABRT};
++static struct sigaction s_previousActions[std::size(s_crashSignals)];
++
++static void crashHandler(int signal, siginfo_t *info, void *context)
++{
++    if (t_currentSlot) {
++        t_currentSlot->crashed = 1;
++    }
++    // Hand over to whoever handled crashes before us, e.g. KCrash
++    for (size_t i = 0; i < std::size(s_crashSignals); ++i) {
++        if (s_crashSignals[i] != signal) {
++            continue;
++        }
++        const struct sigaction &previous = s_previousActions[i];
++        sigaction(signal, &previous, nullptr);
++        if (previous.sa_flags & SA_SIGINFO) {
++            previous.sa_sigaction(signal, info, context);
++        } else if (previous.sa_handler != SIG_DFL && previous.sa_handler != SIG_IGN) {
++            previous.sa_handler(signal);
++        } else {
++            raise(signal);
++        }
++        return;
++    }
++}
++#endif
++
++static KConfigGroup outOfProcessGroup()
++{
++    return KSharedConfig::openStateConfig(QStringLiteral("krunnerstaterc"))->group(QStringLiteral("OutOfProcessRunners"));
++}
++
++static qint64 pluginFileTimestamp(const QString &fileName)
++{
++    return QFileInfo(fileName).lastModified().toSecsSinceEpoch();
++}
++
++RunnerCrashGuard *RunnerCrashGuard::self()
++{
++    return s_crashGuard();
++}
++
++RunnerCrashGuard::RunnerCrashGuard()
++{
++#ifdef Q_OS_UNIX
++    const QString directory = QStandardPaths::writableLocation(QStandardPaths::GenericStateLocation) + QLatin1String("/krunner");
++    if (!QDir().mkpath(directory)) {
++        return;
++    }
++    collectCrashedRunners(directory);
++
++    m_file.setFileName(directory + QLatin1String("/crashguard-") + QString::number(QCoreApplication::applicationPid()));
++    const qint64 size = qint64(sizeof(Slot)) * s_slotCount;
++    if (!m_file.open(QIODevice::ReadWrite | QIODevice::Truncate) || !m_file.resize(size)) {
++        qCWarning(KRUNNER) << "Could not create" << m_file.fileName() << m_file.errorString();
++        return;
++    }
++    m_slots = reinterpret_cast<Slot *>(m_file.map(0, size));
++    if (!m_slots) {
++        return;
++    }
++    std::memset(static_cast<void *>(m_slots), 0, size);
++
++    struct sigaction action = {};
++    action.sa_sigaction = crashHandler;
++    action.sa_flags = SA_SIGINFO | SA_ONSTACK;
++    sigemptyset(&action.sa_mask);
++    for (size_t i = 0; i < std::size(s_crashSignals); ++i) {
++        sigaction(s_crashSignals[i], &action, &s_previousActions[i]);
++    }
++#endif
++}
++
++RunnerCrashGuard::~RunnerCrashGuard()
++{
++#ifdef Q_OS_UNIX
++    if (m_slots) {
++        for (size_t i = 0; i < std::size(s_crashSignals); ++i) {
++            sigaction(s_crashSignals[i], &s_previousActions[i], nullptr);
++        }
++    }
++#endif
++    // A normal exit
++    if (m_file.isOpen()) {
++        QFile::remove(m_file.fileName());
++    }
++}
++
++void RunnerCrashGuard::collectCrashedRunners(const QString &directory)
++{
++#ifdef Q_OS_UNIX
++    const QDir dir(directory);
++    const QStringList files = dir.entryList({QStringLiteral("crashguard-*")}, QDir::Files);
++    for (const QString &fileName : files) {
++        bool ok = false;
++        const qint64 pid = QStringView(fileName).mid(11).toLongLong(&ok);
++        if (!ok || pid == QCoreApplication::applicationPid() || kill(pid, 0) == 0 || errno != ESRCH) {
++            continue;
++        }
++
++        QFile file(dir.filePath(fileName));
++        if (file.open(QIODevice::ReadOnly)) {
++            const QByteArray data = file.readAll();
++            const auto slotData = reinterpret_cast<const Slot *>(data.constData());
++            const qsizetype count = data.size() / qsizetype(sizeof(Slot));
++            for (qsizetype i = 0; i < count; ++i) {
++                if (!slotData[i].crashed) {
++                    continue;
++                }
++                const QString pluginId = QString::fromUtf8(slotData[i].pluginId, qstrnlen(slotData[i].pluginId, sizeof(Slot::pluginId)));
++                const KPluginMetaData metaData = KPluginMetaData::findPluginById(QStringLiteral("kf6/krunner"), pluginId);
++                if (metaData.isValid()) {
++                    qCWarning(KRUNNER) << "Runner" << pluginId << "crashed process" << pid << "- it will be run in a separate process from now on";
++                    outOfProcessGroup().writeEntry(pluginId, pluginFileTimestamp(metaData.fileName()));
++                }
++            }
++        }
++        file.remove();
++    }
++    outOfProcessGroup().sync();
++#else
++    Q_UNUSED(directory)
++#endif
++}
++
++bool RunnerCrashGuard::shouldRunOutOfProcess(const KPluginMetaData &pluginMetaData) const
++{
++    KConfigGroup group = outOfProcessGroup();
++    if (!group.hasKey(pluginMetaData.pluginId())) {
++        return false;
++    }
++    // Give updated plugins another chance
++    if (group.readEntry(pluginMetaData.pluginId(), qint64(0)) != pluginFileTimestamp(pluginMetaData.fileName())) {
++        group.deleteEntry(pluginMetaData.pluginId());
++        group.sync();
++        return false;
++    }
++    return true;
++}
++
++RunnerCrashGuard::Slot *RunnerCrashGuard::slotFor(const QString &pluginId)
++{
++    if (!m_slots) {
++        return nullptr;
++    }
++    QMutexLocker locker(&m_mutex);
++    if (auto it = m_slotIndexes.constFind(pluginId); it != m_slotIndexes.cend()) {
++        return &m_slots[*it];
++    }
++    const QByteArray id = pluginId.toUtf8();
++    if (m_slotIndexes.size() >= s_slotCount || id.size() >= qsizetype(sizeof(Slot::pluginId))) {
++        return nullptr;
++    }
++    const int index = m_slotIndexes.size();
++    std::memcpy(m_slots[index].pluginId, id.constData(), id.size());
++    m_slotIndexes.insert(pluginId, index);
++    return &m_slots[index];
++}
++
++RunnerCrashGuard::Scope::Scope(const QString &pluginId)
++    : m_previousSlot(t_currentSlot)
++{
++    if (auto guard = RunnerCrashGuard::self()) {
++        t_currentSlot = guard->slotFor(pluginId);
++    }
++}
++
++RunnerCrashGuard::Scope::~Scope()
++{
++    t_currentSlot = m_previousSlot;
++}
++}
+diff --git a/src/runnercrashguard_p.h b/src/runnercrashguard_p.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..548e356aeb4b3ee5e7d0cf3d14597c75d73c1064
+--- /dev/null
++++ b/src/runnercrashguard_p.h
+@@ -0,0 +1,61 @@
++/*
++    SPDX-FileCopyrightText: 2026 Niccolò Venerandi <niccolo@venerandi.com>
++
++    SPDX-License-Identifier: LGPL-2.0-or-later
++*/
++
++#pragma once
++
++#include <QFile>
++#include <QHash>
++#include <QMutex>
++#include <QString>
++
++class KPluginMetaData;
++
++namespace KRunner
++{
++/*
++ * Remembers which C++ runner was being loaded, was matching or was running a match in the thread
++ * that crashed the process, in a small memory mapped file per process. The next process that loads
++ * runners finds the file of the dead process and remembers that runner, so that it gets loaded
++ * out of process from then on, until its plugin file changes.
++ */
++class RunnerCrashGuard
++{
++public:
++    struct Slot {
++        char pluginId[124];
++        qint32 crashed;
++    };
++
++    static RunnerCrashGuard *self();
++
++    RunnerCrashGuard();
++    ~RunnerCrashGuard();
++
++    bool shouldRunOutOfProcess(const KPluginMetaData &pluginMetaData) const;
++
++    class Scope
++    {
++    public:
++        explicit Scope(const QString &pluginId);
++        ~Scope();
++        Q_DISABLE_COPY_MOVE(Scope)
++
++    private:
++        Slot *const m_previousSlot;
++    };
++
++private:
++    static constexpr int s_slotCount = 128;
++
++    void collectCrashedRunners(const QString &directory);
++    Slot *slotFor(const QString &pluginId);
++
++    QFile m_file;
++    Slot *m_slots = nullptr;
++    QMutex m_mutex;
++    QHash<QString, int> m_slotIndexes;
++};
++}
+diff --git a/src/runnerhost/main.cpp b/src/runnerhost/main.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..4a5894266e3730723b9c508403a2ae0392a5a016
+--- /dev/null
++++ b/src/runnerhost/main.cpp
+@@ -0,0 +1,230 @@
++/*
++    SPDX-FileCopyrightText: 2026 Niccolò Venerandi <niccolo@venerandi.com>
++
++    SPDX-License-Identifier: LGPL-2.0-or-later
++*/
++
++// Runs a single C++ runner plugin and offers it on the session bus with the org.kde.krunner1 interface
++
++#include <QDBusConnection>
++#include <QDBusConnectionInterface>
++#include <QDBusContext>
++#include <QDBusMessage>
++#include <QDBusMetaType>
++#include <QDBusServiceWatcher>
++#include <QGuiApplication>
++#include <QIcon>
++#include <QImage>
++#include <QSet>
++#include <QThread>
++
++#include <KConfig>
++#include <KConfigGroup>
++#include <KPluginFactory>
++#include <KPluginMetaData>
++#include <KRunner/AbstractRunner>
++#include <KRunner/QueryMatch>
++#include <KRunner/RunnerContext>
++#include <KRunner/RunnerManager>
++#include <KWindowSystem>
++
++#include <atomic>
++
++#include "../dbusutils_p.h"
++
++class RunnerHost : public QObject, protected QDBusContext
++{
++    Q_OBJECT
++    Q_CLASSINFO("D-Bus Interface", "org.kde.krunner1")
++
++public:
++    explicit RunnerHost(KRunner::AbstractRunner *runner)
++        : m_runner(runner)
++        , m_config(QString(), KConfig::SimpleConfig)
++        , m_manager(m_config.group(QStringLiteral("Plugins")), m_config.group(QStringLiteral("State")), this)
++    {
++    }
++
++public Q_SLOTS:
++    KRunner::Actions Actions()
++    {
++        return {};
++    }
++
++    QVariantMap Config()
++    {
++        // Runners may block on the main thread while (re)loading, so don't block it waiting for them
++        setDelayedReply(true);
++        const QDBusMessage message = this->message();
++        QMetaObject::invokeMethod(m_runner, [this, message] {
++            QMetaObject::invokeMethod(m_runner, "reloadConfigurationInternal", Qt::DirectConnection);
++            QVariantMap config;
++            config.insert(QStringLiteral("MinLetterCount"), m_runner->minLetterCount());
++            if (m_runner->hasMatchRegex()) {
++                config.insert(QStringLiteral("MatchRegex"), m_runner->matchRegex().pattern());
++            }
++            QDBusConnection::sessionBus().send(message.createReply(config));
++        });
++        return {};
++    }
++
++    RemoteMatches Match(const QString &query)
++    {
++        if (!m_prepared) {
++            m_prepared = true;
++            Q_EMIT m_runner->prepare();
++        }
++
++        setDelayedReply(true);
++        const QDBusMessage message = this->message();
++        const int queryNumber = ++m_lastQuery;
++        QMetaObject::invokeMethod(m_runner, [this, message, query, queryNumber] {
++            KRunner::RunnerContext context;
++            context.setQuery(query);
++            // A newer query is already waiting, like RunnerManager this one does not need to be finished
++            if (queryNumber == m_lastQuery && !m_runner->isMatchingSuspended()) {
++                m_runner->match(context);
++            }
++            const QList<KRunner::QueryMatch> matches = context.matches();
++            QMetaObject::invokeMethod(this, [this, message, matches] {
++                QDBusConnection::sessionBus().send(message.createReply(QVariant::fromValue(convertMatches(matches))));
++            });
++        });
++        return {};
++    }
++
++    void Run(const QString &matchId, const QString &actionId)
++    {
++        const auto it = m_matches.constFind(matchId);
++        if (it == m_matches.cend()) {
++            return;
++        }
++        const KRunner::QueryMatch &match = it.value();
++        KRunner::Action selectedAction;
++        const auto actions = match.actions();
++        for (const KRunner::Action &action : actions) {
++            if (action.id() == actionId) {
++                selectedAction = action;
++            }
++        }
++        m_manager.run(match, selectedAction);
++    }
++
++    void SetActivationToken(const QString &token)
++    {
++        KWindowSystem::setCurrentXdgActivationToken(token);
++    }
++
++    void Teardown()
++    {
++        m_matches.clear();
++        if (m_prepared) {
++            m_prepared = false;
++            Q_EMIT m_runner->teardown();
++        }
++    }
++
++private:
++    RemoteMatches convertMatches(const QList<KRunner::QueryMatch> &matches)
++    {
++        RemoteMatches remoteMatches;
++        QSet<QString> ids;
++        const QString idPrefix = m_runner->id() + QLatin1Char('_');
++        for (const KRunner::QueryMatch &match : matches) {
++            RemoteMatch remoteMatch;
++            // The calling side adds the runner id again
++            remoteMatch.id = match.id().startsWith(idPrefix) ? match.id().mid(idPrefix.size()) : match.id();
++            if (remoteMatch.id.isEmpty() || ids.contains(remoteMatch.id)) {
++                remoteMatch.id += QLatin1Char('#') + QString::number(++m_lastId);
++            }
++            ids.insert(remoteMatch.id);
++            m_matches.insert(remoteMatch.id, match);
++
++            remoteMatch.text = match.text();
++            remoteMatch.iconName = match.iconName();
++            remoteMatch.categoryRelevance = match.categoryRelevance();
++            remoteMatch.relevance = match.relevance();
++            remoteMatch.properties.insert(QStringLiteral("urls"), QUrl::toStringList(match.urls()));
++            remoteMatch.properties.insert(QStringLiteral("category"), match.matchCategory());
++            remoteMatch.properties.insert(QStringLiteral("subtext"), match.subtext());
++            remoteMatch.properties.insert(QStringLiteral("multiline"), match.isMultiLine());
++            remoteMatch.properties.insert(QStringLiteral("actions"), QVariant::fromValue(match.actions()));
++            if (remoteMatch.iconName.isEmpty() && !match.icon().isNull()) {
++                const QImage image = match.icon().pixmap(64).toImage().convertToFormat(QImage::Format_RGBA8888);
++                RemoteImage remoteImage;
++                remoteImage.width = image.width();
++                remoteImage.height = image.height();
++                remoteImage.rowStride = image.bytesPerLine();
++                remoteImage.hasAlpha = true;
++                remoteImage.bitsPerSample = 8;
++                remoteImage.channels = 4;
++                remoteImage.data = QByteArray(reinterpret_cast<const char *>(image.constBits()), image.sizeInBytes());
++                remoteMatch.properties.insert(QStringLiteral("icon-data"), QVariant::fromValue(remoteImage));
++            }
++            remoteMatches << remoteMatch;
++        }
++        return remoteMatches;
++    }
++
++    KRunner::AbstractRunner *const m_runner;
++    KConfig m_config;
++    // Only used to run matches, like the calling side would
++    KRunner::RunnerManager m_manager;
++    QHash<QString, KRunner::QueryMatch> m_matches;
++    std::atomic<int> m_lastQuery = 0;
++    quint64 m_lastId = 0;
++    bool m_prepared = false;
++};
++
++int main(int argc, char **argv)
++{
++    QGuiApplication app(argc, argv);
++    QGuiApplication::setQuitOnLastWindowClosed(false);
++
++    const QStringList arguments = app.arguments();
++    if (arguments.size() != 4) {
++        qWarning("Usage: %s <runner plugin file> <service name> <service to quit with>", qPrintable(arguments.constFirst()));
++        return 1;
++    }
++
++    qDBusRegisterMetaType<RemoteMatch>();
++    qDBusRegisterMetaType<RemoteMatches>();
++    qDBusRegisterMetaType<KRunner::Action>();
++    qDBusRegisterMetaType<KRunner::Actions>();
++    qDBusRegisterMetaType<RemoteImage>();
++
++    QObject runnerParent;
++    auto result = KPluginFactory::instantiatePlugin<KRunner::AbstractRunner>(KPluginMetaData(arguments.at(1)), &runnerParent);
++    if (!result) {
++        qWarning() << "Could not load runner" << arguments.at(1) << result.errorString;
++        return 1;
++    }
++    KRunner::AbstractRunner *runner = result.plugin;
++
++    // Like RunnerManager does, so that the runner is initialized and matches in its own thread
++    QThread thread;
++    thread.setObjectName(runner->id());
++    thread.start();
++    runner->moveToThread(&thread);
++    QObject::connect(&app, &QCoreApplication::aboutToQuit, &thread, [&thread] {
++        thread.quit();
++        thread.wait();
++    });
++
++    QDBusServiceWatcher parentWatcher(arguments.at(3), QDBusConnection::sessionBus(), QDBusServiceWatcher::WatchForUnregistration);
++    QObject::connect(&parentWatcher, &QDBusServiceWatcher::serviceUnregistered, &app, &QCoreApplication::quit);
++    if (!QDBusConnection::sessionBus().interface()->isServiceRegistered(arguments.at(3))) {
++        return 0;
++    }
++
++    RunnerHost host(runner);
++    if (!QDBusConnection::sessionBus().registerObject(QStringLiteral("/runner"), &host, QDBusConnection::ExportAllSlots)
++        || !QDBusConnection::sessionBus().registerService(arguments.at(2))) {
++        qWarning() << "Could not register" << arguments.at(2) << "on the session bus";
++        return 1;
++    }
++
++    return app.exec();
++}
++
++#include "main.moc"
+diff --git a/src/runnermanager.cpp b/src/runnermanager.cpp
+index bf7d07308060b7fc52a188004d3b2b39f170abab..c886b3b1edb600a0bfb7258d0bf1d3a866b938f4 100644
+--- a/src/runnermanager.cpp
++++ b/src/runnermanager.cpp
+@@ -24,9 +24,11 @@
+ 
+ #include "abstractrunner_p.h"
+ #include "dbusrunner_p.h"
++#include "hostedrunner_p.h"
+ #include "kpluginmetadata_utils_p.h"
+ #include "krunner_debug.h"
+ #include "querymatch.h"
++#include "runnercrashguard_p.h"
+ 
+ namespace KRunner
+ {
+@@ -178,9 +180,13 @@ public:
+         AbstractRunner *runner = nullptr;
+ 
+         const QString api = pluginMetaData.value(QStringLiteral("X-Plasma-API"));
+-        const bool isCppPlugin = api.isEmpty();
++        bool isCppPlugin = api.isEmpty();
+ 
+-        if (isCppPlugin) {
++        if (isCppPlugin && RunnerCrashGuard::self()->shouldRunOutOfProcess(pluginMetaData)) {
++            runner = new HostedRunner(q, pluginMetaData);
++            isCppPlugin = false;
++        } else if (isCppPlugin) {
++            RunnerCrashGuard::Scope guard(pluginMetaData.pluginId());
+             if (auto res = KPluginFactory::instantiatePlugin<AbstractRunner>(pluginMetaData, q)) {
+                 runner = res.plugin;
+             } else {
+@@ -476,7 +482,12 @@ bool RunnerManager::run(const QueryMatch &match, const KRunner::Action &selected
+     // Modify the match and run it
+     QueryMatch m = match;
+     m.setSelectedAction(selectedAction);
+-    m.runner()->run(d->context, m);
++    if (qobject_cast<DBusRunner *>(m.runner())) {
++        m.runner()->run(d->context, m);
++    } else {
++        RunnerCrashGuard::Scope guard(m.runner()->id());
++        m.runner()->run(d->context, m);
++    }
+ 
+     if (!d->context.shouldIgnoreCurrentMatchForHistory()) {
+         d->addToHistory();

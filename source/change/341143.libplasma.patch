@@ -1,0 +1,291 @@
+From 83bd6617b2bbdf9f44ceadadb21047e942b15bdc Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Wed, 23 Dec 2026 21:43:49 +0000
+Subject: [PATCH] Containment: add the virtual desktop of desktop containments
+
+A screen and activity had exactly one desktop containment, so every
+virtual desktop shared it. Containments can now belong to a virtual
+desktop, be looked up by it, and have their window shown only there.
+
+CCBUG: 341143
+---
+diff --git a/src/plasma/containment.cpp b/src/plasma/containment.cpp
+index 62ecca66146c5d737ab26bf544242dc6d6f880f0..0b0f9e228fa5736a5a0da231c78f24f4fd7bd32d 100644
+--- a/src/plasma/containment.cpp
++++ b/src/plasma/containment.cpp
+@@ -164,6 +164,7 @@ void Containment::restore(KConfigGroup &group)
+     setWallpaperPlugin(group.readEntry("wallpaperplugin", ContainmentPrivate::defaultWallpaperPlugin));
+ 
+     d->activityId = group.readEntry("activityId", QString());
++    d->virtualDesktop = group.readEntry("virtualDesktop", QString());
+ 
+     flushPendingConstraintsEvents();
+     restoreContents(group);
+@@ -227,6 +228,11 @@ void Containment::save(KConfigGroup &g) const
+     group.writeEntry("location", (int)d->location);
+ #if ENABLE_ACTIVITIES
+     group.writeEntry("activityId", d->activityId);
++    if (d->virtualDesktop.isEmpty()) {
++        group.deleteEntry("virtualDesktop");
++    } else {
++        group.writeEntry("virtualDesktop", d->virtualDesktop);
++    }
+ #endif
+ 
+     group.writeEntry("wallpaperplugin", d->wallpaperPlugin);
+@@ -665,6 +671,29 @@ QString Containment::activity() const
+     return d->activityId;
+ }
+ 
++void Containment::setVirtualDesktop(const QString &virtualDesktop)
++{
++    if (d->virtualDesktop == virtualDesktop) {
++        return;
++    }
++
++    d->virtualDesktop = virtualDesktop;
++    KConfigGroup c = config();
++    if (virtualDesktop.isEmpty()) {
++        c.deleteEntry("virtualDesktop");
++    } else {
++        c.writeEntry("virtualDesktop", virtualDesktop);
++    }
++
++    Q_EMIT configNeedsSaving();
++    Q_EMIT virtualDesktopChanged(virtualDesktop);
++}
++
++QString Containment::virtualDesktop() const
++{
++    return d->virtualDesktop;
++}
++
+ QString Containment::activityName() const
+ {
+ #if ENABLE_ACTIVITIES
+diff --git a/src/plasma/containment.h b/src/plasma/containment.h
+index f55dd545e4e949f9963ea8602b7faf5a2970366d..2b6dd26379b8979f8e0fe37b619dad4656b263d1 100644
+--- a/src/plasma/containment.h
++++ b/src/plasma/containment.h
+@@ -79,6 +79,13 @@ class PLASMA_EXPORT Containment : public Applet
+      */
+     Q_PROPERTY(QString activityName READ activityName NOTIFY activityNameChanged)
+ 
++    /*!
++     * \property Plasma::Containment::virtualDesktop
++     * Id of the virtual desktop this containment belongs to, empty if it is not bound to one.
++     * \since 6.9
++     */
++    Q_PROPERTY(QString virtualDesktop READ virtualDesktop NOTIFY virtualDesktopChanged)
++
+     /*!
+      * \property Plasma::Containment::containmentDisplayHints
+      */
+@@ -267,6 +274,22 @@ public:
+      */
+     QString activityName() const;
+ 
++    /*!
++     * Binds this containment to the virtual desktop with the given id,
++     * or to none if \a virtualDesktop is empty
++     *
++     * \since 6.9
++     */
++    void setVirtualDesktop(const QString &virtualDesktop);
++
++    /*!
++     * Returns the id of the virtual desktop this containment belongs to,
++     * empty if it is not bound to one
++     *
++     * \since 6.9
++     */
++    QString virtualDesktop() const;
++
+     /*!
+      * Sets a containmentactions plugin.
+      *
+@@ -374,6 +397,13 @@ Q_SIGNALS:
+      */
+     void activityNameChanged(const QString &name);
+ 
++    /*!
++     * Emitted when the virtual desktop id has changed
++     *
++     * \since 6.9
++     */
++    void virtualDesktopChanged(const QString &virtualDesktop);
++
+     /*!
+      * Emitted when the containment requests an add widgets dialog is shown.
+      * Usually only used for desktop containments.
+diff --git a/src/plasma/corona.cpp b/src/plasma/corona.cpp
+index b9f1f83f27a7b5848ec9d71e86ad4eaffe839340..39516c3e9e8be43e8ed913a28b3de66fd0946458 100644
+--- a/src/plasma/corona.cpp
++++ b/src/plasma/corona.cpp
+@@ -115,23 +115,44 @@ void Corona::loadLayout(const QString &configName)
+ }
+ 
+ Containment *Corona::containmentForScreen(uint screen, const QString &activity, const QString &defaultPluginIfNonExistent, const QVariantList &defaultArgs)
++{
++    return containmentForScreen(screen, activity, QString(), defaultPluginIfNonExistent, defaultArgs);
++}
++
++Containment *Corona::containmentForScreen(uint screen,
++                                          const QString &activity,
++                                          const QString &virtualDesktop,
++                                          const QString &defaultPluginIfNonExistent,
++                                          const QVariantList &defaultArgs)
+ {
+     Containment *containment = nullptr;
++    Containment *fallback = nullptr;
+ 
+     for (Containment *cont : std::as_const(d->containments)) {
+         if (cont->screen() == screen //
+             && ((cont->activity().isEmpty() || activity.isEmpty()) || cont->activity() == activity)
+             && (cont->containmentType() == Plasma::Containment::Type::Desktop //
+                 || cont->containmentType() == Plasma::Containment::Type::Custom || cont->containmentType() == Plasma::Containment::Type::NoContainment)) {
+-            containment = cont;
++            if (cont->virtualDesktop() == virtualDesktop) {
++                containment = cont;
++            } else if (cont->virtualDesktop().isEmpty() || virtualDesktop.isEmpty()) {
++                fallback = cont;
++            }
+         }
+     }
+ 
++    if (!containment) {
++        containment = fallback;
++    }
++
+     if (!containment && !defaultPluginIfNonExistent.isEmpty()) {
+         // screen requests are allowed to bypass immutability
+         Plasma::Types::ImmutabilityType imm = d->immutability;
+         d->immutability = Types::Mutable;
+         containment = d->addContainment(defaultPluginIfNonExistent, defaultArgs, 0, screen, false);
++        if (containment) {
++            containment->setVirtualDesktop(virtualDesktop);
++        }
+ 
+         d->immutability = imm;
+     }
+diff --git a/src/plasma/corona.h b/src/plasma/corona.h
+index e1dd86b91389ed1abb07cdfe8eaad9685688d5b0..9979dd375fd4c49c2d8392470e4aeea2a06e668c 100644
+--- a/src/plasma/corona.h
++++ b/src/plasma/corona.h
+@@ -122,6 +122,35 @@ public:
+     Containment *
+     containmentForScreen(uint screen, const QString &activity, const QString &defaultPluginIfNonExistent, const QVariantList &defaultArgs = QVariantList());
+ 
++    /*!
++     * Returns the Containment for a given physical screen, activity and virtual desktop,
++     * creating one if none exists
++     *
++     * When no containment is bound to \a virtualDesktop, one not bound to any
++     * virtual desktop is returned. An empty \a virtualDesktop prefers containments
++     * not bound to any virtual desktop. A containment created by this call is
++     * bound to \a virtualDesktop.
++     *
++     * \a screen number of the physical screen to locate
++     *
++     * \a activity the activity id of the containment we want,
++     *                 and empty string if the activity is not important
++     *
++     * \a virtualDesktop the id of the virtual desktop of the containment we want
++     *
++     * \a defaultPluginIfNonExistent the plugin to load by default; "null" won't
++     * create it and "default" creates the default plugin
++     *
++     * \a defaultArgs optional arguments to pass in when creating a Containment if needed
++     *
++     * \since 6.9
++     */
++    Containment *containmentForScreen(uint screen,
++                                      const QString &activity,
++                                      const QString &virtualDesktop,
++                                      const QString &defaultPluginIfNonExistent,
++                                      const QVariantList &defaultArgs = QVariantList());
++
+     /*!
+      * Returns all containments which match a particular activity, for any screen
+      * \a activity the activity id we want
+diff --git a/src/plasma/private/containment_p.h b/src/plasma/private/containment_p.h
+index 8469ba5f3dcfb9f3bc26fe881a59e00294494e75..fe55282124a2617b8b427f000861dc887d16c998 100644
+--- a/src/plasma/private/containment_p.h
++++ b/src/plasma/private/containment_p.h
+@@ -82,6 +82,7 @@ public:
+     QHash<QString, ContainmentActions *> localActionPlugins;
+     uint screen = 0;
+     QString activityId;
++    QString virtualDesktop;
+     Containment::Type type;
+     bool uiReady : 1;
+     bool appletsUiReady : 1;
+diff --git a/src/plasmaquick/plasmashellwaylandintegration.cpp b/src/plasmaquick/plasmashellwaylandintegration.cpp
+index c3af1b75cbe3402312537556c5f1daed17d9d0f6..73e07752656dec50a7d874b4040488c43bcedade 100644
+--- a/src/plasmaquick/plasmashellwaylandintegration.cpp
++++ b/src/plasmaquick/plasmashellwaylandintegration.cpp
+@@ -19,7 +19,7 @@ class PlasmaShellManager : public QWaylandClientExtensionTemplate<PlasmaShellMan
+ {
+ public:
+     PlasmaShellManager()
+-        : QWaylandClientExtensionTemplate<PlasmaShellManager>(8)
++        : QWaylandClientExtensionTemplate<PlasmaShellManager>(9)
+     {
+         initialize();
+     }
+@@ -71,6 +71,7 @@ public:
+     QtWayland::org_kde_plasma_surface::role m_role = QtWayland::org_kde_plasma_surface::role_normal;
+     bool m_takesFocus = false;
+     bool m_openUnderCursor = false;
++    QString m_virtualDesktop;
+     std::unique_ptr<PlasmaShellSurface> m_shellSurface;
+ };
+ 
+@@ -121,6 +122,10 @@ void PlasmaShellWaylandIntegrationPrivate::surfaceCreated()
+         if (m_openUnderCursor) {
+             m_shellSurface->open_under_cursor();
+         }
++        if (!m_virtualDesktop.isEmpty()
++            && org_kde_plasma_surface_get_version(m_shellSurface->object()) >= ORG_KDE_PLASMA_SURFACE_SET_VIRTUAL_DESKTOP_SINCE_VERSION) {
++            m_shellSurface->set_virtual_desktop(m_virtualDesktop);
++        }
+     }
+ }
+ 
+@@ -228,4 +233,16 @@ void PlasmaShellWaylandIntegration::openUnderCursor()
+     }
+ }
+ 
++void PlasmaShellWaylandIntegration::setVirtualDesktop(const QString &virtualDesktop)
++{
++    if (virtualDesktop == d->m_virtualDesktop) {
++        return;
++    }
++    d->m_virtualDesktop = virtualDesktop;
++
++    if (d->m_shellSurface && org_kde_plasma_surface_get_version(d->m_shellSurface->object()) >= ORG_KDE_PLASMA_SURFACE_SET_VIRTUAL_DESKTOP_SINCE_VERSION) {
++        d->m_shellSurface->set_virtual_desktop(virtualDesktop);
++    }
++}
++
+ #include "moc_plasmashellwaylandintegration.cpp"
+diff --git a/src/plasmaquick/plasmashellwaylandintegration.h b/src/plasmaquick/plasmashellwaylandintegration.h
+index 99e334e86b24dd56dbdc26faabfe99f3b2684dd2..e77916fbdd0fc57e71787aa4daaa9a523b2ba2cf 100644
+--- a/src/plasmaquick/plasmashellwaylandintegration.h
++++ b/src/plasmaquick/plasmashellwaylandintegration.h
+@@ -68,6 +68,14 @@ public:
+      */
+     void openUnderCursor();
+ 
++    /*!
++     * Request that this surface is only shown on the virtual desktop with
++     * the given id, or on all of them if \a virtualDesktop is empty
++     *
++     * \since 6.9
++     */
++    void setVirtualDesktop(const QString &virtualDesktop);
++
+     bool eventFilter(QObject *watched, QEvent *event) override;
+ 
+ private:
+

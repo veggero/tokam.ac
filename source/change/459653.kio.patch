@@ -1,0 +1,170 @@
+From d78d78dff15db1511010aa0945e2122e1f040068 Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Tue, 24 Nov 2026 22:22:41 +0000
+Subject: [PATCH] widgets: show where an app comes from when its name is ambiguous
+
+An app installed both from the distribution and as a Flatpak or Snap
+had identical entries in the Open With menu and dialog. Those copies now
+say (Flatpak) or (Snap) after their name, so they can be told apart.
+
+BUG: 459653
+---
+diff --git a/src/widgets/applicationsource_p.h b/src/widgets/applicationsource_p.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..7a0cba9074a0c3e049219434819aaf785fadea0f
+--- /dev/null
++++ b/src/widgets/applicationsource_p.h
+@@ -0,0 +1,48 @@
++/*
++    This file is part of the KDE project
++    SPDX-FileCopyrightText: 2026 Niccolò Venerandi <niccolo@venerandi.com>
++
++    SPDX-License-Identifier: LGPL-2.0-only OR LGPL-3.0-only OR LicenseRef-KDE-Accepted-LGPL
++*/
++
++#ifndef APPLICATIONSOURCE_P_H
++#define APPLICATIONSOURCE_P_H
++
++#include <KLocalizedString>
++#include <KService>
++
++#include <QHash>
++#include <QSet>
++
++namespace KIO
++{
++// Names used by more than one of the given services, e.g. an app installed both from the distribution and as a Flatpak
++inline QSet<QString> ambiguousServiceNames(const KService::List &services)
++{
++    QHash<QString, int> count;
++    for (const KService::Ptr &service : services) {
++        ++count[service->name()];
++    }
++    QSet<QString> names;
++    for (auto it = count.cbegin(); it != count.cend(); ++it) {
++        if (it.value() > 1) {
++            names.insert(it.key());
++        }
++    }
++    return names;
++}
++
++// The service's name, followed by where it was installed from when that isn't the distribution
++inline QString serviceNameWithSource(const KService::Ptr &service)
++{
++    if (!service->property<QString>(QStringLiteral("X-Flatpak")).isEmpty()) {
++        return i18nc("@item %1 is an application name", "%1 (Flatpak)", service->name());
++    }
++    if (!service->property<QString>(QStringLiteral("X-SnapInstanceName")).isEmpty()) {
++        return i18nc("@item %1 is an application name", "%1 (Snap)", service->name());
++    }
++    return service->name();
++}
++}
++
++#endif
+diff --git a/src/widgets/kfileitemactions.cpp b/src/widgets/kfileitemactions.cpp
+index 245bc35f6d82ece39603f861085afa6792a9b61c..6d7bae79ea2333a597918afa70ece301d6c16978 100644
+--- a/src/widgets/kfileitemactions.cpp
++++ b/src/widgets/kfileitemactions.cpp
+@@ -7,6 +7,7 @@
+ */
+ 
+ #include "kfileitemactions.h"
++#include "applicationsource_p.h"
+ #include "kfileitemactions_p.h"
+ #include <KAbstractFileItemActionPlugin>
+ #include <KApplicationTrader>
+@@ -593,9 +594,9 @@ QStringList KFileItemActionsPrivate::listPreferredServiceIds(const QStringList &
+     return serviceIdList;
+ }
+ 
+-QAction *KFileItemActionsPrivate::createAppAction(const KService::Ptr &service, bool singleOffer)
++QAction *KFileItemActionsPrivate::createAppAction(const KService::Ptr &service, bool singleOffer, bool showSource)
+ {
+-    QString actionName(service->name().replace(QLatin1Char('&'), QLatin1String("&&")));
++    QString actionName((showSource ? KIO::serviceNameWithSource(service) : service->name()).replace(QLatin1Char('&'), QLatin1String("&&")));
+     if (singleOffer) {
+         actionName = i18n("Open &with %1", actionName);
+     } else {
+@@ -879,9 +880,12 @@ void KFileItemActionsPrivate::insertOpenWithActionsTo(QAction *before, QMenu *to
+     QObject::connect(openWithAct, &QAction::triggered, this, &KFileItemActionsPrivate::slotOpenWithDialog);
+ 
+     if (!offers.isEmpty()) {
++        const QSet<QString> ambiguousNames = KIO::ambiguousServiceNames(offers);
++
+         // Show the top app inline for files, but not folders
+         if (!isDir && !isExecutableFile) {
+-            QAction *act = createAppAction(offers.takeFirst(), true);
++            const KService::Ptr service = offers.takeFirst();
++            QAction *act = createAppAction(service, true, ambiguousNames.contains(service->name()));
+             topMenu->insertAction(before, act);
+         }
+ 
+@@ -893,7 +897,7 @@ void KFileItemActionsPrivate::insertOpenWithActionsTo(QAction *before, QMenu *to
+             subMenu->menuAction()->setObjectName(QStringLiteral("openWith_submenu")); // For the unittest
+             // Add other apps to the sub-menu
+             for (const KServicePtr &service : std::as_const(offers)) {
+-                QAction *act = createAppAction(service, false);
++                QAction *act = createAppAction(service, false, ambiguousNames.contains(service->name()));
+                 subMenu->addAction(act);
+             }
+ 
+diff --git a/src/widgets/kfileitemactions_p.h b/src/widgets/kfileitemactions_p.h
+index 867018493cd18c4a989404d9d332a472a3422009..3c3024074fabb6a9db8a7f32648dc49827d20b7c 100644
+--- a/src/widgets/kfileitemactions_p.h
++++ b/src/widgets/kfileitemactions_p.h
+@@ -38,7 +38,7 @@ public:
+ 
+     // For "open with"
+     KService::List associatedApplications();
+-    QAction *createAppAction(const KService::Ptr &service, bool singleOffer);
++    QAction *createAppAction(const KService::Ptr &service, bool singleOffer, bool showSource);
+ 
+     struct ServiceRank {
+         int score;
+diff --git a/src/widgets/kopenwithdialog.cpp b/src/widgets/kopenwithdialog.cpp
+index 23a9bc7cdf56e2b67e82843e12541d256818f2a6..dae28431383c8ffe3964ee81a6f78ce1a6c01d65 100644
+--- a/src/widgets/kopenwithdialog.cpp
++++ b/src/widgets/kopenwithdialog.cpp
+@@ -9,6 +9,7 @@
+ */
+ 
+ #include "kopenwithdialog.h"
++#include "applicationsource_p.h"
+ #include "kio_widgets_debug.h"
+ #include "kopenwithdialog_p.h"
+ 
+@@ -140,6 +141,17 @@ void KApplicationModelPrivate::fillNode(const QString &_entryPath, KDEPrivate::A
+ 
+     const KServiceGroup::List list = root->entries();
+ 
++    KService::List services;
++    for (const KSycocaEntry::Ptr &p : list) {
++        if (p->isType(KST_KService)) {
++            const KService::Ptr service(static_cast<KService *>(p.data()));
++            if (!service->noDisplay()) {
++                services.append(service);
++            }
++        }
++    }
++    const QSet<QString> ambiguousNames = KIO::ambiguousServiceNames(services);
++
+     for (const KSycocaEntry::Ptr &p : list) {
+         QString icon;
+         QString text;
+@@ -155,11 +167,11 @@ void KApplicationModelPrivate::fillNode(const QString &_entryPath, KDEPrivate::A
+             }
+ 
+             icon = service->icon();
+-            text = service->name();
++            text = ambiguousNames.contains(service->name()) ? KIO::serviceNameWithSource(service) : service->name();
+ 
+             // no point adding a tooltip that only repeats service->name()
+             const QString generic = service->genericName();
+-            tooltip = generic != text ? generic : QString();
++            tooltip = generic != service->name() ? generic : QString();
+ 
+             exec = service->exec();
+             entryPath = service->entryPath();
+

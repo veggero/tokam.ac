@@ -1,0 +1,412 @@
+From e3b0a30c3654ea9ab97aae5e8c4743b6f1512e31 Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Tue, 24 Nov 2026 20:28:40 +0000
+Subject: [PATCH] Add the exact time of lunar phases and astronomical seasons
+
+Lunar phases and seasons could only be given as a date, so apps could
+not show when they happen. Add phaseDateTime() and seasonDateTime(),
+and derive every lunar phase from Meeus' times of the principal ones.
+
+BUG: 477088
+---
+diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
+index 3c10c266bee9b18dfd390db441c73e1984735f2c..41f97a67a96e77e6c91757b086e6e087e59b0750 100644
+--- a/src/CMakeLists.txt
++++ b/src/CMakeLists.txt
+@@ -17,6 +17,7 @@ target_sources(
+     PRIVATE
+         astroseasons.cpp
+         astroseasons.h
++        astronomy_p.h
+         hebrewconverter.cpp
+         hebrewconverter.h
+         holiday.cpp
+diff --git a/src/astronomy_p.h b/src/astronomy_p.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..b793ff31ad6ec9f2c16143767c045f274bf04cc5
+--- /dev/null
++++ b/src/astronomy_p.h
+@@ -0,0 +1,31 @@
++/*
++    This file is part of the kholidays library.
++
++    SPDX-FileCopyrightText: 2026 Niccolò Venerandi <niccolo@venerandi.com>
++
++    SPDX-License-Identifier: LGPL-2.0-or-later
++*/
++
++#ifndef KHOLIDAYS_ASTRONOMY_P_H
++#define KHOLIDAYS_ASTRONOMY_P_H
++
++#include <QDateTime>
++#include <QTimeZone>
++
++#include <cmath>
++
++namespace KHolidays
++{
++// Converts a Julian Ephemeris Day (Terrestrial Time) to a UTC QDateTime
++inline QDateTime ephemerisDayToDateTime(double jde)
++{
++    // Difference between Terrestrial Time and UTC, using Espenak and Meeus' polynomial,
++    // which is good to about a minute for the years 1950 to 2100
++    const double t = (jde - 2451545.0) / 365.25;
++    const double deltaT = 62.92 + 0.32217 * t + 0.005589 * t * t;
++    const qint64 msecs = std::llround((jde - 2440587.5) * 86400000.0 - deltaT * 1000.0);
++    return QDateTime::fromMSecsSinceEpoch(msecs, QTimeZone::UTC);
++}
++}
++
++#endif
+diff --git a/src/astroseasons.cpp b/src/astroseasons.cpp
+index 7ff25b18f242a5b66a95260df7be8edbd4ccd246..359fad1a6fd99555eff9062e0c85005bdd5a12e0 100644
+--- a/src/astroseasons.cpp
++++ b/src/astroseasons.cpp
+@@ -8,6 +8,7 @@
+ */
+ 
+ #include "astroseasons.h"
++#include "astronomy_p.h"
+ 
+ #include <cmath>
+ #include <numeric>
+@@ -127,6 +128,14 @@ QDate AstroSeasons::seasonDate(Season season, int year)
+     return QDate::fromJulianDay(jd);
+ }
+ 
++QDateTime AstroSeasons::seasonDateTime(Season season, int year)
++{
++    if (season == None) {
++        return {};
++    }
++    return ephemerisDayToDateTime(seasonJD(season, year));
++}
++
+ QString AstroSeasons::seasonNameAtDate(const QDate &date)
+ {
+     return seasonName(seasonAtDate(date));
+diff --git a/src/astroseasons.h b/src/astroseasons.h
+index 05411c5a5098c490cdbe51930e29cd42383b676c..781cf5ac0ace544ad9597a497bcd8d864b617ea7 100644
+--- a/src/astroseasons.h
++++ b/src/astroseasons.h
+@@ -12,6 +12,7 @@
+ #include "kholidays_export.h"
+ 
+ class QDate;
++class QDateTime;
+ class QString;
+ 
+ namespace KHolidays
+@@ -70,6 +71,18 @@ public:
+      */
+     static QDate seasonDate(Season season, int year);
+ 
++    /*!
++     * Return the moment at which the season begins in given year, in UTC.
++     * An invalid QDateTime is returned for None.
++     *
++     * \a season Season to return the moment for
++     *
++     * \a year Year for which to return the moment
++     *
++     * \since 6.34
++     */
++    static QDateTime seasonDateTime(Season season, int year);
++
+     /*!
+        Return the season for the specified Gregorian date.
+        The enum 'None' is returned if one of the supported seasons
+diff --git a/src/lunarphase.cpp b/src/lunarphase.cpp
+index 4443212e52e160fd4fd03ee17ea8b486ac9fd7c6..77020b598828f74cd2d1915b43c8a9396616d9e4 100644
+--- a/src/lunarphase.cpp
++++ b/src/lunarphase.cpp
+@@ -9,11 +9,13 @@
+ // krazy:excludeall=typedefs
+ 
+ #include "lunarphase.h"
++#include "astronomy_p.h"
+ 
+ #include <QCoreApplication>
+ #include <QDateTime>
+ #include <QTimeZone>
+ 
++#include <cmath>
+ #include <numbers>
+ 
+ using namespace KHolidays;
+@@ -48,65 +50,41 @@ QString LunarPhase::phaseName(LunarPhase::Phase phase)
+     return QString();
+ }
+ 
+-static double phaseAngle(int64_t unixmsec);
++static std::pair<LunarPhase::Phase, QDateTime> lastPrincipalPhaseBefore(const QDateTime &end);
+ 
+ LunarPhase::Phase LunarPhase::phaseAtDate(const QDate &date)
+ {
+-    Phase retPhase = None;
+-
+     const QTime midnight(0, 0, 0);
+     const QDateTime todayStart(date, midnight, QTimeZone::systemTimeZone());
+-    const double startAngle = phaseAngle(todayStart.toMSecsSinceEpoch());
+     const QDateTime todayEnd(date.addDays(1), midnight, QTimeZone::systemTimeZone());
+-    const double endAngle = phaseAngle(todayEnd.toMSecsSinceEpoch());
+ 
+-    if (startAngle > endAngle) {
+-        retPhase = NewMoon;
+-    } else if (startAngle < 90.0 && endAngle > 90.0) {
+-        retPhase = FirstQuarter;
+-    } else if (startAngle < 180.0 && endAngle > 180.0) {
+-        retPhase = FullMoon;
+-    } else if (startAngle < 270.0 && endAngle > 270.0) {
+-        retPhase = LastQuarter;
+-    } else if (endAngle < 90.0) {
+-        retPhase = WaxingCrescent;
+-    } else if (endAngle < 180.0) {
+-        retPhase = WaxingGibbous;
+-    } else if (endAngle < 270.0) {
+-        retPhase = WaningGibbous;
+-    } else if (endAngle < 360.0) {
+-        retPhase = WaningCrescent;
++    const auto [lastPhase, lastPhaseDateTime] = lastPrincipalPhaseBefore(todayEnd);
++    if (lastPhaseDateTime >= todayStart) {
++        return lastPhase;
+     }
+ 
+-    return retPhase;
++    switch (lastPhase) {
++    case NewMoon:
++        return WaxingCrescent;
++    case FirstQuarter:
++        return WaxingGibbous;
++    case FullMoon:
++        return WaningGibbous;
++    case LastQuarter:
++        return WaningCrescent;
++    default:
++        return None;
++    }
+ }
+ 
+-/*
+-    Algorithm adapted from Moontool by John Walker.
+-    Moontool is in the public domain: "Do what thou wilt shall be the whole of the law".
+-    Unnecessary calculations have been removed.
+-    See https://fourmilab.ch/moontool .
+-*/
+-
+-#include <cmath>
+-
+-constexpr int64_t epoch = 315446400000; // "1980 January 0.0", a.k.a. midnight on 1979-12-31, in ms Unix time
+-constexpr double elonge = 278.833540; // ecliptic longitude of sun at epoch
+-constexpr double elongp = 282.596403; // ecliptic longitude of sun at perigee
+-constexpr double earthEcc = 0.016718; // eccentricity of earth orbit
+-static const double ecPrefactor = sqrt((1 + earthEcc) / (1 - earthEcc));
+-
+-constexpr double mmlong = 64.975464; // mean longitude of moon at epoch
+-constexpr double mmlongp = 349.383063; // mean longitude of moon at perigee
+-
+-static double fixAngle(double degrees)
++QDateTime LunarPhase::phaseDateTime(const QDate &date)
+ {
+-    return degrees - floor(degrees / 360.0) * 360.0;
+-}
++    const QTime midnight(0, 0, 0);
++    const QDateTime todayStart(date, midnight, QTimeZone::systemTimeZone());
++    const QDateTime todayEnd(date.addDays(1), midnight, QTimeZone::systemTimeZone());
+ 
+-static constexpr double radToDeg(double rad)
+-{
+-    return rad / std::numbers::pi * 180.0;
++    const QDateTime lastPhaseDateTime = lastPrincipalPhaseBefore(todayEnd).second;
++    return lastPhaseDateTime >= todayStart ? lastPhaseDateTime : QDateTime();
+ }
+ 
+ static constexpr double degToRad(double deg)
+@@ -114,41 +92,124 @@ static constexpr double degToRad(double deg)
+     return deg / 180.0 * std::numbers::pi;
+ }
+ 
+-constexpr double epsilon = 1e-6;
+-
+-static double kepler(double m, double ecc)
++/*
++    Times of the principal phases, from Astronomical Algorithms by Jean Meeus, chapter 49.
++    lunation 0 is the new moon of 2000 January 6, quarter is 0 to 3 for new moon, first quarter,
++    full moon and last quarter.
++*/
++static double phaseJDE(int lunation, int quarter)
+ {
+-    double mrad = degToRad(m);
+-    double e = mrad;
+-    double delta;
+-    do {
+-        delta = e - ecc * sin(e) - mrad;
+-        e -= delta / (1 - ecc * cos(e));
+-    } while (abs(delta) > epsilon);
+-    return e;
++    const double k = lunation + quarter / 4.0;
++    const double T = k / 1236.85;
++    const double T2 = T * T;
++    const double T3 = T2 * T;
++    const double T4 = T3 * T;
++
++    double jde = 2451550.09766 + 29.530588861 * k + 0.00015437 * T2 - 0.000000150 * T3 + 0.00000000073 * T4;
++
++    const double E = 1 - 0.002516 * T - 0.0000074 * T2;
++    const double M = degToRad(2.5534 + 29.10535670 * k - 0.0000014 * T2 - 0.00000011 * T3);
++    const double Mp = degToRad(201.5643 + 385.81693528 * k + 0.0107582 * T2 + 0.00001238 * T3 - 0.000000058 * T4);
++    const double F = degToRad(160.7108 + 390.67050284 * k - 0.0016118 * T2 - 0.00000227 * T3 + 0.000000011 * T4);
++    const double Omega = degToRad(124.7746 - 1.56375588 * k + 0.0020672 * T2 + 0.00000215 * T3);
++
++    if (quarter == 0 || quarter == 2) {
++        const bool isNew = quarter == 0;
++        jde += (isNew ? -0.40720 : -0.40614) * sin(Mp) //
++            + (isNew ? 0.17241 : 0.17302) * E * sin(M) //
++            + (isNew ? 0.01608 : 0.01614) * sin(2 * Mp) //
++            + (isNew ? 0.01039 : 0.01043) * sin(2 * F) //
++            + (isNew ? 0.00739 : 0.00734) * E * sin(Mp - M) //
++            + (isNew ? -0.00514 : -0.00515) * E * sin(Mp + M) //
++            + (isNew ? 0.00208 : 0.00209) * E * E * sin(2 * M) //
++            - 0.00111 * sin(Mp - 2 * F) //
++            - 0.00057 * sin(Mp + 2 * F) //
++            + 0.00056 * E * sin(2 * Mp + M) //
++            - 0.00042 * sin(3 * Mp) //
++            + 0.00042 * E * sin(M + 2 * F) //
++            + 0.00038 * E * sin(M - 2 * F) //
++            - 0.00024 * E * sin(2 * Mp - M) //
++            - 0.00017 * sin(Omega) //
++            - 0.00007 * sin(Mp + 2 * M) //
++            + 0.00004 * sin(2 * Mp - 2 * F) //
++            + 0.00004 * sin(3 * M) //
++            + 0.00003 * sin(Mp + M - 2 * F) //
++            + 0.00003 * sin(2 * Mp + 2 * F) //
++            - 0.00003 * sin(Mp + M + 2 * F) //
++            + 0.00003 * sin(Mp - M + 2 * F) //
++            - 0.00002 * sin(Mp - M - 2 * F) //
++            - 0.00002 * sin(3 * Mp + M) //
++            + 0.00002 * sin(4 * Mp);
++    } else {
++        jde += -0.62801 * sin(Mp) //
++            + 0.17172 * E * sin(M) //
++            - 0.01183 * E * sin(Mp + M) //
++            + 0.00862 * sin(2 * Mp) //
++            + 0.00804 * sin(2 * F) //
++            + 0.00454 * E * sin(Mp - M) //
++            + 0.00204 * E * E * sin(2 * M) //
++            - 0.00180 * sin(Mp - 2 * F) //
++            - 0.00070 * sin(Mp + 2 * F) //
++            - 0.00040 * sin(3 * Mp) //
++            - 0.00034 * E * sin(2 * Mp - M) //
++            + 0.00032 * E * sin(M + 2 * F) //
++            + 0.00032 * E * sin(M - 2 * F) //
++            - 0.00028 * E * E * sin(Mp + 2 * M) //
++            + 0.00027 * E * sin(2 * Mp + M) //
++            - 0.00017 * sin(Omega) //
++            - 0.00005 * sin(Mp - M - 2 * F) //
++            + 0.00004 * sin(2 * Mp + 2 * F) //
++            - 0.00004 * sin(Mp + M + 2 * F) //
++            + 0.00004 * sin(Mp - 2 * M) //
++            + 0.00003 * sin(Mp + M - 2 * F) //
++            + 0.00003 * sin(3 * M) //
++            + 0.00002 * sin(2 * Mp - 2 * F) //
++            + 0.00002 * sin(Mp - M + 2 * F) //
++            - 0.00002 * sin(3 * Mp + M);
++
++        const double W = 0.00306 - 0.00038 * E * cos(M) + 0.00026 * cos(Mp) - 0.00002 * cos(Mp - M) + 0.00002 * cos(Mp + M) + 0.00002 * cos(2 * F);
++        jde += quarter == 1 ? W : -W;
++    }
++
++    jde += 0.000325 * sin(degToRad(299.77 + 0.107408 * k - 0.009173 * T2));
++
++    struct Planetary {
++        double coefficient;
++        double base;
++        double perLunation;
++    };
++    // clang-format off
++    const Planetary planetary[] = {
++        {0.000165, 251.88,  0.016321}, {0.000164, 251.83, 26.651886}, {0.000126, 349.42, 36.412478},
++        {0.000110,  84.66, 18.206239}, {0.000062, 141.74, 53.303771}, {0.000060, 207.14,  2.453732},
++        {0.000056, 154.84,  7.306860}, {0.000047,  34.52, 27.261239}, {0.000042, 207.19,  0.121824},
++        {0.000040, 291.34,  1.844379}, {0.000037, 161.72, 24.198154}, {0.000035, 239.56, 25.513099},
++        {0.000023, 331.55,  3.592518},
++    };
++    // clang-format on
++    for (const Planetary &p : planetary) {
++        jde += p.coefficient * sin(degToRad(p.base + p.perLunation * k));
++    }
++
++    return jde;
+ }
+ 
+-static double phaseAngle(int64_t unixmsec)
++static std::pair<LunarPhase::Phase, QDateTime> lastPrincipalPhaseBefore(const QDateTime &end)
+ {
+-    int64_t msec = unixmsec - epoch;
++    static const LunarPhase::Phase phases[] = {LunarPhase::NewMoon, LunarPhase::FirstQuarter, LunarPhase::FullMoon, LunarPhase::LastQuarter};
+ 
+-    double sunMeanAnomaly = fixAngle(msec * (360.0 / 365.2422 / 86400000.0) + elonge - elongp);
+-    double trueAnomaly = 2 * radToDeg(atan(ecPrefactor * tan(kepler(sunMeanAnomaly, earthEcc) / 2)));
+-    double geocentricEclipticLong = fixAngle(trueAnomaly + elongp);
+-
+-    double moonMeanLong = fixAngle(msec * (13.1763966 / 86400000.0) + mmlong);
+-    double moonMeanAnomaly = fixAngle(moonMeanLong - msec * (0.1114041 / 86400000.0) - mmlongp);
+-    double evection = 1.2739 * sin(degToRad(2 * (moonMeanLong - geocentricEclipticLong) - moonMeanAnomaly));
+-    double annualEquation = 0.1858 * sin(degToRad(sunMeanAnomaly));
+-    double a3 = 0.37 * sin(degToRad(sunMeanAnomaly));
+-    double correctedAnomaly = moonMeanAnomaly + evection - annualEquation - a3;
+-    double centreCorrection = 6.2886 * sin(degToRad(correctedAnomaly));
+-    double a4 = 0.214 * sin(degToRad(2 * correctedAnomaly));
+-    double correctedLong = moonMeanLong + evection + centreCorrection - annualEquation + a4;
+-    double variation = 0.6583 * sin(degToRad(2 * (correctedLong - geocentricEclipticLong)));
+-    double trueLong = correctedLong + variation;
+-
+-    return fixAngle(trueLong - geocentricEclipticLong);
++    // Principal phases are about 7.4 days apart and less than a day away from their mean time
++    const double endJD = end.toMSecsSinceEpoch() / 86400000.0 + 2440587.5;
++    const int endQuarter = static_cast<int>(std::floor((endJD - 2451550.09766) / 29.530588861 * 4));
++    for (int q = endQuarter + 1; q >= endQuarter - 2; --q) {
++        const int lunation = static_cast<int>(std::floor(q / 4.0));
++        const int quarter = q - lunation * 4;
++        const QDateTime moment = ephemerisDayToDateTime(phaseJDE(lunation, quarter));
++        if (moment < end) {
++            return {phases[quarter], moment};
++        }
++    }
++    return {LunarPhase::None, QDateTime()};
+ }
+ 
+ #include "moc_lunarphase.cpp"
+diff --git a/src/lunarphase.h b/src/lunarphase.h
+index 23e7438b62e96411822e186e40ca4a1b41028df5..c85135243658ac015fd55d300e4359f5ee63ec47 100644
+--- a/src/lunarphase.h
++++ b/src/lunarphase.h
+@@ -14,6 +14,7 @@
+ #include <qobjectdefs.h>
+ 
+ class QDate;
++class QDateTime;
+ class QString;
+ 
+ namespace KHolidays
+@@ -90,6 +91,19 @@ public:
+     */
+     static Phase phaseAtDate(const QDate &date);
+ 
++    /*!
++       Return the moment, in UTC, at which the new moon, first quarter,
++       full moon or last quarter that occurs on the specified Gregorian
++       date happens. An invalid QDateTime is returned if none of them
++       occurs on the date.
++
++       \a date compute the moment for the specified Gregorian date,
++       from midnight to midnight in the system time zone.
++
++       \since 6.34
++    */
++    static QDateTime phaseDateTime(const QDate &date);
++
+     /*!
+        Return the lunar phase as a text string for the specified date.
+        A null string is returned if one of the supported phases does
+

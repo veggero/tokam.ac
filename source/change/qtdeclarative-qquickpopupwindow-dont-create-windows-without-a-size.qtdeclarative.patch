@@ -1,0 +1,243 @@
+From 9a32bd317633f698211b209250868f367865fe94 Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Tue, 22 Dec 2026 16:09:08 +0000
+Subject: [PATCH] QQuickPopupWindow: Don't create windows without a size
+
+A popup can be opened before it has a size, for example the popup of a
+ComboBox that has no rows (yet). On Wayland, asking the compositor to
+place a window with a height of 0 is a protocol error, which terminates
+the application.
+
+Never make the window smaller than one pixel, like QWidget. The item of
+the popup keeps its actual size, so there is still nothing to see until
+it has one.
+---
+diff --git a/src/quicktemplates/qquickpopup.cpp b/src/quicktemplates/qquickpopup.cpp
+index 8b06e479f933dafdc3ce5d18738158d8af2c4c8a..851e2766ca8b7134503610eeac785801b751f588 100644
+--- a/src/quicktemplates/qquickpopup.cpp
++++ b/src/quicktemplates/qquickpopup.cpp
+@@ -1252,7 +1252,8 @@ void QQuickPopupPrivate::adjustPopupItemParentAndWindow()
+                 const qreal initialWidth = popupItem->width() + windowInsets().left() + windowInsets().right();
+                 const qreal initialHeight = popupItem->height() + windowInsets().top() + windowInsets().bottom();
+                 popupItem->setParentItem(popupWindow->contentItem());
+-                popupWindow->resize(qCeil(initialWidth), qCeil(initialHeight));
++                popupWindow->setPopupWidth(popupItem->width(), qCeil(initialWidth));
++                popupWindow->setPopupHeight(popupItem->height(), qCeil(initialHeight));
+                 if (popupWndModality != Qt::NonModal)
+                     popupWindow->setModality(popupWndModality);
+                 else
+@@ -1674,7 +1675,7 @@ void QQuickPopup::setWidth(qreal width)
+     // which emits widthChanged().
+ 
+     if (d->popupWindow)
+-        d->popupWindow->setWidth(width + d->windowInsets().left() + d->windowInsets().right());
++        d->popupWindow->setPopupWidth(width, width + d->windowInsets().left() + d->windowInsets().right());
+     else
+         d->popupItem->setWidth(width);
+ }
+@@ -1713,7 +1714,7 @@ void QQuickPopup::setHeight(qreal height)
+     // which emits heightChanged().
+ 
+     if (d->popupWindow)
+-        d->popupWindow->setHeight(height + d->windowInsets().top() + d->windowInsets().bottom());
++        d->popupWindow->setPopupHeight(height, height + d->windowInsets().top() + d->windowInsets().bottom());
+     else
+         d->popupItem->setHeight(height);
+ }
+diff --git a/src/quicktemplates/qquickpopupwindow.cpp b/src/quicktemplates/qquickpopupwindow.cpp
+index f8fa4164b515fce75efb27bc78d15284f17e2f1b..1a6610625d826cf00ba974dc6a1ad7c3e9afccf6 100644
+--- a/src/quicktemplates/qquickpopupwindow.cpp
++++ b/src/quicktemplates/qquickpopupwindow.cpp
+@@ -41,6 +41,8 @@ public:
+     QPointer<QQuickItem> m_popupItem;
+     QPointer<QQuickPopup> m_popup;
+     QPointer<QWindow> m_popupParentItemWindow;
++    // The size that was requested for the popup, which can be 0, unlike the size of the window
++    QSizeF m_popupSize;
+     bool m_inHideEvent = false;
+ 
+ protected:
+@@ -141,8 +143,10 @@ void QQuickPopupWindow::resizeEvent(QResizeEvent *e)
+     }
+ 
+     const QMarginsF windowInsets = popupPrivate->windowInsets();
+-    d->m_popupItem->setWidth(e->size().width() - windowInsets.left() - windowInsets.right());
+-    d->m_popupItem->setHeight(e->size().height() - windowInsets.top() - windowInsets.bottom());
++    d->m_popupItem->setWidth(e->size().width() > 1 ? e->size().width() - windowInsets.left() - windowInsets.right()
++                                                   : qMin(d->m_popupSize.width(), 1.0));
++    d->m_popupItem->setHeight(e->size().height() > 1 ? e->size().height() - windowInsets.top() - windowInsets.bottom()
++                                                     : qMin(d->m_popupSize.height(), 1.0));
+ 
+     // and restore the actual x and y afterwards
+     popupPrivate->x = oldX;
+@@ -524,6 +528,38 @@ void QQuickPopupWindow::handlePopupPositionChangeFromWindowSystem(const QPoint &
+     }
+ }
+ 
++/*!
++    \internal
++
++    Resizes the window for a popup with the given \a popupWidth. The window is never smaller than
++    one pixel, since windows without a size are a fatal error on Wayland. An empty popup is
++    invisible anyway, because its item keeps the actual size.
++*/
++void QQuickPopupWindow::setPopupWidth(qreal popupWidth, int windowWidth)
++{
++    Q_D(QQuickPopupWindow);
++    const bool wasEmpty = d->m_popupSize.width() <= 1;
++    d->m_popupSize.setWidth(popupWidth);
++    setWidth(qMax(1, windowWidth));
++    // There is no resize event if the window already had that size
++    if (wasEmpty || windowWidth <= 1)
++        d->m_popupItem->setWidth(popupWidth);
++}
++
++/*!
++    \internal
++    \sa setPopupWidth()
++*/
++void QQuickPopupWindow::setPopupHeight(qreal popupHeight, int windowHeight)
++{
++    Q_D(QQuickPopupWindow);
++    const bool wasEmpty = d->m_popupSize.height() <= 1;
++    d->m_popupSize.setHeight(popupHeight);
++    setHeight(qMax(1, windowHeight));
++    if (wasEmpty || windowHeight <= 1)
++        d->m_popupItem->setHeight(popupHeight);
++}
++
+ void QQuickPopupWindow::implicitWidthChanged()
+ {
+     Q_D(QQuickPopupWindow);
+@@ -536,7 +572,7 @@ void QQuickPopupWindow::implicitWidthChanged()
+         // QQuickPopupPrivate::adjustPopupItemParentAndWindow().
+         const QMarginsF insets = popupPrivate->windowInsets();
+         if (!popupPrivate->hasWidth) {
+-            setWidth(qCeil(popup->implicitWidth() + insets.left() + insets.right()));
++            setPopupWidth(popup->implicitWidth(), qCeil(popup->implicitWidth() + insets.left() + insets.right()));
+             d->m_popupItem->setWidth(popup->implicitWidth());
+         }
+         popupPrivate->reposition();
+@@ -550,7 +586,7 @@ void QQuickPopupWindow::implicitHeightChanged()
+         auto *popupPrivate = QQuickPopupPrivate::get(popup);
+         const QMarginsF insets = popupPrivate->windowInsets();
+         if (!popupPrivate->hasHeight) {
+-            setHeight(qCeil(popup->implicitHeight() + insets.top() + insets.bottom()));
++            setPopupHeight(popup->implicitHeight(), qCeil(popup->implicitHeight() + insets.top() + insets.bottom()));
+             d->m_popupItem->setHeight(popup->implicitHeight());
+         }
+         popupPrivate->reposition();
+diff --git a/src/quicktemplates/qquickpopupwindow_p_p.h b/src/quicktemplates/qquickpopupwindow_p_p.h
+index 8d4481faedb40e136ff8e98f18b3a5be28a61052..e60d40826d08fb29dbb10370895938f3288e0975 100644
+--- a/src/quicktemplates/qquickpopupwindow_p_p.h
++++ b/src/quicktemplates/qquickpopupwindow_p_p.h
+@@ -33,6 +33,9 @@ public:
+     explicit QQuickPopupWindow(QQuickPopup *popup, QWindow *parent = nullptr);
+     QQuickPopup *popup() const;
+ 
++    void setPopupWidth(qreal popupWidth, int windowWidth);
++    void setPopupHeight(qreal popupHeight, int windowHeight);
++
+ #if QT_CONFIG(wayland)
+     void updatePlacement();
+ #endif
+diff --git a/tests/auto/quickcontrols/qquickpopup/data/popupWindowWithoutSize.qml b/tests/auto/quickcontrols/qquickpopup/data/popupWindowWithoutSize.qml
+new file mode 100644
+index 0000000000000000000000000000000000000000..6899f18410ed93e4ac41d584dfe109f9fc8f2bb6
+--- /dev/null
++++ b/tests/auto/quickcontrols/qquickpopup/data/popupWindowWithoutSize.qml
+@@ -0,0 +1,28 @@
++// Copyright (C) 2026 The Qt Company Ltd.
++// SPDX-License-Identifier: LicenseRef-Qt-Commercial OR GPL-3.0-only
++
++import QtQuick
++import QtQuick.Controls
++
++ApplicationWindow {
++    width: 400
++    height: 400
++
++    property alias popup: popup
++
++    // A tool tip doesn't need to grab the input on Wayland
++    ToolTip {
++        id: popup
++        x: 100
++        y: 100
++        topInset: 0
++        bottomInset: 0
++        topPadding: 0
++        bottomPadding: 0
++        popupType: Popup.Window
++        background: null
++        contentItem: Item {
++            implicitWidth: 100
++        }
++    }
++}
+diff --git a/tests/auto/quickcontrols/qquickpopup/tst_qquickpopup.cpp b/tests/auto/quickcontrols/qquickpopup/tst_qquickpopup.cpp
+index f6e96f36bbfb84fabf1ca9b6653eed85f40a0c0b..26e434764cc874f716aa1c7cbb79a4dd4218d1d8 100644
+--- a/tests/auto/quickcontrols/qquickpopup/tst_qquickpopup.cpp
++++ b/tests/auto/quickcontrols/qquickpopup/tst_qquickpopup.cpp
+@@ -179,6 +179,8 @@ private slots:
+     void popupWindowWithPaddingFromSafeArea();
+     void popupWindowPositionerRespectingScreenBounds_data();
+     void popupWindowPositionerRespectingScreenBounds();
++    void popupWindowWithoutSize_data();
++    void popupWindowWithoutSize();
+     void popupWindowRepositionOnImplicitSizeChange();
+     void popupWindowDragInsidePopup();
+     void popupWindowDragHandlerDoesNotJump();
+@@ -4156,6 +4158,51 @@ void tst_QQuickPopup::popupWindowPositionerRespectingScreenBounds()
+ // (e.g. ToolTip text gets longer), the popup window is repositioned to
+ // reflect the new size. Previously, reposition() was not called after
+ // resizing, so the popup appeared in the wrong location.
++void tst_QQuickPopup::popupWindowWithoutSize_data()
++{
++    QTest::addColumn<bool>("explicitSize");
++    QTest::newRow("implicit size") << false;
++    QTest::newRow("explicit size") << true;
++}
++
++// Showing a window without a size is a fatal error on Wayland.
++void tst_QQuickPopup::popupWindowWithoutSize()
++{
++    QFETCH(bool, explicitSize);
++
++    if (!arePopupWindowsSupported() && !isPlatformWayland())
++        QSKIP("The platform doesn't support popup windows. Skipping test.");
++
++    QQuickControlsApplicationHelper helper(this, "popupWindowWithoutSize.qml");
++    QVERIFY2(helper.ready, helper.failureMessage());
++    QQuickWindow *window = helper.window;
++    window->show();
++    QVERIFY(QTest::qWaitForWindowExposed(window));
++
++    auto *popup = window->property("popup").value<QQuickPopup *>();
++    QVERIFY(popup);
++    const auto setHeight = [&](qreal height) {
++        if (explicitSize)
++            popup->setHeight(height);
++        else
++            popup->contentItem()->setImplicitHeight(height);
++    };
++
++    setHeight(0);
++    popup->open();
++    const QPointer<QQuickPopupWindow> popupWindow = QQuickPopupPrivate::get(popup)->popupWindow;
++    QVERIFY(popupWindow);
++    QVERIFY(QTest::qWaitForWindowExposed(popupWindow));
++
++    for (const int height : { 0, 1, 50, 0, 1, 0, 50 }) {
++        setHeight(height);
++        QTRY_COMPARE(popupWindow->height(), qMax(1, height));
++        QTRY_COMPARE(popup->height(), height);
++        QTRY_VERIFY(popup->isOpened());
++        QVERIFY(popupWindow->isVisible());
++    }
++}
++
+ void tst_QQuickPopup::popupWindowRepositionOnImplicitSizeChange()
+ {
+     if (!arePopupWindowsSupported())
+

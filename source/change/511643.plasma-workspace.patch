@@ -1,0 +1,113 @@
+From f2ad4ec9cbbbc5c3d7b80e818d283d59bb7d14da Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Fri, 25 Dec 2026 22:58:33 +0000
+Subject: [PATCH] calendar: remove events from DaysModel row by row
+
+Each removed event reset the whole model and each added one rebuilt
+today's agenda, so a calendar that moves or replaces many events at once
+froze plasmashell. Remove only the event rows and update changed days.
+
+BUG: 526769
+BUG: 511643
+---
+diff --git a/components/calendar/daysmodel.cpp b/components/calendar/daysmodel.cpp
+index 212e9f0c739a0f25bebb4e805c20e485d9af423c..ec9e3396f7ddd83094f370df6a58065e211d4636 100644
+--- a/components/calendar/daysmodel.cpp
++++ b/components/calendar/daysmodel.cpp
+@@ -244,6 +244,7 @@ void DaysModel::onDataReady(const QMultiHash<QDate, CalendarEvents::EventData> &
+                 d->eventsData.insert(currentDate, dataDay);
+             }
+             endInsertRows();
++            Q_EMIT agendaUpdated(currentDate);
+         }
+     }
+ 
+@@ -253,8 +254,6 @@ void DaysModel::onDataReady(const QMultiHash<QDate, CalendarEvents::EventData> &
+ 
+     // only the containsEventItems roles may have changed
+     Q_EMIT dataChanged(index(0, 0), index(d->data->count() - 1, 0), {containsEventItems, containsMajorEventItems, containsMinorEventItems, Events, EventCount});
+-
+-    Q_EMIT agendaUpdated(QDate::currentDate());
+ }
+ 
+ void DaysModel::onEventModified(const CalendarEvents::EventData &data)
+@@ -288,11 +287,8 @@ void DaysModel::onEventModified(const CalendarEvents::EventData &data)
+ void DaysModel::onEventRemoved(const QString &uid)
+ {
+     // Plugins can remove many events in one go, for example when a calendar
+-    // resource reloads and replaces all of its items. Resetting the model once
+-    // per event makes every view recreate all of its delegates for each removal,
+-    // which can take long enough and allocate enough memory to bring the whole
+-    // shell down. Collect the removals and apply them in a single batch once
+-    // control returns to the event loop.
++    // resource reloads and replaces all of its items. Collect the removals and
++    // apply them in a single batch once control returns to the event loop.
+     d->pendingRemovals.insert(uid);
+     if (!d->removalsScheduled) {
+         d->removalsScheduled = true;
+@@ -308,34 +304,47 @@ void DaysModel::processPendingRemovals()
+     }
+     const QSet<QString> uids = std::exchange(d->pendingRemovals, {});
+ 
+-    QSet<QDate> updatedDates;
+-    for (auto it = d->eventsData.cbegin(); it != d->eventsData.cend(); ++it) {
+-        if (uids.contains(it->uid())) {
+-            updatedDates.insert(it.key());
++    for (int i = 0; i < d->data->count(); i++) {
++        const DayData &currentData = d->data->at(i);
++        const QDate currentDate(currentData.yearNumber, currentData.monthNumber, currentData.dayNumber);
++        const QModelIndex dayIndex = index(i, 0);
++        bool removed = false;
++        int row = 0;
++        auto it = d->eventsData.find(currentDate);
++        while (it != d->eventsData.end() && it.key() == currentDate) {
++            if (uids.contains(it->uid())) {
++                beginRemoveRows(dayIndex, row, row);
++                it = d->eventsData.erase(it);
++                endRemoveRows();
++                removed = true;
++            } else {
++                ++it;
++                ++row;
++            }
++        }
++
++        if (removed) {
++            d->agendaNeedsUpdate = true;
++            Q_EMIT dataChanged(dayIndex, dayIndex, {containsEventItems, containsMajorEventItems, containsMinorEventItems, Events, EventCount});
++            Q_EMIT agendaUpdated(currentDate);
+         }
+     }
+ 
+-    // Nothing we show is affected, so don't disturb the views
+-    if (updatedDates.isEmpty()) {
+-        return;
+-    }
+-
+-    // HACK We should update the model with beginRemoveRows instead of
+-    // using beginResetModel() since this creates a small visual glitches
+-    // if an event is removed in Korganizer and the calendar is open.
+-    // Using beginRemoveRows instead we make the code a lot more complex
+-    // and if not done correctly will introduce bugs.
+-    beginResetModel();
++    // Events after the last displayed day have no rows, they are only listed in the agenda
++    QSet<QDate> updatedDates;
+     auto it = d->eventsData.begin();
+     while (it != d->eventsData.end()) {
+         if (uids.contains(it->uid())) {
++            updatedDates.insert(it.key());
+             it = d->eventsData.erase(it);
+         } else {
+             ++it;
+         }
+     }
+-    d->agendaNeedsUpdate = true;
+-    endResetModel();
++
++    if (!updatedDates.isEmpty()) {
++        d->agendaNeedsUpdate = true;
++    }
+ 
+     for (const QDate &date : std::as_const(updatedDates)) {
+         Q_EMIT agendaUpdated(date);
+

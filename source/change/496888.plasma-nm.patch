@@ -1,0 +1,118 @@
+From bbf27646fb9f5d7acf1bb27e77cc6e16e9a6aa13 Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Thu, 24 Dec 2026 16:50:00 +0000
+Subject: [PATCH] kded: offer the VPN's log when it fails for an unknown reason
+
+NetworkManager reports most VPN plugin errors as an unknown reason, so the
+notification couldn't say why the connection failed. It now has a Show Log
+button that reads what NetworkManager logged during the attempt.
+
+BUG: 496888
+---
+diff --git a/kded/notification.cpp b/kded/notification.cpp
+index 026f9c3f7982d8111f5c38852cc3c3ef0f714fec..ea6e0c06d4115714a9377854cb1f20ada5be580b 100644
+--- a/kded/notification.cpp
++++ b/kded/notification.cpp
+@@ -16,10 +16,15 @@
+ #include <NetworkManagerQt/Manager>
+ 
+ #include <KLocalizedString>
++#include <KMessageBox>
+ #include <KNotification>
++#include <KWindowSystem>
+ 
+ #include <QDBusConnection>
++#include <QDateTime>
+ #include <QIcon>
++#include <QProcess>
++#include <QStandardPaths>
+ #include <QTimer>
+ 
+ #include <algorithm>
+@@ -27,6 +32,33 @@
+ 
+ using namespace std::chrono_literals;
+ 
++static void showVpnLog(const QString &vpnName, qint64 since, qint64 until, QObject *parent)
++{
++    auto journal = new QProcess(parent);
++    auto show = [journal, vpnName]() {
++        journal->deleteLater();
++        const QString log = QString::fromUtf8(journal->readAllStandardOutput()).trimmed();
++        const QString text = log.isEmpty()
++            ? i18n("NetworkManager did not report why VPN connection '%1' failed to activate, and there is no log of the attempt that you are allowed to read.",
++                   vpnName)
++            : i18n("NetworkManager did not report why VPN connection '%1' failed to activate. The details show what it logged during the attempt.", vpnName);
++        KMessageBox::detailedError(nullptr, text, log, vpnName);
++    };
++    QObject::connect(journal, &QProcess::finished, journal, show);
++    QObject::connect(journal, &QProcess::errorOccurred, journal, [show](QProcess::ProcessError error) {
++        if (error == QProcess::FailedToStart) {
++            show();
++        }
++    });
++    journal->start(QStringLiteral("journalctl"),
++                   {QStringLiteral("--unit=NetworkManager.service"),
++                    QStringLiteral("--since=@%1").arg(since),
++                    QStringLiteral("--until=@%1").arg(until),
++                    QStringLiteral("--output=short"),
++                    QStringLiteral("--no-pager"),
++                    QStringLiteral("--quiet")});
++}
++
+ Notification::Notification(QObject *parent)
+     : QObject(parent)
+ {
+@@ -310,6 +342,7 @@ void Notification::addActiveConnection(const NetworkManager::ActiveConnection::P
+     if (ac->vpn()) {
+         NetworkManager::VpnConnection::Ptr vpnConnection = ac.objectCast<NetworkManager::VpnConnection>();
+         connect(vpnConnection.data(), &NetworkManager::VpnConnection::stateChanged, this, &Notification::onVpnConnectionStateChanged);
++        m_vpnActivationTimes.insert(ac->path(), QDateTime::currentSecsSinceEpoch());
+     } else if (ac->type() != NetworkManager::ConnectionSettings::Bond //
+                && ac->type() != NetworkManager::ConnectionSettings::Bridge //
+                && ac->type() != NetworkManager::ConnectionSettings::Generic //
+@@ -444,6 +477,11 @@ void Notification::onVpnConnectionStateChanged(NetworkManager::VpnConnection::St
+     QString eventId, text;
+     const QString vpnName = vpn->connection()->name();
+     const QString connectionId = vpn->path();
++    const qint64 activationTime = m_vpnActivationTimes.value(connectionId);
++
++    if (state == NetworkManager::VpnConnection::Failed || state == NetworkManager::VpnConnection::Disconnected) {
++        m_vpnActivationTimes.remove(connectionId);
++    }
+ 
+     if (state == NetworkManager::VpnConnection::Activated) {
+         eventId = QStringLiteral("ConnectionActivated");
+@@ -514,6 +552,19 @@ void Notification::onVpnConnectionStateChanged(NetworkManager::VpnConnection::St
+     }
+     notify->setTitle(vpnName);
+     notify->setText(text.toHtmlEscaped());
++
++    // NetworkManager doesn't tell why a VPN plugin failed, but it and the plugin log it
++    if (state == NetworkManager::VpnConnection::Failed
++        && (reason == NetworkManager::VpnConnection::UnknownReason || reason == NetworkManager::VpnConnection::NoneReason) && activationTime
++        && !QStandardPaths::findExecutable(QStringLiteral("journalctl")).isEmpty()) {
++        const qint64 failureTime = QDateTime::currentSecsSinceEpoch() + 1;
++        auto showLogAction = notify->addAction(i18n("Show Log"));
++        connect(showLogAction, &KNotificationAction::activated, this, [this, notify, vpnName, activationTime, failureTime]() {
++            KWindowSystem::setCurrentXdgActivationToken(notify->xdgActivationToken());
++            showVpnLog(vpnName, activationTime, failureTime, this);
++        });
++    }
++
+     m_notifications[connectionId] = notify;
+     notify->sendEvent();
+ }
+diff --git a/kded/notification.h b/kded/notification.h
+index 6d82196dc78a5054ce7292b7530a7e365479a2a1..5154482ec8f2f623ecdfe6d9b970e357b84b14be 100644
+--- a/kded/notification.h
++++ b/kded/notification.h
+@@ -44,6 +44,7 @@ private Q_SLOTS:
+ 
+ private:
+     QHash<QString, KNotification *> m_notifications;
++    QHash<QString, qint64> m_vpnActivationTimes;
+ 
+     bool m_preparingForSleep = false;
+     bool m_justLaunched = true;
+

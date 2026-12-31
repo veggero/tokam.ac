@@ -1,0 +1,136 @@
+From 93723b3ec59fd8202cc82885cfa10b08db17c144 Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Thu, 24 Dec 2026 04:06:48 +0000
+Subject: [PATCH] input: pass the unshifted key to global shortcuts as an alternative
+
+Shift+1 gives "!", so Meta+Shift+1 only reached shortcuts as Meta+! and
+a shortcut set to Meta+Shift+1 never fired. The unshifted key with Shift
+is now passed along, tried when the shifted symbol matches nothing.
+
+BUG: 444279
+---
+diff --git a/src/globalshortcuts.cpp b/src/globalshortcuts.cpp
+index 69fa5ccdded5d03a18874fc727b3286a2e3af422..1be5167e5e173cb974da82e8b3d1036e56f1697f 100644
+--- a/src/globalshortcuts.cpp
++++ b/src/globalshortcuts.cpp
+@@ -193,7 +193,7 @@ void GlobalShortcutsManager::forceRegisterTouchscreenSwipe(SwipeDirection direct
+     m_shortcuts.push_back(std::move(shortcut));
+ }
+ 
+-bool GlobalShortcutsManager::processKey(Qt::KeyboardModifiers mods, int keyQt, KeyboardKeyState state)
++bool GlobalShortcutsManager::processKey(Qt::KeyboardModifiers mods, int keyQt, KeyboardKeyState state, int alternativeKeyQt)
+ {
+ #if KWIN_BUILD_GLOBALSHORTCUTS
+     if (!m_kglobalAccel) {
+@@ -202,11 +202,11 @@ bool GlobalShortcutsManager::processKey(Qt::KeyboardModifiers mods, int keyQt, K
+ 
+     switch (state) {
+     case KWin::KeyboardKeyState::Pressed:
+-        return m_kglobalAccel->keyEvent(int(mods) | keyQt, ShortcutKeyState::Pressed);
++        return m_kglobalAccel->keyEvent(int(mods) | keyQt, ShortcutKeyState::Pressed, alternativeKeyQt);
+     case KWin::KeyboardKeyState::Repeated:
+-        return m_kglobalAccel->keyEvent(int(mods) | keyQt, ShortcutKeyState::Repeated);
++        return m_kglobalAccel->keyEvent(int(mods) | keyQt, ShortcutKeyState::Repeated, alternativeKeyQt);
+     case KWin::KeyboardKeyState::Released:
+-        return m_kglobalAccel->keyEvent(int(mods) | keyQt, ShortcutKeyState::Released);
++        return m_kglobalAccel->keyEvent(int(mods) | keyQt, ShortcutKeyState::Released, alternativeKeyQt);
+     }
+ #endif
+     return false;
+diff --git a/src/globalshortcuts.h b/src/globalshortcuts.h
+index c9818f72f8321cb205c3818ce1b3646c1025f3a0..044e63c90ab7ba20a6d6f21e693c4b2b94a6baff 100644
+--- a/src/globalshortcuts.h
++++ b/src/globalshortcuts.h
+@@ -85,9 +85,10 @@ public:
+      *
+      * @param modifiers The current hold modifiers
+      * @param keyQt The Qt::Key which got pressed
++     * @param alternativeKeyQt Modifiers and key tried instead if @p keyQt matches nothing
+      * @return @c true if a shortcut triggered, @c false otherwise
+      */
+-    bool processKey(Qt::KeyboardModifiers modifiers, int keyQt, KeyboardKeyState state);
++    bool processKey(Qt::KeyboardModifiers modifiers, int keyQt, KeyboardKeyState state, int alternativeKeyQt = 0);
+     bool processPointerPressed(Qt::KeyboardModifiers modifiers, Qt::MouseButtons pointerButtons);
+     /**
+      * @brief Processes a pointer axis event to decide whether a shortcut needs to be triggered.
+diff --git a/src/input.cpp b/src/input.cpp
+index 8c34a24d1c159a77e6308147d0bf68d98498d36a..7d2e4a34f797ba35d1c035093843d7aeb41df516 100644
+--- a/src/input.cpp
++++ b/src/input.cpp
+@@ -1078,7 +1078,7 @@ public:
+             }
+         } else if (event->state == KeyboardKeyState::Repeated || event->state == KeyboardKeyState::Pressed) {
+             if (!waylandServer()->isKeyboardShortcutsInhibited()) {
+-                if (input()->shortcuts()->processKey(event->modifiersRelevantForGlobalShortcuts, event->key, event->state)) {
++                if (input()->shortcuts()->processKey(event->modifiersRelevantForGlobalShortcuts, event->key, event->state, unshiftedShortcutKey(event))) {
+                     input()->keyboard()->addFilteredKey(event->nativeScanCode);
+                     return true;
+                 }
+@@ -1089,7 +1089,7 @@ public:
+             }
+         } else if (event->state == KeyboardKeyState::Released) {
+             if (!waylandServer()->isKeyboardShortcutsInhibited()) {
+-                return input()->shortcuts()->processKey(event->modifiersRelevantForGlobalShortcuts, event->key, event->state);
++                return input()->shortcuts()->processKey(event->modifiersRelevantForGlobalShortcuts, event->key, event->state, unshiftedShortcutKey(event));
+             }
+         }
+         return false;
+@@ -1284,6 +1284,21 @@ public:
+     }
+ 
+ private:
++    // Shift is consumed by keys like Shift+1 (giving "!"), so Meta+Shift+1 reaches the shortcuts
++    // as Meta+!. Pass the unshifted key with Shift too, tried if nothing is bound to the symbol.
++    int unshiftedShortcutKey(const KeyboardKeyEvent *event) const
++    {
++        if (!(event->modifiers & Qt::ShiftModifier) || (event->modifiersRelevantForGlobalShortcuts & Qt::ShiftModifier)) {
++            return 0;
++        }
++        Xkb *xkb = input()->keyboard()->xkb();
++        const Qt::Key key = xkb->toQtKey(xkb->toUnshiftedKeysym(event->nativeScanCode), event->nativeScanCode, Qt::ControlModifier);
++        if (key == Qt::Key(0) || key == event->key) {
++            return 0;
++        }
++        return int(event->modifiersRelevantForGlobalShortcuts | Qt::ShiftModifier) | key;
++    }
++
+     bool m_gestureTaken = false;
+     bool m_gestureCancelled = false;
+     bool m_syntheticCancel = false;
+diff --git a/src/xkb.cpp b/src/xkb.cpp
+index af0cf579ef45711b49a5fcff3260d9a49acb3012..e2ddd1293e285a68808df534af34025aa4709dd5 100644
+--- a/src/xkb.cpp
++++ b/src/xkb.cpp
+@@ -954,6 +954,19 @@ xkb_keysym_t Xkb::toKeysym(uint32_t key)
+     return ret;
+ }
+ 
++xkb_keysym_t Xkb::toUnshiftedKeysym(uint32_t key) const
++{
++    if (!m_state) {
++        return XKB_KEY_NoSymbol;
++    }
++    const xkb_keycode_t keycode = key + EVDEV_OFFSET;
++    const xkb_keysym_t *syms = nullptr;
++    if (xkb_keymap_key_get_syms_by_level(m_keymap.get(), keycode, xkb_state_key_get_layout(m_state.get(), keycode), 0, &syms) != 1) {
++        return XKB_KEY_NoSymbol;
++    }
++    return syms[0];
++}
++
+ QString Xkb::toString(xkb_keysym_t keysym)
+ {
+     if (!m_state || keysym == XKB_KEY_NoSymbol) {
+diff --git a/src/xkb.h b/src/xkb.h
+index f069a6a3fd91f811a410da1ad5f950c515120a73..da111584781a832b043adefc204f2c81076e94ae 100644
+--- a/src/xkb.h
++++ b/src/xkb.h
+@@ -110,6 +110,7 @@ public:
+     void updateModifiers(uint32_t modsDepressed, uint32_t modsLatched, uint32_t modsLocked, uint32_t group);
+     void updateKey(uint32_t key, KeyboardKeyState state);
+     xkb_keysym_t toKeysym(uint32_t key);
++    xkb_keysym_t toUnshiftedKeysym(uint32_t key) const;
+     xkb_keysym_t currentKeysym() const
+     {
+         return m_keysym;
+

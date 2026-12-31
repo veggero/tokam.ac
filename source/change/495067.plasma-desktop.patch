@@ -1,0 +1,537 @@
+From 64c5a50c5fae3904a58da24f6407833dca1a34f5 Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Thu, 24 Dec 2026 19:33:24 +0000
+Subject: [PATCH] containments/desktop: Highlight the cell where items will be placed
+
+Nothing showed which grid cell dragged or newly created items would
+land in, so they often ended up one cell off. Let Positioner report
+where a move puts them and highlight those cells until they land.
+
+BUG: 495067
+---
+diff --git a/containments/desktop/package/contents/ui/FolderView.qml b/containments/desktop/package/contents/ui/FolderView.qml
+index 2755087ac3825d9ad4864516878a46298e3ffd6e..0ef83e75b2e4e37b75755a59840017dc24cb80a0 100644
+--- a/containments/desktop/package/contents/ui/FolderView.qml
++++ b/containments/desktop/package/contents/ui/FolderView.qml
+@@ -11,6 +11,7 @@ import QtQml
+ 
+ import org.kde.plasma.plasmoid
+ import org.kde.kirigami as Kirigami
++import org.kde.ksvg as KSvg
+ import org.kde.plasma.components as PlasmaComponents
+ import org.kde.kquickcontrolsaddons
+ 
+@@ -64,6 +65,9 @@ FocusScope {
+     property var history: []
+     property var lastPosition: null
+     property bool goingBack: false
++    // Positioner rows of the items being dragged, and the rows they would be dropped into.
++    property var draggedRows: []
++    property var dropTargetRows: []
+     readonly property bool krunnerAvailable: Folder.KRunnerChecker.krunnerAvailable
+     readonly property BackButtonItem backButton: backButtonLoader.item as BackButtonItem
+     property var dialog: null
+@@ -138,12 +142,31 @@ FocusScope {
+         } else {
+             hoveredItem = null;
+         }
++
++        // Dropping onto an item hands the drop to it, so it isn't placed in a cell.
++        if (!positioner.enabled || (item && !item.blank) || (dir.dragging && dir.locked)) {
++            dropTargetRows = [];
++            return;
++        }
++
++        // FolderModel::move() is given the drop position in the coordinates of the drop area.
++        const dropPos = mapToItem(root.fullRepresentationItem, x, y);
++
++        if (dir.dragging) {
++            const moves = gridView.dropMoves(dropPos.x, dropPos.y, draggedRows).moves;
++            const movedRows = moves.filter((row, i) => i % 2 === 0);
++            dropTargetRows = [...positioner.landingRows(moves), ...draggedRows.filter(row => !movedRows.includes(row))];
++        } else {
++            dropTargetRows = positioner.landingRows(gridView.dropMoves(dropPos.x, dropPos.y, [-1]).moves);
++        }
+     }
+ 
+     function endDragMove() {
+         if (hoveredItem && !hoveredItem.popupDialog) {
+             hoveredItem = null;
+         }
++
++        dropTargetRows = [];
+     }
+ 
+     function dropItemAt(pos) {
+@@ -784,6 +807,129 @@ FocusScope {
+                     return safeItemAt(x, y)?.index ?? -1;
+                 }
+ 
++                // The grid cell an item is moved to when dropped at x, y with the given cursor
++                // offset, and with free placement where it was dropped, in cells along and across stripes.
++                function dropTarget(x, y, offset) {
++                    const rows = (flow === GridView.FlowLeftToRight);
++                    const dropPos = mapToItem(contentItem, x, y);
++
++                    // The +(cellWidth / 2) is kept here to make it easier to drag items between cells.
++                    // Items without a drag image (new or from other apps) go in the cell under the pointer.
++                    let itemX = dropPos.x + offset.x + (dir.dragging ? cellWidth / 2 : 0);
++                    const itemY = dropPos.y + offset.y + (dir.dragging ? verticalDropHitscanOffset : 0);
++
++                    if (effectiveLayoutDirection === Qt.RightToLeft) {
++                        itemX -= (rows ? contentX : originX);
++                        itemX = (rows ? width : contentItem.width) - itemX;
++                    }
++
++                    let col = rows ? Math.floor(itemX / cellWidth) : Math.floor(itemY / cellHeight);
++                    let row = rows ? Math.floor(itemY / cellHeight) : Math.floor(itemX / cellWidth);
++
++                    // The item may have been dropped outside of the grid (e.g. past
++                    // the screen edge), so move it to the nearest cell inside it
++                    col = Math.max(0, Math.min(col, positioner.perStripe - 1));
++                    row = Math.max(0, row);
++
++                    let position = null;
++                    if (freePlacement) {
++                        const x = itemX / cellWidth - 0.5;
++                        const y = (dropPos.y + offset.y) / cellHeight;
++                        position = rows ? Qt.point(x, y) : Qt.point(y, x);
++                    }
++
++                    return {col, row, position};
++                }
++
++                // The from/to pairs for Positioner::move() when the items in the given rows
++                // are dropped at x, y, and the free positions of the dropped items. A from
++                // of -1 stands for an item that is not there yet.
++                function dropMoves(x, y, rows) {
++                    let moves = [];
++                    let freePositions = [];
++                    let targets = [];
++                    let firstRow = Infinity;
++                    let lastRow = -1;
++
++                    for (const from of rows) {
++                        const offset = from === -1 ? Qt.point(0, 0) : dir.dragCursorOffset(positioner.map(from));
++
++                        if (offset.x === -1) {
++                            continue;
++                        }
++
++                        const target = dropTarget(x, y, offset);
++                        firstRow = Math.min(firstRow, target.row);
++                        lastRow = Math.max(lastRow, target.row);
++                        targets.push({from, target});
++                    }
++
++                    // Move the items up together rather than adding rows below the
++                    // visible ones, which would make the view scrollable
++                    const rowsShown = Math.max(positioner.optimalStripes, Math.ceil(positioner.rowCount() / positioner.perStripe));
++                    const shift = Math.max(0, Math.min(lastRow - rowsShown + 1, firstRow));
++
++                    for (const {from, target} of targets) {
++                        let to = ((target.row - shift) * positioner.perStripe) + target.col;
++
++                        if (target.position) {
++                            // Shifted up together with the grid cells
++                            const position = Qt.point(target.position.x, target.position.y - shift);
++                            const freeRow = positioner.nearestFreeRow(from, position);
++                            if (freeRow !== -1) {
++                                to = freeRow;
++                            }
++                            freePositions.push({from, position});
++                        }
++
++                        if (from !== to) {
++                            moves.push(from, to);
++                        }
++                    }
++
++                    return {moves, freePositions};
++                }
++
++                function cellRect(index) {
++                    const rows = (flow === GridView.FlowLeftToRight);
++                    const stripe = Math.floor(index / positioner.perStripe);
++                    const col = index % positioner.perStripe;
++                    let x = (rows ? col : stripe) * cellWidth;
++                    const y = (rows ? stripe : col) * cellHeight;
++
++                    if (effectiveLayoutDirection === Qt.RightToLeft) {
++                        x = (rows ? width + contentX : contentItem.width + originX) - x - cellWidth;
++                    }
++
++                    return Qt.rect(x, y, cellWidth, cellHeight);
++                }
++
++                Repeater {
++                    parent: gridView.contentItem
++                    model: {
++                        const newItemPos = dir.newItemPosition;
++                        if (positioner.enabled && newItemPos.x >= 0) {
++                            const moves = gridView.dropMoves(newItemPos.x, newItemPos.y, [-1]).moves;
++                            return [...main.dropTargetRows, ...positioner.landingRows(moves)];
++                        }
++                        return main.dropTargetRows;
++                    }
++
++                    KSvg.FrameSvgItem {
++                        required property int modelData
++                        readonly property rect cell: gridView.cellRect(modelData)
++
++                        x: cell.x + Kirigami.Units.smallSpacing
++                        y: cell.y + Kirigami.Units.smallSpacing
++                        z: -1
++                        width: cell.width - (Kirigami.Units.smallSpacing * 2)
++                        height: Math.min(cell.height, gridView.iconSize + (Kirigami.Units.gridUnit * Plasmoid.configuration.textLines) + (Kirigami.Units.smallSpacing * 3)) - (Kirigami.Units.smallSpacing * 2)
++
++                        imagePath: "widgets/viewitem"
++                        prefix: "hover"
++                    }
++                }
++
+                 PlasmaComponents.ScrollBar.vertical: PlasmaComponents.ScrollBar {
+                     id: verticalScrollBar
+                 }
+@@ -1356,6 +1502,18 @@ FocusScope {
+                 }
+             }
+ 
++            onDraggingChanged: {
++                let rows = [];
++                if (dragging) {
++                    for (let i = 0; i < gridView.count; i++) {
++                        if (!positioner.isBlank(i) && isSelected(positioner.map(i))) {
++                            rows.push(i);
++                        }
++                    }
++                }
++                main.draggedRows = rows;
++            }
++
+             onPopupMenuAboutToShow: (dropJob, mimeData, x, y) => {
+                 if (Plasmoid.isContainment && !Plasmoid.immutable) {
+                     root.processMimeData(mimeData, x, y, dropJob);
+@@ -1384,90 +1542,9 @@ FocusScope {
+                 if (!positioner.enabled) {
+                     return;
+                 }
+-                const rows = (gridView.flow === GridView.FlowLeftToRight);
+-                const dropPos = gridView.mapToItem(gridView.contentItem, x, y);
+-                const leftEdge = Math.min(gridView.contentX, gridView.originX);
+ 
+-                let moves = []
+-                let freePositions = [];
+-                let targets = []
+-                let itemX = -1;
+-                let itemY = -1;
+-                let col = -1;
+-                let row = -1;
+-                let from = -1;
+-                let to = -1;
+-                let firstRow = Infinity;
+-                let lastRow = -1;
+-
+-                for (let i = 0; i < urls.length; i++) {
+-                    from = positioner.indexForUrl(urls[i]);
+-
+-                    if (from === -1) {
+-                        continue;
+-                    }
+-
+-                    let offset = dir.dragCursorOffset(positioner.map(from));
+-
+-                    if (offset.x === -1) {
+-                        continue;
+-                    }
+-
+-                    // The +(gridView.cellWidth / 2) is kept here to make it easier to drag items between cells.
+-                    itemX = dropPos.x + offset.x + (gridView.cellWidth / 2);
+-                    itemY = dropPos.y + offset.y + gridView.verticalDropHitscanOffset;
+-
+-
+-                    if (gridView.effectiveLayoutDirection === Qt.RightToLeft) {
+-                        itemX -= (rows ? gridView.contentX : gridView.originX);
+-                        itemX = (rows ? gridView.width : gridView.contentItem.width) - itemX;
+-                    }
+-
+-                    col = rows ? Math.floor(itemX / gridView.cellWidth) : Math.floor(itemY / gridView.cellHeight);
+-                    row = rows ? Math.floor(itemY / gridView.cellHeight) : Math.floor(itemX / gridView.cellWidth);
+-
+-
+-                    // The item may have been dropped outside of the grid (e.g. past
+-                    // the screen edge), so move it to the nearest cell inside it
+-                    col = Math.max(0, Math.min(col, positioner.perStripe - 1));
+-                    row = Math.max(0, row);
+-                    firstRow = Math.min(firstRow, row);
+-                    lastRow = Math.max(lastRow, row);
+-
+-                    let position = null;
+-                    if (gridView.freePlacement) {
+-                        // Where the item was dropped, in cells along and across stripes
+-                        const x = itemX / gridView.cellWidth - 0.5;
+-                        const y = (dropPos.y + offset.y) / gridView.cellHeight;
+-                        position = rows ? Qt.point(x, y) : Qt.point(y, x);
+-                    }
+-
+-                    targets.push({from, col, row, url: urls[i], position});
+-                }
+-
+-                // Move the items up together rather than adding rows below the
+-                // visible ones, which would make the view scrollable
+-                const rowsShown = Math.max(positioner.optimalStripes, Math.ceil(positioner.rowCount() / positioner.perStripe));
+-                const shift = Math.max(0, Math.min(lastRow - rowsShown + 1, firstRow));
+-
+-                for (const target of targets) {
+-                    to = ((target.row - shift) * positioner.perStripe) + target.col;
+-
+-                    if (target.position) {
+-                        // Shifted up together with the grid cells
+-                        const position = Qt.point(target.position.x, target.position.y - shift);
+-                        const freeRow = positioner.nearestFreeRow(target.from, position);
+-                        if (freeRow !== -1) {
+-                            to = freeRow;
+-                        }
+-                        freePositions.push({url: target.url, position: position});
+-                    }
+-
+-                    if (target.from !== to) {
+-                        moves.push(target.from);
+-                        moves.push(to);
+-                    }
+-                }
++                const froms = urls.map(url => positioner.indexForUrl(url));
++                const {moves, freePositions} = gridView.dropMoves(x, y, froms.filter(from => from !== -1));
+ 
+                 if (moves.length) {
+                     // Update also the currentIndex, otherwise it
+@@ -1477,7 +1554,7 @@ FocusScope {
+                 }
+ 
+                 for (const item of freePositions) {
+-                    positioner.setFreePosition(item.url, item.position);
++                    positioner.setFreePosition(urls[froms.indexOf(item.from)], item.position);
+                 }
+ 
+                 main.generateDragImage(); // in case the user drags again
+diff --git a/containments/desktop/plugins/folder/foldermodel.cpp b/containments/desktop/plugins/folder/foldermodel.cpp
+index e01dd8160f77646537d777b8864e3418ca1b199f..1638dbcacf1bd2f71e95ed3dcfe9ef81a91fb66f 100644
+--- a/containments/desktop/plugins/folder/foldermodel.cpp
++++ b/containments/desktop/plugins/folder/foldermodel.cpp
+@@ -2597,6 +2597,14 @@ void FolderModel::createActions()
+     connect(m_newMenu, &KNewFileMenu::fileCreated, this, &FolderModel::newFileMenuItemCreated);
+     connect(m_newMenu, &KNewFileMenu::directoryCreationRejected, this, &FolderModel::newFileMenuItemRejected);
+     connect(m_newMenu, &KNewFileMenu::fileCreationRejected, this, &FolderModel::newFileMenuItemRejected);
++    connect(m_newMenu->menu(), &QMenu::aboutToShow, this, [this] {
++        m_newMenuShown = true;
++        Q_EMIT newItemPositionChanged();
++    });
++    connect(m_newMenu->menu(), &QMenu::aboutToHide, this, [this] {
++        m_newMenuShown = false;
++        Q_EMIT newItemPositionChanged();
++    });
+ 
+     m_actionCollection.addAction(QStringLiteral("newMenu"), m_newMenu);
+ 
+@@ -3216,9 +3224,19 @@ void FolderModel::setCreatingNewItems(bool enabled)
+     if (m_creatingNewItems != enabled) {
+         m_creatingNewItems = enabled;
+         Q_EMIT creatingNewItemsChanged();
++        Q_EMIT newItemPositionChanged();
+     }
+ }
+ 
++QPoint FolderModel::newItemPosition() const
++{
++    if (!(m_newMenuShown || m_creatingNewItems) || m_menuPosition.isNull() || !m_usedByContainment || m_screenMapper->sharedDesktops()) {
++        return QPoint(-1, -1);
++    }
++
++    return localMenuPosition();
++}
++
+ bool FolderModel::showHiddenFiles() const
+ {
+     return m_showHiddenFiles;
+diff --git a/containments/desktop/plugins/folder/foldermodel.h b/containments/desktop/plugins/folder/foldermodel.h
+index 54877857a8d3d70f6cdbcc98a651f2effccc91fd..624a8ec7dfdd08efe27ea0359eaa6d03f010e132 100644
+--- a/containments/desktop/plugins/folder/foldermodel.h
++++ b/containments/desktop/plugins/folder/foldermodel.h
+@@ -131,6 +131,7 @@ class FolderModel : public QSortFilterProxyModel, public QQmlParserStatus
+     Q_PROPERTY(bool showHiddenFiles READ showHiddenFiles WRITE setShowHiddenFiles NOTIFY showHiddenFilesChanged)
+     Q_PROPERTY(bool showDevices READ showDevices WRITE setShowDevices NOTIFY showDevicesChanged)
+     Q_PROPERTY(bool creatingNewItems READ creatingNewItems NOTIFY creatingNewItemsChanged)
++    Q_PROPERTY(QPoint newItemPosition READ newItemPosition NOTIFY newItemPositionChanged)
+     Q_PROPERTY(int selectionCount READ selectionCount NOTIFY selectionCountChanged)
+     Q_PROPERTY(int newItemCount READ newItemCount NOTIFY newItemCountChanged)
+     Q_PROPERTY(bool useStacks READ useStacks WRITE setUseStacks NOTIFY useStacksChanged)
+@@ -248,6 +249,8 @@ public:
+     bool creatingNewItems() const;
+     void setCreatingNewItems(bool enabled);
+ 
++    QPoint newItemPosition() const;
++
+     bool useStacks() const;
+     void setUseStacks(bool enable);
+ 
+@@ -371,6 +374,7 @@ Q_SIGNALS:
+     void selectionDone();
+     void sharedRubberBandChanged(const QRectF &globalRect, bool toggle);
+     void creatingNewItemsChanged() const;
++    void newItemPositionChanged() const;
+     void selectionCountChanged() const;
+     void newItemCountChanged() const;
+     void itemDeleted(const QUrl &url);
+@@ -488,6 +492,7 @@ private:
+     bool m_complete;
+     QPoint m_menuPosition;
+     bool m_creatingNewItems = false;
++    bool m_newMenuShown = false;
+     QSet<QUrl> m_newItems;
+     bool m_trackNewItems = false;
+ 
+diff --git a/containments/desktop/plugins/folder/positioner.cpp b/containments/desktop/plugins/folder/positioner.cpp
+index cba18618f351ee1c21d0a0701367c8af9230332d..eebdd518891df1aba8521f6cc855927795733cf8 100644
+--- a/containments/desktop/plugins/folder/positioner.cpp
++++ b/containments/desktop/plugins/folder/positioner.cpp
+@@ -490,23 +490,9 @@ QPointF Positioner::offsetWithinView(int row, QPointF offset) const
+     return offset;
+ }
+ 
+-int Positioner::move(const QVariantList &moves, bool save)
++QList<Positioner::RowMove> Positioner::resolveMoves(const QVariantList &moves, QList<int> &toIndices, QVariantList &sourceRows) const
+ {
+-    struct RowMove {
+-        int from;
+-        int to;
+-        int sourceRow;
+-    };
+-
+-    // Don't allow moves while listing.
+-    if (m_folderModel->status() == FolderModel::Listing) {
+-        m_deferMovePositions.append(moves);
+-        return -1;
+-    }
+-
+     QList<int> fromIndices;
+-    QList<int> toIndices;
+-    QVariantList sourceRows;
+     QList<RowMove> actualMoves;
+ 
+     const int oldCount = rowCount();
+@@ -553,18 +539,13 @@ int Positioner::move(const QVariantList &moves, bool save)
+         }
+     }
+ 
+-    int newEnd = oldCount - 1;
+-    int maxTo = -1;
+-    QSet<int> toBeRemoved;
+-
+-    // NOTE: this is the same code repeated twice: first it "tries" the move to see what the final count would look like to know if there would be rows
+-    // insertions or removals. then do it for real enclosed in beginRemoveRows/endRemoveRows or beginInsertRows/endRemoveRows
+     for (int i = 0; i < fromIndices.count(); ++i) {
+         const int from = fromIndices[i];
+         int to = toIndices[i];
+         const int sourceRow = sourceRows[i].toInt();
+ 
+-        if (sourceRow == -1 || from == to) {
++        // a from of -1 is an item that is not there yet: it is placed like the others but nothing is moved
++        if ((sourceRow == -1 && from != -1) || from == to) {
+             continue;
+         }
+ 
+@@ -587,19 +568,54 @@ int Positioner::move(const QVariantList &moves, bool save)
+ 
+         toIndices[i] = to;
+ 
+-        if (toBeRemoved.contains(to)) {
+-            toBeRemoved.remove(to);
++        if (sourceRow != -1) {
++            actualMoves.append({from, to, sourceRow});
++        }
++    }
++
++    return actualMoves;
++}
++
++QList<int> Positioner::landingRows(const QVariantList &moves) const
++{
++    QList<int> toIndices;
++    QVariantList sourceRows;
++    resolveMoves(moves, toIndices, sourceRows);
++    return toIndices;
++}
++
++int Positioner::move(const QVariantList &moves, bool save)
++{
++    // Don't allow moves while listing.
++    if (m_folderModel->status() == FolderModel::Listing) {
++        m_deferMovePositions.append(moves);
++        return -1;
++    }
++
++    QList<int> toIndices;
++    QVariantList sourceRows;
++    const QList<RowMove> actualMoves = resolveMoves(moves, toIndices, sourceRows);
++
++    const int oldCount = rowCount();
++    int newEnd = oldCount - 1;
++    int maxTo = -1;
++    QSet<int> toBeRemoved;
++
++    // NOTE: this "tries" the moves to see what the final count would look like to know if there would be rows
++    // insertions or removals. then they are done for real enclosed in beginRemoveRows/endRemoveRows or beginInsertRows/endRemoveRows
++    for (const RowMove &move : actualMoves) {
++        if (toBeRemoved.contains(move.to)) {
++            toBeRemoved.remove(move.to);
+         }
+ 
+-        if (from == newEnd) {
++        if (move.from == newEnd) {
+             for (int i = oldCount - 1; i >= 0 && (isBlank(i) || toBeRemoved.contains(i)); --i) {
+                 newEnd = i;
+             }
+             toBeRemoved.insert(newEnd);
+         }
+-        maxTo = std::max(maxTo, to);
++        maxTo = std::max(maxTo, move.to);
+         newEnd = std::max(newEnd, maxTo);
+-        actualMoves.append({from, to, sourceRow});
+     }
+ 
+     if (newEnd < oldCount - 1) {
+diff --git a/containments/desktop/plugins/folder/positioner.h b/containments/desktop/plugins/folder/positioner.h
+index 12566aebda9c30b61cb1dd45d61b023d3581b61d..c8fbf11c3d16740021b347a69cfbea14a18e9625 100644
+--- a/containments/desktop/plugins/folder/positioner.h
++++ b/containments/desktop/plugins/folder/positioner.h
+@@ -111,6 +111,13 @@ public:
+      */
+     Q_INVOKABLE int move(const QVariantList &moves, bool save = true);
+ 
++    /**
++     * The rows the items would end up in if move() was called with
++     * the same list, without moving them. A from index of -1 stands
++     * for an item that is not in the model yet.
++     */
++    Q_INVOKABLE QList<int> landingRows(const QVariantList &moves) const;
++
+     QHash<int, QByteArray> roleNames() const override;
+ 
+     QModelIndex index(int row, int column, const QModelIndex &parent = QModelIndex()) const override;
+@@ -164,6 +171,15 @@ private Q_SLOTS:
+     void onListingCompleted(const QList<QUrl> &urls);
+ 
+ private:
++    struct RowMove {
++        int from;
++        int to;
++        int sourceRow;
++    };
++
++    // Resolves the from/to pairs of move() into the rows the items end up in
++    // and the moves that change something
++    QList<RowMove> resolveMoves(const QVariantList &moves, QList<int> &toIndices, QVariantList &sourceRows) const;
+     void initMaps(int size = -1);
+     void updateMaps(int proxyIndex, int sourceIndex);
+     int firstRow() const;
+

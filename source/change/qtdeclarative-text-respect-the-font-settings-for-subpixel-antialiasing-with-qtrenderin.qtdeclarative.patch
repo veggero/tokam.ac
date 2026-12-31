@@ -1,0 +1,248 @@
+From 0d0fc58f1a13a05027027b3b9b0d678ce8b35284 Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Tue, 22 Dec 2026 13:32:35 +0000
+Subject: [PATCH] Text: Respect the font settings for subpixel antialiasing with QtRendering
+
+Text with QtRendering was always drawn with subpixel antialiasing, unless
+QSG_DISTANCEFIELD_ANTIALIASING was set or OpenGL ES is used. The settings
+of the system and QFont::NoSubpixelAntialias had no effect, so it did not
+match text with NativeRendering and text in widgets.
+
+Take the decision from the font engine, like QSGTextMaskMaterial does for
+native text. The environment variable still has priority.
+
+Recycled nodes were reset to gray antialiasing, regardless of what they
+were created with, so the look of a text could change together with its
+contents. Reset them to the default instead.
+
+[ChangeLog][QtQuick][Text] Text with QtRendering now follows the font
+settings of the system and QFont::NoSubpixelAntialias when it decides if
+subpixel antialiasing is used.
+---
+diff --git a/src/quick/scenegraph/qsgdefaultcontext.cpp b/src/quick/scenegraph/qsgdefaultcontext.cpp
+index 39ac88134206c552aaac3fe48205e20d97423cc6..c59941c855827b90f935c7af0d981e2b3724be2a 100644
+--- a/src/quick/scenegraph/qsgdefaultcontext.cpp
++++ b/src/quick/scenegraph/qsgdefaultcontext.cpp
+@@ -56,7 +56,7 @@ QSGDefaultContext::QSGDefaultContext(QObject *parent)
+     : QSGContext (parent)
+     , m_antialiasingMethod(QSGContext::UndecidedAntialiasing)
+     , m_distanceFieldDisabled(qmlDisableDistanceField())
+-    , m_distanceFieldAntialiasing(QSGGlyphNode::HighQualitySubPixelAntialiasing)
++    , m_distanceFieldAntialiasing(QSGGlyphNode::DefaultAntialiasing)
+     , m_distanceFieldAntialiasingDecided(false)
+ {
+     if (Q_UNLIKELY(!qEnvironmentVariableIsEmpty("QSG_DISTANCEFIELD_ANTIALIASING"))) {
+@@ -169,9 +169,7 @@ QSGGlyphNode *QSGDefaultContext::createGlyphNode(QSGRenderContext *rc,
+     } else if (renderType == QSGTextNode::NativeRendering) {
+         return new QSGDefaultGlyphNode(rc);
+     } else {
+-        QSGDistanceFieldGlyphNode *node = new QSGDistanceFieldGlyphNode(rc);
+-        node->setPreferredAntialiasingMode(m_distanceFieldAntialiasing);
+-        return node;
++        return new QSGDistanceFieldGlyphNode(rc, m_distanceFieldAntialiasing);
+     }
+ }
+ 
+diff --git a/src/quick/scenegraph/qsgdistancefieldglyphnode.cpp b/src/quick/scenegraph/qsgdistancefieldglyphnode.cpp
+index 0848b294be4a6c400d50bfa4ceae44b5a0f7f35c..963624a5adedc967687f68fd180b1efd45650839 100644
+--- a/src/quick/scenegraph/qsgdistancefieldglyphnode.cpp
++++ b/src/quick/scenegraph/qsgdistancefieldglyphnode.cpp
+@@ -5,6 +5,8 @@
+ #include "qsgdistancefieldglyphnode_p.h"
+ #include "qsgdistancefieldglyphnode_p_p.h"
+ #include <QtQuick/private/qsgcontext_p.h>
++#include <QtGui/private/qfontengine_p.h>
++#include <QtGui/private/qrawfont_p.h>
+ 
+ QT_BEGIN_NAMESPACE
+ 
+@@ -13,7 +15,8 @@ Q_LOGGING_CATEGORY(lcSgText, "qt.scenegraph.text")
+ // all SG glyph vertices and indices; only for qCDebug metrics
+ static std::atomic<qint64> s_totalAllocation = 0;
+ 
+-QSGDistanceFieldGlyphNode::QSGDistanceFieldGlyphNode(QSGRenderContext *context)
++QSGDistanceFieldGlyphNode::QSGDistanceFieldGlyphNode(QSGRenderContext *context,
++                                                     AntialiasingMode defaultMode)
+     : QSGGlyphNode(QSGTextNode::QtRendering)
+     , m_glyphNodeType(RootGlyphNode)
+     , m_context(context)
+@@ -21,7 +24,8 @@ QSGDistanceFieldGlyphNode::QSGDistanceFieldGlyphNode(QSGRenderContext *context)
+     , m_glyph_cache(nullptr)
+     , m_geometry(QSGGeometry::defaultAttributes_TexturedPoint2D(), 0)
+     , m_style(QQuickText::Normal)
+-    , m_antialiasingMode(GrayAntialiasing)
++    , m_defaultAntialiasingMode(defaultMode)
++    , m_antialiasingMode(defaultMode)
+     , m_texture(nullptr)
+     , m_renderTypeQuality(-1)
+     , m_dirtyGeometry(false)
+@@ -67,7 +71,7 @@ void QSGDistanceFieldGlyphNode::recycle()
+     m_glyphs = QGlyphRun{};
+     m_geometry.allocate(0, 0); // Shrink
+     m_style = QQuickText::Normal;
+-    m_antialiasingMode = GrayAntialiasing;
++    m_antialiasingMode = m_defaultAntialiasingMode;
+     m_boundingRect = QRectF{};
+     m_renderTypeQuality = -1;
+     m_dirtyGeometry = true;
+@@ -328,12 +332,12 @@ void QSGDistanceFieldGlyphNode::updateGeometry()
+                 qCDebug(lcSgText) << "subNodeGlyphRun has" << len << "positions:"
+                                   << *(ite->positions.constData() + i) << "->" << *(ite->positions.constData() + i + len - 1);
+ 
+-                QSGDistanceFieldGlyphNode *subNode = new QSGDistanceFieldGlyphNode(m_context);
++                QSGDistanceFieldGlyphNode *subNode =
++                        new QSGDistanceFieldGlyphNode(m_context, m_antialiasingMode);
+                 subNode->setGlyphNodeType(SubGlyphNode);
+                 subNode->setColor(m_color);
+                 subNode->setStyle(m_style);
+                 subNode->setStyleColor(m_styleColor);
+-                subNode->setPreferredAntialiasingMode(m_antialiasingMode);
+                 subNode->setRenderTypeQuality(m_renderTypeQuality);
+                 subNode->setGlyphs(m_originalPosition, subNodeGlyphRun);
+                 subNode->update();
+@@ -358,12 +362,27 @@ void QSGDistanceFieldGlyphNode::updateGeometry()
+     m_material->setTexture(m_texture);
+ }
+ 
++QSGGlyphNode::AntialiasingMode QSGDistanceFieldGlyphNode::effectiveAntialiasingMode() const
++{
++    if (m_antialiasingMode != DefaultAntialiasing)
++        return m_antialiasingMode;
++
++    // The font engine knows the settings of the system and of the font. Use the same type of
++    // antialiasing as for text which is rendered natively, see QSGTextMaskMaterial.
++    const QRawFont font = m_glyphs.rawFont();
++    const auto *fontEngine = QRawFontPrivate::get(font)->fontEngine;
++    const auto glyphFormat = fontEngine ? fontEngine->glyphFormat : QFontEngine::Format_None;
++    return glyphFormat == QFontEngine::Format_None || glyphFormat == QFontEngine::Format_A32
++            ? HighQualitySubPixelAntialiasing
++            : GrayAntialiasing;
++}
++
+ void QSGDistanceFieldGlyphNode::updateMaterial()
+ {
+     delete m_material;
+ 
+     if (m_style == QQuickText::Normal) {
+-        switch (m_antialiasingMode) {
++        switch (effectiveAntialiasingMode()) {
+         case HighQualitySubPixelAntialiasing:
+             m_material = new QSGHiQSubPixelDistanceFieldTextMaterial;
+             break;
+diff --git a/src/quick/scenegraph/qsgdistancefieldglyphnode_p.h b/src/quick/scenegraph/qsgdistancefieldglyphnode_p.h
+index 471027a8165995978fc8363dba36b53c2e4c3177..17c269d467595fdc20facb3c9f2986c847132af0 100644
+--- a/src/quick/scenegraph/qsgdistancefieldglyphnode_p.h
++++ b/src/quick/scenegraph/qsgdistancefieldglyphnode_p.h
+@@ -31,7 +31,7 @@ class QSGDistanceFieldTextMaterial;
+ class QSGDistanceFieldGlyphNode : public QSGGlyphNode, public QSGDistanceFieldGlyphConsumer
+ {
+ public:
+-    QSGDistanceFieldGlyphNode(QSGRenderContext *context);
++    QSGDistanceFieldGlyphNode(QSGRenderContext *context, AntialiasingMode defaultMode);
+     ~QSGDistanceFieldGlyphNode();
+ 
+     QPointF baseLine() const override { return m_baseLine; }
+@@ -62,6 +62,7 @@ private:
+     void cleanup();
+     void setGlyphNodeType(DistanceFieldGlyphNodeType type) { m_glyphNodeType = type; }
+     void updateMaterial();
++    AntialiasingMode effectiveAntialiasingMode() const;
+ 
+     DistanceFieldGlyphNodeType m_glyphNodeType;
+     QColor m_color;
+@@ -75,6 +76,7 @@ private:
+     QSGGeometry m_geometry;
+     QQuickText::TextStyle m_style;
+     QColor m_styleColor;
++    const AntialiasingMode m_defaultAntialiasingMode;
+     AntialiasingMode m_antialiasingMode;
+     QRectF m_boundingRect;
+     const QSGDistanceFieldGlyphCache::Texture *m_texture;
+diff --git a/tests/auto/quick/qquicktext/tst_qquicktext.cpp b/tests/auto/quick/qquicktext/tst_qquicktext.cpp
+index bec5d0ef46ea1fc33fe1c81d84f14881b12ae6b9..8fa51a30b045bc6e4552b45edb5e4e85d96a1125 100644
+--- a/tests/auto/quick/qquicktext/tst_qquicktext.cpp
++++ b/tests/auto/quick/qquicktext/tst_qquicktext.cpp
+@@ -195,6 +195,9 @@ private slots:
+     void styledTextDirectionNoExtraSignal_data();
+     void styledTextDirectionNoExtraSignal();
+ 
++    void qtRenderingAntialiasing_data();
++    void qtRenderingAntialiasing();
++
+     void distanceFieldExcessiveGlyphSize();
+     void glyphCacheMultipleTextures();
+ 
+@@ -5634,6 +5637,72 @@ void tst_qquicktext::styledTextDirectionNoExtraSignal()
+     QCOMPARE(spy.count(), expectedSignalCount);
+ }
+ 
++void tst_qquicktext::qtRenderingAntialiasing_data()
++{
++    QTest::addColumn<QFont::StyleStrategy>("styleStrategy");
++    QTest::newRow("default") << QFont::PreferDefault;
++    QTest::newRow("no subpixel") << QFont::NoSubpixelAntialias;
++}
++
++void tst_qquicktext::qtRenderingAntialiasing()
++{
++    QFETCH(QFont::StyleStrategy, styleStrategy);
++
++    SKIP_IF_NO_WINDOW_GRAB;
++    if (qmlDisableDistanceField())
++        QSKIP("Distance fields are disabled");
++    if (qEnvironmentVariableIsSet("QSG_DISTANCEFIELD_ANTIALIASING"))
++        QSKIP("The type of antialiasing is set by QSG_DISTANCEFIELD_ANTIALIASING");
++
++    QQuickView window;
++    window.resize(400, 200);
++    window.show();
++    QVERIFY(QTest::qWaitForWindowExposed(&window));
++    if (!QSGRendererInterface::isApiRhiBased(QQuickWindow::graphicsApi()))
++        QSKIP("Not running with QRhi");
++#if QT_CONFIG(opengl)
++    if (QQuickWindow::graphicsApi() == QSGRendererInterface::OpenGL
++            && QOpenGLContext::openGLModuleType() == QOpenGLContext::LibGLES) {
++        QSKIP("Subpixel antialiasing is not used with OpenGL ES");
++    }
++#endif
++
++    QQuickText text(window.contentItem());
++    QFont font = text.font();
++    font.setPixelSize(30);
++    font.setStyleStrategy(styleStrategy);
++    text.setFont(font);
++
++    // Text is black on white, so there are only colors with subpixel antialiasing.
++    const auto isColored = [&window]() {
++        const QImage image = window.grabWindow().convertToFormat(QImage::Format_RGB32);
++        bool hasText = false;
++        for (int y = 0; y < image.height(); ++y) {
++            for (int x = 0; x < image.width(); ++x) {
++                const QRgb pixel = image.pixel(x, y);
++                if (qRed(pixel) != qGreen(pixel) || qRed(pixel) != qBlue(pixel))
++                    return true;
++                hasText |= qRed(pixel) < 128;
++            }
++        }
++        [&] { QVERIFY(hasText); }();
++        return false;
++    };
++
++    text.setText("Vowels");
++    text.setRenderType(QQuickText::NativeRendering);
++    const bool expected = isColored();
++    if (styleStrategy == QFont::NoSubpixelAntialias)
++        QVERIFY(!expected);
++
++    text.setRenderType(QQuickText::QtRendering);
++    QCOMPARE(isColored(), expected);
++
++    // This reuses the nodes for the previous text.
++    text.setText("Avowed");
++    QCOMPARE(isColored(), expected);
++}
++
+ void tst_qquicktext::distanceFieldExcessiveGlyphSize()
+ {
+     SKIP_IF_NO_WINDOW_GRAB;
+

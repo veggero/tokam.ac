@@ -1,0 +1,2386 @@
+From 397c7a5717d944e2f672e2b07df09acca2d97b3b Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Tue, 29 Dec 2026 12:52:45 +0000
+Subject: [PATCH] applets/weather: One compact page with the hours and the days
+
+The current conditions, the details, the next hours and the next days are now
+together in one page as large as its contents: the hours in a row above the
+curve of the temperature, the days in a list with the range of their
+temperatures. On the desktop there are only the current conditions and the
+hours; everything else comes when the widget is made larger, and tabs are only
+used where the page doesn't fit.
+
+This replaces the two layouts with their cards. The graphs of the hours are
+still there as an option.
+---
+diff --git a/applets/weather/CMakeLists.txt b/applets/weather/CMakeLists.txt
+index 76cbebaa3195e35ba5bbf62351ffed04be571be8..1153bf9bc2e21793d07f54a4dd5e5fedcabd8a62 100644
+--- a/applets/weather/CMakeLists.txt
++++ b/applets/weather/CMakeLists.txt
+@@ -35,17 +35,14 @@ plasma_add_applet(org.kde.plasma.weather
+     QML_SOURCES
+         qml/CompactRepresentation.qml
+         qml/DetailsView.qml
+-        qml/HourlyForecastCards.qml
++        qml/HourlyForecast.qml
+         qml/HourlyForecastGraph.qml
+         qml/ForecastNavigation.qml
+-        qml/DayForecastCards.qml
++        qml/DayForecast.qml
+         qml/DayForecastGraph.qml
+         qml/FullRepresentation.qml
+-        qml/IconAndTextItem.qml
+         qml/main.qml
+         qml/WeatherPage.qml
+-        qml/StackedView.qml
+-        qml/TabbedView.qml
+         qml/WarningsPage.qml
+         qml/LocationHeader.qml
+         qml/TopPanel.qml
+@@ -53,8 +50,6 @@ plasma_add_applet(org.kde.plasma.weather
+         qml/config/ConfigUnits.qml
+         qml/config/ConfigWeatherStation.qml
+         qml/config/config.qml
+-        qml/cards/ForecastDelegate.qml
+-        qml/cards/HourlyForecastList.qml
+         qml/graph/ForecastGraph.qml
+         qml/graph/ForecastGraphLine.qml
+         qml/graph/ForecastGraphLabels.qml
+diff --git a/applets/weather/main.xml b/applets/weather/main.xml
+index 6d2a41e40dd0d599cd78ef3b6a94bd8212468394..54c015cc7137453b2497f763a33e64acc7dea08b 100644
+--- a/applets/weather/main.xml
++++ b/applets/weather/main.xml
+@@ -61,7 +61,7 @@ SPDX-License-Identifier: GPL-2.0-or-later
+     </entry>
+ 
+     <entry name="showHourlyTemperatureGraph" type="bool">
+-      <default>true</default>
++      <default>false</default>
+     </entry>
+     <entry name="showDayTemperatureGraph" type="bool">
+       <default>false</default>
+diff --git a/applets/weather/qml/CompactRepresentation.qml b/applets/weather/qml/CompactRepresentation.qml
+index ed7925648946082b799702014f448faeea61e5e3..2ce51684559332c72440f194e36a96af71200958 100644
+--- a/applets/weather/qml/CompactRepresentation.qml
++++ b/applets/weather/qml/CompactRepresentation.qml
+@@ -11,6 +11,7 @@ import QtQuick.Layouts
+ 
+ import org.kde.plasma.plasmoid
+ import org.kde.plasma.core as PlasmaCore
++import org.kde.plasma.extras as PlasmaExtras
+ import org.kde.kirigami as Kirigami
+ import org.kde.plasma.workspace.components as WorkspaceComponents
+ 
+@@ -94,13 +95,14 @@ Loader {
+     Component {
+         id: iconAndTextComponent
+ 
+-        IconAndTextItem {
+-            vertical: compactRoot.vertical
+-            iconSource: Plasmoid.icon
+-            fallback: Util.unknownWeatherIcon
+-            active: compactMouseArea.containsMouse
+-            text: compactRoot.isTemperaturePresent ? Util.temperatureToDisplayString(compactRoot.displayTemperatureUnit, compactRoot.lastObservation.temperature, compactRoot.metaData.temperatureUnit, true, false) : "";
+-            subText: compactRoot.showConditions ? (compactRoot.lastObservation?.currentConditions ?? "") : ""
++        PlasmaExtras.CompactContents {
++            icon: Plasmoid.icon
++            hovered: compactMouseArea.containsMouse
++            text: {
++                const temperature = Util.temperatureToDisplayString(compactRoot.displayTemperatureUnit, compactRoot.lastObservation.temperature, compactRoot.metaData.temperatureUnit, true, true);
++                const conditions = compactRoot.lastObservation.currentConditions;
++                return compactRoot.showConditions && conditions ? i18nc("weather condition + temperature", "%1 %2", conditions, temperature) : temperature;
++            }
+         }
+     }
+ }
+diff --git a/applets/weather/qml/DayForecast.qml b/applets/weather/qml/DayForecast.qml
+new file mode 100644
+index 0000000000000000000000000000000000000000..430a8356b3c9350487fe57486b1802dac7f83884
+--- /dev/null
++++ b/applets/weather/qml/DayForecast.qml
+@@ -0,0 +1,175 @@
++/*
++ * SPDX-FileCopyrightText: 2026 Niccolò Venerandi <niccolo@venerandi.com>
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++pragma ComponentBehavior: Bound
++
++import QtQuick
++import QtQuick.Layouts
++
++import org.kde.kirigami as Kirigami
++import org.kde.plasma.components as PlasmaComponents
++import org.kde.plasma.extras as PlasmaExtras
++
++import org.kde.plasma.weatherdata as WeatherData
++
++/* The next days below each other, with the lowest and the highest temperature as a part of those of all days. */
++ColumnLayout {
++    id: root
++
++    property var futureDays: null
++    property var futureDaysPoints: null
++    property var metaData: null
++
++    property int displayTemperatureUnit: 0
++    property int displayPrecipitationUnit: 0
++
++    spacing: 0
++
++    readonly property int daysCount: Math.min(futureDays?.columnCount() ?? 0, 7)
++
++    readonly property real minimum: Math.min(...lowTemperatures.filter(value => !isNaN(value)))
++    readonly property real maximum: Math.max(...highTemperatures.filter(value => !isNaN(value)))
++    readonly property list<real> lowTemperatures: Array.from({length: daysCount}, (_, day) => temperature(day, WeatherData.FutureDaysPoints.LowTemp))
++    readonly property list<real> highTemperatures: Array.from({length: daysCount}, (_, day) => temperature(day, WeatherData.FutureDaysPoints.HighTemp))
++
++    function temperature(day: int, row: int): real {
++        return futureDaysPoints?.displayTemperature(day, row) ?? futureDaysPoints?.displayTemperature(day, WeatherData.FutureDaysPoints.GeneralTemp) ?? NaN;
++    }
++
++    function temperatureText(value: real): string {
++        if (isNaN(value) || !metaData?.temperatureUnit) {
++            return i18nc("Short for no data available", "-");
++        }
++        return Util.temperatureToDisplayString(displayTemperatureUnit, value, metaData.temperatureUnit, true, true);
++    }
++
++    function dayText(day: int): string {
++        const date = futureDays.data(futureDays.index(WeatherData.FutureDays.Day, day), WeatherData.FutureDays.Timestamp);
++        return date.toDateString() === new Date().toDateString() ? i18nc("@label", "Today") : Qt.locale().toString(date, "ddd");
++    }
++
++    // The conditions of the day and of the night, with the precipitation
++    function conditionText(day: int): string {
++        const lines = [];
++        for (let row = 0; row < futureDays.rowCount(); ++row) {
++            const index = futureDays.index(row, day);
++            const condition = futureDays.data(index, WeatherData.FutureDays.Condition);
++            const probability = futureDays.data(index, WeatherData.FutureDays.ConditionProbability);
++            const precipitation = futureDays.data(index, WeatherData.FutureDays.Precipitation);
++            if (!condition) {
++                continue;
++            }
++            if (probability) {
++                lines.push(i18nc("certain weather condition (probability percentage)", "%1 (%2%)", condition, probability));
++            } else if (precipitation && metaData?.precipUnit) {
++                lines.push(i18nc("certain weather condition (amount of precipitation)", "%1 (%2)", condition, Util.valueToDisplayString(displayPrecipitationUnit, precipitation, metaData.precipUnit, 1)));
++            } else {
++                lines.push(condition);
++            }
++        }
++        return lines.join("\n");
++    }
++
++    function maximumWidth(texts: list<string>, metrics: FontMetrics): real {
++        return Math.ceil(Math.max(0, ...texts.map(text => metrics.advanceWidth(text))));
++    }
++
++    FontMetrics {
++        id: normalMetrics
++        font: Kirigami.Theme.defaultFont
++    }
++
++    FontMetrics {
++        id: boldMetrics
++        font.family: Kirigami.Theme.defaultFont.family
++        font.pointSize: Kirigami.Theme.defaultFont.pointSize
++        font.bold: true
++    }
++
++    Repeater {
++        model: root.daysCount
++
++        RowLayout {
++            id: row
++
++            required property int index
++
++            readonly property string condition: root.conditionText(index)
++            readonly property real lowTemperature: root.lowTemperatures[index]
++            readonly property real highTemperature: root.highTemperatures[index]
++
++            Layout.minimumHeight: Kirigami.Units.iconSizes.smallMedium + Kirigami.Units.smallSpacing
++            spacing: Kirigami.Units.largeSpacing
++
++            Accessible.role: Accessible.ListItem
++            Accessible.name: `${dayLabel.text}: ${highLabel.text}, ${lowLabel.text}, ${condition}`
++
++            PlasmaComponents.ToolTip.text: condition
++            PlasmaComponents.ToolTip.visible: hoverHandler.hovered && condition.length > 0
++            PlasmaComponents.ToolTip.delay: Kirigami.Units.toolTipDelay
++
++            HoverHandler {
++                id: hoverHandler
++            }
++
++            PlasmaComponents.Label {
++                id: dayLabel
++                Layout.preferredWidth: root.maximumWidth(Array.from({length: root.daysCount}, (_, day) => root.dayText(day)), normalMetrics)
++                text: root.dayText(row.index)
++                textFormat: Text.PlainText
++            }
++
++            Kirigami.Icon {
++                implicitWidth: Kirigami.Units.iconSizes.smallMedium
++                implicitHeight: Kirigami.Units.iconSizes.smallMedium
++                source: Util.symbolicIcon(root.futureDays.data(root.futureDays.index(WeatherData.FutureDays.Day, row.index), WeatherData.FutureDays.ConditionIcon)
++                    || root.futureDays.data(root.futureDays.index(WeatherData.FutureDays.Night, row.index), WeatherData.FutureDays.ConditionIcon) || "")
++            }
++
++            PlasmaExtras.DescriptiveLabel {
++                id: lowLabel
++                Layout.preferredWidth: root.maximumWidth(root.lowTemperatures.map(root.temperatureText), normalMetrics)
++                horizontalAlignment: Text.AlignRight
++                text: root.temperatureText(row.lowTemperature)
++                textFormat: Text.PlainText
++            }
++
++            Item {
++                Layout.fillWidth: true
++                Layout.minimumWidth: Kirigami.Units.gridUnit * 3
++                implicitHeight: Kirigami.Units.smallSpacing
++
++                Rectangle {
++                    anchors.fill: parent
++                    radius: height / 2
++                    color: Kirigami.Theme.textColor
++                    opacity: 0.1
++                }
++
++                Rectangle {
++                    readonly property real pixelsPerDegree: parent.width / Math.max(root.maximum - root.minimum, 1)
++
++                    anchors.left: parent.left
++                    anchors.leftMargin: (row.lowTemperature - root.minimum) * pixelsPerDegree
++                    // One temperature is still a dot
++                    width: Math.max((row.highTemperature - row.lowTemperature) * pixelsPerDegree, height)
++                    height: parent.height
++                    radius: height / 2
++                    color: Kirigami.Theme.highlightColor
++                    visible: !isNaN(row.lowTemperature) && !isNaN(row.highTemperature)
++                }
++            }
++
++            PlasmaComponents.Label {
++                id: highLabel
++                Layout.preferredWidth: root.maximumWidth(root.highTemperatures.map(root.temperatureText), boldMetrics)
++                horizontalAlignment: Text.AlignRight
++                text: root.temperatureText(row.highTemperature)
++                textFormat: Text.PlainText
++                font.bold: true
++            }
++        }
++    }
++}
+diff --git a/applets/weather/qml/DayForecastCards.qml b/applets/weather/qml/DayForecastCards.qml
+deleted file mode 100644
+index 647ab3e9f3cbc252d2ae965e357c4d7ed0a4024e..0000000000000000000000000000000000000000
+--- a/applets/weather/qml/DayForecastCards.qml
++++ /dev/null
+@@ -1,145 +0,0 @@
+-/*
+- * SPDX-FileCopyrightText: 2018 Friedrich W. H. Kossebau <kossebau@kde.org>
+- * SPDX-FileCopyrightText: 2022 Ismael Asensio <isma.af@gmail.com>
+- *
+- * SPDX-License-Identifier: GPL-2.0-or-later
+- */
+-
+-import QtQuick
+-import QtQuick.Controls
+-
+-import org.kde.kirigami as Kirigami
+-import org.kde.plasma.components as PlasmaComponents
+-
+-Item {
+-    id: root
+-
+-    property var futureDays: null
+-    property var metaData: null
+-
+-    property int invalidUnit: 0
+-    property int displayTemperatureUnit: 0
+-    property int displayPrecipitationUnit: 0
+-
+-    readonly property alias rowHeight: forecast.rowHeight
+-    readonly property alias columnWidth: forecast.columnWidth
+-    readonly property alias rowSpacing: forecast.rowSpacing
+-    readonly property alias columnSpacing: forecast.columnSpacing
+-    readonly property alias horizontalHeaderHeight: horizontalHeader.implicitHeight
+-    readonly property alias verticalHeaderWidth: verticalHeader.implicitWidth
+-
+-    readonly property real minimalSpacing: Kirigami.Units.smallSpacing
+-    readonly property real cardSpacing: Kirigami.Units.smallSpacing * 2
+-
+-    //Limit the number of delegates to 7 to prevent broken layout at the minimal applet size
+-    readonly property int daysCount: Math.min(forecast.columns, 7)
+-
+-    implicitWidth: forecast.implicitWidth + minimalSpacing * 2 + verticalHeader.width
+-    implicitHeight: forecast.implicitHeight + minimalSpacing * 2 + horizontalHeader.height
+-
+-    HorizontalHeaderView {
+-        id: horizontalHeader
+-        anchors.left: forecast.left
+-        anchors.top: parent.top
+-        syncView: forecast
+-        textRole: "timestamp"
+-        resizableColumns: false
+-        interactive: false
+-        // Check if a night entry exists, as the TableView delegate shows a month/weekday label when no night entry is present.
+-        model: (!!root.futureDays && root.futureDays.daysNumber > 1 && root.futureDays.isNightPresent) ? root.futureDays : null
+-
+-        delegate: PlasmaComponents.Label {
+-            required property date timestamp
+-            text: timestamp.toLocaleString(Qt.locale(), "ddd") ?? ""
+-            textFormat: Text.PlainText
+-            horizontalAlignment: Text.AlignHCenter
+-        }
+-    }
+-
+-    VerticalHeaderView {
+-        id: verticalHeader
+-        anchors.top: forecast.top
+-        anchors.left: parent.left
+-        syncView: forecast
+-        textRole: "period"
+-        resizableRows: false
+-        interactive: false
+-        model: (!!root.futureDays && root.futureDays.isNightPresent) ? root.futureDays : null
+-
+-        delegate: PlasmaComponents.Label {
+-            required property string period
+-            text: period ?? ""
+-            textFormat: Text.PlainText
+-        }
+-    }
+-
+-    TableView {
+-        id: forecast
+-
+-        property real columnWidth: implicitColumnWidth(leftColumn)
+-        property real rowHeight: implicitRowHeight(topRow)
+-        property real stretchedColumnWidth: 0
+-
+-        // widen the cards to use the available width instead of leaving large gaps between them
+-        columnWidthProvider: column => stretchedColumnWidth > 0 ? stretchedColumnWidth : -1
+-        onStretchedColumnWidthChanged: Qt.callLater(forceLayout)
+-
+-        interactive: false
+-
+-        anchors.left: verticalHeader.right
+-        anchors.top: horizontalHeader.bottom
+-        anchors.right: parent.right
+-        anchors.bottom: parent.bottom
+-
+-        model: root.futureDays
+-
+-        // calculate spacing to fill the view when layout changed and set the implicitHeight/Width
+-        onLayoutChanged: {
+-            //check if row loaded before calculating row height to prevent rows from being shown incorrectly
+-            if (isRowLoaded(topRow)) {
+-                rowHeight = implicitRowHeight(topRow);
+-                const rowsHeight = rowHeight * rows;
+-                neededRowSpacing = Math.max((parent.height - horizontalHeader.height - rowsHeight) / (rows + 1), root.minimalSpacing);
+-                implicitHeight = rowsHeight + (rows - 1) * root.minimalSpacing;
+-            } else {
+-                //restore default spacing if none of rows is loaded (which shows that forecast model is empty)
+-                neededRowSpacing = 0;
+-                implicitWidth = 0;
+-            }
+-            //the same for columns as for rows
+-            if (isColumnLoaded(leftColumn)) {
+-                columnWidth = implicitColumnWidth(leftColumn);
+-                const columnsWidth = columnWidth * root.daysCount;
+-                const spacingCount = root.daysCount + ((!!root.futureDays && root.futureDays.isNightPresent) ? 0 : -1);
+-                const availableWidth = parent.width - verticalHeader.width;
+-                neededColumnSpacing = Math.max(Math.min((availableWidth - columnsWidth) / spacingCount, root.cardSpacing), root.minimalSpacing);
+-                stretchedColumnWidth = Math.max((availableWidth - spacingCount * neededColumnSpacing) / root.daysCount, columnWidth);
+-                implicitWidth = columnsWidth + spacingCount * root.minimalSpacing;
+-            } else {
+-                neededColumnSpacing = 0;
+-                stretchedColumnWidth = 0;
+-                implicitWidth = 0;
+-            }
+-        }
+-
+-        property real neededRowSpacing: 0
+-        property real neededColumnSpacing: 0
+-
+-        anchors.topMargin: neededRowSpacing
+-        anchors.bottomMargin: neededRowSpacing
+-        anchors.leftMargin: (!!root.futureDays && root.futureDays.isNightPresent) ? neededColumnSpacing : 0
+-
+-        rowSpacing: neededRowSpacing
+-        columnSpacing: neededColumnSpacing
+-
+-        delegate: ForecastDelegate {
+-            metaData: root.metaData
+-            showTimeHeader: !root.futureDays?.isNightPresent
+-            hasPrecipitation: !!root.futureDays?.hasPrecipitation
+-            hasProbability: !!root.futureDays?.hasProbability
+-            displayTemperatureUnit: root.displayTemperatureUnit
+-            displayPrecipitationUnit: root.displayPrecipitationUnit
+-            timeFormat: "ddd"
+-        }
+-    }
+-}
+diff --git a/applets/weather/qml/DetailsView.qml b/applets/weather/qml/DetailsView.qml
+index 5a853019c0f6040fd2dd91d3f2953052063ae24c..12b5c5f7575ea2ef53b396e87fbaee3d1b59f15b 100644
+--- a/applets/weather/qml/DetailsView.qml
++++ b/applets/weather/qml/DetailsView.qml
+@@ -5,133 +5,67 @@
+  */
+ 
+ import QtQuick
+-import QtQuick.Layouts
+ 
+-import org.kde.kirigami as Kirigami
+-import org.kde.plasma.components as PlasmaComponents
++import org.kde.plasma.extras as PlasmaExtras
+ 
+-RowLayout {
++PlasmaExtras.DetailsGrid {
+     id: root
+ 
+     property var lastObservation: null
+     property var metaData: null
+     property var station: null
+ 
+-    property int invalidUnit: 0
+     property int displayTemperatureUnit: 0
+     property int displayVisibilityUnit: 0
+     property int displayPressureUnit: 0
+     property int displaySpeedUnit: 0
+ 
+-    spacing: Kirigami.Units.smallSpacing
+-
+-    component DetailsString: QtObject {
+-        property string label
+-        property string text
+-        property bool available: true
+-    }
+-
+     readonly property bool hasCoordinates: !isNaN(root.station?.latitude) && !isNaN(root.station?.longitude)
+     // Follow the day of the latest observation, so the times move on with each forecast update
+     readonly property date observationTime: root.lastObservation?.observationTimestamp ?? new Date()
+     readonly property date sunrise: hasCoordinates ? Util.sunrise(root.observationTime, root.station.latitude, root.station.longitude) : new Date(NaN)
+     readonly property date sunset: hasCoordinates ? Util.sunset(root.observationTime, root.station.latitude, root.station.longitude) : new Date(NaN)
+ 
+-    readonly property list<DetailsString> detailsModel: [
+-        DetailsString {
+-            label: i18nc("@label ground temperature", "Dewpoint")
+-            text: available ? Util.temperatureToDisplayString(root.displayTemperatureUnit, root.lastObservation.dewpoint, root.metaData.temperatureUnit) : ""
+-            available: !!root.lastObservation?.dewpoint && !!root.metaData?.temperatureUnit
++    function valueText(value: real, valueUnit: var, unit: int, precision: int): string {
++        return value && valueUnit ? Util.valueToDisplayString(unit, value, valueUnit, precision) : "";
++    }
++
++    function timeText(time: date): string {
++        return isNaN(time) ? "" : Qt.formatTime(time, Qt.locale().timeFormat(Locale.ShortFormat));
++    }
++
++    // Those that the provider doesn't know are left out
++    details: [
++        {
++            label: i18nc("@label", "Humidity"),
++            value: lastObservation?.humidity && metaData?.humidityUnit ? Util.percentToDisplayString(lastObservation.humidity) : "",
++        }, {
++            label: i18nc("@label", "Wind speed"),
++            value: valueText(lastObservation?.windSpeed, metaData?.windSpeedUnit, displaySpeedUnit, 1),
++        }, {
++            label: i18nc("@label", "Pressure"),
++            value: valueText(lastObservation?.pressure, metaData?.pressureUnit, displayPressureUnit, 1),
++        }, {
++            label: i18nc("@label", "Wind gust"),
++            value: valueText(lastObservation?.windGust, metaData?.windSpeedUnit, displaySpeedUnit, 1),
++        }, {
++            label: i18nc("@label pressure tendency, rising/falling/steady", "Pressure tendency"),
++            value: lastObservation?.pressureTendency ?? "",
++        }, {
++            label: i18nc("@label ground temperature", "Dewpoint"),
++            value: lastObservation?.dewpoint && metaData?.temperatureUnit ? Util.temperatureToDisplayString(displayTemperatureUnit, lastObservation.dewpoint, metaData.temperatureUnit) : "",
++        }, {
++            label: i18nc("@label", "Visibility"),
++            value: typeof lastObservation?.visibility === "string" ? lastObservation.visibility : valueText(lastObservation?.visibility, metaData?.visibilityUnit, displayVisibilityUnit, 1),
++        }, {
++            label: i18nc("@label", "UV index"),
++            value: lastObservation?.UVIndex !== undefined ? i18nc("@info UV index value and rating, e.g. 7 (High)", "%1 (%2)", lastObservation.UVIndex, lastObservation.UVRating) : "",
++        }, {
++            label: i18nc("@label", "Sunrise"),
++            value: timeText(sunrise),
++        }, {
++            label: i18nc("@label", "Sunset"),
++            value: timeText(sunset),
+         },
+-        DetailsString {
+-            label: i18nc("@label", "Pressure")
+-            text: available ? Util.valueToDisplayString(root.displayPressureUnit, root.lastObservation.pressure, root.metaData.pressureUnit, 2) : ""
+-            available: !!root.lastObservation?.pressure && !!root.metaData?.pressureUnit
+-        },
+-        DetailsString {
+-            label: i18nc("@label pressure tendency, rising/falling/steady", "Pressure tendency")
+-            text: available ? root.lastObservation.pressureTendency : ""
+-            available: !!root.lastObservation?.pressureTendency
+-        },
+-        DetailsString {
+-            label: i18nc("@label", "Visibility")
+-            text: {
+-                if (!available) {
+-                    return "";
+-                }
+-                if (typeof root.lastObservation.visibility === "string") {
+-                    return root.lastObservation.visibility;
+-                }
+-                return Util.valueToDisplayString(root.displayVisibilityUnit, root.lastObservation.visibility, root.metaData.visibilityUnit, 1);
+-            }
+-            available: !!root.lastObservation?.visibility && (!!root.metaData?.visibilityUnit || typeof root.lastObservation.visibility === "string")
+-        },
+-        DetailsString {
+-            label: i18nc("@label", "Humidity")
+-            text: available ? Util.percentToDisplayString(root.lastObservation.humidity) : ""
+-            available: !!root.lastObservation?.humidity && !!root.metaData?.humidityUnit
+-        },
+-        DetailsString {
+-            label: i18nc("@label", "Wind gust")
+-            text: available ? Util.valueToDisplayString(root.displaySpeedUnit, root.lastObservation.windGust, root.metaData.windSpeedUnit, 1) : ""
+-            available: !!root.lastObservation?.windGust && !!root.metaData?.windSpeedUnit
+-        },
+-        DetailsString {
+-            label: i18nc("@label", "Wind speed")
+-            text: available ? Util.valueToDisplayString(root.displaySpeedUnit, root.lastObservation.windSpeed, root.metaData.windSpeedUnit, 1) : ""
+-            available: !isNaN(root.lastObservation?.windSpeed) && root.lastObservation.windSpeed !== 0.0 && !!root.metaData?.windSpeedUnit
+-        },
+-        DetailsString {
+-            label: i18nc("@label", "UV index")
+-            text: available ? i18nc("@info UV index value and rating, e.g. 7 (High)", "%1 (%2)", root.lastObservation.UVIndex, root.lastObservation.UVRating) : ""
+-            available: root.lastObservation?.UVIndex !== undefined
+-        },
+-        DetailsString {
+-            label: i18nc("@label", "Sunrise")
+-            text: available ? Qt.formatTime(root.sunrise, Qt.locale().timeFormat(Locale.ShortFormat)) : ""
+-            available: !isNaN(root.sunrise)
+-        },
+-        DetailsString {
+-            label: i18nc("@label", "Sunset")
+-            text: available ? Qt.formatTime(root.sunset, Qt.locale().timeFormat(Locale.ShortFormat)) : ""
+-            available: !isNaN(root.sunset)
+-        }
+     ]
+-
+-    readonly property list<DetailsString> detailsVisibleModel: detailsModel.filter(page => page.available)
+-
+-    ColumnLayout {
+-        // Use this spacing because Kirigami.Units.smallSpacing is too large and
+-        // causes the applet to exceed its minimum size, showing a scrollbar.
+-        spacing: 1
+-        Repeater {
+-            model: root.detailsVisibleModel
+-
+-            delegate: PlasmaComponents.Label {
+-                required property DetailsString modelData
+-
+-                Layout.alignment: Qt.AlignRight
+-
+-                text: modelData.label + ":"
+-                font: Kirigami.Theme.smallFont
+-                opacity: 0.75
+-            }
+-        }
+-    }
+-
+-    ColumnLayout {
+-        // Use this spacing because Kirigami.Units.smallSpacing is too large and
+-        // causes the applet to exceed its minimum size, showing a scrollbar.
+-        spacing: 1
+-        Repeater {
+-            model: root.detailsVisibleModel
+-
+-            delegate: PlasmaComponents.Label {
+-                required property DetailsString modelData
+-
+-                text: modelData.text
+-                font: Kirigami.Theme.smallFont
+-            }
+-        }
+-    }
+ }
+diff --git a/applets/weather/qml/FullRepresentation.qml b/applets/weather/qml/FullRepresentation.qml
+index 29c610938fe63c5e501f857a1b91d05e91a4c588..11e1980e9b036ec6e6b6d9b45530cee128f4629e 100644
+--- a/applets/weather/qml/FullRepresentation.qml
++++ b/applets/weather/qml/FullRepresentation.qml
+@@ -47,26 +47,41 @@ PlasmaExtras.Representation {
+         stack.pop();
+     }
+ 
+-    // Match the native system tray applet minimum dimensions. The applet can't be smaller
+-    Layout.minimumWidth: Math.max(Kirigami.Units.gridUnit * 24, stack.implicitWidth + rightPadding + leftPadding)
+-    Layout.minimumHeight: Math.max(Kirigami.Units.gridUnit * 21, stack.implicitHeight + topPadding + bottomPadding)
+-    Layout.margins: Kirigami.Units.smallSpacing
++    readonly property bool inTray: Plasmoid.containment.pluginName === "org.kde.plasma.systemtray"
++
++    // Only what is needed for the placeholders, the forecast has tabs if there isn't enough space
++    Layout.minimumWidth: Kirigami.Units.gridUnit * 14
++    Layout.minimumHeight: Plasmoid.formFactor === PlasmaCore.Types.Planar ? Kirigami.Units.gridUnit * 8 : Kirigami.Units.gridUnit * 20
++    Layout.preferredWidth: weatherPage.implicitWidth
++    Layout.preferredHeight: weatherPage.implicitHeight + (heading.visible ? heading.implicitHeight : 0)
++
++    collapseMarginsHint: true
+ 
+     header: PlasmaExtras.PlasmoidHeading {
+-        focus: true
++        id: heading
++
++        focus: true
++        // The system tray has its own
++        visible: !root.inTray && stack.visible
+ 
+-        visible: stack.depth > 1 && Plasmoid.containment.pluginName !== "org.kde.plasma.systemtray"
+         contentItem: RowLayout {
+-            Layout.fillWidth: true
++            spacing: Kirigami.Units.smallSpacing
+ 
+             PlasmaComponents.ToolButton {
+                 icon.name: mirrored ? "go-previous-rtl-symbolic" : "go-previous-symbolic"
+                 text: i18nc("@action:button", "Return to Weather Forecast")
+-                visible: stack.depth > 1 && Plasmoid.containment.pluginName !== "org.kde.plasma.systemtray"
++                visible: stack.depth > 1
+ 
+-                onClicked: {
+-                    stack.removePage(stack.lastItem);
+-                }
++                onClicked: stack.removePage(stack.lastItem)
++            }
++
++            LocationHeader {
++                Layout.fillWidth: true
++                visible: stack.depth === 1
++                station: root.station
++                warnings: root.warnings
++
++                onOpenWarnings: stack.push(warningsPage)
+             }
+         }
+     }
+@@ -146,13 +161,11 @@ PlasmaExtras.Representation {
+ 
+         defaultColumnWidth: currentItem.width
+ 
+-        implicitWidth: items[0].implicitWidth + items[0].rightPadding + items[0].leftPadding
+-        implicitHeight: items[0].implicitHeight + items[0].topPadding + items[0].bottomPadding
+-
+         WeatherPage {
+             id: weatherPage
+ 
+-            status: root.status
++            textMargin: Math.max(Kirigami.Units.largeSpacing, heading.leftPadding - heading.leftInset)
++            showLocation: root.inTray
+ 
+             showHourlyTemperatureGraph: root.showHourlyTemperatureGraph
+             showDayTemperatureGraph: root.showDayTemperatureGraph
+diff --git a/applets/weather/qml/HourlyForecast.qml b/applets/weather/qml/HourlyForecast.qml
+new file mode 100644
+index 0000000000000000000000000000000000000000..4cd8528b9dbab387d92f10dd11748a3a00754fa4
+--- /dev/null
++++ b/applets/weather/qml/HourlyForecast.qml
+@@ -0,0 +1,257 @@
++/*
++ * SPDX-FileCopyrightText: 2026 Niccolò Venerandi <niccolo@venerandi.com>
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++pragma ComponentBehavior: Bound
++
++import QtQuick
++import QtQuick.Layouts
++import QtQuick.Shapes
++
++import org.kde.kirigami as Kirigami
++import org.kde.plasma.components as PlasmaComponents
++import org.kde.plasma.extras as PlasmaExtras
++
++import org.kde.plasma.weatherdata as WeatherData
++
++/* The next hours next to each other, with a curve of the temperature below them. */
++ListView {
++    id: root
++
++    property var futureHours: null
++    property var metaData: null
++
++    property int displayTemperatureUnit: 0
++    property int displayPrecipitationUnit: 0
++
++    // Without the curve and the precipitation
++    property bool compact: false
++
++    // Not each hour is shown, otherwise there would only be a part of the day
++    readonly property int hoursPerItem: {
++        const interval = (value(1, WeatherData.FutureHours.Timestamp) - value(0, WeatherData.FutureHours.Timestamp)) / (60 * 60 * 1000);
++        return interval > 0 ? Math.max(1, Math.round(3 / interval)) : 1;
++    }
++    readonly property int visibleItems: Math.max(1, Math.floor(width / (Kirigami.Units.gridUnit * 2.7)))
++    readonly property real itemWidth: width / Math.min(visibleItems, Math.max(1, count))
++    readonly property int firstVisibleItem: Math.round(contentX / itemWidth)
++
++    // The hours that can be seen
++    readonly property int firstHour: firstVisibleItem * hoursPerItem
++    readonly property int hoursPerPage: visibleItems * hoursPerItem
++
++    readonly property list<real> temperatures: {
++        const result = [];
++        for (let i = 0; i < count; ++i) {
++            result.push(temperature(i * hoursPerItem));
++        }
++        return result;
++    }
++
++    function value(hour: int, role: int): var {
++        return futureHours?.data(futureHours.index(hour, 0), role);
++    }
++
++    function temperature(hour: int): real {
++        return value(hour, WeatherData.FutureHours.GeneralTemp)
++            ?? value(hour, WeatherData.FutureHours.HighTemp)
++            ?? value(hour, WeatherData.FutureHours.LowTemp)
++            ?? NaN;
++    }
++
++    function showItem(index: int): void {
++        scrollAnimation.to = Math.max(0, Math.min(index, count - visibleItems)) * itemWidth;
++        scrollAnimation.restart();
++    }
++
++    implicitWidth: Kirigami.Units.gridUnit * 16
++    implicitHeight: currentItem?.implicitHeight ?? 0
++
++    orientation: ListView.Horizontal
++    boundsBehavior: Flickable.StopAtBounds
++    snapMode: ListView.SnapToItem
++    clip: true
++    activeFocusOnTab: true
++    keyNavigationEnabled: false
++    // They are all needed for the curve
++    cacheBuffer: 1e5
++
++    model: Math.floor(((futureHours?.hoursNumber ?? 0) + hoursPerItem - 1) / hoursPerItem)
++
++    Keys.onLeftPressed: showItem(firstVisibleItem - (LayoutMirroring.enabled ? -1 : 1))
++    Keys.onRightPressed: showItem(firstVisibleItem + (LayoutMirroring.enabled ? -1 : 1))
++
++    delegate: ColumnLayout {
++        id: hourItem
++
++        required property int index
++
++        readonly property int hour: index * root.hoursPerItem
++        readonly property date timestamp: root.value(hour, WeatherData.FutureHours.Timestamp)
++        readonly property string condition: root.value(hour, WeatherData.FutureHours.Condition) ?? ""
++
++        width: root.itemWidth
++        spacing: Math.round(Kirigami.Units.smallSpacing / 2)
++
++        Accessible.role: Accessible.ListItem
++        Accessible.name: `${timeLabel.text}: ${temperatureLabel.text}, ${condition}`
++
++        PlasmaExtras.DescriptiveLabel {
++            id: timeLabel
++            Layout.alignment: Qt.AlignHCenter
++            text: hourItem.index === 0
++                ? i18nc("@label:the current hour in the forecast, keep it short", "Now")
++                : Qt.formatTime(hourItem.timestamp, Qt.locale().timeFormat(Locale.ShortFormat).includes("Ap") ? "h AP" : "HH:mm")
++            textFormat: Text.PlainText
++            font: Kirigami.Theme.smallFont
++        }
++
++        Kirigami.Icon {
++            Layout.alignment: Qt.AlignHCenter
++            implicitWidth: Kirigami.Units.iconSizes.smallMedium
++            implicitHeight: Kirigami.Units.iconSizes.smallMedium
++            source: Util.symbolicIcon(root.value(hourItem.hour, WeatherData.FutureHours.ConditionIcon))
++        }
++
++        PlasmaComponents.Label {
++            id: temperatureLabel
++
++            readonly property real temperature: root.temperature(hourItem.hour)
++
++            Layout.alignment: Qt.AlignHCenter
++            text: isNaN(temperature) || !root.metaData?.temperatureUnit
++                ? i18nc("Short for no data available", "-")
++                : Util.temperatureToDisplayString(root.displayTemperatureUnit, temperature, root.metaData.temperatureUnit, true, true)
++            textFormat: Text.PlainText
++            font.bold: true
++        }
++
++        Item {
++            Layout.preferredHeight: Kirigami.Units.gridUnit * 1.75
++            visible: !root.compact
++        }
++
++        PlasmaExtras.DescriptiveLabel {
++            Layout.alignment: Qt.AlignHCenter
++            visible: !root.compact && (root.futureHours?.hasProbability || root.futureHours?.hasPrecipitation || false)
++            text: {
++                if (root.futureHours?.hasProbability) {
++                    return Util.percentToDisplayString(root.value(hourItem.hour, WeatherData.FutureHours.ConditionProbability) ?? 0);
++                }
++                if (!root.metaData?.precipUnit) {
++                    return "";
++                }
++                return Util.valueToDisplayString(root.displayPrecipitationUnit, root.value(hourItem.hour, WeatherData.FutureHours.Precipitation) ?? 0, root.metaData.precipUnit, 1);
++            }
++            textFormat: Text.PlainText
++            font: Kirigami.Theme.smallFont
++        }
++
++        PlasmaComponents.ToolTip.text: [Qt.locale().toString(hourItem.timestamp, "dddd, ") + Qt.locale().toString(hourItem.timestamp, Qt.locale().timeFormat(Locale.ShortFormat)), hourItem.condition].filter(text => text.length > 0).join("\n")
++        PlasmaComponents.ToolTip.visible: hoverHandler.hovered
++        PlasmaComponents.ToolTip.delay: Kirigami.Units.toolTipDelay
++
++        HoverHandler {
++            id: hoverHandler
++        }
++    }
++
++    Shape {
++        id: curve
++
++        readonly property real minimum: Math.min(...root.temperatures.filter(value => !isNaN(value)))
++        readonly property real maximum: Math.max(...root.temperatures.filter(value => !isNaN(value)))
++        readonly property list<point> points: {
++            const result = [];
++            root.temperatures.forEach((value, index) => {
++                if (!isNaN(value)) {
++                    const x = (index + 0.5) * root.itemWidth;
++                    result.push(Qt.point(root.LayoutMirroring.enabled ? width - x : x, height * (maximum > minimum ? (maximum - value) / (maximum - minimum) : 0.5)));
++                }
++            });
++            return result;
++        }
++
++        parent: root.contentItem
++        y: (root.currentItem?.children[3]?.y ?? 0) + Kirigami.Units.smallSpacing
++        width: root.count * root.itemWidth
++        height: Kirigami.Units.gridUnit * 1.75 - Kirigami.Units.smallSpacing * 2
++        visible: !root.compact && points.length > 1
++        preferredRendererType: Shape.CurveRenderer
++
++        ShapePath {
++            strokeColor: Kirigami.Theme.highlightColor
++            strokeWidth: 1.5
++            fillColor: "transparent"
++
++            PathSvg {
++                path: curve.points.map((point, index) => {
++                    if (index === 0) {
++                        return `M ${point.x} ${point.y}`;
++                    }
++                    const previous = curve.points[index - 1];
++                    const middle = (previous.x + point.x) / 2;
++                    return `C ${middle} ${previous.y} ${middle} ${point.y} ${point.x} ${point.y}`;
++                }).join(" ")
++            }
++        }
++
++        Repeater {
++            model: curve.visible ? curve.points : []
++
++            Rectangle {
++                required property point modelData
++
++                x: modelData.x - width / 2
++                y: modelData.y - height / 2
++                width: Kirigami.Units.smallSpacing
++                height: width
++                radius: width / 2
++                color: Kirigami.Theme.highlightColor
++            }
++        }
++    }
++
++    NumberAnimation {
++        id: scrollAnimation
++        target: root
++        property: "contentX"
++        duration: Kirigami.Units.longDuration
++        easing.type: Easing.InOutQuad
++    }
++
++    HoverHandler {
++        id: listHover
++    }
++
++    component ScrollButton: PlasmaComponents.Button {
++        parent: root
++        anchors.verticalCenter: parent?.verticalCenter
++        display: PlasmaComponents.AbstractButton.IconOnly
++        activeFocusOnTab: false
++        opacity: listHover.hovered ? 1 : 0
++
++        Behavior on opacity {
++            NumberAnimation {
++                duration: Kirigami.Units.shortDuration
++            }
++        }
++    }
++
++    ScrollButton {
++        anchors.left: parent?.left
++        visible: opacity > 0 && !root.atXBeginning
++        icon.name: LayoutMirroring.enabled ? "go-previous-rtl-symbolic" : "go-previous-symbolic"
++        text: i18nc("@action:button in the hourly forecast", "Earlier")
++        onClicked: root.showItem(root.firstVisibleItem - root.visibleItems)
++    }
++
++    ScrollButton {
++        anchors.right: parent?.right
++        visible: opacity > 0 && !root.atXEnd
++        icon.name: LayoutMirroring.enabled ? "go-next-rtl-symbolic" : "go-next-symbolic"
++        text: i18nc("@action:button in the hourly forecast", "Later")
++        onClicked: root.showItem(root.firstVisibleItem + root.visibleItems)
++    }
++}
+diff --git a/applets/weather/qml/HourlyForecastCards.qml b/applets/weather/qml/HourlyForecastCards.qml
+deleted file mode 100644
+index 40143f87a85f0592fca4a4cf6031cd2d287076d0..0000000000000000000000000000000000000000
+--- a/applets/weather/qml/HourlyForecastCards.qml
++++ /dev/null
+@@ -1,84 +0,0 @@
+-/*
+- * SPDX-FileCopyrightText: 2018 Friedrich W. H. Kossebau <kossebau@kde.org>
+- * SPDX-FileCopyrightText: 2022 Ismael Asensio <isma.af@gmail.com>
+- *
+- * SPDX-License-Identifier: GPL-2.0-or-later
+- */
+-
+-import QtQuick
+-import QtQuick.Layouts
+-
+-import org.kde.kirigami as Kirigami
+-
+-ColumnLayout {
+-    id: root
+-
+-    Layout.fillWidth: true
+-
+-    property var futureHours: null
+-    property var metaData: null
+-
+-    property int invalidUnit: 0
+-    property int displayTemperatureUnit: 0
+-    property int displayPrecipitationUnit: 0
+-
+-    readonly property int minimalSpacing: Kirigami.Units.smallSpacing * 2
+-
+-    property int currentIndex: 0
+-
+-    property int hoursPerPage: 0
+-
+-    spacing: 0
+-
+-    HourlyForecastList {
+-        id: forecastList
+-
+-        snapMode: ListView.SnapToItem
+-
+-        Layout.fillWidth: true
+-
+-        spacing: {
+-            if (!currentItem || root.hoursPerPage == 0) {
+-                return 0;
+-            }
+-            const displayedItemCount = Math.min(count, root.hoursPerPage);
+-            const itemWidth = currentItem.implicitWidth;
+-            return displayedItemCount > 1 ? (width - displayedItemCount * itemWidth) / (displayedItemCount - 1) : 0;
+-        }
+-
+-        metaData: root.metaData
+-        forecastModel: root.futureHours
+-
+-        invalidUnit: root.invalidUnit
+-        displayTemperatureUnit: root.displayTemperatureUnit
+-        displayPrecipitationUnit: root.displayPrecipitationUnit
+-
+-        onWidthChanged: Qt.callLater(updatePageSize)
+-        Component.onCompleted: Qt.callLater(updatePageSize)
+-
+-        // Calculate page size dynamically to fit as many forecasts as possible
+-        function updatePageSize() {
+-            if (!currentItem) {
+-                root.hoursPerPage = 0;
+-                return;
+-            }
+-            root.hoursPerPage = Math.max(1, Math.floor((width + root.minimalSpacing) / (currentItem.implicitWidth + root.minimalSpacing)));
+-        }
+-    }
+-
+-    ForecastNavigation {
+-        Layout.alignment: Qt.AlignHCenter
+-
+-        visible: forecastList.count > root.hoursPerPage
+-
+-        currentIndex: root.currentIndex
+-        pageSize: root.hoursPerPage
+-        count: forecastList.count
+-        maxWidth: root.width
+-
+-        onGoToIndex: index => {
+-            root.currentIndex = index;
+-            forecastList.positionViewAtIndex(index, ListView.Beginning);
+-        }
+-    }
+-}
+diff --git a/applets/weather/qml/HourlyForecastGraph.qml b/applets/weather/qml/HourlyForecastGraph.qml
+index 11e277223a09dc5319fcf8e5fb1195f914578f31..ccac2d4ac102c744a4281c060f1d445ea0aeec22 100644
+--- a/applets/weather/qml/HourlyForecastGraph.qml
++++ b/applets/weather/qml/HourlyForecastGraph.qml
+@@ -35,9 +35,9 @@ ColumnLayout {
+         return date;
+     }
+ 
+-    readonly property int currentIndex: firstIndexFrom(pageStart(currentPageIndex))
++    readonly property int firstHour: firstIndexFrom(pageStart(currentPageIndex))
+ 
+-    readonly property int hoursPerPage: firstIndexFrom(pageEnd(currentPageIndex)) - currentIndex
++    readonly property int hoursPerPage: firstIndexFrom(pageEnd(currentPageIndex)) - firstHour
+ 
+     readonly property int horizontalLabelsCount: 5
+     readonly property int verticalLabelsCount: 4
+diff --git a/applets/weather/qml/IconAndTextItem.qml b/applets/weather/qml/IconAndTextItem.qml
+deleted file mode 100644
+index 2de8bc96a4c3d75f656f3c8324ad4ff32fc0f470..0000000000000000000000000000000000000000
+--- a/applets/weather/qml/IconAndTextItem.qml
++++ /dev/null
+@@ -1,156 +0,0 @@
+-/*
+- * SPDX-FileCopyrightText: 2018 Friedrich W. H. Kossebau <kossebau@kde.org>
+- *
+- * SPDX-License-Identifier: GPL-2.0-or-later
+- */
+-
+-import QtQuick
+-
+-import QtQuick.Layouts
+-
+-import org.kde.kirigami as Kirigami
+-import org.kde.plasma.components as PlasmaComponents
+-
+-GridLayout {
+-    id: iconAndTextRoot
+-
+-    property alias iconSource: icon.source
+-    property alias text: label.text
+-    property alias subText: subLabel.text
+-    property alias fallback: icon.fallback
+-    property bool vertical: false // too bad we cannot make this an enum
+-    property alias active: icon.active
+-
+-    readonly property int minimumIconSize: Kirigami.Units.iconSizes.small
+-    readonly property int iconSize: iconAndTextRoot.vertical ? width : height
+-    readonly property bool hasSubText: !iconAndTextRoot.vertical && subLabel.text.length > 0
+-
+-    columns: iconAndTextRoot.vertical ? 1 : 2
+-    rows: iconAndTextRoot.vertical ? 2 : 1
+-
+-    columnSpacing: 0
+-    rowSpacing: 0
+-
+-    Kirigami.Icon {
+-        id: icon
+-
+-        readonly property int implicitMinimumIconSize: Math.max(iconAndTextRoot.iconSize, iconAndTextRoot.minimumIconSize)
+-        // reset implicit size, so layout in free dimension does not stop at the default one
+-        implicitWidth: iconAndTextRoot.minimumIconSize
+-        implicitHeight: iconAndTextRoot.minimumIconSize
+-
+-        Layout.fillWidth: iconAndTextRoot.vertical
+-        Layout.fillHeight: !iconAndTextRoot.vertical
+-        Layout.minimumWidth: iconAndTextRoot.vertical ? iconAndTextRoot.minimumIconSize : implicitMinimumIconSize
+-        Layout.minimumHeight: iconAndTextRoot.vertical ? implicitMinimumIconSize : iconAndTextRoot.minimumIconSize
+-    }
+-
+-    Item {
+-        id: text
+-
+-        // Otherwise it takes up too much space while loading
+-        visible: label.text.length > 0
+-
+-        Layout.fillWidth: iconAndTextRoot.vertical
+-        Layout.fillHeight: !iconAndTextRoot.vertical
+-        Layout.minimumWidth: iconAndTextRoot.vertical ? 0 : Math.max(sizehelper.paintedWidth, iconAndTextRoot.hasSubText ? subSizehelper.paintedWidth : 0)
+-        Layout.maximumWidth: iconAndTextRoot.vertical ? Infinity : Layout.minimumWidth
+-
+-        Layout.minimumHeight: iconAndTextRoot.vertical ? sizehelper.paintedHeight : 0
+-        Layout.maximumHeight: iconAndTextRoot.vertical ? Layout.minimumHeight : Infinity
+-
+-        Text {
+-            id: sizehelper
+-
+-            font {
+-                family: label.font.family
+-                weight: label.font.weight
+-                italic: label.font.italic
+-                pixelSize: iconAndTextRoot.vertical ? Kirigami.Units.gridUnit * 2 : 1024 // random "big enough" size - this is used as a max pixelSize by the fontSizeMode
+-            }
+-            minimumPixelSize: Math.round(Kirigami.Units.gridUnit / 2)
+-            fontSizeMode: iconAndTextRoot.vertical ? Text.HorizontalFit : Text.VerticalFit
+-            wrapMode: Text.NoWrap
+-
+-            horizontalAlignment: Text.AlignHCenter
+-            verticalAlignment: Text.AlignVCenter
+-            anchors {
+-                leftMargin: Kirigami.Units.smallSpacing
+-                rightMargin: Kirigami.Units.smallSpacing
+-            }
+-            // These magic values are taken from the digital clock, so that the
+-            // text sizes here are identical with various clock text sizes
+-            height: {
+-                const textHeightScaleFactor = (parent.height > 26) ? 0.7 : 0.9;
+-                return Math.min (parent.height * textHeightScaleFactor, 3 * Kirigami.Theme.defaultFont.pixelSize) / (iconAndTextRoot.hasSubText ? 2 : 1);
+-            }
+-            visible: false
+-
+-            // pattern to reserve some constant space TODO: improve and take formatting/i18n into account
+-            text: "888° X"
+-            textFormat: Text.PlainText
+-        }
+-
+-        Text {
+-            id: subSizehelper
+-
+-            font: sizehelper.font
+-            minimumPixelSize: sizehelper.minimumPixelSize
+-            fontSizeMode: Text.VerticalFit
+-            wrapMode: Text.NoWrap
+-            height: sizehelper.height
+-            visible: false
+-
+-            text: subLabel.text
+-            textFormat: Text.PlainText
+-        }
+-
+-        PlasmaComponents.Label {
+-            id: label
+-
+-            font {
+-                weight: Font.Normal
+-                pixelSize: 1024
+-            }
+-            minimumPixelSize: Math.round(Kirigami.Units.gridUnit / 2)
+-            fontSizeMode: Text.Fit
+-            textFormat: Text.PlainText
+-            wrapMode: Text.NoWrap
+-
+-            height: iconAndTextRoot.hasSubText ? sizehelper.height : parent.height
+-            width: 0
+-            verticalAlignment: Text.AlignVCenter
+-            horizontalAlignment: Text.AlignHCenter
+-            anchors {
+-                left: parent.left
+-                right: parent.right
+-                verticalCenter: parent.verticalCenter
+-                verticalCenterOffset: iconAndTextRoot.hasSubText ? -height / 2 : 0
+-                leftMargin: Kirigami.Units.smallSpacing
+-                rightMargin: Kirigami.Units.smallSpacing
+-            }
+-        }
+-
+-        PlasmaComponents.Label {
+-            id: subLabel
+-
+-            visible: iconAndTextRoot.hasSubText
+-            font: label.font
+-            minimumPixelSize: label.minimumPixelSize
+-            fontSizeMode: Text.Fit
+-            textFormat: Text.PlainText
+-            wrapMode: Text.NoWrap
+-
+-            height: sizehelper.height
+-            verticalAlignment: Text.AlignVCenter
+-            horizontalAlignment: Text.AlignHCenter
+-            anchors {
+-                left: parent.left
+-                right: parent.right
+-                top: parent.verticalCenter
+-                leftMargin: Kirigami.Units.smallSpacing
+-                rightMargin: Kirigami.Units.smallSpacing
+-            }
+-        }
+-    }
+-}
+diff --git a/applets/weather/qml/StackedView.qml b/applets/weather/qml/StackedView.qml
+deleted file mode 100644
+index 9dab40bfd71e400e9823f2d07524d499abc18dad..0000000000000000000000000000000000000000
+--- a/applets/weather/qml/StackedView.qml
++++ /dev/null
+@@ -1,104 +0,0 @@
+-/*
+- * SPDX-FileCopyrightText: 2026 Bohdan Onofriichuk <bogdan.onofriuchuk@gmail.com>
+- *
+- * SPDX-License-Identifier: GPL-2.0-or-later
+- */
+-
+-import QtQuick
+-
+-import QtQuick.Layouts
+-
+-import org.kde.kirigami as Kirigami
+-
+-ColumnLayout {
+-    id: root
+-
+-    property var locationHeaderComponent: null
+-    property var currentConditionsComponent: null
+-
+-    property bool showHourlyForecast: false
+-    property string hourlySubHeaderText: ""
+-    property var hourlyComponent: null
+-
+-    property var dayComponent: null
+-    property bool showDayForecast: false
+-
+-    property var sourceLabelComponent: null
+-
+-    readonly property alias hourlyItem: stackedHourlyLoader.item
+-    readonly property alias dayItem: stackedDayLoader.item
+-
+-    Loader {
+-        id: locationHeaderLoader
+-        Layout.alignment: Qt.AlignTop
+-        Layout.fillWidth: true
+-        visible: status == Loader.Ready
+-        sourceComponent: root.locationHeaderComponent
+-    }
+-
+-    Loader {
+-        id: currentConditionsLoader
+-        Layout.fillWidth: true
+-        visible: status == Loader.Ready
+-        sourceComponent: root.currentConditionsComponent
+-    }
+-
+-    ColumnLayout {
+-        id: hourlyForecast
+-        Layout.fillWidth: true
+-        visible: root.showHourlyForecast
+-
+-        RowLayout {
+-            spacing: Kirigami.Units.mediumSpacing
+-
+-            Kirigami.Heading {
+-                level: 3
+-                text: i18nc("@title", "Hourly Forecast")
+-            }
+-
+-            Kirigami.Heading {
+-                level: 3
+-                text: root.hourlySubHeaderText
+-                opacity: 0.75
+-            }
+-        }
+-
+-        Loader {
+-            id: stackedHourlyLoader
+-            Layout.fillWidth: true
+-            visible: status == Loader.Ready
+-            active: root.showHourlyForecast
+-            sourceComponent: root.hourlyComponent
+-        }
+-    }
+-
+-    ColumnLayout {
+-        id: dayForecast
+-        Layout.fillWidth: true
+-        visible: root.showDayForecast
+-
+-        spacing: Kirigami.Units.mediumSpacing
+-
+-        Kirigami.Heading {
+-            Layout.fillWidth: true
+-            level: 3
+-            visible: root.showDayForecast
+-            text: i18nc("@title %1 is a number of days", "%1-Day Forecast", stackedDayLoader.item?.daysCount ?? 0)
+-        }
+-
+-        Loader {
+-            id: stackedDayLoader
+-            Layout.fillWidth: true
+-            visible: status == Loader.Ready
+-            active: root.showDayForecast
+-            sourceComponent: root.dayComponent
+-        }
+-    }
+-
+-    Loader {
+-        id: sourceLabelLoader
+-        Layout.alignment: Qt.AlignBottom | Qt.AlignLeft
+-        visible: status == Loader.Ready
+-        sourceComponent: root.sourceLabelComponent
+-    }
+-}
+diff --git a/applets/weather/qml/TabbedView.qml b/applets/weather/qml/TabbedView.qml
+deleted file mode 100644
+index 52d57a3452c05b9bba05424c2e734961f9438d83..0000000000000000000000000000000000000000
+--- a/applets/weather/qml/TabbedView.qml
++++ /dev/null
+@@ -1,139 +0,0 @@
+-/*
+- * SPDX-FileCopyrightText: 2026 Bohdan Onofriichuk <bogdan.onofriuchuk@gmail.com>
+- *
+- * SPDX-License-Identifier: GPL-2.0-or-later
+- */
+-
+-import QtQuick
+-
+-import QtQuick.Layouts
+-import QtQuick.Controls as QQC2
+-
+-import org.kde.kirigami as Kirigami
+-import org.kde.plasma.components as PlasmaComponents
+-
+-ColumnLayout {
+-    id: root
+-
+-    property var locationHeaderComponent: null
+-    property var currentConditionsComponent: null
+-
+-    property bool showHourlyForecast: false
+-    property string hourlySubHeaderText: ""
+-    property var hourlyComponent: null
+-
+-    property var dayComponent: null
+-    property bool showDayForecast: false
+-
+-    property var sourceLabelComponent: null
+-
+-    readonly property alias hourlyItem: tabbedHourlyLoader.item
+-    readonly property alias dayItem: tabbedDayLoader.item
+-
+-    Loader {
+-        id: locationHeaderLoader
+-        Layout.fillWidth: true
+-        visible: status == Loader.Ready
+-        sourceComponent: root.locationHeaderComponent
+-    }
+-
+-    Loader {
+-        id: currentConditionsLoader
+-        Layout.fillWidth: true
+-        visible: status == Loader.Ready
+-        sourceComponent: root.currentConditionsComponent
+-    }
+-
+-    ColumnLayout {
+-        spacing: Kirigami.Units.smallSpacing
+-        Layout.fillWidth: true
+-        PlasmaComponents.TabBar {
+-            id: tabBar
+-
+-            Layout.fillWidth: true
+-
+-            visible: root.showHourlyForecast && root.showDayForecast
+-
+-            PlasmaComponents.TabButton {
+-                contentItem: ColumnLayout {
+-                    spacing: 0
+-                    PlasmaComponents.Label {
+-                        Layout.alignment: Qt.AlignHCenter
+-                        text: i18nc("@title:tab", "Hourly")
+-                    }
+-
+-                    PlasmaComponents.Label {
+-                        Layout.fillWidth: true
+-                        font: Kirigami.Theme.smallFont
+-                        opacity: 0.75
+-                        text: root.hourlySubHeaderText
+-                        horizontalAlignment: Text.AlignHCenter
+-                        elide: Text.ElideRight
+-                    }
+-                }
+-            }
+-
+-            PlasmaComponents.TabButton {
+-                text: i18ncp("@title:tab", "%1 Day", "%1 Days", tabbedDayLoader.item?.daysCount ?? 0)
+-            }
+-
+-            onCurrentIndexChanged: {
+-                swipeView.contentItem.highlightMoveDuration = Kirigami.Units.longDuration;
+-                swipeView.setCurrentIndex(currentIndex);
+-            }
+-        }
+-
+-        QQC2.SwipeView {
+-            id: swipeView
+-
+-            Layout.fillWidth: true
+-            Layout.minimumWidth: contentChildren.reduce((acc, item) => Math.max(item.implicitWidth, acc), 0)
+-            Layout.minimumHeight: contentChildren.reduce((acc, item) => Math.max(item.implicitHeight, acc), 0)
+-            clip: true // previous/next views are prepared outside of view, do not render them
+-
+-            // SwipeView manages the geometry of its root items. Wrap Loaders in an Item
+-            // to prevent the geometry imposed by SwipeView from affecting the dimensions
+-            // of the loaded item. Otherwise, a Layout used as the root item can distribute
+-            // the extra space as spacing between its children.
+-            Item {
+-                implicitHeight: tabbedHourlyLoader.status == Loader.Ready ? tabbedHourlyLoader.implicitHeight : 0
+-                implicitWidth: tabbedHourlyLoader.status == Loader.Ready ? tabbedHourlyLoader.implicitWidth : 0
+-                Loader {
+-                    id: tabbedHourlyLoader
+-                    width: parent.width
+-                    anchors.centerIn: parent
+-                    active: root.showHourlyForecast
+-                    visible: status == Loader.Ready
+-                    sourceComponent: root.hourlyComponent
+-                }
+-            }
+-
+-            Item {
+-                implicitHeight: tabbedDayLoader.status == Loader.Ready ? tabbedDayLoader.implicitHeight : 0
+-                implicitWidth: tabbedDayLoader.status == Loader.Ready ? tabbedDayLoader.implicitWidth : 0
+-                Loader {
+-                    id: tabbedDayLoader
+-                    width: parent.width
+-                    anchors.centerIn: parent
+-                    active: root.showDayForecast
+-                    visible: status == Loader.Ready
+-                    sourceComponent: root.dayComponent
+-                }
+-            }
+-
+-            // Resizing moves the pages, so don't animate the view back to the current one
+-            onWidthChanged: contentItem.highlightMoveDuration = 0
+-
+-            onCurrentIndexChanged: {
+-                tabBar.setCurrentIndex(currentIndex);
+-            }
+-        }
+-    }
+-
+-    Loader {
+-        id: sourceLabelLoader
+-        Layout.alignment: Qt.AlignBottom | Qt.AlignLeft
+-        visible: status == Loader.Ready
+-        sourceComponent: root.sourceLabelComponent
+-    }
+-}
+diff --git a/applets/weather/qml/TopPanel.qml b/applets/weather/qml/TopPanel.qml
+index daaaa353798927b8839946d069688c3018c458bc..31eafd2567f70d07db973b33985ac58517b70ed7 100644
+--- a/applets/weather/qml/TopPanel.qml
++++ b/applets/weather/qml/TopPanel.qml
+@@ -5,202 +5,87 @@
+  */
+ 
+ import QtQuick
+-
+ import QtQuick.Layouts
+ 
+ import org.kde.kirigami as Kirigami
+ import org.kde.plasma.components as PlasmaComponents
++import org.kde.plasma.extras as PlasmaExtras
+ 
+-ColumnLayout {
++/* The current conditions */
++RowLayout {
+     id: root
+ 
+     property var metaData: null
+     property var lastObservation: null
+-    property var station: null
+     property var futureDays: null
+ 
+     property int invalidUnit: 0
+-    property int displaySpeedUnit: 0
+     property int displayTemperatureUnit: 0
+     property int secondaryTemperatureUnit: 0
+-    property int displayVisibilityUnit: 0
+-    property int displayPressureUnit: 0
+ 
+-    readonly property bool isTemperaturePresent: !isNaN(root.lastObservation?.temperature) && !!root.metaData?.temperatureUnit
++    readonly property bool isTemperaturePresent: !isNaN(lastObservation?.temperature) && !!metaData?.temperatureUnit
++    readonly property bool hasSecondaryTemperature: secondaryTemperatureUnit !== invalidUnit && secondaryTemperatureUnit !== displayTemperatureUnit
++    // NaN if it isn't known
++    readonly property real feelsLikeTemperature: [lastObservation?.windchill, lastObservation?.heatIndex, lastObservation?.humidex].find(value => !isNaN(value)) ?? NaN
+ 
+-    function feelsLikeTemperature(windchill, heatIndex, humidex) {
+-        if (!root.isTemperaturePresent) {
+-            return "";
+-        }
+-
+-        let feelsTemperature;
+-        if (!isNaN(windchill)) {
+-            feelsTemperature = windchill;
+-        } else if (!isNaN(heatIndex)) {
+-            feelsTemperature = heatIndex;
+-        } else if (!isNaN(humidex)) {
+-            feelsTemperature = humidex;
+-        }
+-
+-        if (!feelsTemperature) {
+-            return null;
+-        }
+-
+-        return feelsTemperature;
++    function temperatureText(value: real, unit: int): string {
++        return Util.temperatureToDisplayString(unit, value, metaData.temperatureUnit, true, !hasSecondaryTemperature);
+     }
+ 
+-    readonly property int sideWidth: Math.max(tempLabel.implicitWidth, detailsView.implicitWidth)
++    spacing: Kirigami.Units.largeSpacing
+ 
+-    Layout.minimumWidth: Math.max(Kirigami.Units.gridUnit * 10, (sideWidth + spacing) * 2 + Kirigami.Units.iconSizes.huge)
++    Kirigami.Icon {
++        implicitWidth: Kirigami.Units.iconSizes.medium
++        implicitHeight: Kirigami.Units.iconSizes.medium
+ 
+-    RowLayout {
+-        Layout.fillWidth: true
+-        Layout.alignment: Qt.AlignVCenter
+-        spacing: Kirigami.Units.smallSpacing
++        source: {
++            const icon = root.lastObservation?.conditionIcon;
++            return Util.symbolicIcon((icon !== Util.unknownWeatherIcon && icon) || root.futureDays?.firstDayIcon || "");
++        }
++    }
+ 
+-        Kirigami.Icon {
+-            id: conditionIcon
++    PlasmaComponents.Label {
++        visible: root.isTemperaturePresent
++        text: visible ? root.temperatureText(root.lastObservation.temperature, root.displayTemperatureUnit) : ""
++        textFormat: Text.PlainText
++        font.pointSize: Kirigami.Theme.defaultFont.pointSize * 2.3
++    }
+ 
+-            visible: !!root.lastObservation?.conditionIcon || !!root.futureDays?.firstDayIcon
++    ColumnLayout {
++        Layout.leftMargin: Kirigami.Units.smallSpacing
++        spacing: 0
+ 
+-            Layout.alignment: Qt.AlignVCenter
+-
+-            Layout.preferredWidth: Kirigami.Units.iconSizes.huge
+-            Layout.preferredHeight: Kirigami.Units.iconSizes.huge
+-
+-            fallback: Util.unknownWeatherIcon
+-            source: {
+-                //check if there is the icon from last observation and if it exists return it
+-                if (!!root.lastObservation?.conditionIcon && root.lastObservation.conditionIcon !== Util.unknownWeatherIcon) {
+-                    return root.lastObservation.conditionIcon;
+-                }
+-                //if the icon from last observation not exists use first icon from forecast
+-                if (!!root.futureDays?.firstDayIcon) {
+-                    return root.futureDays.firstDayIcon;
+-                }
+-                //if there are no icons then use default unavailable icon
+-                return Util.unknownWeatherIcon;
++        PlasmaComponents.Label {
++            Layout.fillWidth: true
++            visible: text.length > 0
++            text: {
++                const conditions = root.lastObservation?.currentConditions ?? "";
++                return conditions.charAt(0).toLocaleUpperCase() + conditions.slice(1);
+             }
++            textFormat: Text.PlainText
++            font.bold: true
++            wrapMode: Text.Wrap
+         }
+ 
+-        ColumnLayout {
+-            Layout.minimumWidth: root.sideWidth
+-
+-            Layout.alignment: Qt.AlignVCenter
+-
+-            spacing: 0
+-
+-            PlasmaComponents.Label {
+-                id: tempLabel
+-                Layout.fillWidth: true
+-                visible: root.isTemperaturePresent
+-
+-                font.pixelSize: Kirigami.Units.iconSizes.medium
+-                font.bold: true
+-                wrapMode: Text.NoWrap
+-                textFormat: Text.PlainText
+-
+-                text: root.isTemperaturePresent ? Util.temperatureToDisplayString(root.displayTemperatureUnit, root.lastObservation.temperature, root.metaData.temperatureUnit, true, false) : ""
+-            }
+-
+-            PlasmaComponents.Label {
+-                Layout.fillWidth: true
+-                visible: root.isTemperaturePresent && root.secondaryTemperatureUnit !== root.invalidUnit && root.secondaryTemperatureUnit !== root.displayTemperatureUnit
+-
+-                font.bold: true
+-                wrapMode: Text.NoWrap
+-                textFormat: Text.PlainText
+-
+-                opacity: 0.75
+-
+-                text: visible ? Util.temperatureToDisplayString(root.secondaryTemperatureUnit, root.lastObservation.temperature, root.metaData.temperatureUnit, true, false) : ""
+-            }
+-
+-            PlasmaComponents.Label {
+-                id: feelsLikeLabel
+-                Layout.fillWidth: true
+-
+-                readonly property bool isFeelsLikeTemperaturePresent: root.isTemperaturePresent && (!isNaN(root.lastObservation.heatIndex) || !isNaN(root.lastObservation.windchill) || !isNaN(root.lastObservation.humidex))
+-
+-                visible: {
+-                    if (feelsLikeLabel.isFeelsLikeTemperaturePresent) {
+-                        let feelsTemperature = root.feelsLikeTemperature(root.lastObservation.windchill, root.lastObservation.heatIndex, root.lastObservation.humidex);
+-                        return feelsTemperature !== "" && feelsTemperature !== root.lastObservation.temperature;
+-                    }
+-
+-                    return false;
+-                }
+-
+-                wrapMode: Text.Wrap
+-                textFormat: Text.PlainText
+-
+-                opacity: 0.75
+-
+-                text: {
+-                    if (feelsLikeLabel.isFeelsLikeTemperaturePresent) {
+-                        let feelsTemperature = root.feelsLikeTemperature(root.lastObservation.windchill, root.lastObservation.heatIndex, root.lastObservation.humidex);
+-                        let feelsTemperatureString = Util.temperatureToDisplayString(root.displayTemperatureUnit, feelsTemperature, root.metaData.temperatureUnit, true, false);
+-                        return i18nc("@label %1 is the perceived temperature due to conditions like wind or humidity. Use the common phrasing for this concept and keep it short, adding a colon if necessary", "Feels like %1", feelsTemperatureString);
+-                    }
++        PlasmaExtras.DescriptiveLabel {
++            Layout.fillWidth: true
++            visible: text.length > 0
++            text: {
++                if (!root.isTemperaturePresent) {
+                     return "";
+                 }
+-            }
+-
+-            PlasmaComponents.Label {
+-                id: conditionLabel
+-
+-                visible: !!root.lastObservation?.currentConditions
+-
+-                Layout.fillWidth: true
+-
+-                text: visible ? root.lastObservation.currentConditions : ""
+-
+-                wrapMode: Text.Wrap
+-                textFormat: Text.PlainText
+-
+-                opacity: 0.75
+-            }
+-
+-            PlasmaComponents.Label {
+-                id: observationTimeLabel
+-
+-                visible: !!root.lastObservation?.observationTimestamp
+-
+-                Layout.fillWidth: true
+-                Layout.alignment: Qt.AlignTop
+-
+-                text: {
+-                    if (!visible) {
+-                        return "";
+-                    }
+-                    const timestamp = root.lastObservation.observationTimestamp;
+-                    const isToday = timestamp.toDateString() === new Date().toDateString();
+-                    const timeString = isToday ? timestamp.toLocaleTimeString(Qt.locale(), Locale.ShortFormat) : timestamp.toLocaleString(Qt.locale(), Locale.ShortFormat);
+-                    return i18nc("@info:status %1 is the time, or date and time, at which the current weather conditions were observed", "Observed at %1", timeString);
++                const parts = [];
++                if (root.hasSecondaryTemperature) {
++                    parts.push(root.temperatureText(root.lastObservation.temperature, root.secondaryTemperatureUnit));
+                 }
+-
+-                wrapMode: Text.Wrap
+-                textFormat: Text.PlainText
+-
+-                opacity: 0.75
++                if (!isNaN(root.feelsLikeTemperature) && root.feelsLikeTemperature !== root.lastObservation.temperature) {
++                    parts.push(i18nc("@label %1 is the perceived temperature due to conditions like wind or humidity. Use the common phrasing for this concept and keep it short, adding a colon if necessary", "Feels like %1", root.temperatureText(root.feelsLikeTemperature, root.displayTemperatureUnit)));
++                }
++                return parts.join(" · ");
+             }
+-        }
+-
+-        DetailsView {
+-            id: detailsView
+-
+-            Layout.fillWidth: true
+-            Layout.alignment: Qt.AlignVCenter
+-
+-            invalidUnit: root.invalidUnit
+-            displayTemperatureUnit: root.displayTemperatureUnit
+-            displayVisibilityUnit: root.displayVisibilityUnit
+-            displayPressureUnit: root.displayPressureUnit
+-            displaySpeedUnit: root.displaySpeedUnit
+-
+-            metaData: root.metaData
+-            lastObservation: root.lastObservation
+-            station: root.station
++            textFormat: Text.PlainText
++            font: Kirigami.Theme.smallFont
++            wrapMode: Text.Wrap
+         }
+     }
+ }
+diff --git a/applets/weather/qml/WeatherPage.qml b/applets/weather/qml/WeatherPage.qml
+index 0228003294bf139f4b2f0643fdfa036b6fd9e1c8..fec8463677dcb3232777a635ce24b5294b7fc148 100644
+--- a/applets/weather/qml/WeatherPage.qml
++++ b/applets/weather/qml/WeatherPage.qml
+@@ -10,14 +10,16 @@ import QtQuick
+ import QtQuick.Layouts
+ 
+ import org.kde.kirigami as Kirigami
++import org.kde.plasma.components as PlasmaComponents
++import org.kde.plasma.core as PlasmaCore
++import org.kde.plasma.extras as PlasmaExtras
++import org.kde.plasma.plasmoid
+ 
+ import org.kde.plasma.weatherdata as WeatherData
+ 
+ Kirigami.ScrollablePage {
+     id: root
+ 
+-    property int status: 0
+-
+     required property bool showHourlyTemperatureGraph
+     required property bool showDayTemperatureGraph
+ 
+@@ -42,25 +44,28 @@ Kirigami.ScrollablePage {
+ 
+     background: null
+ 
+-    implicitWidth: Math.max(stackedView.implicitWidth, tabbedView.implicitWidth) + rightPadding + leftPadding
+-
+-    implicitHeight: tabbedView.implicitHeight + topPadding + bottomPadding
+-
+-    topPadding: 0
+-    bottomPadding: 0
+-    rightPadding: Kirigami.Units.smallSpacing
+-    leftPadding: Kirigami.Units.smallSpacing
++    // Where the texts start
++    required property real textMargin
++    // The place is already in the heading of the applet
++    required property bool showLocation
+ 
+     readonly property bool hasHourlyForecast: !!futureHours && futureHours.hoursNumber > 0 && !!futureHoursPoints
+ 
+     readonly property bool hasDayForecast: !!futureDays && futureDays.daysNumber > 0 && !!futureDaysPoints
+ 
+-    readonly property bool useTabs: {
+-        if (!hasHourlyForecast || !hasDayForecast) {
+-            return false;
+-        }
+-        return stackedView.implicitHeight > availableHeight;
+-    }
++    // The height with everything below each other
++    readonly property real fullHeight: [header, hourlyLoader, dayLoader, footer].reduce((height, item) => height + item.implicitHeight + item.Layout.topMargin + item.Layout.bottomMargin, 0) + 2
++    // On the desktop, only what is looked at in passing is shown if there isn't more room
++    readonly property bool compact: Plasmoid.formFactor === PlasmaCore.Types.Planar && availableHeight < Kirigami.Units.gridUnit * 18
++    readonly property bool useTabs: hasHourlyForecast && hasDayForecast && !compact && fullHeight > availableHeight
++
++    implicitWidth: Kirigami.Units.gridUnit * (compact ? 15 : 21)
++    implicitHeight: compact ? layout.implicitHeight : fullHeight
++
++    topPadding: 0
++    bottomPadding: 0
++    leftPadding: 0
++    rightPadding: 0
+ 
+     function hourlyForecastHeading(currentIndex, hoursPerDay, shortFormat) {
+         if (!root.futureHours || !root.futureHoursPoints) {
+@@ -114,91 +119,171 @@ Kirigami.ScrollablePage {
+         return "";
+     }
+ 
+-    StackedView {
+-        id: stackedView
++    ColumnLayout {
++        id: layout
+ 
+-        visible: !root.useTabs
++        spacing: 0
+ 
+-        anchors.fill: parent
+-
+-        locationHeaderComponent: locationHeader
+-        currentConditionsComponent: currentConditions
+-
+-        hourlySubHeaderText: !!hourlyItem ? root.hourlyForecastHeading(hourlyItem.currentIndex, hourlyItem.hoursPerPage) : ""
+-        showHourlyForecast: root.hasHourlyForecast
+-        hourlyComponent: root.showHourlyTemperatureGraph ? hourlyForecastGraph : hourlyForecastView
+-
+-        showDayForecast: root.hasDayForecast
+-        dayComponent: root.showDayTemperatureGraph ? dayForecastGraph : dayForecastView
+-
+-        sourceLabelComponent: sourceLabel
+-    }
+-
+-    TabbedView {
+-        id: tabbedView
+-
+-        visible: root.useTabs
+-
+-        anchors.fill: parent
+-
+-        locationHeaderComponent: locationHeader
+-        currentConditionsComponent: currentConditions
+-
+-        showHourlyForecast: root.hasHourlyForecast
+-        hourlySubHeaderText: !!hourlyItem ? root.hourlyForecastHeading(hourlyItem.currentIndex, hourlyItem.hoursPerPage) : ""
+-        hourlyComponent: root.showHourlyTemperatureGraph ? hourlyForecastGraph : hourlyForecastView
+-
+-        dayComponent: root.showDayTemperatureGraph ? dayForecastGraph : dayForecastView
+-        showDayForecast: root.hasDayForecast
+-
+-        sourceLabelComponent: sourceLabel
+-    }
+-
+-    Component {
+-        id: locationHeader
+-        LocationHeader {
+-            visible: !!root.station
+-
+-            station: root.station
+-            warnings: root.warnings
+-
+-            onOpenWarnings: root.openWarnings()
++        ColumnLayout {
++            id: header
+ 
+             Layout.fillWidth: true
+-            Layout.alignment: Qt.AlignTop
++            Layout.margins: root.textMargin
++            Layout.topMargin: root.showLocation ? Kirigami.Units.largeSpacing : root.textMargin / 2
++            spacing: Kirigami.Units.smallSpacing
++
++            LocationHeader {
++                Layout.fillWidth: true
++                visible: root.showLocation && !!root.station
++
++                station: root.station
++                warnings: root.warnings
++
++                onOpenWarnings: root.openWarnings()
++            }
++
++            TopPanel {
++                Layout.fillWidth: true
++                visible: !!root.lastObservation
++
++                lastObservation: root.lastObservation
++                metaData: root.metaData
++                futureDays: root.futureDays
++
++                invalidUnit: root.invalidUnit
++                displayTemperatureUnit: root.displayTemperatureUnit
++                secondaryTemperatureUnit: root.secondaryTemperatureUnit
++            }
++
++            DetailsView {
++                Layout.fillWidth: true
++                visible: !root.compact && !!root.lastObservation
++                columns: 2
++
++                station: root.station
++                lastObservation: root.lastObservation
++                metaData: root.metaData
++
++                displayPressureUnit: root.displayPressureUnit
++                displaySpeedUnit: root.displaySpeedUnit
++                displayVisibilityUnit: root.displayVisibilityUnit
++                displayTemperatureUnit: root.displayTemperatureUnit
++            }
++        }
++
++        PlasmaComponents.TabBar {
++            id: tabBar
++
++            Layout.fillWidth: true
++            visible: root.useTabs
++
++            PlasmaComponents.TabButton {
++                contentItem: ColumnLayout {
++                    spacing: 0
++
++                    PlasmaComponents.Label {
++                        Layout.alignment: Qt.AlignHCenter
++                        text: i18nc("@title:tab", "Hourly")
++                    }
++
++                    PlasmaExtras.DescriptiveLabel {
++                        Layout.fillWidth: true
++                        font: Kirigami.Theme.smallFont
++                        text: root.hourlyForecastHeading(hourlyLoader.item?.firstHour ?? 0, hourlyLoader.item?.hoursPerPage ?? 0)
++                        horizontalAlignment: Text.AlignHCenter
++                        elide: Text.ElideRight
++                    }
++                }
++            }
++
++            PlasmaComponents.TabButton {
++                text: i18ncp("@title:tab", "%1 Day", "%1 Days", dayLoader.item?.daysCount ?? 0)
++            }
++        }
++
++        PlasmaExtras.Separator {
++            Layout.fillWidth: true
++            Layout.leftMargin: root.compact ? root.textMargin : 0
++            Layout.rightMargin: Layout.leftMargin
++            visible: root.hasHourlyForecast && !root.useTabs
++        }
++
++        Loader {
++            id: hourlyLoader
++
++            Layout.fillWidth: true
++            Layout.margins: Kirigami.Units.largeSpacing
++            Layout.leftMargin: root.textMargin / 2
++            Layout.rightMargin: root.textMargin / 2
++            active: root.hasHourlyForecast
++            visible: active && (!root.useTabs || tabBar.currentIndex === 0)
++            sourceComponent: root.showHourlyTemperatureGraph && !root.compact ? hourlyForecastGraph : hourlyForecast
++        }
++
++        PlasmaExtras.Separator {
++            Layout.fillWidth: true
++            visible: dayLoader.visible && !root.useTabs
++        }
++
++        Loader {
++            id: dayLoader
++
++            Layout.fillWidth: true
++            Layout.margins: Kirigami.Units.smallSpacing
++            Layout.leftMargin: root.textMargin
++            Layout.rightMargin: root.textMargin
++            active: root.hasDayForecast
++            visible: active && !root.compact && (!root.useTabs || tabBar.currentIndex === 1)
++            sourceComponent: root.showDayTemperatureGraph ? dayForecastGraph : dayForecast
++        }
++
++        Item {
++            Layout.fillHeight: true
++        }
++
++        RowLayout {
++            id: footer
++
++            Layout.leftMargin: root.textMargin
++            Layout.rightMargin: root.textMargin
++            Layout.bottomMargin: Kirigami.Units.largeSpacing
++            visible: !root.compact
++
++            Kirigami.UrlButton {
++                Layout.fillWidth: true
++                horizontalAlignment: Text.AlignLeft
++                elide: Text.ElideRight
++                font: Kirigami.Theme.smallFont
++                text: root.metaData?.credit ?? ""
++                url: root.metaData?.creditURL ?? ""
++            }
++
++            PlasmaExtras.DescriptiveLabel {
++                visible: !!root.lastObservation?.observationTimestamp
++                text: {
++                    if (!visible) {
++                        return "";
++                    }
++                    const timestamp = root.lastObservation.observationTimestamp;
++                    const isToday = timestamp.toDateString() === new Date().toDateString();
++                    const timeString = isToday ? timestamp.toLocaleTimeString(Qt.locale(), Locale.ShortFormat) : timestamp.toLocaleString(Qt.locale(), Locale.ShortFormat);
++                    return i18nc("@info:status %1 is the time, or date and time, at which the current weather conditions were observed", "Observed at %1", timeString);
++                }
++                textFormat: Text.PlainText
++                font: Kirigami.Theme.smallFont
++            }
+         }
+     }
+ 
+     Component {
+-        id: currentConditions
+-        TopPanel {
+-            visible: !!root.lastObservation
++        id: hourlyForecast
+ 
+-            station: root.station
+-            lastObservation: root.lastObservation
+-            metaData: root.metaData
+-            futureDays: root.futureDays
+-
+-            invalidUnit: root.invalidUnit
+-            displayPressureUnit: root.displayPressureUnit
+-            displaySpeedUnit: root.displaySpeedUnit
+-            displayVisibilityUnit: root.displayVisibilityUnit
+-            displayTemperatureUnit: root.displayTemperatureUnit
+-            secondaryTemperatureUnit: root.secondaryTemperatureUnit
+-
+-            Layout.fillWidth: true
+-        }
+-    }
+-
+-    Component {
+-        id: hourlyForecastView
+-        HourlyForecastCards {
+-            Layout.fillWidth: true
++        HourlyForecast {
++            compact: root.compact
+ 
+             futureHours: root.futureHours
+             metaData: root.metaData
+ 
+-            invalidUnit: root.invalidUnit
+             displayTemperatureUnit: root.displayTemperatureUnit
+             displayPrecipitationUnit: root.displayPrecipitationUnit
+         }
+@@ -206,9 +291,8 @@ Kirigami.ScrollablePage {
+ 
+     Component {
+         id: hourlyForecastGraph
+-        HourlyForecastGraph {
+-            Layout.fillWidth: true
+ 
++        HourlyForecastGraph {
+             futureHoursPoints: root.futureHoursPoints
+             metaData: root.metaData
+ 
+@@ -219,14 +303,13 @@ Kirigami.ScrollablePage {
+     }
+ 
+     Component {
+-        id: dayForecastView
+-        DayForecastCards {
+-            Layout.fillWidth: true
++        id: dayForecast
+ 
++        DayForecast {
+             futureDays: root.futureDays
++            futureDaysPoints: root.futureDaysPoints
+             metaData: root.metaData
+ 
+-            invalidUnit: root.invalidUnit
+             displayTemperatureUnit: root.displayTemperatureUnit
+             displayPrecipitationUnit: root.displayPrecipitationUnit
+         }
+@@ -234,9 +317,8 @@ Kirigami.ScrollablePage {
+ 
+     Component {
+         id: dayForecastGraph
+-        DayForecastGraph {
+-            Layout.fillWidth: true
+ 
++        DayForecastGraph {
+             futureDaysPoints: root.futureDaysPoints
+             metaData: root.metaData
+ 
+@@ -245,17 +327,4 @@ Kirigami.ScrollablePage {
+             displayPrecipitationUnit: root.displayPrecipitationUnit
+         }
+     }
+-
+-    Component {
+-        id: sourceLabel
+-        Kirigami.UrlButton {
+-            Layout.alignment: Qt.AlignBottom | Qt.AlignLeft
+-
+-            wrapMode: Text.WordWrap
+-            font.pointSize: Kirigami.Theme.smallFont.pointSize
+-
+-            text: !!root.metaData?.credit ? root.metaData.credit : ""
+-            url: !!root.metaData?.creditURL ? root.metaData.creditURL : ""
+-        }
+-    }
+ }
+diff --git a/applets/weather/qml/cards/ForecastDelegate.qml b/applets/weather/qml/cards/ForecastDelegate.qml
+deleted file mode 100644
+index 72af5303f7194909970c71f0bae410b3d9b0584d..0000000000000000000000000000000000000000
+--- a/applets/weather/qml/cards/ForecastDelegate.qml
++++ /dev/null
+@@ -1,156 +0,0 @@
+-/*
+- * SPDX-FileCopyrightText: 2018 Friedrich W. H. Kossebau <kossebau@kde.org>
+- * SPDX-FileCopyrightText: 2022 Ismael Asensio <isma.af@gmail.com>
+- *
+- * SPDX-License-Identifier: GPL-2.0-or-later
+- */
+-
+-import QtQuick
+-import QtQuick.Layouts
+-
+-import org.kde.kirigami as Kirigami
+-import org.kde.plasma.components as PlasmaComponents
+-
+-Rectangle {
+-    id: root
+-
+-    property bool showTimeHeader: true
+-
+-    property var metaData: null
+-
+-    required property bool hasProbability
+-    required property bool hasPrecipitation
+-    required property string timeFormat
+-
+-    required property int displayTemperatureUnit
+-    required property int displayPrecipitationUnit
+-
+-    required property date timestamp
+-    required property var conditionIcon
+-    required property var condition
+-    required property var highTemp
+-    required property var lowTemp
+-    required property var generalTemp
+-    required property var precipitation
+-    required property var conditionProbability
+-
+-    // Use the minimum possible spacing to prevent the applet from having a slider.
+-    readonly property int minimalSpacing: 2
+-
+-    readonly property int verticalPadding: Kirigami.Units.smallSpacing * 2
+-
+-    visible: {
+-        const hasConditionIcon = !!conditionIcon && conditionIcon !== "" && conditionIcon !== "weather-none-available";
+-        const hasCondition = !!condition && condition !== "";
+-        const hasHighTemp = !isNaN(highTemp);
+-        const hasLowTemp = !isNaN(lowTemp);
+-        const hasPrecipitation = !isNaN(precipitation);
+-        const hasConditionProbability = !isNaN(conditionProbability);
+-
+-        return hasConditionIcon || hasCondition || hasHighTemp || hasLowTemp || hasPrecipitation || hasConditionProbability;
+-    }
+-
+-    color: Kirigami.ColorUtils.linearInterpolation(Kirigami.Theme.backgroundColor, Kirigami.Theme.textColor, 0.05)
+-    radius: Kirigami.Units.cornerRadius
+-
+-    // calculate manually instead of dayDelegate.imlicitHeight so all delegates have the same height regardless of the available data
+-    implicitHeight: Kirigami.Units.iconSizes.medium + labelFontMetrics.height * (showTimeHeader ? 2 : 1) + labelFontMetrics.height * (hasProbability || hasPrecipitation ? 1 : 0) + minimalSpacing * (showTimeHeader ? 3 : 2) + verticalPadding
+-
+-    // equalize the vertical spacing and the horizontal spacing for the default System Tray popup size with slider
+-    implicitWidth: Kirigami.Units.iconSizes.large + 3
+-
+-    TextMetrics {
+-        id: labelFontMetrics
+-        text: "99%" // We want the sizing for the regular font, not emoji
+-        font: Kirigami.Theme.smallFont // Explicitly use the actual Label's font even if it's the default one
+-    }
+-
+-    ColumnLayout {
+-        id: dayDelegate
+-
+-        anchors.centerIn: parent
+-
+-        spacing: root.minimalSpacing
+-
+-        PlasmaComponents.Label {
+-            visible: root.showTimeHeader
+-            Layout.alignment: Qt.AlignVCenter | Qt.AlignHCenter
+-            text: Qt.formatDateTime(root.timestamp, root.timeFormat)
+-            textFormat: Text.PlainText
+-        }
+-
+-        Kirigami.Icon {
+-            Layout.preferredHeight: Kirigami.Units.iconSizes.medium
+-            Layout.preferredWidth: Kirigami.Units.iconSizes.medium
+-
+-            Layout.alignment: Qt.AlignVCenter | Qt.AlignHCenter
+-
+-            source: root.conditionIcon
+-
+-            PlasmaComponents.ToolTip {
+-                visible: iconHoverHandler.hovered && !!root.condition
+-                delay: Kirigami.Units.toolTipDelay
+-                text: {
+-                    if (!root.condition) {
+-                        return "";
+-                    }
+-                    if (!root.conditionProbability) {
+-                        return root.condition;
+-                    }
+-                    return i18nc("certain weather condition (probability percentage)", "%1 (%2%)", root.condition, root.conditionProbability);
+-                }
+-            }
+-
+-            HoverHandler {
+-                id: iconHoverHandler
+-            }
+-        }
+-
+-        PlasmaComponents.Label {
+-            Layout.alignment: Qt.AlignVCenter | Qt.AlignHCenter
+-            text: {
+-                if (!isNaN(root.highTemp) && !isNaN(root.lowTemp) && !!root.metaData?.temperatureUnit) {
+-                    let lowTemp = Util.temperatureToDisplayString(root.displayTemperatureUnit, root.lowTemp, root.metaData.temperatureUnit, true, true);
+-                    let highTemp = Util.temperatureToDisplayString(root.displayTemperatureUnit, root.highTemp, root.metaData.temperatureUnit, true, true);
+-                    return i18nc("High and low temperature wrapper", "%1/<font color='%2'>%3</font>", highTemp, Kirigami.Theme.disabledTextColor.toString(), lowTemp);
+-                }
+-                if (!isNaN(root.highTemp) && !!root.metaData?.temperatureUnit) {
+-                    return Util.temperatureToDisplayString(root.displayTemperatureUnit, root.highTemp, root.metaData.temperatureUnit, true, true);
+-                }
+-
+-                if (!isNaN(root.lowTemp) && !!root.metaData?.temperatureUnit) {
+-                    return Util.temperatureToDisplayString(root.displayTemperatureUnit, root.lowTemp, root.metaData.temperatureUnit, true, true);
+-                }
+-
+-                if (!isNaN(root.generalTemp) && !!root.metaData?.temperatureUnit) {
+-                    return Util.temperatureToDisplayString(root.displayTemperatureUnit, root.generalTemp, root.metaData.temperatureUnit, true, true);
+-                }
+-
+-                return i18nc("Short for no data available", "-");
+-            }
+-            textFormat: Text.RichText
+-            font: Kirigami.Theme.smallFont
+-        }
+-
+-        PlasmaComponents.Label {
+-            // Position it closer to the weather condition icon
+-            Layout.alignment: Qt.AlignTop | Qt.AlignHCenter
+-            // Fixed value, to prevent the emoji font from setting a larger height
+-            Layout.preferredHeight: labelFontMetrics.height
+-
+-            text: {
+-                if (root.hasProbability) {
+-                    return !!root.conditionProbability ? i18nc("Probability of precipitation in percentage", "☂%1%", root.conditionProbability) : "·";
+-                }
+-                if (root.hasPrecipitation && !!root.metaData?.precipUnit) {
+-                    return !isNaN(root.precipitation) ? Util.valueToDisplayString(root.displayPrecipitationUnit, root.precipitation, root.metaData.precipUnit, 1) : "·";
+-                }
+-                return "";
+-            }
+-            font: Kirigami.Theme.smallFont
+-            textFormat: Text.PlainText
+-            visible: root.hasPrecipitation || root.hasProbability
+-            opacity: 0.75
+-        }
+-    }
+-}
+diff --git a/applets/weather/qml/cards/HourlyForecastList.qml b/applets/weather/qml/cards/HourlyForecastList.qml
+deleted file mode 100644
+index fffb1446eb90ce773c6a259751396bb868bc2ccc..0000000000000000000000000000000000000000
+--- a/applets/weather/qml/cards/HourlyForecastList.qml
++++ /dev/null
+@@ -1,44 +0,0 @@
+-/*
+- * SPDX-FileCopyrightText: 2018 Friedrich W. H. Kossebau <kossebau@kde.org>
+- * SPDX-FileCopyrightText: 2022 Ismael Asensio <isma.af@gmail.com>
+- *
+- * SPDX-License-Identifier: GPL-2.0-or-later
+- */
+-pragma ComponentBehavior: Bound
+-
+-import QtQuick
+-
+-ListView {
+-    id: root
+-
+-    required property int invalidUnit
+-    required property int displayTemperatureUnit
+-    required property int displayPrecipitationUnit
+-
+-    property var metaData: null
+-    property var forecastModel: null
+-
+-    interactive: false
+-
+-    model: forecastModel
+-
+-    orientation: ListView.Horizontal
+-
+-    currentIndex: 0
+-
+-    implicitHeight: currentItem?.height ?? 0
+-    implicitWidth: currentItem?.width ?? 0
+-
+-    delegate: ForecastDelegate {
+-        metaData: root.metaData
+-        hasPrecipitation: root.forecastModel?.hasPrecipitation
+-        hasProbability: root.forecastModel?.hasProbability
+-        displayTemperatureUnit: root.displayTemperatureUnit
+-        displayPrecipitationUnit: root.displayPrecipitationUnit
+-        timeFormat: {
+-            const format = Qt.locale().timeFormat(Locale.ShortFormat);
+-            const usesAmPm = format.includes("Ap");
+-            return usesAmPm ? "h AP" : "HH:mm";
+-        }
+-    }
+-}
+diff --git a/applets/weather/qml/config/ConfigAppearance.qml b/applets/weather/qml/config/ConfigAppearance.qml
+index 7c0516d9a4c82437dbb6fbf05f3847f8d3ee029a..0107d1bc93ac6887db4d48b13dec4d665c7d0a76 100644
+--- a/applets/weather/qml/config/ConfigAppearance.qml
++++ b/applets/weather/qml/config/ConfigAppearance.qml
+@@ -90,7 +90,7 @@ KCM.SimpleKCM {
+                     contentItem: QQC2.CheckBox {
+                         id: showConditionsInCompactModeCheckBox
+                         enabled: radioTempBesideIcon.checked
+-                        text: i18nc("@option:check", "Show current conditions below the temperature")
++                        text: i18nc("@option:check", "Show current conditions next to the temperature")
+                     }
+                 }
+             }
+diff --git a/applets/weather/qml/main.qml b/applets/weather/qml/main.qml
+index 298f337a4f85b57bfbc466ecd9c3339775d4efb4..12e480bd7e485ef2a043a0456b683c3efd807400 100644
+--- a/applets/weather/qml/main.qml
++++ b/applets/weather/qml/main.qml
+@@ -149,15 +149,6 @@ PlasmoidItem {
+ 
+     readonly property int invalidUnit: -1 //TODO: make KUnitConversion::InvalidUnit usable here
+ 
+-    function symbolicizeIconName(iconName) {
+-        const symbolicSuffix = "-symbolic";
+-        if (iconName.endsWith(symbolicSuffix)) {
+-            return iconName;
+-        }
+-
+-        return iconName + symbolicSuffix;
+-    }
+-
+     function windSpeedToString(windSpeed, windSpeedUnit) {
+         let windSpeedText;
+         if (windSpeed !== 0) {
+@@ -180,7 +171,7 @@ PlasmoidItem {
+         }
+ 
+         if (inPanel) {
+-            iconName = symbolicizeIconName(iconName);
++            iconName = Util.symbolicIcon(iconName);
+         }
+ 
+         return iconName;
+@@ -197,7 +188,7 @@ PlasmoidItem {
+             return i18nc("@info:tooltip", "Click to choose a location and monitor the weather there");
+         }
+ 
+-        if (Plasmoid.icon === symbolicizeIconName(Util.unknownWeatherIcon)) {
++        if (Plasmoid.icon === Util.symbolicIcon(Util.unknownWeatherIcon)) {
+             return i18nc("@info:placeholder", "Unable to load weather forecast");
+         }
+ 
+diff --git a/applets/weather/util.cpp b/applets/weather/util.cpp
+index 1994f3b443ac3bd8c0f9ca82f0b4efcdde967e78..f672297bb0953091c8c1ba43241643cdb2ab52f0 100644
+--- a/applets/weather/util.cpp
++++ b/applets/weather/util.cpp
+@@ -72,6 +72,13 @@ QString Util::percentToDisplayString(double value) const
+     return i18nc("value percentsymbol", "%1 %", formattedPercentValue);
+ }
+ 
++QString Util::symbolicIcon(const QString &iconName) const
++{
++    constexpr QLatin1StringView suffix("-symbolic");
++    const QString name = iconName.isEmpty() ? unknownWeatherIconName() : iconName;
++    return name.endsWith(suffix) ? name : name + suffix;
++}
++
+ QString Util::nameFromUnitId(KUnitConversion::UnitId unitId)
+ {
+     const KUnitConversion::Unit unit = m_converter.unit(unitId);
+diff --git a/applets/weather/util.h b/applets/weather/util.h
+index b1a0e7289ce3a91aeb46990e6b45852282b4a126..5f1e784bd0a7d9c48ad07106f4f12bbd88f30aa7 100644
+--- a/applets/weather/util.h
++++ b/applets/weather/util.h
+@@ -32,6 +32,7 @@ public:
+     Q_INVOKABLE QString percentToDisplayString(double value) const;
+     Q_INVOKABLE QDateTime sunrise(const QDateTime &dateTime, double latitude, double longitude) const;
+     Q_INVOKABLE QDateTime sunset(const QDateTime &dateTime, double latitude, double longitude) const;
++    Q_INVOKABLE QString symbolicIcon(const QString &iconName) const;
+ 
+     static QString nameFromUnitId(KUnitConversion::UnitId unitId);
+ 
+

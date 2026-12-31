@@ -1,0 +1,719 @@
+From 74e26f82806fe3e867c1e0f0fea2f7c42ee24fe3 Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Tue, 22 Dec 2026 12:25:01 +0000
+Subject: [PATCH] Widgets: Support transitions
+
+Elements only know their current state and are often used for several
+items, so TransitionTracker remembers with which properties each item was
+painted. If these change and there are transitions for them, the element
+is painted again until that is done.
+
+Header sections share a single element, so elements can have an index that
+tells what they are used for.
+---
+diff --git a/autotests/output/widgets/TestWidgets.cpp b/autotests/output/widgets/TestWidgets.cpp
+index c84e51554a1fd7b2e6fab8c010aea1c9cc7443fd..124a1818b7467256b8394eae6f6b1edaea7d8ba9 100644
+--- a/autotests/output/widgets/TestWidgets.cpp
++++ b/autotests/output/widgets/TestWidgets.cpp
+@@ -495,6 +495,43 @@ private Q_SLOTS:
+         QCOMPARE(spinBox.grab().toImage().pixelColor(up.topLeft() + QPoint{1, 1}), QColor(Qt::green));
+     }
+ 
++    void testButtonTransition()
++    {
++        QWidget window;
++        window.setPalette(Qt::red);
++        window.resize(200, 200);
++        auto button = new QPushButton{&window};
++        button->setCheckable(true);
++        button->setGeometry(50, 50, 100, 100);
++        window.show();
++        QVERIFY(QTest::qWaitForWindowExposed(&window));
++
++        const auto lightness = [&window]() {
++            return window.screen()->grabWindow(window.winId(), 60, 60, 1, 1).toImage().pixelColor(0, 0).red();
++        };
++        QTRY_COMPARE(lightness(), 0);
++
++        button->setChecked(true);
++        QTRY_VERIFY(lightness() > 0);
++        const auto first = lightness();
++        QVERIFY(first < 255);
++        QTRY_VERIFY(lightness() > first && lightness() < 255);
++        QTRY_COMPARE(lightness(), 255);
++
++        // The state without the button being checked has no transitions.
++        button->setChecked(false);
++        QTRY_VERIFY(lightness() < 255);
++        QCOMPARE(lightness(), 0);
++
++        // Nothing should change gradually if it was not visible before.
++        window.hide();
++        button->setChecked(true);
++        window.show();
++        QVERIFY(QTest::qWaitForWindowExposed(&window));
++        QTRY_VERIFY(lightness() > 0);
++        QCOMPARE(lightness(), 255);
++    }
++
+     // The new text needs a new layout, also if the button keeps its size.
+     void testChangedText()
+     {
+@@ -706,6 +743,39 @@ private Q_SLOTS:
+         QCOMPARE(counter.count(table.viewport()), 0);
+     }
+ 
++    void testItemTransition()
++    {
++        QListWidget list;
++        list.setFrameShape(QFrame::NoFrame);
++        list.setVerticalScrollMode(QAbstractItemView::ScrollPerPixel);
++        for (int i = 0; i < 10; ++i) {
++            list.addItem(new QListWidgetItem);
++        }
++        list.setEnabled(false);
++        list.setPalette(Qt::white);
++        list.resize(200, 400);
++        list.show();
++        QVERIFY(QTest::qWaitForWindowExposed(&list));
++
++        const auto red = [&list](int row) {
++            const auto position = list.visualItemRect(list.item(row)).center();
++            return list.screen()->grabWindow(list.winId(), position.x(), position.y(), 1, 1).toImage().pixelColor(0, 0).red();
++        };
++        QTRY_COMPARE(red(1), 255);
++
++        list.setCurrentRow(1);
++        QTRY_VERIFY(red(1) < 255);
++        QVERIFY(red(1) > 0);
++
++        // This should continue if the item moves.
++        list.verticalScrollBar()->setValue(30);
++        QTest::qWait(50);
++        QVERIFY(red(1) > 0);
++        QVERIFY(red(1) < 255);
++        QCOMPARE(red(0), 255);
++        QTRY_COMPARE(red(1), 0);
++    }
++
+     void testLines_data()
+     {
+         QTest::addColumn<QFrame::Shape>("shape");
+diff --git a/src/output/qtwidgets/CMakeLists.txt b/src/output/qtwidgets/CMakeLists.txt
+index 08674e09daec5a81025c2ae1c7e06bf78df70aff..8a9cfa3857b7e5a6a9958c24cec00a6eda8cd345 100644
+--- a/src/output/qtwidgets/CMakeLists.txt
++++ b/src/output/qtwidgets/CMakeLists.txt
+@@ -18,6 +18,7 @@ target_sources(UnionWidgetsStyle PRIVATE
+         PointerLight.cpp
+         ShadowRenderer.cpp
+         ShadowTracker.cpp
++        TransitionTracker.cpp
+         StyleGroupWrapper.cpp
+         StyleUtils.cpp
+         TypeMapping.cpp
+@@ -80,6 +81,7 @@ target_sources(UnionWidgetsStyle PUBLIC
+         PointerLight.h
+         ShadowRenderer.h
+         ShadowTracker.h
++        TransitionTracker.h
+         SharedNames.h
+         StyleGroupWrapper.h
+         StyleUtils.h
+diff --git a/src/output/qtwidgets/TransitionTracker.cpp b/src/output/qtwidgets/TransitionTracker.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..9ce4754edeb71febb0d98d99038f34d1e93c6afa
+--- /dev/null
++++ b/src/output/qtwidgets/TransitionTracker.cpp
+@@ -0,0 +1,300 @@
++// SPDX-License-Identifier: LGPL-2.1-only OR LGPL-3.0-only OR LicenseRef-KDE-Accepted-LGPL
++// SPDX-FileCopyrightText: 2026 Niccolò Venerandi <niccolo@venerandi.com>
++
++#include "TransitionTracker.h"
++
++#include <algorithm>
++#include <utility>
++
++#include <QApplication>
++#include <QPaintEvent>
++#include <QPainter>
++
++#include <FrameAnimation.h>
++#include <PlatformPlugin.h>
++#include <Style.h>
++#include <StyleRegistry.h>
++
++#include "PaintedBoxes.h"
++#include "UnionPainter.h"
++#include "elements/AbstractElement.h"
++
++using namespace Union;
++using namespace Union::Properties;
++using namespace Union::Widgets;
++
++static bool usesTransitions()
++{
++    const auto style = StyleRegistry::instance()->defaultStyle();
++    return style && style->usesTransitions();
++}
++
++// Everything that an element may paint to, with the properties it has now.
++static QRectF paintedRect(const QRectF &rect, const StylePropertyGroupPtr &properties)
++{
++    // Account for antialiasing.
++    return rect.marginsAdded(UnionPainter::outsets(rect, properties)).adjusted(-1.0, -1.0, 1.0, 1.0);
++}
++
++static std::size_t pathToItem(const AbstractElement *element, const AbstractElement *item)
++{
++    std::size_t result = 0;
++    while (element && element != item) {
++        const auto parent = element->parentElement();
++        std::size_t index = 0;
++        if (parent) {
++            // Not all siblings are always there, so only count those that are
++            // of the same kind.
++            const auto siblings = parent->childElements();
++            for (const auto &sibling : siblings) {
++                if (sibling.get() == element) {
++                    break;
++                }
++                index += sibling->metaObject() == element->metaObject() ? 1 : 0;
++            }
++        }
++        result = qHashMulti(result, element->metaObject(), index);
++        // An element is owned by its parent, so this does not go away.
++        element = parent.get();
++    }
++    return result;
++}
++
++TransitionTracker::ItemScope::ItemScope(const AbstractElement *element, QPainter *painter)
++{
++    if (!element->isFlagSet(AbstractElement::AbstractElementFlag::Item) || !usesTransitions()) {
++        return;
++    }
++
++    const auto tracker = TransitionTracker::instance();
++    const auto widget = paintedWidget(painter);
++    m_previousElement = tracker->m_itemElement;
++    m_previousItem = tracker->m_item;
++    tracker->m_itemElement = element;
++    tracker->m_item = widget ? PaintedItem::painted(widget, painter, element->rect()) : PaintedItem{};
++    m_isActive = true;
++}
++
++TransitionTracker::ItemScope::~ItemScope()
++{
++    if (m_isActive) {
++        const auto tracker = TransitionTracker::instance();
++        tracker->m_itemElement = m_previousElement;
++        tracker->m_item = m_previousItem;
++    }
++}
++
++TransitionTracker::TransitionTracker()
++    : QObject(qApp)
++    , m_animation(new FrameAnimation(std::bind_front(&TransitionTracker::advance, this), this))
++{
++    qApp->installEventFilter(this);
++}
++
++TransitionTracker *TransitionTracker::instance()
++{
++    static QPointer<TransitionTracker> instance;
++    if (!instance) {
++        instance = new TransitionTracker{};
++    }
++    return instance;
++}
++
++StylePropertyGroupPtr TransitionTracker::properties(const AbstractElement *element, QPainter *painter, std::size_t purpose)
++{
++    const auto target = element->properties();
++    if (!target || !usesTransitions()) {
++        return target;
++    }
++
++    const auto widget = paintedWidget(painter);
++    const auto isInView = m_itemElement && PaintedItem::isView(widget);
++    // Elements without a widget are shared by everything that has none, so there
++    // needs to be something else to know what this is.
++    if (!widget || (!element->widget() && !isInView)) {
++        return target;
++    }
++
++    const auto item = isInView ? m_item : PaintedItem::at(widget);
++    const auto itemTransform = this->itemTransform(widget, item);
++    if (!itemTransform) {
++        return target;
++    }
++
++    if (!m_widgets.contains(widget)) {
++        connect(widget, &QObject::destroyed, this, &TransitionTracker::remove, Qt::UniqueConnection);
++    }
++
++    const auto key = isInView ? Key{.path = pathToItem(element, m_itemElement), .purpose = purpose}
++                              : Key{.element = element, .path = std::size_t(element->itemIndex()), .purpose = purpose};
++    auto &widgetData = m_widgets[widget];
++    auto &itemData = widgetData.items[item];
++    itemData.transform = itemTransform.value();
++    itemData.paintEvent = widgetData.paintEvent;
++    auto &entry = itemData.entries[key];
++
++    if (!entry.transition || (!isInView && entry.element.expired())) {
++        entry = Entry{};
++        entry.element = element->weak_from_this();
++        entry.transition = std::make_shared<StyleTransition>();
++    }
++
++    const auto transform = painter->worldTransform() * itemTransform->inverted();
++    entry.rect = transform.mapRect(element->rect());
++
++    const auto wasPainted = std::exchange(entry.paintEvent, widgetData.paintEvent) == widgetData.paintEvent;
++    entry.isPainted = true;
++
++    const auto wasRunning = entry.transition->isRunning();
++    const auto changed = entry.transition->setTarget(target, FrameAnimation::now(), StyleRegistry::instance()->platform()->animationSpeedMultiplier());
++
++    // If the same element is used for several things there is no way to know
++    // which is which.
++    if (changed && wasPainted && widgetData.paintEvent > 0) {
++        entry.isAmbiguous = true;
++    }
++    if (entry.isAmbiguous) {
++        entry.transition->finish();
++    }
++
++    const auto current = entry.transition->properties();
++    if (entry.transition->isRunning()) {
++        const auto rect = transform.mapRect(paintedRect(element->rect(), current));
++        entry.repaintRect = wasRunning && !changed ? entry.repaintRect | rect : rect | transform.mapRect(paintedRect(element->rect(), target));
++        m_animation->ensureRunning();
++    }
++
++    return current;
++}
++
++std::optional<QTransform> TransitionTracker::itemTransform(const QWidget *widget, const PaintedItem &item) const
++{
++    // Finding out where an item is can be slow, and items consist of several
++    // elements. But nothing moves during a paint event.
++    if (const auto widgetData = m_widgets.constFind(widget); widgetData != m_widgets.constEnd()) {
++        const auto itemData = widgetData->items.constFind(item);
++        if (itemData != widgetData->items.constEnd() && itemData->paintEvent == widgetData->paintEvent) {
++            return itemData->transform;
++        }
++    }
++    return item.transform();
++}
++
++bool TransitionTracker::eventFilter(QObject *watched, QEvent *event)
++{
++    if ((event->type() != QEvent::Paint && event->type() != QEvent::Hide) || m_widgets.isEmpty()) {
++        return QObject::eventFilter(watched, event);
++    }
++
++    const auto itr = m_widgets.find(watched);
++    if (itr == m_widgets.end()) {
++        return QObject::eventFilter(watched, event);
++    }
++
++    if (event->type() == QEvent::Hide) {
++        // Whatever changes while this is not visible does so immediately.
++        m_widgets.erase(itr);
++        return QObject::eventFilter(watched, event);
++    }
++
++    itr->paintEvent++;
++
++    // The items may have moved since the last time they were painted. This only
++    // matters where something is painted now or if they are still changing, and
++    // finding out where an item is can be slow.
++    itr->items.removeIf([&data = itr.value(), region = static_cast<QPaintEvent *>(event)->region()](auto item) {
++        const auto &entries = item.value().entries;
++        const auto needsTransform = std::ranges::any_of(entries, [&](const auto &entry) {
++            return entry.transition->isRunning() || region.intersects(item.value().transform.mapRect(entry.rect).toAlignedRect());
++        });
++        if (!needsTransform) {
++            return false;
++        }
++
++        const auto transform = item.key().transform();
++        if (!transform) {
++            return true;
++        }
++
++        item.value().transform = transform.value();
++        item.value().paintEvent = data.paintEvent;
++        data.itemsToClean.append(item.key());
++        for (auto &entry : item.value().entries) {
++            if (region.intersects(transform->mapRect(entry.rect).toAlignedRect().adjusted(1, 1, -1, -1))) {
++                entry.isPainted = false;
++            }
++        }
++        return false;
++    });
++
++    itr->needsCleanup = true;
++    scheduleCleanup();
++    return QObject::eventFilter(watched, event);
++}
++
++void TransitionTracker::scheduleCleanup()
++{
++    if (m_cleanupScheduled) {
++        return;
++    }
++
++    m_cleanupScheduled = true;
++    QMetaObject::invokeMethod(this, &TransitionTracker::cleanup, Qt::QueuedConnection);
++}
++
++void TransitionTracker::cleanup()
++{
++    m_cleanupScheduled = false;
++
++    m_widgets.removeIf([](auto widget) {
++        if (!std::exchange(widget.value().needsCleanup, false)) {
++            return false;
++        }
++
++        const auto items = std::exchange(widget.value().itemsToClean, {});
++        for (const auto &item : items) {
++            const auto itr = widget.value().items.find(item);
++            if (itr == widget.value().items.end()) {
++                continue;
++            }
++            itr->entries.removeIf([](auto entry) {
++                return !entry.value().isPainted;
++            });
++            if (itr->entries.isEmpty()) {
++                widget.value().items.erase(itr);
++            }
++        }
++        return widget.value().items.isEmpty();
++    });
++}
++
++void TransitionTracker::advance()
++{
++    const auto now = FrameAnimation::now();
++    bool running = false;
++
++    for (auto [object, data] : m_widgets.asKeyValueRange()) {
++        const auto widget = static_cast<QWidget *>(const_cast<QObject *>(object));
++        for (auto &item : data.items) {
++            for (auto &entry : item.entries) {
++                if (!entry.transition->isRunning()) {
++                    continue;
++                }
++
++                running |= entry.transition->advance(now);
++                widget->update(item.transform.mapRect(entry.repaintRect).toAlignedRect());
++            }
++        }
++    }
++
++    if (!running) {
++        m_animation->stop();
++    }
++}
++
++void TransitionTracker::remove(QObject *widget)
++{
++    m_widgets.remove(widget);
++}
++
++#include "moc_TransitionTracker.cpp"
+diff --git a/src/output/qtwidgets/TransitionTracker.h b/src/output/qtwidgets/TransitionTracker.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..48266328d6cc60d8bc7691672013ee71cabd601e
+--- /dev/null
++++ b/src/output/qtwidgets/TransitionTracker.h
+@@ -0,0 +1,134 @@
++// SPDX-License-Identifier: LGPL-2.1-only OR LGPL-3.0-only OR LicenseRef-KDE-Accepted-LGPL
++// SPDX-FileCopyrightText: 2026 Niccolò Venerandi <niccolo@venerandi.com>
++
++#pragma once
++
++#include <memory>
++#include <optional>
++
++#include <QHash>
++#include <QObject>
++
++#include <StyleTransition.h>
++
++#include "PaintedItem.h"
++
++class QPainter;
++
++namespace Union
++{
++class FrameAnimation;
++
++namespace Widgets
++{
++
++class AbstractElement;
++
++/*!
++ * Runs the transitions of everything that is painted by widgets.
++ *
++ * Elements know nothing about their previous state, and an element that is used
++ * for an item may be used for a different item later. So this remembers the
++ * properties everything was painted with. If something is painted with different
++ * properties and there are transitions for these, it will be painted again on
++ * every frame until the transitions are done.
++ *
++ * There is a single instance for the entire application.
++ */
++class TransitionTracker : public QObject
++{
++    Q_OBJECT
++
++public:
++    /*!
++     * Marks everything that is painted during its lifetime as part of an item.
++     */
++    class ItemScope
++    {
++    public:
++        ItemScope(const AbstractElement *element, QPainter *painter);
++        ~ItemScope();
++
++        Q_DISABLE_COPY_MOVE(ItemScope)
++
++    private:
++        const AbstractElement *m_previousElement = nullptr;
++        PaintedItem m_previousItem;
++        bool m_isActive = false;
++    };
++
++    static TransitionTracker *instance();
++
++    /*!
++     * Returns the properties an element should be painted with.
++     *
++     * This should be called every time an element gets painted. \p purpose
++     * distinguishes different things that are painted by the same element.
++     */
++    Union::StylePropertyGroupPtr properties(const AbstractElement *element, QPainter *painter, std::size_t purpose);
++
++protected:
++    bool eventFilter(QObject *watched, QEvent *event) override;
++
++private:
++    struct Key {
++        // The element, unless it is part of an item. In that case this is the
++        // position in the elements of the item, as the elements may change.
++        const AbstractElement *element = nullptr;
++        std::size_t path = 0;
++        std::size_t purpose = 0;
++
++        bool operator==(const Key &other) const = default;
++        friend std::size_t qHash(const Key &key, std::size_t seed = 0)
++        {
++            return qHashMulti(seed, key.element, key.path, key.purpose);
++        }
++    };
++
++    struct Entry {
++        std::weak_ptr<const AbstractElement> element;
++        std::shared_ptr<Union::StyleTransition> transition;
++        // These are in the coordinates of the item.
++        QRectF rect;
++        QRectF repaintRect;
++        // The paint event during which this was painted last.
++        quint64 paintEvent = 0;
++        bool isPainted = true;
++        bool isAmbiguous = false;
++    };
++
++    struct ItemData {
++        // From the coordinates of the item to those of the widget.
++        QTransform transform;
++        // The paint event for which the transform was determined
++        quint64 paintEvent = 0;
++        QHash<Key, Entry> entries;
++    };
++
++    struct WidgetData {
++        QHash<PaintedItem, ItemData> items;
++        quint64 paintEvent = 0;
++        // Whether there was a paint event since the last cleanup
++        bool needsCleanup = false;
++        // The items that these were for
++        QList<PaintedItem> itemsToClean;
++    };
++
++    TransitionTracker();
++
++    void scheduleCleanup();
++    void cleanup();
++    void advance();
++    void remove(QObject *widget);
++    std::optional<QTransform> itemTransform(const QWidget *widget, const PaintedItem &item) const;
++
++    QHash<const QObject *, WidgetData> m_widgets;
++    Union::FrameAnimation *m_animation = nullptr;
++
++    const AbstractElement *m_itemElement = nullptr;
++    PaintedItem m_item;
++    bool m_cleanupScheduled = false;
++};
++
++}
++}
+diff --git a/src/output/qtwidgets/elements/AbstractElement.cpp b/src/output/qtwidgets/elements/AbstractElement.cpp
+index 6c0ffb5d1a53179250a7359530723ca60ba3d763..6f8e7c99adc989a2d087f0c4144f93e4beda9b19 100644
+--- a/src/output/qtwidgets/elements/AbstractElement.cpp
++++ b/src/output/qtwidgets/elements/AbstractElement.cpp
+@@ -9,6 +9,7 @@
+ #include <StyleRegistry.h>
+ 
+ #include "ShadowTracker.h"
++#include "TransitionTracker.h"
+ #include "UnionGraphicsEffect.h"
+ 
+ #include "qtwidgets_logging.h"
+@@ -109,6 +110,17 @@ bool AbstractElement::isFlagSet(AbstractElementFlag flag) const
+     return m_flags.testFlag(flag);
+ }
+ 
++int AbstractElement::itemIndex() const
++{
++    const auto parent = m_itemIndex < 0 ? m_parentElement.lock() : nullptr;
++    return parent ? parent->itemIndex() : m_itemIndex;
++}
++
++void AbstractElement::setItemIndex(int index)
++{
++    m_itemIndex = index;
++}
++
+ Union::Element::Ptr AbstractElement::element() const
+ {
+     return m_element;
+@@ -316,7 +328,18 @@ bool AbstractElement::draw(const QStyleOption *option, QPainter *painter, DrawVa
+     }
+ 
+     m_drawing = true;
+-    const auto current = properties();
++    const PaintedItem::Scope paintedItem{option, painter};
++    const TransitionTracker::ItemScope itemScope{this, painter};
++    const auto purpose = std::visit(overloaded{[](std::nullopt_t) {
++                                                   return std::size_t(0);
++                                               },
++                                               [&what](auto value) {
++                                                   return qHashMulti(0, what.index(), int(value));
++                                               }},
++                                    what);
++    const auto current = TransitionTracker::instance()->properties(this, painter, purpose);
++    const auto target = std::exchange(m_elementProperties, StyleGroupWrapper{current});
++
+     const auto display = current ? current->display() : nullptr;
+     const auto opacity = display ? display->opacity().value_or(1.0) : 1.0;
+     const auto scale = display ? display->scale().value_or(1.0) : 1.0;
+@@ -338,6 +361,11 @@ bool AbstractElement::draw(const QStyleOption *option, QPainter *painter, DrawVa
+     }
+     m_drawing = false;
+ 
++    // Some elements update themselves while drawing.
++    if (m_elementProperties.properties() == current) {
++        m_elementProperties = target;
++    }
++
+     return result;
+ }
+ 
+diff --git a/src/output/qtwidgets/elements/AbstractElement.h b/src/output/qtwidgets/elements/AbstractElement.h
+index 9a53ca1a946732e6c56217f8a73e7010b8f82033..0b2d6aa7dc12e49ac8b4ee1bca68198ba0e284dc 100644
+--- a/src/output/qtwidgets/elements/AbstractElement.h
++++ b/src/output/qtwidgets/elements/AbstractElement.h
+@@ -63,6 +63,16 @@ public:
+     void setFlag(AbstractElementFlag flag, bool apply = true);
+     bool isFlagSet(AbstractElementFlag flag) const;
+ 
++    /*!
++     * An index for what is currently represented by this element.
++     *
++     * Usually there is an element for everything that is drawn. If the same is
++     * used for several things though, this should be set to know which one it is
++     * used for, before it is drawn.
++     */
++    int itemIndex() const;
++    void setItemIndex(int index);
++
+     Union::Element::Ptr element() const;
+ 
+     AbstractElement::Ptr parentElement() const;
+@@ -237,7 +247,8 @@ protected:
+ private:
+     const UnionStyle *m_style = nullptr;
+     Union::Element::Ptr m_element;
+-    StyleGroupWrapper m_elementProperties;
++    // While drawing, these might be on the way to the actual properties.
++    mutable StyleGroupWrapper m_elementProperties;
+ 
+     AbstractElementFlags m_flags;
+     QWidget *m_widget = nullptr;
+@@ -247,6 +258,7 @@ private:
+ 
+     WidgetsLayouter m_layout;
+ 
++    int m_itemIndex = -1;
+     QRectF m_rect;
+     Qt::LayoutDirection m_direction = Qt::LayoutDirectionAuto;
+     bool m_changed = true;
+diff --git a/src/output/qtwidgets/elements/HeaderViewElement.cpp b/src/output/qtwidgets/elements/HeaderViewElement.cpp
+index 4a51b5e18c5629efaa03d88ab483960043068982..7b83a2ea3978f567c11241871d4b4f1ffb46b3ed 100644
+--- a/src/output/qtwidgets/elements/HeaderViewElement.cpp
++++ b/src/output/qtwidgets/elements/HeaderViewElement.cpp
+@@ -48,6 +48,9 @@ void HeaderViewElement::update(const QStyleOption *option)
+         return AbstractElement::update(option);
+     }
+ 
++    // The same element is used for all sections.
++    setItemIndex(headerOption->section);
++
+     m_isHorizontal = (headerOption->orientation == Qt::Horizontal);
+     m_hasText = !headerOption->text.isEmpty();
+     m_hasIcon = !headerOption->icon.isNull();
+@@ -88,7 +91,7 @@ void HeaderViewElement::update(const QStyleOption *option)
+ bool HeaderViewElement::paint(const QStyleOption *option, QPainter *painter, DrawVariant what) const
+ {
+     bool handled = false;
+-    std::visit(overloaded{[](std::nullopt_t) { },
++    std::visit(overloaded{[](std::nullopt_t) {},
+                           [&](QStyle::ControlElement element) {
+                               switch (element) {
+                               case QStyle::CE_Header:
+@@ -114,7 +117,7 @@ bool HeaderViewElement::paint(const QStyleOption *option, QPainter *painter, Dra
+                                   break;
+                               }
+                           },
+-                          [](QStyle::ComplexControl) { },
++                          [](QStyle::ComplexControl) {},
+                           [&](QStyle::PrimitiveElement primitive) {
+                               switch (primitive) {
+                               case QStyle::PE_IndicatorHeaderArrow:
+diff --git a/src/output/qtwidgets/elements/ItemViewContainer.cpp b/src/output/qtwidgets/elements/ItemViewContainer.cpp
+index 22e3855d80774ad9a938d50e13565658e3b6e76e..a42f63cb66b6c532b4cbe6636c4a028aa5ba644a 100644
+--- a/src/output/qtwidgets/elements/ItemViewContainer.cpp
++++ b/src/output/qtwidgets/elements/ItemViewContainer.cpp
+@@ -33,7 +33,12 @@ void ItemViewContainer::update(const QStyleOption *option)
+             subElement = emplaceChildElement<ItemViewElement>(style(), widget());
+             m_items.insert(viewItemOption->index, subElement);
+         }
+-        subElement->update(option);
++        // A view asks for the size of its items when looking up which item is at
++        // some position, which is needed while drawing. This has a different
++        // option that should not influence how the item is drawn.
++        if (!subElement->isDrawing()) {
++            subElement->update(option);
++        }
+         return;
+     }
+ 
+

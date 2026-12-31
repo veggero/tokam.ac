@@ -1,0 +1,4148 @@
+diff --git a/.kde-ci.yml b/.kde-ci.yml
+index 6beff8c3a41edd92666a9aec5118b909bf46d745..91ef497229994667f670501c6eb7630161870c39 100644
+--- a/.kde-ci.yml
++++ b/.kde-ci.yml
+@@ -10,6 +10,7 @@ Dependencies:
+     'frameworks/kcoreaddons': '@latest-kf6'
+     'frameworks/kdbusaddons': '@latest-kf6'
+     'frameworks/kdoctools': '@latest-kf6'
++    'frameworks/kglobalaccel': '@latest-kf6'
+     'frameworks/ki18n': '@latest-kf6'
+     'frameworks/kio': '@latest-kf6'
+     'frameworks/kjobwidgets': '@latest-kf6'
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 0c7bed6922d7edb98ae808b73d4786a3b772440c..57c8b6ab00a820cdeb08c94461e4f0becdcad7ae 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -5,7 +5,7 @@ set(PROJECT_VERSION "6.8.80")
+ 
+ set(PROJECT_DEP_VERSION "6.7.90")
+ set(QT_MIN_VERSION "6.11.0")
+-set(KF6_MIN_VERSION "6.30.0")
++set(KF6_MIN_VERSION "6.34.0")
+ set(KDE_COMPILERSETTINGS_LEVEL "5.82")
+ 
+ set(CMAKE_CXX_STANDARD 20)
+@@ -24,9 +24,12 @@ find_package(Qt6 ${QT_MIN_VERSION} CONFIG REQUIRED COMPONENTS
+ )
+ 
+ find_package(KF6 ${KF6_MIN_VERSION} REQUIRED COMPONENTS
++    Archive
+     BluezQt
++    Config
+     CoreAddons
+     DBusAddons
++    GlobalAccel
+     I18n
+     JobWidgets
+     KCMUtils
+diff --git a/autotests/CMakeLists.txt b/autotests/CMakeLists.txt
+index b9b4506be251b6b67917e7cf05e29e19a1cc7a50..7bb90f88364e9c5fe390a3e1db7e9dda5513f950 100644
+--- a/autotests/CMakeLists.txt
++++ b/autotests/CMakeLists.txt
+@@ -33,3 +33,31 @@ ecm_add_test(devicemonitortest.cpp
+ )
+ target_compile_definitions(devicemonitortest PRIVATE KDED_PLUGIN_PATH="$<TARGET_FILE:kded_bluedevil>")
+ add_dependencies(devicemonitortest kded_bluedevil)
++
++set(sendfilesjobtest_SRCS
++    sendfilesjobtest.cpp
++    ../src/sendfile/sendfilesjob.cpp
++)
++ecm_qt_declare_logging_category(sendfilesjobtest_SRCS
++    HEADER bluedevil_sendfile.h
++    IDENTIFIER BLUEDEVIL_SENDFILE_LOG
++    CATEGORY_NAME org.kde.plasma.bluedevil.sendfile
++    DESCRIPTION "BlueDevil (send file)"
++)
++add_executable(sendfilesjobtest ${sendfilesjobtest_SRCS})
++target_include_directories(sendfilesjobtest PRIVATE ../src/sendfile)
++target_link_libraries(sendfilesjobtest
++    Qt::DBus
++    Qt::Test
++    Qt::Widgets
++    KF6::BluezQt
++    KF6::CoreAddons
++    KF6::I18n
++    KF6::KIOWidgets
++)
++# The test fakes org.kde.kuiserver: run it on a private session bus, never on the user's.
++find_program(DBUS_RUN_SESSION dbus-run-session)
++if(DBUS_RUN_SESSION)
++    add_test(NAME sendfilesjobtest COMMAND ${DBUS_RUN_SESSION} --dbus-daemon=dbus-daemon -- $<TARGET_FILE:sendfilesjobtest>)
++    set_tests_properties(sendfilesjobtest PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
++endif()
+diff --git a/autotests/sendfilesjobtest.cpp b/autotests/sendfilesjobtest.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..973f93692975a6543638ba3606b892f680450182
+--- /dev/null
++++ b/autotests/sendfilesjobtest.cpp
+@@ -0,0 +1,254 @@
++/*
++ * SPDX-FileCopyrightText: 2026 Bluedevil contributors
++ *
++ * SPDX-License-Identifier: LGPL-2.0-or-later
++ */
++
++// A SendFilesJob that fails right after it starts must still reach the Plasma job view server
++// (org.kde.JobViewServerV2) with its error: that is the only place the user is told about the failure.
++// The server is faked on a second connection, in its own thread, so it can answer blocking calls.
++
++#include "sendfilesjob.h"
++
++#include <QApplication>
++#include <QDBusAbstractAdaptor>
++#include <QDBusConnection>
++#include <QDBusObjectPath>
++#include <QMutex>
++#include <QProcess>
++#include <QSignalSpy>
++#include <QTest>
++#include <QThread>
++#include <QTimer>
++
++#include <KIO/JobTracker>
++#include <KJobTrackerInterface>
++
++#include <BluezQt/ObexTransfer>
++
++using namespace Qt::StringLiterals;
++
++struct Termination {
++    uint errorCode;
++    QString errorMessage;
++};
++
++class FakeJobServer : public QObject
++{
++    Q_OBJECT
++
++public:
++    QMutex mutex;
++    int requestViewCount = 0;
++    QList<Termination> terminations;
++};
++
++class KuiserverAdaptor : public QDBusAbstractAdaptor
++{
++    Q_OBJECT
++    Q_CLASSINFO("D-Bus Interface", "org.kde.kuiserver")
++
++public:
++    explicit KuiserverAdaptor(QObject *parent)
++        : QDBusAbstractAdaptor(parent)
++    {
++    }
++
++public Q_SLOTS:
++    bool requiresJobTracker()
++    {
++        return false;
++    }
++};
++
++class JobViewServerV2Adaptor : public QDBusAbstractAdaptor
++{
++    Q_OBJECT
++    Q_CLASSINFO("D-Bus Interface", "org.kde.JobViewServerV2")
++
++public:
++    JobViewServerV2Adaptor(FakeJobServer *server)
++        : QDBusAbstractAdaptor(server)
++        , m_server(server)
++    {
++    }
++
++public Q_SLOTS:
++    QDBusObjectPath requestView(const QString &desktopEntry, int capabilities, const QVariantMap &hints)
++    {
++        Q_UNUSED(desktopEntry)
++        Q_UNUSED(capabilities)
++        Q_UNUSED(hints)
++        QMutexLocker locker(&m_server->mutex);
++        ++m_server->requestViewCount;
++        return QDBusObjectPath(u"/JobViewServer/JobView_1"_s);
++    }
++
++private:
++    FakeJobServer *m_server;
++};
++
++class JobViewV3Adaptor : public QDBusAbstractAdaptor
++{
++    Q_OBJECT
++    Q_CLASSINFO("D-Bus Interface", "org.kde.JobViewV3")
++
++public:
++    JobViewV3Adaptor(QObject *view, FakeJobServer *server)
++        : QDBusAbstractAdaptor(view)
++        , m_server(server)
++    {
++    }
++
++public Q_SLOTS:
++    void update(const QVariantMap &properties)
++    {
++        Q_UNUSED(properties)
++    }
++
++    void terminate(uint errorCode, const QString &errorMessage, const QVariantMap &hints)
++    {
++        Q_UNUSED(hints)
++        QMutexLocker locker(&m_server->mutex);
++        m_server->terminations.append({errorCode, errorMessage});
++    }
++
++Q_SIGNALS:
++    void suspendRequested();
++    void resumeRequested();
++    void cancelRequested();
++
++private:
++    FakeJobServer *m_server;
++};
++
++static void failAfter100ms(SendFilesJob *job)
++{
++    QTimer::singleShot(100, job, [job] {
++        QMetaObject::invokeMethod(job, "statusChanged", Q_ARG(BluezQt::ObexTransfer::Status, BluezQt::ObexTransfer::Error));
++    });
++}
++
++// What the bluedevil-sendfile wizard does: the application quits as soon as the job is destroyed.
++static int runLikeTheWizard()
++{
++    auto *job = new SendFilesJob({u"/nonexistent/file.kdbx"_s}, BluezQt::DevicePtr(), QDBusObjectPath(u"/org/bluez/obex/client/session0"_s));
++    QObject::connect(job, &QObject::destroyed, qApp, &QCoreApplication::quit);
++    KIO::getJobTracker()->registerJob(job);
++    failAfter100ms(job);
++    return qApp->exec();
++}
++
++class SendFilesJobTest : public QObject
++{
++    Q_OBJECT
++
++private Q_SLOTS:
++    void initTestCase();
++    void init();
++    void cleanupTestCase();
++    void failedTransferIsReportedToTheJobViewServer();
++    void failedTransferIsReportedBeforeTheApplicationQuits();
++
++private:
++    QThread m_serverThread;
++    FakeJobServer *m_server = nullptr;
++};
++
++void SendFilesJobTest::initTestCase()
++{
++    QGuiApplication::setDesktopFileName(u"org.kde.bluedevilsendfile"_s);
++
++    m_server = new FakeJobServer;
++    m_server->moveToThread(&m_serverThread);
++    m_serverThread.start();
++
++    bool registered = false;
++    QMetaObject::invokeMethod(
++        m_server,
++        [this, &registered] {
++            QDBusConnection bus = QDBusConnection::connectToBus(QDBusConnection::SessionBus, u"fake-job-server"_s);
++            new KuiserverAdaptor(m_server);
++            new JobViewServerV2Adaptor(m_server);
++            auto *view = new QObject(m_server);
++            new JobViewV3Adaptor(view, m_server);
++            registered = bus.registerObject(u"/JobViewServer"_s, m_server) //
++                && bus.registerObject(u"/JobViewServer/JobView_1"_s, view) //
++                && bus.registerService(u"org.kde.kuiserver"_s) //
++                && bus.registerService(u"org.kde.JobViewServer"_s);
++        },
++        Qt::BlockingQueuedConnection);
++    QVERIFY2(registered, "Cannot register the fake job view server on the session bus (is another one running?)");
++}
++
++void SendFilesJobTest::init()
++{
++    QMutexLocker locker(&m_server->mutex);
++    m_server->requestViewCount = 0;
++    m_server->terminations.clear();
++}
++
++void SendFilesJobTest::cleanupTestCase()
++{
++    m_serverThread.quit();
++    m_serverThread.wait();
++    delete m_server;
++}
++
++void SendFilesJobTest::failedTransferIsReportedToTheJobViewServer()
++{
++    SendFilesJob job({u"/nonexistent/file.kdbx"_s}, BluezQt::DevicePtr(), QDBusObjectPath(u"/org/bluez/obex/client/session0"_s));
++    job.setAutoDelete(false); // the job lives on the stack
++    KIO::getJobTracker()->registerJob(&job);
++
++    // The receiver refuses the file within a fraction of a second (here after 100 ms), well before the job
++    // tracker would show anything on its own after its 500 ms delay.
++    failAfter100ms(&job);
++    QSignalSpy finished(&job, &KJob::result);
++    QVERIFY(finished.wait(5000));
++    QVERIFY(job.error() != 0);
++
++    // The terminate() call is asynchronous: give it time to reach the fake server.
++    QTRY_VERIFY_WITH_TIMEOUT(
++        [this] {
++            QMutexLocker locker(&m_server->mutex);
++            return !m_server->terminations.isEmpty();
++        }(),
++        3000);
++
++    QMutexLocker locker(&m_server->mutex);
++    QCOMPARE(m_server->requestViewCount, 1);
++    QCOMPARE(m_server->terminations.size(), 1);
++    QVERIFY(m_server->terminations.first().errorCode != 0);
++    QVERIFY(!m_server->terminations.first().errorMessage.isEmpty());
++}
++
++void SendFilesJobTest::failedTransferIsReportedBeforeTheApplicationQuits()
++{
++    QProcess wizard;
++    wizard.start(QCoreApplication::applicationFilePath(), {u"--like-the-wizard"_s});
++    QVERIFY(wizard.waitForFinished(10000));
++    QCOMPARE(wizard.exitStatus(), QProcess::NormalExit);
++
++    QTRY_VERIFY_WITH_TIMEOUT(
++        [this] {
++            QMutexLocker locker(&m_server->mutex);
++            return !m_server->terminations.isEmpty();
++        }(),
++        3000);
++    QMutexLocker locker(&m_server->mutex);
++    QVERIFY(m_server->terminations.first().errorCode != 0);
++}
++
++int main(int argc, char *argv[])
++{
++    QApplication app(argc, argv);
++    QGuiApplication::setDesktopFileName(u"org.kde.bluedevilsendfile"_s);
++    if (app.arguments().contains(u"--like-the-wizard"_s)) {
++        return runLikeTheWizard();
++    }
++    SendFilesJobTest test;
++    return QTest::qExec(&test, argc, argv);
++}
++
++#include "sendfilesjobtest.moc"
+diff --git a/src/applet/CMakeLists.txt b/src/applet/CMakeLists.txt
+index 3dadd4773e4e9ff25becb57c2da81ba211ebb037..b36d3c60ecf65d05eb44fde43b130fd7d19822de 100644
+--- a/src/applet/CMakeLists.txt
++++ b/src/applet/CMakeLists.txt
+@@ -4,6 +4,8 @@ ecm_add_qml_module(bluetoothplugin URI org.kde.plasma.private.bluetooth GENERATE
+ target_compile_definitions(bluetoothplugin PRIVATE TRANSLATION_DOMAIN="plasma_applet_org.kde.plasma.bluetooth")
+ 
+ target_sources(bluetoothplugin PRIVATE
++    deviceicons.cpp
++    deviceicons.h
+     devicesproxymodel.cpp
+     devicesproxymodel.h
+     devicesstateproxymodel.cpp
+@@ -30,6 +32,7 @@ target_link_libraries(bluetoothplugin PRIVATE
+     Qt::Qml
+ 
+     KF6::BluezQt
++    KF6::ConfigCore
+     KF6::I18n
+     KF6::JobWidgets
+     KF6::KIOGui
+@@ -44,7 +47,6 @@ plasma_add_applet(org.kde.plasma.bluetooth
+         qml/DeviceItem.qml
+         qml/FullRepresentation.qml
+         qml/MediaPlayerItem.qml
+-        qml/Toolbar.qml
+     RESOURCES
+         main.xml
+     GENERATE_APPLET_CLASS
+diff --git a/src/applet/deviceicons.cpp b/src/applet/deviceicons.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..97dae0dd9835bf906ea17b800086f13e705d260b
+--- /dev/null
++++ b/src/applet/deviceicons.cpp
+@@ -0,0 +1,71 @@
++/*
++    SPDX-FileCopyrightText: 2026 Niccolò Venerandi <niccolo@venerandi.com>
++
++    SPDX-License-Identifier: LGPL-2.1-only OR LGPL-3.0-only OR LicenseRef-KDE-Accepted-LGPL
++*/
++
++#include "deviceicons.h"
++
++#include <QCoreApplication>
++#include <QQmlEngine>
++
++DeviceIcons::DeviceIcons(QObject *parent)
++    : QObject(parent)
++    , m_config(KSharedConfig::openConfig(QStringLiteral("bluedevilglobalrc")))
++    , m_group(m_config, QStringLiteral("DeviceIcons"))
++    , m_watcher(KConfigWatcher::create(m_config))
++{
++    connect(m_watcher.data(), &KConfigWatcher::configChanged, this, [this](const KConfigGroup &group) {
++        if (group.name() == m_group.name()) {
++            Q_EMIT iconsChanged();
++        }
++    });
++}
++
++DeviceIcons *DeviceIcons::instance()
++{
++    static DeviceIcons *s_instance = new DeviceIcons(qApp);
++    return s_instance;
++}
++
++DeviceIcons *DeviceIcons::create(QQmlEngine *engine, QJSEngine *scriptEngine)
++{
++    Q_UNUSED(engine)
++    Q_UNUSED(scriptEngine)
++
++    QQmlEngine::setObjectOwnership(instance(), QQmlEngine::CppOwnership);
++    return instance();
++}
++
++QVariantMap DeviceIcons::icons() const
++{
++    QVariantMap icons;
++    const QStringList addresses = m_group.keyList();
++    for (const QString &address : addresses) {
++        icons.insert(address, m_group.readEntry(address, QString()));
++    }
++    return icons;
++}
++
++QString DeviceIcons::icon(const QString &address) const
++{
++    return m_group.readEntry(address, QString());
++}
++
++void DeviceIcons::setIcon(const QString &address, const QString &icon)
++{
++    if (address.isEmpty() || icon == this->icon(address)) {
++        return;
++    }
++
++    if (icon.isEmpty()) {
++        m_group.deleteEntry(address, KConfig::Notify);
++    } else {
++        m_group.writeEntry(address, icon, KConfig::Notify);
++    }
++    m_group.sync();
++
++    Q_EMIT iconsChanged();
++}
++
++#include "moc_deviceicons.cpp"
+diff --git a/src/applet/deviceicons.h b/src/applet/deviceicons.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..c37b32254db3f788a6bdd3cd5b3289faca127368
+--- /dev/null
++++ b/src/applet/deviceicons.h
+@@ -0,0 +1,46 @@
++/*
++    SPDX-FileCopyrightText: 2026 Niccolò Venerandi <niccolo@venerandi.com>
++
++    SPDX-License-Identifier: LGPL-2.1-only OR LGPL-3.0-only OR LicenseRef-KDE-Accepted-LGPL
++*/
++
++#pragma once
++
++#include <KConfigGroup>
++#include <KConfigWatcher>
++#include <KSharedConfig>
++
++#include <QObject>
++#include <QVariantMap>
++#include <qqmlregistration.h>
++
++class QQmlEngine;
++class QJSEngine;
++
++class DeviceIcons : public QObject
++{
++    Q_OBJECT
++    QML_ELEMENT
++    QML_SINGLETON
++
++    Q_PROPERTY(QVariantMap icons READ icons NOTIFY iconsChanged FINAL)
++
++public:
++    static DeviceIcons *instance();
++    static DeviceIcons *create(QQmlEngine *engine, QJSEngine *scriptEngine);
++
++    QVariantMap icons() const;
++    QString icon(const QString &address) const;
++
++    Q_INVOKABLE void setIcon(const QString &address, const QString &icon);
++
++Q_SIGNALS:
++    void iconsChanged();
++
++private:
++    explicit DeviceIcons(QObject *parent = nullptr);
++
++    KSharedConfig::Ptr m_config;
++    KConfigGroup m_group;
++    KConfigWatcher::Ptr m_watcher;
++};
+diff --git a/src/applet/devicesproxymodel.cpp b/src/applet/devicesproxymodel.cpp
+index 0d0c1b18c7c09c4aaaa774af9aac343dd9147f62..3544bdaecccc326cc3e24c68cf70e0da91a5809e 100644
+--- a/src/applet/devicesproxymodel.cpp
++++ b/src/applet/devicesproxymodel.cpp
+@@ -5,18 +5,53 @@
+ */
+ 
+ #include "devicesproxymodel.h"
++#include "deviceicons.h"
++#include "devicesstateproxymodel.h"
+ #include "utils.h"
+ 
++#include <KConfigGroup>
+ #include <KLocalizedString>
++#include <KSharedConfig>
+ 
+ #include <BluezQt/Adapter>
+ #include <BluezQt/Device>
+ 
++// Recent devices only help once the list is too long to see at a glance
++static constexpr int s_recentDevicesMinimumCount = 7;
++
+ DevicesProxyModel::DevicesProxyModel(QObject *parent)
+     : QSortFilterProxyModel(parent)
+ {
+     setDynamicSortFilter(true);
++    setFilterCaseSensitivity(Qt::CaseInsensitive);
++
++    m_configWatcher = KConfigWatcher::create(KSharedConfig::openConfig(QStringLiteral("bluedevilglobalrc")));
++    connect(m_configWatcher.data(), &KConfigWatcher::configChanged, this, [this](const KConfigGroup &group) {
++        if (group.name() == QLatin1String("LastConnected")) {
++            loadLastConnected();
++            invalidate();
++        }
++    });
++    loadLastConnected();
++
+     sort(0, Qt::DescendingOrder);
++
++    connect(DeviceIcons::instance(), &DeviceIcons::iconsChanged, this, [this] {
++        if (rowCount() > 0) {
++            Q_EMIT dataChanged(index(0, 0), index(rowCount() - 1, 0), {BluezQt::DevicesModel::IconRole});
++        }
++    });
++}
++
++void DevicesProxyModel::loadLastConnected()
++{
++    const KConfigGroup group = m_configWatcher->config()->group(QStringLiteral("LastConnected"));
++
++    m_lastConnected.clear();
++    const QStringList addresses = group.keyList();
++    for (const QString &address : addresses) {
++        m_lastConnected.insert(address, group.readEntry(address, QDateTime()));
++    }
+ }
+ 
+ bool DevicesProxyModel::hideBlockedDevices() const
+@@ -48,6 +83,71 @@ void DevicesProxyModel::setUnpairedOnly(bool unpairedOnly)
+     }
+ }
+ 
++bool DevicesProxyModel::connectedOnly() const
++{
++    return m_connectedOnly;
++}
++
++void DevicesProxyModel::setConnectedOnly(bool connectedOnly)
++{
++    if (m_connectedOnly != connectedOnly) {
++        m_connectedOnly = connectedOnly;
++
++        invalidateFilter();
++
++        Q_EMIT connectedOnlyChanged();
++    }
++}
++
++QStringList DevicesProxyModel::favoriteAddresses() const
++{
++    return m_favoriteAddresses;
++}
++
++void DevicesProxyModel::setFavoriteAddresses(const QStringList &addresses)
++{
++    if (m_favoriteAddresses != addresses) {
++        m_favoriteAddresses = addresses;
++
++        invalidate();
++
++        Q_EMIT favoriteAddressesChanged();
++    }
++}
++
++void DevicesProxyModel::setSourceModel(QAbstractItemModel *sourceModel)
++{
++    QSortFilterProxyModel::setSourceModel(sourceModel);
++    if (!sourceModel) {
++        return;
++    }
++
++    // Connected after QSortFilterProxyModel's own handlers, so the change has been applied here already
++    connect(sourceModel, &QAbstractItemModel::rowsInserted, this, &DevicesProxyModel::updateShowRecentDevices);
++    connect(sourceModel, &QAbstractItemModel::rowsRemoved, this, &DevicesProxyModel::updateShowRecentDevices);
++    connect(sourceModel, &QAbstractItemModel::modelReset, this, &DevicesProxyModel::updateShowRecentDevices);
++    connect(sourceModel, &QAbstractItemModel::dataChanged, this, &DevicesProxyModel::updateShowRecentDevices);
++    updateShowRecentDevices();
++}
++
++void DevicesProxyModel::updateShowRecentDevices()
++{
++    int count = 0;
++    for (int row = 0; row < sourceModel()->rowCount(); row++) {
++        const QModelIndex index = sourceModel()->index(row, 0);
++        if ((index.data(BluezQt::DevicesModel::PairedRole).toBool() || index.data(BluezQt::DevicesModel::TrustedRole).toBool())
++            && !index.data(BluezQt::DevicesModel::BlockedRole).toBool()) {
++            count++;
++        }
++    }
++
++    const bool showRecentDevices = count >= s_recentDevicesMinimumCount;
++    if (m_showRecentDevices != showRecentDevices) {
++        m_showRecentDevices = showRecentDevices;
++        invalidate();
++    }
++}
++
+ QHash<int, QByteArray> DevicesProxyModel::roleNames() const
+ {
+     QHash<int, QByteArray> roles = QSortFilterProxyModel::roleNames();
+@@ -66,6 +166,15 @@ QVariant DevicesProxyModel::data(const QModelIndex &index, int role) const
+         if (index.data(BluezQt::DevicesModel::ConnectedRole).toBool()) {
+             return i18nc("@title:column Connected Bluetooth devices", "Connected");
+         }
++        if (!index.data(BluezQt::DevicesModel::AdapterPoweredRole).toBool()) {
++            return i18nc("@title:column Bluetooth devices whose adapter is turned off", "Unavailable");
++        }
++        if (isFavorite(index)) {
++            return i18nc("@title:column Favorite Bluetooth devices", "Favorites");
++        }
++        if (isRecentDevice(index)) {
++            return i18nc("@title:column Recently used Bluetooth devices", "Recent");
++        }
+         return i18nc("@title:column Available but not connected Bluetooth devices", "Available");
+ 
+     case DeviceFullNameRole:
+@@ -80,6 +189,14 @@ QVariant DevicesProxyModel::data(const QModelIndex &index, int role) const
+         }
+         return QSortFilterProxyModel::data(index, BluezQt::DevicesModel::NameRole);
+ 
++    case BluezQt::DevicesModel::IconRole: {
++        const QString icon = DeviceIcons::instance()->icon(QSortFilterProxyModel::data(index, BluezQt::DevicesModel::AddressRole).toString());
++        if (!icon.isEmpty()) {
++            return icon;
++        }
++        return QSortFilterProxyModel::data(index, role);
++    }
++
+     default:
+         return QSortFilterProxyModel::data(index, role);
+     }
+@@ -107,6 +224,47 @@ bool DevicesProxyModel::lessThan(const QModelIndex &left, const QModelIndex &rig
+         return false;
+     }
+ 
++    bool leftPowered = left.data(BluezQt::DevicesModel::AdapterPoweredRole).toBool();
++    bool rightPowered = right.data(BluezQt::DevicesModel::AdapterPoweredRole).toBool();
++
++    // Devices of a turned off adapter go below available ones
++    if (!leftPowered && rightPowered) {
++        return true;
++    } else if (leftPowered && !rightPowered) {
++        return false;
++    }
++
++    const bool leftFavorite = isFavorite(left);
++    const bool rightFavorite = isFavorite(right);
++
++    // Favorites go above other disconnected devices
++    if (!leftFavorite && rightFavorite) {
++        return true;
++    } else if (leftFavorite && !rightFavorite) {
++        return false;
++    }
++
++    const bool leftRecent = isRecentDevice(left);
++    const bool rightRecent = isRecentDevice(right);
++
++    // Recent go above the other available ones, the most recent first
++    if (leftRecent != rightRecent) {
++        return rightRecent;
++    } else if (leftRecent) {
++        return left.data(DevicesStateProxyModel::RecentRole).toInt() > right.data(DevicesStateProxyModel::RecentRole).toInt();
++    }
++
++    // Most recently used go above the ones used longer ago or never
++    const QDateTime leftLastConnected = m_lastConnected.value(left.data(BluezQt::DevicesModel::AddressRole).toString());
++    const QDateTime rightLastConnected = m_lastConnected.value(right.data(BluezQt::DevicesModel::AddressRole).toString());
++
++    if (leftLastConnected != rightLastConnected) {
++        if (!leftLastConnected.isValid() || !rightLastConnected.isValid()) {
++            return !leftLastConnected.isValid();
++        }
++        return leftLastConnected < rightLastConnected;
++    }
++
+     const QString &leftName = left.data(BluezQt::DevicesModel::NameRole).toString();
+     const QString &rightName = right.data(BluezQt::DevicesModel::NameRole).toString();
+ 
+@@ -123,6 +281,16 @@ bool DevicesProxyModel::duplicateIndexAddress(const QModelIndex &idx) const
+     return list.size() > 1;
+ }
+ 
++bool DevicesProxyModel::isFavorite(const QModelIndex &idx) const
++{
++    return m_favoriteAddresses.contains(idx.data(BluezQt::DevicesModel::AddressRole).toString());
++}
++
++bool DevicesProxyModel::isRecentDevice(const QModelIndex &idx) const
++{
++    return m_showRecentDevices && idx.data(DevicesStateProxyModel::RecentRole).isValid() && !idx.data(BluezQt::DevicesModel::BlockedRole).toBool();
++}
++
+ bool DevicesProxyModel::filterAcceptsRow(int source_row, const QModelIndex &source_parent) const
+ {
+     const QModelIndex index = sourceModel()->index(source_row, 0, source_parent);
+@@ -130,6 +298,16 @@ bool DevicesProxyModel::filterAcceptsRow(int source_row, const QModelIndex &sour
+         return false;
+     }
+ 
++    if (m_connectedOnly && !index.data(BluezQt::DevicesModel::ConnectedRole).toBool()) {
++        return false;
++    }
++
++    const QRegularExpression filter = filterRegularExpression();
++    if (!filter.pattern().isEmpty() && !index.data(BluezQt::DevicesModel::NameRole).toString().contains(filter)
++        && !index.data(BluezQt::DevicesModel::AddressRole).toString().contains(filter)) {
++        return false;
++    }
++
+     if (m_unpairedOnly) {
+         // The Bigscreen KCM has a seperate ListView for unpaired devices, because the wizard isn't used to pair
+         return !index.data(BluezQt::DevicesModel::RemoteNameRole).toString().isEmpty() && !index.data(BluezQt::DevicesModel::PairedRole).toBool()
+diff --git a/src/applet/devicesproxymodel.h b/src/applet/devicesproxymodel.h
+index 7810e748ecc31324b8f622bca376febe6958c96b..5552b55a3b28b29f3a0adbd6484781408ba0af2c 100644
+--- a/src/applet/devicesproxymodel.h
++++ b/src/applet/devicesproxymodel.h
+@@ -7,6 +7,8 @@
+ #pragma once
+ 
+ #include <BluezQt/DevicesModel>
++#include <KConfigWatcher>
++#include <QDateTime>
+ #include <QSortFilterProxyModel>
+ 
+ #include <qqmlregistration.h>
+@@ -18,6 +20,8 @@ class DevicesProxyModel : public QSortFilterProxyModel
+ 
+     Q_PROPERTY(bool hideBlockedDevices READ hideBlockedDevices WRITE setHideBlockedDevices NOTIFY hideBlockedDevicesChanged FINAL)
+     Q_PROPERTY(bool unpairedOnly READ unpairedOnly WRITE setUnpairedOnly)
++    Q_PROPERTY(bool connectedOnly READ connectedOnly WRITE setConnectedOnly NOTIFY connectedOnlyChanged FINAL)
++    Q_PROPERTY(QStringList favoriteAddresses READ favoriteAddresses WRITE setFavoriteAddresses NOTIFY favoriteAddressesChanged FINAL)
+ 
+ public:
+     enum AdditionalRoles {
+@@ -35,6 +39,13 @@ public:
+     bool unpairedOnly() const;
+     void setUnpairedOnly(bool unpairedOnly);
+ 
++    bool connectedOnly() const;
++    void setConnectedOnly(bool connectedOnly);
++
++    QStringList favoriteAddresses() const;
++    void setFavoriteAddresses(const QStringList &addresses);
++
++    void setSourceModel(QAbstractItemModel *sourceModel) override;
+     QHash<int, QByteArray> roleNames() const override;
+     QVariant data(const QModelIndex &index, int role) const override;
+     bool lessThan(const QModelIndex &left, const QModelIndex &right) const override;
+@@ -42,10 +53,21 @@ public:
+ 
+ Q_SIGNALS:
+     void hideBlockedDevicesChanged();
++    void connectedOnlyChanged();
++    void favoriteAddressesChanged();
+ 
+ private:
+     bool duplicateIndexAddress(const QModelIndex &idx) const;
++    bool isFavorite(const QModelIndex &idx) const;
++    bool isRecentDevice(const QModelIndex &idx) const;
++    void loadLastConnected();
++    void updateShowRecentDevices();
+ 
+     bool m_hideBlockedDevices = false;
+     bool m_unpairedOnly = false;
++    bool m_connectedOnly = false;
++    bool m_showRecentDevices = false;
++    KConfigWatcher::Ptr m_configWatcher;
++    QHash<QString, QDateTime> m_lastConnected;
++    QStringList m_favoriteAddresses;
+ };
+diff --git a/src/applet/devicesstateproxymodel.cpp b/src/applet/devicesstateproxymodel.cpp
+index e00ffab62578a6cf6551717e4fdb89d66aeaeaf6..7cf1df97e5bed5b45fb95278d942e824ce28a137 100644
+--- a/src/applet/devicesstateproxymodel.cpp
++++ b/src/applet/devicesstateproxymodel.cpp
+@@ -6,19 +6,33 @@
+ */
+ 
+ #include "devicesstateproxymodel.h"
++#include "utils.h"
+ 
+ #include <BluezQt/DevicesModel>
+ 
+ #include <KLocalizedString>
+ #include <KNotification>
++#include <KSharedConfig>
+ 
+ #include <algorithm>
++#include <utility>
++
++static constexpr int s_recentDevicesCount = 3;
++// A few more than shown, so connected ones can be skipped
++static constexpr int s_rememberedDevicesCount = 2 * s_recentDevicesCount;
+ 
+ DevicesStateProxyModel::DevicesStateProxyModel(QObject *parent)
+     : QIdentityProxyModel(parent)
++    , m_recentConfig(KSharedConfig::openStateConfig(), QStringLiteral("BluetoothRecentDevices"))
++    , m_recentAddresses(m_recentConfig.readEntry("Addresses", QStringList()))
+ {
+     connect(this, &QAbstractItemModel::rowsAboutToBeRemoved, this, &DevicesStateProxyModel::handleRowsAboutToBeRemoved);
+     connect(this, &QAbstractItemModel::dataChanged, this, &DevicesStateProxyModel::handleDataChanged);
++    connect(this, &QAbstractItemModel::rowsInserted, this, &DevicesStateProxyModel::handleRowsInserted);
++    connect(this, &QAbstractItemModel::modelReset, this, [this] {
++        m_connectedAddresses.clear();
++        handleRowsInserted(QModelIndex(), 0, rowCount() - 1);
++    });
+ }
+ 
+ bool DeviceState::isConnecting() const
+@@ -37,6 +51,7 @@ QHash<int, QByteArray> DevicesStateProxyModel::roleNames() const
+     roleNames.insert(ConnectingRole, "Connecting");
+     roleNames.insert(ConnectionFailedRole, "ConnectionFailed");
+     roleNames.insert(DisconnectingRole, "Disconnecting");
++    roleNames.insert(RecentRole, "Recent");
+     return roleNames;
+ }
+ 
+@@ -67,6 +82,22 @@ QVariant DevicesStateProxyModel::data(const QModelIndex &index, int role) const
+             Q_UNREACHABLE();
+         }
+     }
++    case RecentRole: {
++        const auto address = index.data(BluezQt::DevicesModel::AddressRole).toString();
++        if (m_connectedAddresses.contains(address)) {
++            return QVariant();
++        }
++        int position = 0;
++        for (const auto &recentAddress : std::as_const(m_recentAddresses)) {
++            if (recentAddress == address) {
++                return position < s_recentDevicesCount ? QVariant(position) : QVariant();
++            }
++            if (!m_connectedAddresses.contains(recentAddress)) {
++                position++;
++            }
++        }
++        return QVariant();
++    }
+     default:
+         return QIdentityProxyModel::data(index, role);
+     }
+@@ -105,7 +136,22 @@ void DevicesStateProxyModel::registerDisconnectingCallForDeviceUbi(BluezQt::Pend
+     }
+ 
+     auto &state = this->state(index);
++    const auto wasConnectingGlobal = isConnecting();
++
++    // Disconnecting cancels a pending connection attempt, so its failure is expected and not reported
++    const auto cancelledCalls = std::exchange(state.connectingCalls, {});
++    for (const auto cancelledCall : cancelledCalls) {
++        disconnect(cancelledCall, &BluezQt::PendingCall::finished, this, &DevicesStateProxyModel::handlePendingCallFinished);
++    }
++
+     registerPendingCall(call, index, state.disconnectingCalls);
++
++    if (!cancelledCalls.isEmpty()) {
++        Q_EMIT dataChanged(index, index, {ConnectingRole});
++    }
++    if (wasConnectingGlobal != isConnecting()) {
++        Q_EMIT connectingChanged();
++    }
+ }
+ 
+ void DevicesStateProxyModel::registerPendingCall(BluezQt::PendingCall *call, const QModelIndex &index, QSet<BluezQt::PendingCall *> &calls)
+@@ -203,7 +249,17 @@ void DevicesStateProxyModel::handleRowsAboutToBeRemoved(const QModelIndex &paren
+ void DevicesStateProxyModel::handleDataChanged(const QModelIndex &topLeft, const QModelIndex &bottomRight, const QList<int> &roles)
+ {
+     // devices are added one at a time; so we only need to handle topLeft
+-    if (!topLeft.isValid() || !data(topLeft, BluezQt::DevicesModel::ConnectedRole).toBool()) {
++    if (!topLeft.isValid()) {
++        return;
++    }
++
++    const auto address = data(topLeft, BluezQt::DevicesModel::AddressRole).toString();
++    const auto connected = data(topLeft, BluezQt::DevicesModel::ConnectedRole).toBool();
++    if (connected != m_connectedAddresses.contains(address)) {
++        updateRecentDevices(topLeft, address, connected);
++    }
++
++    if (!connected) {
+         return;
+     }
+ 
+@@ -214,6 +270,47 @@ void DevicesStateProxyModel::handleDataChanged(const QModelIndex &topLeft, const
+     }
+ }
+ 
++void DevicesStateProxyModel::handleRowsInserted(const QModelIndex &parent, int first, int last)
++{
++    for (int i = first; i <= last; i++) {
++        const auto index = this->index(i, 0, parent);
++        if (index.data(BluezQt::DevicesModel::ConnectedRole).toBool()) {
++            m_connectedAddresses.insert(index.data(BluezQt::DevicesModel::AddressRole).toString());
++        }
++    }
++}
++
++void DevicesStateProxyModel::updateRecentDevices(const QModelIndex &index, const QString &address, bool connected)
++{
++    const auto oldAddresses = m_recentAddresses;
++    if (connected) {
++        m_connectedAddresses.insert(address);
++    } else {
++        m_connectedAddresses.remove(address);
++        if (index.data(BluezQt::DevicesModel::PairedRole).toBool()) {
++            m_recentAddresses.removeOne(address);
++            m_recentAddresses.prepend(address);
++            m_recentAddresses = m_recentAddresses.mid(0, s_rememberedDevicesCount);
++            m_recentConfig.writeEntry("Addresses", m_recentAddresses);
++            m_recentConfig.sync();
++        }
++    }
++
++    if (!oldAddresses.contains(address) && !m_recentAddresses.contains(address)) {
++        return;
++    }
++
++    // The other recent devices can move up or down too
++    auto addresses = oldAddresses + m_recentAddresses;
++    addresses.removeDuplicates();
++    for (const auto &recentAddress : std::as_const(addresses)) {
++        const auto indexes = match(this->index(0, 0), BluezQt::DevicesModel::AddressRole, recentAddress, -1, Qt::MatchExactly);
++        for (const auto &recentIndex : indexes) {
++            Q_EMIT dataChanged(recentIndex, recentIndex, {RecentRole});
++        }
++    }
++}
++
+ QString DevicesStateProxyModel::ubi(const QModelIndex &index) const
+ {
+     Q_ASSERT(index.isValid() ? index.model() == this : true);
+@@ -297,11 +394,14 @@ void DevicesStateProxyModel::notifyIfConnectionFailed(const BluezQt::PendingCall
+ 
+ QString DevicesStateProxyModel::errorText(const BluezQt::PendingCall *call)
+ {
++    const QString text = Utils::connectionErrorText(call->errorText());
++    if (!text.isEmpty()) {
++        return text;
++    }
++
+     switch (call->error()) {
+     case BluezQt::PendingCall::Failed:
+-        return call->errorText() == QStringLiteral("Host is down")
+-            ? i18nc("Notification when the connection failed due to Failed:HostIsDown", "The device is unreachable")
+-            : i18nc("Notification when the connection failed due to Failed", "Connection to the device failed");
++        return i18nc("Notification when the connection failed due to Failed", "Connection to the device failed");
+ 
+     case BluezQt::PendingCall::NotReady:
+         return i18nc("Notification when the connection failed due to NotReady", "The device is not ready");
+diff --git a/src/applet/devicesstateproxymodel.h b/src/applet/devicesstateproxymodel.h
+index 2d2432706aea2ed6b3be97ddcc2a5ff3ff27765f..4d9f1f09a8c570717057209992826aff63c7f6aa 100644
+--- a/src/applet/devicesstateproxymodel.h
++++ b/src/applet/devicesstateproxymodel.h
+@@ -9,6 +9,8 @@
+ 
+ #include <BluezQt/PendingCall>
+ 
++#include <KConfigGroup>
++
+ #include <QIdentityProxyModel>
+ #include <QSet>
+ #include <qqmlregistration.h>
+@@ -38,6 +40,8 @@ public:
+         ConnectingRole = DevicesProxyModel::LastRole + 1,
+         ConnectionFailedRole,
+         DisconnectingRole,
++        // Position among the few paired devices used most recently and not connected now, if it's one of them
++        RecentRole,
+     };
+     Q_ENUM(Roles)
+ 
+@@ -63,8 +67,10 @@ private Q_SLOTS:
+     void handlePendingCallFinished(BluezQt::PendingCall *call);
+     void handleRowsAboutToBeRemoved(const QModelIndex &parent, int first, int last);
+     void handleDataChanged(const QModelIndex &topLeft, const QModelIndex &bottomRight, const QList<int> &roles);
++    void handleRowsInserted(const QModelIndex &parent, int first, int last);
+ 
+ private:
++    void updateRecentDevices(const QModelIndex &index, const QString &address, bool connected);
+     void registerPendingCall(BluezQt::PendingCall *call, const QModelIndex &index, QSet<BluezQt::PendingCall *> &calls);
+     QString ubi(const QModelIndex &index) const;
+     DeviceState &state(const QModelIndex &index) const;
+@@ -77,4 +83,9 @@ private:
+     // Map from Device UBI to a list of associated pending calls. Ideally,
+     // should be no more than one call per device.
+     mutable QMap<QString, DeviceState> m_state;
++
++    // BlueZ doesn't remember when a device was last used, so keep the last few here
++    KConfigGroup m_recentConfig;
++    QStringList m_recentAddresses;
++    QSet<QString> m_connectedAddresses;
+ };
+diff --git a/src/applet/main.xml b/src/applet/main.xml
+index f9db07b9b63c24802560bf57b86ea939438808ca..347180d6de50fef8916a2d9e83fe48ec52fc5e73 100644
+--- a/src/applet/main.xml
++++ b/src/applet/main.xml
+@@ -14,6 +14,14 @@
+         <label>If true, blocked devices will be listed in the system tray applet so they can be unblocked directly.</label>
+       <default>false</default>
+     </entry>
++    <entry name="favoriteDevices" type="StringList">
++      <label>Addresses of devices shown above other disconnected devices.</label>
++      <default></default>
++    </entry>
++    <entry name="showBatteryPercentage" type="bool">
++      <label>If true and exactly one connected device reports its battery level, the CompactRepresentation icon will display a badge with that battery percentage.</label>
++      <default>false</default>
++    </entry>
+   </group>
+ 
+ </kcfg>
+diff --git a/src/applet/metadata.json b/src/applet/metadata.json
+index 93b971e4a0879d301b98f048d74f5c3b0a85c128..ad437a9e32a641bf37b60d47ef8ea92e4c9a3bf7 100644
+--- a/src/applet/metadata.json
++++ b/src/applet/metadata.json
+@@ -171,6 +171,7 @@
+         "Name[zh_TW]": "藍牙",
+         "Website": "https://kde.org/plasma-desktop"
+     },
++    "X-KDE-Weight": 20,
+     "X-Plasma-API-Minimum-Version": "6.0",
+     "X-Plasma-DBusActivationService": "org.bluez",
+     "X-Plasma-NotificationAreaCategory": "Hardware"
+diff --git a/src/applet/qml/DeviceItem.qml b/src/applet/qml/DeviceItem.qml
+index cfd710e38d0dbe350e04eefde04c0f88b8e68557..997f2390c7a381af7e0d737871ea84dd5fcd7d4f 100644
+--- a/src/applet/qml/DeviceItem.qml
++++ b/src/applet/qml/DeviceItem.qml
+@@ -16,9 +16,6 @@ import QtQuick.Layouts
+ import org.kde.bluezqt as BluezQt
+ import org.kde.bluedevil.components as BluedevilComponents
+ import org.kde.kirigami as Kirigami
+-import org.kde.kquickcontrolsaddons as KQuickControlsAddons
+-import org.kde.ksvg as KSvg
+-import org.kde.plasma.components as PlasmaComponents3
+ import org.kde.plasma.extras as PlasmaExtras
+ import org.kde.plasma.plasmoid
+ import org.kde.plasma.private.bluetooth as PlasmaBt
+@@ -31,18 +28,22 @@ PlasmaExtras.ExpandableListItem {
+ 
+     required property var forgetDeviceDialog
+ 
+-    property list<string> currentDeviceDetails
++    readonly property list<var> batteries: BluedevilComponents.BatteryUtils.displayBatteries(model.Device)
+ 
+     icon: model.Icon
+     title: model.DeviceFullName
++    // With room for the essential only, a single battery is a bar
++    readonly property var barBattery: compact && batteries.length === 1 && (batteries[0].percentageValid ?? true) ? batteries[0] : null
++    value: barBattery ? i18nc("@info battery level", "%1%", barBattery.percentage) : ""
++    progress: barBattery ? barBattery.percentage / 100 : NaN
+     subtitle: infoText()
+     isBusy: model.Connecting || model.Disconnecting
+-
++    showDefaultActionButtonWhenBusy: model.Connecting
+     defaultActionButtonAction: QQC2.Action {
+         icon.name: {
+             if (root.model.Blocked) {
+                 return "object-unlocked-symbolic";
+-            } else if (root.model.Connected) {
++            } else if (root.model.Connected || root.model.Connecting) {
+                 return "network-disconnect-symbolic";
+             } else {
+                 return "network-connect-symbolic";
+@@ -51,13 +52,13 @@ PlasmaExtras.ExpandableListItem {
+         text: {
+             if (root.model.Blocked) {
+                 return i18nc("@action:button Unblock a Bluetooth device", "Unblock");
+-            } else if (root.model.Connected) {
++            } else if (root.model.Connected || root.model.Connecting) {
+                 return i18nc("@action:button", "Disconnect");
+             } else {
+                 return i18nc("@action:button", "Connect");
+             }
+         }
+-        enabled: !root.isBusy
++        enabled: (!root.isBusy || root.model.Connecting) && (root.model.Blocked || root.model.AdapterPowered)
+         onTriggered: {
+             if (root.model.Blocked) {
+                 root.model.Device.blocked = false;
+@@ -67,6 +68,17 @@ PlasmaExtras.ExpandableListItem {
+         }
+     }
+ 
++    readonly property list<var> details: [
++        {label: i18nc("@label bluetooth device type", "Type"), value: typeText()},
++        {label: i18nc("@label remote name of device", "Remote Name"), value: model.Name !== model.RemoteName ? model.RemoteName : ""},
++        {label: i18nc("@label technical bluetooth address", "Address"), value: model.Address},
++        {label: i18nc("@label paired state", "Paired"), value: boolToString(model.Paired)},
++        {label: i18nc("@label", "Connection policy"), value: model.Blocked ? i18nc("@option:radio", "Blocked")
++                                                           : model.Trusted ? i18nc("@option:radio", "Can connect automatically")
++                                                                           : i18nc("@option:radio", "Must connect manually")},
++        {label: i18nc("@label adapter connected to device", "Adapter"), value: adapterName(model.Adapter)},
++    ]
++
+     contextualActions: [
+         QQC2.Action {
+             id: browseFilesButton
+@@ -85,6 +97,20 @@ PlasmaExtras.ExpandableListItem {
+             text: i18nc("@action:button send file to device", "Send File")
+             onTriggered: PlasmaBt.LaunchApp.launchSendFile(root.model.Ubi);
+         },
++        QQC2.Action {
++            id: favoriteButton
++            readonly property bool favorite: Plasmoid.configuration.favoriteDevices.includes(root.model.Address)
++            icon.name: favoriteButton.favorite ? "bookmark-remove-symbolic" : "bookmark-new-symbolic"
++            text: favoriteButton.favorite ? i18nc("@action:button", "Remove from Favorites") : i18nc("@action:button", "Add to Favorites")
++
++            onTriggered: source => {
++                const favorites = Plasmoid.configuration.favoriteDevices.filter(address => address !== root.model.Address);
++                if (!favoriteButton.favorite) {
++                    favorites.push(root.model.Address);
++                }
++                Plasmoid.configuration.favoriteDevices = favorites;
++            }
++        },
+         QQC2.Action {
+             id: forgetButton
+             icon.name: "edit-delete-remove-symbolic"
+@@ -107,126 +133,28 @@ PlasmaExtras.ExpandableListItem {
+     ]
+ 
+     customExpandedViewContent: Component {
+-        id: expandedView
+-
+         ColumnLayout {
+-            spacing: 0
++            spacing: Kirigami.Units.smallSpacing
+ 
+-            // Media Player
+             MediaPlayerItem {
+                 id: mediaPlayerItem
+                 mediaPlayer: root.model.MediaPlayer
+-                Layout.leftMargin: Kirigami.Units.gridUnit + Kirigami.Units.smallSpacing * 3
+-                Layout.bottomMargin: Kirigami.Units.smallSpacing
+                 Layout.fillWidth: true
+                 visible: mediaPlayer !== null
+             }
+ 
+-            KSvg.SvgItem {
++            PlasmaExtras.Separator {
+                 Layout.fillWidth: true
+-                Layout.bottomMargin: Kirigami.Units.smallSpacing
+-                imagePath: "widgets/line"
+-                elementId: "horizontal-line"
+                 visible: mediaPlayerItem.visible
+             }
+ 
+-            KQuickControlsAddons.Clipboard {
+-                id: clipboard
+-            }
+-
+-            PlasmaExtras.Menu {
+-                id: contextMenu
+-                property string text
+-
+-                function show(visualParent: Item, text: string, x: real, y: real) {
+-                    this.visualParent = visualParent;
+-                    this.text = text;
+-                    open(x, y);
+-                }
+-
+-                PlasmaExtras.MenuItem {
+-                    text: i18nc("@action:inmenu copy text to clipboard", "Copy")
+-                    icon: "edit-copy-symbolic"
+-                    enabled: contextMenu.text !== ""
+-                    onClicked: clipboard.content = contextMenu.text
+-                }
+-            }
+-
+-            // Details
+-            MouseArea {
++            PlasmaExtras.DetailsGrid {
+                 Layout.fillWidth: true
+-                Layout.preferredHeight: detailsGrid.implicitHeight
+-
+-                acceptedButtons: Qt.RightButton
+-                activeFocusOnTab: repeater.count > 0
+-
+-                Accessible.description: {
+-                    const description = [];
+-                    for (let i = 0; i < root.currentDeviceDetails.length; i += 2) {
+-                        description.push(root.currentDeviceDetails[i]);
+-                        description.push(": ");
+-                        description.push(root.currentDeviceDetails[i + 1]);
+-                        description.push("; ");
+-                    }
+-                    return description.join('');
+-                }
+-
+-                onPressed: mouse => {
+-                    const item = detailsGrid.childAt(mouse.x, mouse.y) as DetailLabel;
+-                    if (!item || !item.isContent) {
+-                        return; // only let users copy the value on the right
+-                    }
+-
+-                    contextMenu.show(this, item.text, mouse.x, mouse.y);
+-                }
+-
+-                Loader {
+-                    anchors.fill: parent
+-                    active: parent.activeFocus
+-                    asynchronous: true
+-                    z: -1
+-
+-                    sourceComponent: PlasmaExtras.Highlight {
+-                        hovered: true
+-                    }
+-                }
+-
+-                GridLayout {
+-                    id: detailsGrid
+-                    width: parent.width
+-                    columns: 2
+-                    rowSpacing: Kirigami.Units.smallSpacing / 4
+-
+-                    component DetailLabel: PlasmaComponents3.Label {
+-                        required property int index
+-                        required property string modelData
+-
+-                        readonly property bool isContent: index % 2
+-                    }
+-
+-                    Repeater {
+-                        id: repeater
+-
+-                        model: root.currentDeviceDetails
+-
+-                        delegate: DetailLabel {
+-                            id: detailLabel
+-
+-                            Layout.fillWidth: true
+-
+-                            horizontalAlignment: isContent ? Text.AlignLeft : Text.AlignRight
+-                            elide: isContent ? Text.ElideRight : Text.ElideNone
+-                            font: Kirigami.Theme.smallFont
+-                            opacity: isContent ? 1 : 0.6
+-                            text: isContent ? modelData : `${modelData}:`
+-                            textFormat: isContent ? Text.PlainText : Text.StyledText
+-                        }
+-                    }
+-                }
+-            }
+-
+-            Component.onCompleted: {
+-                root.createContent();
++                Layout.leftMargin: Kirigami.Units.smallSpacing
++                Layout.rightMargin: Kirigami.Units.smallSpacing
++                Layout.bottomMargin: Kirigami.Units.smallSpacing
++                details: root.details
++                copyable: true
+             }
+         }
+     }
+@@ -242,13 +170,6 @@ PlasmaExtras.ExpandableListItem {
+         }
+     }
+ 
+-    // React to device blocked state changes to update details dynamically
+-    readonly property bool __isBlocked: model.Blocked
+-    on__IsBlockedChanged: root.createContent()
+-    // React to device trusted state changes to update details dynamically
+-    readonly property bool __isTrusted: model.Trusted
+-    on__IsTrustedChanged: root.createContent()
+-
+     function boolToString(value: bool): string {
+         return value ? i18nc("@label property is true, e.g. Trusted", "Yes") : i18nc("@label property is false, e.g. Trusted", "No");
+     }
+@@ -260,35 +181,6 @@ PlasmaExtras.ExpandableListItem {
+             : adapter.name;
+     }
+ 
+-    function createContent(): void {
+-        const details = [];
+-
+-        if (model.Name !== model.RemoteName) {
+-            details.push(i18nc("@label remote name of device", "Remote Name"));
+-            details.push(model.RemoteName);
+-        }
+-
+-        details.push(i18nc("@label technical bluetooth address", "Address"));
+-        details.push(model.Address);
+-
+-        details.push(i18nc("@label paired state", "Paired"));
+-        details.push(boolToString(model.Paired));
+-
+-        details.push(i18nc("@label", "Connection policy"));
+-        if (model.Blocked) {
+-            details.push(i18nc("@option:radio", "Blocked"));
+-        } else if (model.Trusted) {
+-            details.push(i18nc("@option:radio", "Can connect automatically"));
+-        } else {
+-            details.push(i18nc("@option:radio", "Must connect manually"));
+-        }
+-
+-        details.push(i18nc("@label adapter connected to device", "Adapter"));
+-        details.push(adapterName(model.Adapter));
+-
+-        currentDeviceDetails = details;
+-    }
+-
+     function infoText(): string {
+         if (model.Connecting) {
+             return i18nc("@info:status connecting to device", "Connecting");
+@@ -302,44 +194,37 @@ PlasmaExtras.ExpandableListItem {
+             labels.push(i18nc("@info:status connection attempt failed", "Connection failed"));
+         }
+ 
+-        const batteryLabels = BluedevilComponents.BatteryUtils.batteryLabels(model.Device);
+-        for (const label of batteryLabels) {
+-            labels.push(label);
++        if (!barBattery) {
++            labels.push(...batteries.map(battery => BluedevilComponents.BatteryUtils.batteryLabel(battery)));
+         }
+ 
++        return labels.join(" · ");
++    }
++
++    function typeText(): string {
+         switch (model.Type) {
+         case BluezQt.Device.Headset:
+-            labels.push(i18nc("@label bluetooth device type", "Headset"));
+-            break;
++            return i18nc("@label bluetooth device type", "Headset");
+         case BluezQt.Device.Headphones:
+-            labels.push(i18nc("@label bluetooth device type", "Headphones"));
+-            break;
++            return i18nc("@label bluetooth device type", "Headphones");
+         case BluezQt.Device.OtherAudio:
+-            labels.push(i18nc("@label bluetooth device type", "Audio device"));
+-            break;
++            return i18nc("@label bluetooth device type", "Audio device");
+ 
+         case BluezQt.Device.Keyboard:
+-            labels.push(i18nc("@label bluetooth device type", "Keyboard"));
+-            break;
++            return i18nc("@label bluetooth device type", "Keyboard");
+         case BluezQt.Device.Mouse:
+-            labels.push(i18nc("@label bluetooth device type", "Mouse"));
+-            break;
++            return i18nc("@label bluetooth device type", "Mouse");
+         case BluezQt.Device.Joypad:
+-            labels.push(i18nc("@label bluetooth device type", "Game controller"));
+-            break;
++            return i18nc("@label bluetooth device type", "Game controller");
+         case BluezQt.Device.Tablet:
+-            labels.push(i18nc("@label bluetooth device type", "Drawing tablet"));
+-            break;
++            return i18nc("@label bluetooth device type", "Drawing tablet");
+ 
+         case BluezQt.Device.Phone:
+-            labels.push(i18nc("@label bluetooth device type", "Phone"));
+-            break;
++            return i18nc("@label bluetooth device type", "Phone");
+         case BluezQt.Device.Camera:
+-            labels.push(i18nc("@label bluetooth device type", "Camera"));
+-            break;
++            return i18nc("@label bluetooth device type", "Camera");
+         case BluezQt.Device.Printer:
+-            labels.push(i18nc("@label bluetooth device type", "Printer"));
+-            break;
++            return i18nc("@label bluetooth device type", "Printer");
+ 
+         default:
+             const profiles = [];
+@@ -353,7 +238,8 @@ PlasmaExtras.ExpandableListItem {
+             if (model.Uuids.indexOf(BluezQt.Services.HumanInterfaceDevice) !== -1) {
+                 profiles.push(i18nc("@label bluetooth device type/capability", "Input"));
+             }
+-            if (model.Uuids.indexOf(BluezQt.Services.AdvancedAudioDistribution) !== -1) {
++            if (model.Uuids.indexOf(BluezQt.Services.AdvancedAudioDistribution) !== -1
++                || model.Uuids.indexOf(BluezQt.Services.PublishedAudioCapabilities.toUpperCase()) !== -1) {
+                 profiles.push(i18nc("@label bluetooth device type/capability", "Audio"));
+             }
+             if (model.Uuids.indexOf(BluezQt.Services.Nap) !== -1) {
+@@ -365,18 +251,16 @@ PlasmaExtras.ExpandableListItem {
+                 profiles.push(i18nc("@label bluetooth unknown device type", "Other device"));
+             }
+ 
+-            labels.push(profiles.join(", "));
++            return profiles.join(", ");
+         }
+-
+-        return labels.join(" · ");
+     }
+ 
+     function toggleDevice(): void {
+-        if (model.Connecting || model.Disconnecting) {
++        if (model.Disconnecting) {
+             return;
+         }
+ 
+-        if (model.Connected) {
++        if (model.Connected || model.Connecting) {
+             const call = model.Device.disconnectFromDevice();
+             PlasmaBt.SharedDevicesStateProxyModel.registerDisconnectingCallForDeviceUbi(call, model.Ubi);
+         } else {
+diff --git a/src/applet/qml/FullRepresentation.qml b/src/applet/qml/FullRepresentation.qml
+index f8c0c30a8519f2365edebaf022c94159bfab0360..509e91942f7f400610be8643fa6f758a8a5ebbdc 100644
+--- a/src/applet/qml/FullRepresentation.qml
++++ b/src/applet/qml/FullRepresentation.qml
+@@ -10,6 +10,7 @@ pragma ComponentBehavior: Bound
+ 
+ import QtQuick
+ import QtQuick.Controls as QQC2
++import QtQuick.Layouts
+ 
+ import org.kde.bluezqt as BluezQt
+ import org.kde.kirigami as Kirigami
+@@ -26,17 +27,15 @@ PlasmaExtras.Representation {
+     required property PlasmoidItem plasmoidItem
+     required property PlasmaCore.Action addDeviceAction
+     required property PlasmaCore.Action toggleBluetoothAction
+-    required property PlasmaCore.Action toggleBadgeAction
+-    required property PlasmaCore.Action toggleBlockedAction
+-    required property PlasmaCore.Action configureAction
+ 
++    readonly property bool onDesktop: Plasmoid.formFactor === PlasmaCore.Types.Planar
++    readonly property alias count: list.count
+     readonly property bool emptyList: BluezQt.Manager.devices.length === 0
++    // Not worth its place as long as all devices can be seen
++    readonly property bool searchable: !onDesktop && BluezQt.Manager.bluetoothOperational && BluezQt.Manager.devices.length > 6
+ 
+     signal setBluetoothEnabledRequested(bool enable)
+ 
+-    implicitWidth: Kirigami.Units.gridUnit * 24
+-    implicitHeight: Kirigami.Units.gridUnit * 24
+-
+     focus: true
+     collapseMarginsHint: true
+ 
+@@ -50,17 +49,25 @@ PlasmaExtras.Representation {
+ 
+     PlasmaBt.DevicesProxyModel {
+         id: devicesModel
++        connectedOnly: root.onDesktop && BluezQt.Manager.connectedDevices.length > 0
+         hideBlockedDevices: !Plasmoid.configuration.showBlockedDevicesInTray
++        favoriteAddresses: Plasmoid.configuration.favoriteDevices
+         sourceModel: PlasmaBt.SharedDevicesStateProxyModel
+     }
+ 
+-    Keys.onDownPressed: event => {
+-        if (listView.count === 0) {
+-            return;
++    // An adapter change updates its devices one by one, which the dynamic sort can't follow
++    Connections {
++        target: BluezQt.Manager
++
++        function onAdapterChanged(): void {
++            devicesModel.invalidate();
+         }
+-        if (listView.currentIndex < 0 || toolbar.onSwitch.activeFocus) {
+-            listView.incrementCurrentIndex();
+-            listView.currentItem.forceActiveFocus();
++    }
++
++    Keys.onDownPressed: event => {
++        if (list.view.currentIndex < 0 && list.count > 0) {
++            list.view.incrementCurrentIndex();
++            list.view.currentItem.forceActiveFocus(Qt.TabFocusReason);
+         } else {
+             event.accepted = false;
+         }
+@@ -85,98 +92,92 @@ PlasmaExtras.Representation {
+         onTriggered: root.setBluetoothEnabledRequested(true)
+     }
+ 
+-    header: Toolbar {
+-        id: toolbar
+-
+-        plasmoidItem: root.plasmoidItem
+-        addDeviceAction: root.addDeviceAction
+-        toggleBluetoothAction: root.toggleBluetoothAction
+-        toggleBadgeAction: root.toggleBadgeAction
+-        toggleBlockedAction: root.toggleBlockedAction
+-        configureAction: root.configureAction
+-
+-        visible: BluezQt.Manager.adapters.length > 0
+-        focus: true
++    header: PlasmaExtras.BasicPlasmoidHeading {
++        permanentControls: [
++            PlasmaComponents3.Switch {
++                id: onSwitch
++                visible: BluezQt.Manager.adapters.length > 0
++                // The system tray draws the title further away
++                text: root.toggleBluetoothAction.text
++                display: Plasmoid.containmentDisplayHints & PlasmaCore.Types.ContainmentDrawsPlasmoidHeading ? PlasmaComponents3.AbstractButton.TextOnly : PlasmaComponents3.AbstractButton.IconOnly
++                checked: root.toggleBluetoothAction.checked
++                enabled: root.toggleBluetoothAction.visible
++                focus: !searchField.focus
++                onToggled: root.toggleBluetoothAction.trigger()
++            },
++            PlasmaExtras.SearchField {
++                id: searchField
++                Layout.fillWidth: true
++                visible: root.searchable || text.length > 0
++                focus: root.plasmoidItem.expanded && visible && !Kirigami.InputMethod.willShowOnActive
++                onTextChanged: devicesModel.setFilterFixedString(text)
++            },
++            Item {
++                Layout.fillWidth: true
++                visible: !searchField.visible && !root.onDesktop
++            }
++        ]
+     }
+ 
+-    PlasmaComponents3.ScrollView {
+-        id: scrollView
+-        anchors.fill: parent
++    contentItem: PlasmaExtras.ExpandableListView {
++        id: list
+ 
+-        // HACK: workaround for https://bugreports.qt.io/browse/QTBUG-83890
+-        PlasmaComponents3.ScrollBar.horizontal.policy: PlasmaComponents3.ScrollBar.AlwaysOff
++        margins: root.listMargins
++        model: BluezQt.Manager.bluetoothOperational ? devicesModel : null
+ 
+-        contentWidth: availableWidth - listView.leftMargin - listView.rightMargin
+-
+-        contentItem: ListView {
+-            id: listView
+-
+-            model: BluezQt.Manager.bluetoothOperational ? devicesModel : null
+-            clip: true
+-            currentIndex: -1
+-            boundsBehavior: Flickable.StopAtBounds
+-
+-            spacing: Kirigami.Units.smallSpacing
+-
+-            // No topMargin because ListSectionHeader brings its own
+-            leftMargin: Kirigami.Units.largeSpacing
+-            rightMargin: Kirigami.Units.largeSpacing
+-            bottomMargin: Kirigami.Units.largeSpacing
+-
+-            section.property: "Section"
+-            section.delegate: PlasmaExtras.ListSectionHeader {
+-                required property string section
+-                width: listView.width - listView.leftMargin - listView.rightMargin
+-                text: section
+-            }
+-            highlight: PlasmaExtras.Highlight {}
+-            highlightMoveDuration: Kirigami.Units.shortDuration
+-            highlightResizeDuration: Kirigami.Units.shortDuration
+-            delegate: DeviceItem {
+-                forgetDeviceDialog: forgetDeviceDialog
++        Keys.onUpPressed: event => {
++            if (list.view.currentIndex === 0) {
++                list.view.currentIndex = -1;
++                (searchField.visible ? searchField : onSwitch).forceActiveFocus(Qt.BacktabFocusReason);
++            } else {
++                event.accepted = false;
+             }
++        }
+ 
+-            Keys.onUpPressed: event => {
+-                if (listView.currentIndex === 0) {
+-                    listView.currentIndex = -1;
+-                    toolbar.onSwitch.forceActiveFocus(Qt.BacktabFocusReason);
++        view.section.property: root.onDesktop ? "" : "Section"
++        view.section.delegate: PlasmaExtras.ListSectionHeader {
++            required property string section
++            width: list.contentWidth
++            text: section
++        }
++
++        delegate: DeviceItem {
++            compact: root.onDesktop
++            defaultActionButtonVisible: !compact || !model.Connected
++            forgetDeviceDialog: forgetDeviceDialog
++        }
++
++        placeholder: PlasmaExtras.PlaceholderMessage {
++            iconName: BluezQt.Manager.rfkill.state === BluezQt.Rfkill.Unknown || !BluezQt.Manager.bluetoothOperational ? "network-bluetooth" : "network-bluetooth-activated"
++
++            text: {
++                // We cannot use the adapter count here because that can be zero when
++                // bluetooth is disabled even when there are physical devices
++                if (BluezQt.Manager.rfkill.state === BluezQt.Rfkill.Unknown) {
++                    return i18nc("@info:status", "No Bluetooth adapters available");
++                } else if (!BluezQt.Manager.operational) {
++                    return i18nc("@info:status", "The Bluetooth service is not running");
++                } else if (!BluezQt.Manager.bluetoothOperational) {
++                    return i18nc("@info:status", "Bluetooth is disabled");
++                } else if (root.emptyList) {
++                    return i18nc("@info:status", "No devices paired");
++                } else if (list.count === 0 && searchField.text.length > 0) {
++                    return i18nc("@info:status", "No matches");
+                 } else {
+-                    event.accepted = false;
++                    return "";
+                 }
+             }
+ 
+-            Loader {
+-                anchors.centerIn: parent
+-                width: parent.width - (4 * Kirigami.Units.gridUnit)
+-                active: BluezQt.Manager.rfkill.state === BluezQt.Rfkill.Unknown || !BluezQt.Manager.bluetoothOperational || root.emptyList
+-                sourceComponent: PlasmaExtras.PlaceholderMessage {
+-                    iconName: BluezQt.Manager.rfkill.state === BluezQt.Rfkill.Unknown || !BluezQt.Manager.bluetoothOperational ? "network-bluetooth" : "network-bluetooth-activated"
+-
+-                    text: {
+-                        // We cannot use the adapter count here because that can be zero when
+-                        // bluetooth is disabled even when there are physical devices
+-                        if (BluezQt.Manager.rfkill.state === BluezQt.Rfkill.Unknown) {
+-                            return i18nc("@info:status", "No Bluetooth adapters available");
+-                        } else if (!BluezQt.Manager.bluetoothOperational) {
+-                            return i18nc("@info:status", "Bluetooth is disabled");
+-                        } else if (root.emptyList) {
+-                            return i18nc("@info:status", "No devices paired");
+-                        } else {
+-                            return "";
+-                        }
+-                    }
+-
+-                    helpfulAction: {
+-                        if (BluezQt.Manager.rfkill.state === BluezQt.Rfkill.Unknown) {
+-                            return null;
+-                        } else if (!BluezQt.Manager.bluetoothOperational) {
+-                            return enableBluetoothAction;
+-                        } else if (root.emptyList) {
+-                            return addBluetoothDeviceAction;
+-                        } else {
+-                            return null;
+-                        }
+-                    }
++            helpfulAction: {
++                if (BluezQt.Manager.rfkill.state === BluezQt.Rfkill.Unknown || !BluezQt.Manager.operational) {
++                    return null;
++                } else if (!BluezQt.Manager.bluetoothOperational) {
++                    // The switch next to it does the same
++                    return root.onDesktop && onSwitch.visible ? null : enableBluetoothAction;
++                } else if (root.emptyList) {
++                    return addBluetoothDeviceAction;
++                } else {
++                    return null;
+                 }
+             }
+         }
+diff --git a/src/applet/qml/Toolbar.qml b/src/applet/qml/Toolbar.qml
+deleted file mode 100644
+index faf500be7f4b5a68ceb7078e1fa3474dce0efed3..0000000000000000000000000000000000000000
+--- a/src/applet/qml/Toolbar.qml
++++ /dev/null
+@@ -1,120 +0,0 @@
+-/*
+-    SPDX-FileCopyrightText: 2013-2014 Jan Grulich <jgrulich@redhat.com>
+-    SPDX-FileCopyrightText: 2014-2015 David Rosca <nowrep@gmail.com>
+-    SPDX-FileCopyrightText: 2024 ivan tkachenko <me@ratijas.tk>
+-
+-    SPDX-License-Identifier: LGPL-2.1-only OR LGPL-3.0-only OR LicenseRef-KDE-Accepted-LGPL
+-*/
+-
+-pragma ComponentBehavior: Bound
+-
+-import QtQuick
+-import QtQuick.Layouts
+-
+-import org.kde.kirigami as Kirigami
+-import org.kde.plasma.components as PlasmaComponents3
+-import org.kde.plasma.core as PlasmaCore
+-import org.kde.plasma.extras as PlasmaExtras
+-import org.kde.plasma.plasmoid
+-
+-PlasmaExtras.PlasmoidHeading {
+-    id: root
+-
+-    required property PlasmoidItem plasmoidItem
+-    required property PlasmaCore.Action addDeviceAction
+-    required property PlasmaCore.Action toggleBluetoothAction
+-    required property PlasmaCore.Action toggleBadgeAction
+-    required property PlasmaCore.Action toggleBlockedAction
+-    required property PlasmaCore.Action configureAction
+-
+-    readonly property alias onSwitch: onSwitch
+-
+-    leftPadding: mirrored ? 0 : Kirigami.Units.smallSpacing
+-    rightPadding: mirrored ? Kirigami.Units.smallSpacing : 0
+-
+-    contentItem: RowLayout {
+-        spacing: Kirigami.Units.smallSpacing
+-
+-        PlasmaComponents3.Switch {
+-            id: onSwitch
+-            text: root.toggleBluetoothAction.text
+-            icon.name: root.toggleBluetoothAction.icon.name
+-            checked: root.toggleBluetoothAction.checked
+-            enabled: root.toggleBluetoothAction.visible
+-            focus: root.plasmoidItem.expanded
+-            onToggled: root.toggleBluetoothAction.trigger()
+-        }
+-
+-        Item {
+-            Layout.fillWidth: true
+-        }
+-
+-        PlasmaComponents3.ToolButton {
+-            id: addDeviceButton
+-
+-            readonly property PlasmaCore.Action qAction: root.addDeviceAction
+-
+-            visible: !(Plasmoid.containmentDisplayHints & PlasmaCore.Types.ContainmentDrawsPlasmoidHeading)
+-            enabled: qAction.visible
+-            text: qAction.text
+-            display: PlasmaComponents3.AbstractButton.IconOnly
+-
+-            icon.name: qAction.icon.name
+-
+-            onClicked: qAction.trigger()
+-
+-            PlasmaComponents3.ToolTip {
+-                text: addDeviceButton.qAction.text
+-            }
+-        }
+-
+-        PlasmaComponents3.ToolButton {
+-            id: moreActionsButton
+-            text: i18nc("@action:button opens hamburger menu", "More actions")
+-            icon.name: "application-menu"
+-            display: PlasmaComponents3.AbstractButton.IconOnly
+-            Accessible.role: Accessible.ButtonMenu
+-            checkable: true
+-            checked: configMenu.status !== PlasmaExtras.Menu.Closed
+-            onToggled: checked ? configMenu.openRelative() : configMenu.close()
+-
+-            PlasmaExtras.Menu {
+-                id: configMenu
+-                visualParent: moreActionsButton
+-                placement: PlasmaExtras.Menu.BottomPosedLeftAlignedPopup
+-
+-                PlasmaExtras.MenuItem {
+-                    action: root.toggleBadgeAction
+-                }
+-                PlasmaExtras.MenuItem {
+-                    action: toggleBlockedAction
+-                }
+-            }
+-
+-            visible: !(Plasmoid.containmentDisplayHints & PlasmaCore.Types.ContainmentDrawsPlasmoidHeading)
+-
+-            PlasmaComponents3.ToolTip {
+-                text: moreActionsButton.text
+-            }
+-        }
+-
+-        PlasmaComponents3.ToolButton {
+-            id: configureButton
+-
+-            readonly property PlasmaCore.Action qAction: root.configureAction
+-
+-            visible: !(Plasmoid.containmentDisplayHints & PlasmaCore.Types.ContainmentDrawsPlasmoidHeading)
+-            enabled: qAction.visible
+-            text: qAction.text
+-            display: PlasmaComponents3.AbstractButton.IconOnly
+-
+-            icon.name: qAction.icon.name
+-
+-            onClicked: qAction.trigger()
+-
+-            PlasmaComponents3.ToolTip {
+-                text: configureButton.qAction.text
+-            }
+-        }
+-    }
+-}
+diff --git a/src/applet/qml/main.qml b/src/applet/qml/main.qml
+index 6407084b09af8cabbb51bb108ba2ea526e4afb39..ad0dfe9c8296b508e1d7ffd38344cc97397e140c 100644
+--- a/src/applet/qml/main.qml
++++ b/src/applet/qml/main.qml
+@@ -9,6 +9,7 @@
+ pragma ComponentBehavior: Bound
+ 
+ import QtQuick
++import QtQuick.Layouts
+ 
+ import org.kde.bluezqt as BluezQt
+ import org.kde.bluedevil.components as BluedevilComponents
+@@ -23,20 +24,21 @@ PlasmoidItem {
+ 
+     readonly property alias addDeviceAction: addDeviceAction
+     readonly property alias toggleBluetoothAction: toggleBluetoothAction
+-    readonly property alias toggleBadgeAction: toggleBadgeAction
+-    readonly property alias toggleBlockedAction: toggleBlockedAction
+-    readonly property alias configureAction: configureAction
+ 
+-    switchWidth: Kirigami.Units.gridUnit * 15
+-    switchHeight: Kirigami.Units.gridUnit * 14
++    switchWidth: Kirigami.Units.gridUnit * 10
++    switchHeight: Kirigami.Units.gridUnit * 5
+ 
+     fullRepresentation: FullRepresentation {
++        Layout.minimumWidth: Kirigami.Units.gridUnit * 13
++        Layout.preferredWidth: Kirigami.Units.gridUnit * (onDesktop ? 14 : 19)
++        Layout.maximumWidth: Kirigami.Units.gridUnit * 80
++        Layout.minimumHeight: Kirigami.Units.gridUnit * 4
++        Layout.preferredHeight: implicitHeight
++        Layout.maximumHeight: Kirigami.Units.gridUnit * 40
++
+         plasmoidItem: root
+         addDeviceAction: root.addDeviceAction
+         toggleBluetoothAction: root.toggleBluetoothAction
+-        toggleBadgeAction: root.toggleBadgeAction
+-        toggleBlockedAction: root.toggleBlockedAction
+-        configureAction: root.configureAction
+         onSetBluetoothEnabledRequested: enable => root.setBluetoothEnabled(enable)
+     }
+ 
+@@ -90,9 +92,32 @@ PlasmoidItem {
+         }
+     }
+ 
+-    badgeText: Plasmoid.configuration.showNumberOfConnectedDevices && BluezQt.Manager.connectedDevices.length > 0
+-        ? BluezQt.Manager.connectedDevices.length
+-        : ""
++    quickStatus: {
++        const connectedDevices = BluezQt.Manager.connectedDevices;
++        if (!toggleBluetoothAction.visible) {
++            return "";
++        } else if (!BluezQt.Manager.bluetoothOperational) {
++            return i18nc("@info:status Bluetooth is", "Off");
++        } else if (connectedDevices.length === 0) {
++            return i18nc("@info:tooltip widget tooltip sub", "No connected devices");
++        } else if (connectedDevices.length === 1) {
++            return connectedDevices[0].name;
++        }
++        return i18ncp("Number of connected devices", "%1 connected device", "%1 connected devices", connectedDevices.length);
++    }
++    quickAction: toggleBluetoothAction
++
++    badgeText: {
++        const connectedDevices = BluezQt.Manager.connectedDevices;
++        const devicesWithBattery = connectedDevices.filter(device => device.battery);
++        if (Plasmoid.configuration.showBatteryPercentage && devicesWithBattery.length === 1) {
++            return devicesWithBattery[0].battery.percentage;
++        }
++        if (Plasmoid.configuration.showNumberOfConnectedDevices && connectedDevices.length > 0) {
++            return connectedDevices.length;
++        }
++        return "";
++    }
+ 
+     Plasmoid.onSecondaryActivated: {
+         toggleBluetoothAction.trigger();
+@@ -125,6 +150,21 @@ PlasmoidItem {
+             visible: !BluezQt.Manager.bluetoothBlocked
+             onTriggered: PlasmaBt.LaunchApp.launchWizard()
+         },
++        PlasmaCore.Action {
++            id: toggleDiscoverableAction
++            text: i18nc("@option:check", "Visible to nearby devices")
++            icon.name: "view-visible-symbolic"
++            alwaysShowAsMenu: true
++            checkable: true
++            checked: BluezQt.Manager.usableAdapter?.discoverable ?? false
++            visible: BluezQt.Manager.bluetoothOperational
++            onTriggered: checked => {
++                if (checked) {
++                    BluezQt.Manager.usableAdapter.discoverableTimeout = 0;
++                }
++                BluezQt.Manager.usableAdapter.discoverable = checked;
++            }
++        },
+         PlasmaCore.Action {
+             id: toggleBadgeAction
+             text: i18nc("@item:inmenu", "Show badge with number of connected devices")
+@@ -132,7 +172,26 @@ PlasmoidItem {
+             alwaysShowAsMenu: true
+             checkable: true
+             checked: Plasmoid.configuration.showNumberOfConnectedDevices
+-            onTriggered: Plasmoid.configuration.showNumberOfConnectedDevices = checked
++            onTriggered: checked => {
++                Plasmoid.configuration.showNumberOfConnectedDevices = checked;
++                if (checked) {
++                    Plasmoid.configuration.showBatteryPercentage = false;
++                }
++            }
++        },
++        PlasmaCore.Action {
++            id: toggleBatteryBadgeAction
++            text: i18nc("@item:inmenu", "Show badge with battery percentage of the connected device")
++            icon.name: "format-number-percent"
++            alwaysShowAsMenu: true
++            checkable: true
++            checked: Plasmoid.configuration.showBatteryPercentage
++            onTriggered: checked => {
++                Plasmoid.configuration.showBatteryPercentage = checked;
++                if (checked) {
++                    Plasmoid.configuration.showNumberOfConnectedDevices = false;
++                }
++            }
+         },
+         PlasmaCore.Action {
+             id: toggleBlockedAction
+diff --git a/src/applet/utils.cpp b/src/applet/utils.cpp
+index 7fd73ca081b40ba6bee06237e59189bc7fa36d1d..8c1e1127b5a0d997031e4d194b4e551113f4194d 100644
+--- a/src/applet/utils.cpp
++++ b/src/applet/utils.cpp
+@@ -7,6 +7,8 @@
+ 
+ #include "utils.h"
+ 
++#include <KLocalizedString>
++
+ // Returns "hciX" part from UBI "/org/bluez/hciX/dev_xx_xx_xx_xx_xx_xx"
+ QString Utils::adapterHciString(const QString &ubi)
+ {
+@@ -24,4 +26,65 @@ QString Utils::adapterHciString(const QString &ubi)
+     return ubi.mid(startIndex, endIndex - startIndex);
+ }
+ 
++// Returns a readable text for the error of a finished call, or BlueZ's own text if there is none
++QString Utils::errorText(BluezQt::PendingCall *call)
++{
++    const QString text = connectionErrorText(call->errorText());
++    return text.isEmpty() ? call->errorText() : text;
++}
++
++// Returns a readable text for a BlueZ connection failure reason, or an empty string if it is unknown
++QString Utils::connectionErrorText(const QString &reason)
++{
++    if (reason == QLatin1String("Host is down")) {
++        return i18nc("Notification when the connection failed due to Failed:HostIsDown", "The device is unreachable");
++    }
++    if (reason == QLatin1String("br-connection-already-connected") || reason == QLatin1String("le-connection-already-connected")) {
++        return i18nc("@info:status Bluetooth connection error", "The device is already connected");
++    }
++    if (reason == QLatin1String("br-connection-page-timeout") || reason == QLatin1String("br-connection-timeout")
++        || reason == QLatin1String("le-connection-timeout")) {
++        return i18nc("@info:status Bluetooth connection error", "The device did not respond. Make sure it is turned on and in range.");
++    }
++    if (reason == QLatin1String("br-connection-create-socket") || reason == QLatin1String("le-connection-create-socket")
++        || reason == QLatin1String("br-connection-bad-socket") || reason == QLatin1String("le-connection-bad-socket")) {
++        return i18nc("@info:status Bluetooth connection error", "The connection could not be set up. Make sure the device is turned on and in range.");
++    }
++    if (reason == QLatin1String("br-connection-sdp-search") || reason == QLatin1String("le-connection-gatt-browsing")) {
++        return i18nc("@info:status Bluetooth connection error", "Could not read the services offered by the device");
++    }
++    if (reason == QLatin1String("br-connection-not-supported") || reason == QLatin1String("le-connection-not-supported")) {
++        return i18nc("@info:status Bluetooth connection error", "The device does not offer any service that can be connected to");
++    }
++    if (reason == QLatin1String("br-connection-adapter-not-powered") || reason == QLatin1String("le-connection-adapter-not-powered")) {
++        return i18nc("@info:status Bluetooth connection error", "Bluetooth is turned off");
++    }
++    if (reason == QLatin1String("br-connection-busy") || reason == QLatin1String("le-connection-busy")) {
++        return i18nc("@info:status Bluetooth connection error", "The device or the Bluetooth adapter is busy");
++    }
++    if (reason == QLatin1String("br-connection-concurrent-connection-limit") || reason == QLatin1String("le-connection-concurrent-connection-limit")) {
++        return i18nc("@info:status Bluetooth connection error", "Too many devices are being connected at the same time");
++    }
++    if (reason == QLatin1String("br-connection-refused") || reason == QLatin1String("le-connection-refused")) {
++        return i18nc("@info:status Bluetooth connection error", "The device refused the connection");
++    }
++    if (reason == QLatin1String("br-connection-aborted-by-remote") || reason == QLatin1String("le-connection-abort-by-remote")) {
++        return i18nc("@info:status Bluetooth connection error", "The device closed the connection");
++    }
++    if (reason == QLatin1String("br-connection-aborted-by-local") || reason == QLatin1String("le-connection-abort-by-local")
++        || reason == QLatin1String("br-connection-canceled")) {
++        return i18nc("@info:status Bluetooth connection error", "The connection attempt was canceled");
++    }
++    if (reason == QLatin1String("br-connection-key-missing") || reason == QLatin1String("le-connection-key-missing")) {
++        return i18nc("@info:status Bluetooth connection error", "The device no longer recognizes this computer. Forget the device and pair it again.");
++    }
++    if (reason == QLatin1String("br-connection-invalid-argument") || reason == QLatin1String("le-connection-invalid-arguments")
++        || reason == QLatin1String("br-connection-memory-allocation") || reason == QLatin1String("le-connection-memory-allocation")
++        || reason == QLatin1String("br-connection-lmp-protocol-error") || reason == QLatin1String("le-connection-link-layer-protocol-error")
++        || reason == QLatin1String("br-connection-unknown") || reason == QLatin1String("le-connection-unknown")) {
++        return i18nc("Notification when the connection failed due to Failed", "Connection to the device failed");
++    }
++    return QString();
++}
++
+ #include "moc_utils.cpp"
+diff --git a/src/applet/utils.h b/src/applet/utils.h
+index 2dd6125b50c4127b07342a8ff258abb1cf4ec90c..f431de6ab903cf83b11437caf0197be7b71b1578 100644
+--- a/src/applet/utils.h
++++ b/src/applet/utils.h
+@@ -8,6 +8,7 @@
+ #pragma once
+ 
+ #include <BluezQt/DevicesModel>
++#include <BluezQt/PendingCall>
+ #include <QSortFilterProxyModel>
+ 
+ #include <qqmlregistration.h>
+@@ -22,4 +23,7 @@ public:
+     using QObject::QObject;
+ 
+     Q_INVOKABLE static QString adapterHciString(const QString &ubi);
++    Q_INVOKABLE static QString errorText(BluezQt::PendingCall *call);
++
++    static QString connectionErrorText(const QString &reason);
+ };
+diff --git a/src/kcm/bluetooth.cpp b/src/kcm/bluetooth.cpp
+index b0646e7be62a49b23d31c1b211d78d43d5ec8ebb..5e1bfb5f109a1f2c3b6697c281daa39ceed3f34f 100644
+--- a/src/kcm/bluetooth.cpp
++++ b/src/kcm/bluetooth.cpp
+@@ -34,6 +34,14 @@
+ 
+ K_PLUGIN_FACTORY_WITH_JSON(KCMBluetoothFactory, "kcm_bluetooth.json", registerPlugin<Bluetooth>(); registerPlugin<BluetoothModuleData>();)
+ 
++static QDBusMessage plasmaNetworkManagementCall(const QString &method)
++{
++    return QDBusMessage::createMethodCall(QStringLiteral("org.kde.plasmanetworkmanagement"),
++                                          QStringLiteral("/org/kde/plasmanetworkmanagement"),
++                                          QStringLiteral("org.kde.plasmanetworkmanagement"),
++                                          method);
++}
++
+ Bluetooth::Bluetooth(QObject *parent, const KPluginMetaData &data)
+     : KQuickConfigModule(parent, data)
+ {
+@@ -42,6 +50,26 @@ Bluetooth::Bluetooth(QObject *parent, const KPluginMetaData &data)
+     qmlRegisterAnonymousType<QAbstractItemModel>("org.kde.bluedevil.kcm", 1);
+     qmlRegisterSingletonInstance("org.kde.bluedevil.kcm", 1, 0, "FileReceiverSettings", FileReceiverSettings::self());
+     qmlRegisterSingletonInstance("org.kde.bluedevil.kcm", 1, 0, "GlobalSettings", GlobalSettings::self());
++
++    QDBusConnection::sessionBus().connect(QStringLiteral("org.kde.plasmanetworkmanagement"),
++                                          QStringLiteral("/org/kde/plasmanetworkmanagement"),
++                                          QStringLiteral("org.kde.plasmanetworkmanagement"),
++                                          QStringLiteral("bluetoothSharingActiveChanged"),
++                                          this,
++                                          SLOT(setInternetSharingActive(bool)));
++
++    auto *call =
++        new QDBusPendingCallWatcher(QDBusConnection::sessionBus().asyncCall(plasmaNetworkManagementCall(QStringLiteral("bluetoothSharingActive"))), this);
++    connect(call, &QDBusPendingCallWatcher::finished, this, [this, call]() {
++        call->deleteLater();
++        QDBusPendingReply<bool> reply = *call;
++        if (reply.isError()) {
++            return;
++        }
++
++        m_internetSharingAvailable = true;
++        setInternetSharingActive(reply.value());
++    });
+ }
+ 
+ void Bluetooth::runWizard(QQuickItem *context)
+@@ -149,6 +177,36 @@ void Bluetooth::setReceiveFolderPath(const QString &path)
+     Q_EMIT receiveFolderPathChanged();
+ }
+ 
++bool Bluetooth::internetSharingAvailable() const
++{
++    return m_internetSharingAvailable;
++}
++
++bool Bluetooth::internetSharing() const
++{
++    return m_internetSharing;
++}
++
++void Bluetooth::setInternetSharing(bool enable)
++{
++    const QString method = enable ? QStringLiteral("startBluetoothSharing") : QStringLiteral("stopBluetoothSharing");
++    auto *call = new QDBusPendingCallWatcher(QDBusConnection::sessionBus().asyncCall(plasmaNetworkManagementCall(method)), this);
++    connect(call, &QDBusPendingCallWatcher::finished, this, [this, call, enable]() {
++        call->deleteLater();
++        if (call->isError()) {
++            Q_EMIT errorOccured(call->error().message());
++            setInternetSharingActive(!enable);
++        }
++    });
++    setInternetSharingActive(enable);
++}
++
++void Bluetooth::setInternetSharingActive(bool active)
++{
++    m_internetSharing = active;
++    Q_EMIT internetSharingChanged();
++}
++
+ #include "bluetooth.moc"
+ 
+ #include "moc_bluetooth.cpp"
+diff --git a/src/kcm/bluetooth.h b/src/kcm/bluetooth.h
+index b57eba3a35820bd1e7b52f0fa1c80e72039447b0..af9c975ff7a7c645425404484aa0d20a95aa1d67 100644
+--- a/src/kcm/bluetooth.h
++++ b/src/kcm/bluetooth.h
+@@ -13,6 +13,8 @@ class Bluetooth : public KQuickConfigModule
+ {
+     Q_OBJECT
+     Q_PROPERTY(QString receiveFolderPath READ receiveFolderPath WRITE setReceiveFolderPath NOTIFY receiveFolderPathChanged)
++    Q_PROPERTY(bool internetSharingAvailable READ internetSharingAvailable NOTIFY internetSharingChanged)
++    Q_PROPERTY(bool internetSharing READ internetSharing WRITE setInternetSharing NOTIFY internetSharingChanged)
+ 
+ public:
+     Bluetooth(QObject *parent, const KPluginMetaData &data);
+@@ -27,10 +29,21 @@ public:
+     void setReceiveFolderPath(const QString &path);
+     Q_SIGNAL void receiveFolderPathChanged();
+ 
++    bool internetSharingAvailable() const;
++    bool internetSharing() const;
++    void setInternetSharing(bool enable);
++    Q_SIGNAL void internetSharingChanged();
++
+ Q_SIGNALS:
+     void networkAvailable(const QString &service, bool available);
+     void errorOccured(const QString &errorMessage);
+ 
++private Q_SLOTS:
++    void setInternetSharingActive(bool active);
++
+ private:
+     void checkNetworkInternal(const QString &service, const QString &address);
++
++    bool m_internetSharingAvailable = false;
++    bool m_internetSharing = false;
+ };
+diff --git a/src/kcm/ui/Device.qml b/src/kcm/ui/Device.qml
+index 3bbc0b07f7d577a8a5e0b6a9a5fd8b43c3b4b0d4..4b9014e882da9d829d1f077d75fd539780924987 100644
+--- a/src/kcm/ui/Device.qml
++++ b/src/kcm/ui/Device.qml
+@@ -14,10 +14,12 @@ import QtQuick.Controls as QQC2
+ 
+ import org.kde.kirigami as Kirigami
+ import org.kde.kcmutils as KCMUtils
++import org.kde.iconthemes as KIconThemes
+ 
+ import org.kde.bluezqt as BluezQt
+ import org.kde.bluedevil.kcm
+ import org.kde.bluedevil.components as BluedevilComponents
++import org.kde.plasma.private.bluetooth as PlasmaBt
+ 
+ import "script.js" as Script
+ 
+@@ -25,7 +27,9 @@ KCMUtils.SimpleKCM {
+     id: root
+ 
+     required property BluezQt.Device device
+-    readonly property var batteryLabels: BluedevilComponents.BatteryUtils.batteryLabels(device)
++    readonly property var batteries: BluedevilComponents.BatteryUtils.displayBatteries(device)
++
++    readonly property string customIcon: PlasmaBt.DeviceIcons.icons[device.address] ?? ""
+ 
+     title: device.name
+ 
+@@ -59,10 +63,10 @@ KCMUtils.SimpleKCM {
+         function onNetworkAvailable(service: string, available: bool): void {
+             switch (service) {
+             case "dun":
+-                dunEntry.visible = available && root.device.connected;
++                dunEntry.visible = !available && root.device.connected;
+                 break;
+             case "nap":
+-                napEntry.visible = available && root.device.connected;
++                napEntry.visible = !available && root.device.connected;
+                 break;
+             default:
+                 break;
+@@ -91,7 +95,7 @@ KCMUtils.SimpleKCM {
+         call.finished.connect(call => {
+             indicator.running = false
+             if (call.error) {
+-                errorMessage.text = call.errorText
++                errorMessage.text = PlasmaBt.Utils.errorText(call)
+                 errorMessage.visible = true
+             }
+         })
+@@ -119,7 +123,7 @@ KCMUtils.SimpleKCM {
+         spacing: Kirigami.Units.smallSpacing
+ 
+         Kirigami.Icon {
+-            source: root.device.icon
++            source: root.customIcon || root.device.icon
+             Layout.preferredWidth: Kirigami.Units.iconSizes.enormous
+             Layout.preferredHeight: Layout.preferredWidth
+             Layout.alignment: Qt.AlignHCenter
+@@ -130,7 +134,7 @@ KCMUtils.SimpleKCM {
+             Kirigami.FormGroup {
+                 Kirigami.FormEntry {
+                     contentItem: QQC2.Button {
+-                        enabled: !indicator.running && !root.device.blocked
++                        enabled: !indicator.running && !root.device.blocked && root.device.adapter.powered
+                         text: root.device.connected
+                             ? i18nc("@action:button disconnect from device", "Disconnect")
+                             : i18nc("@action:button connect to device", "Connect")
+@@ -168,9 +172,15 @@ KCMUtils.SimpleKCM {
+                 }
+                 Kirigami.FormEntry {
+                     title: i18nc("@label battery charge percentage of connected device", "Battery:")
+-                    visible: root.batteryLabels.length > 0
++                    visible: root.batteries.length > 0
+                     contentItem: QQC2.Label {
+-                        text: root.batteryLabels.join(" · ")
++                        text: {
++                            const [battery] = root.batteries;
++                            if (root.batteries.length === 1 && !battery.identifier && (battery.percentageValid ?? true)) {
++                                return i18nc("Battery percentage level", "%1%", battery.percentage);
++                            }
++                            return root.batteries.map(battery => BluedevilComponents.BatteryUtils.batteryLabel(battery)).join(" · ");
++                        }
+                     }
+                 }
+                 Kirigami.FormEntry {
+@@ -192,6 +202,53 @@ KCMUtils.SimpleKCM {
+                         Kirigami.FormData.label: i18nc("@label:textbox name of connected device, editable", "Name:")
+                     }
+                 }
++                Kirigami.FormEntry {
++                    title: i18nc("@label prefix for icon-only button", "Icon:")
++                    contentItem: QQC2.Button {
++                        id: iconButton
++
++                        icon.name: root.customIcon || root.device.icon
++                        icon.width: Kirigami.Units.iconSizes.medium
++                        icon.height: Kirigami.Units.iconSizes.medium
++                        display: QQC2.AbstractButton.IconOnly
++
++                        Accessible.name: i18nc("@action:button", "Change device icon")
++                        Accessible.role: Accessible.ButtonMenu
++
++                        QQC2.ToolTip.text: Accessible.name
++                        QQC2.ToolTip.visible: hovered || visualFocus
++                        QQC2.ToolTip.delay: Kirigami.Units.toolTipDelay
++
++                        onPressed: iconMenu.opened ? iconMenu.close() : iconMenu.open()
++
++                        KIconThemes.IconDialog {
++                            id: iconDialog
++                            onAccepted: {
++                                if (iconName) {
++                                    PlasmaBt.DeviceIcons.setIcon(root.device.address, iconName);
++                                }
++                            }
++                        }
++
++                        QQC2.Menu {
++                            id: iconMenu
++
++                            y: iconButton.height
++
++                            QQC2.MenuItem {
++                                text: i18nc("@item:inmenu Open icon chooser dialog", "Choose…")
++                                icon.name: "document-open-folder-symbolic"
++                                onClicked: iconDialog.open()
++                            }
++                            QQC2.MenuItem {
++                                text: i18nc("@item:inmenu Reset icon to default", "Reset to Default Icon")
++                                icon.name: "edit-clear-symbolic"
++                                enabled: root.customIcon !== ""
++                                onClicked: PlasmaBt.DeviceIcons.setIcon(root.device.address, "")
++                            }
++                        }
++                    }
++                }
+                 Kirigami.FormEntry {
+                     contentItem: QQC2.RadioButton {
+                         text: i18nc("@option:check", "Allow device to connect automatically")
+@@ -225,13 +282,29 @@ KCMUtils.SimpleKCM {
+                         checked: root.device.blocked
+                         onToggled: {
+                             if (checked) {
+-                                root.device.trusted = false;
+                                 root.device.blocked = true;
+                             }
+                         }
+                     }
+                 }
+ 
++                Kirigami.FormEntry {
++                    visible: root.device.type === BluezQt.Device.Phone || root.device.type === BluezQt.Device.Wearable
++                    subtitle: i18nc("@info", "For example when you walk away from the computer with it.")
++                    contentItem: QQC2.Switch {
++                        text: i18nc("@option:check", "Lock screen when out of range")
++                        checked: GlobalSettings.lockScreenDevices.includes(root.device.address)
++                        onToggled: {
++                            const devices = GlobalSettings.lockScreenDevices.filter(address => address !== root.device.address);
++                            if (checked) {
++                                devices.push(root.device.address);
++                            }
++                            GlobalSettings.lockScreenDevices = devices;
++                            GlobalSettings.save();
++                        }
++                    }
++                }
++
+                 Kirigami.FormSeparator { visible:  sendFileEntry.visible || napEntry.visible || dunEntry.visible}
+ 
+                 Kirigami.FormEntry {
+@@ -249,7 +322,10 @@ KCMUtils.SimpleKCM {
+                     contentItem: QQC2.Button {
+                         icon.name: "network-wireless-bluetooth-symbolic"
+                         text: i18nc("@action:button", "Setup NAP Network…")
+-                        onClicked: root.KCMUtils.ConfigModule.setupNetworkConnection("nap", root.device.address, root.device.name)
++                        onClicked: {
++                            root.KCMUtils.ConfigModule.setupNetworkConnection("nap", root.device.address, root.device.name);
++                            napEntry.visible = false;
++                        }
+                     }
+                 }
+ 
+diff --git a/src/kcm/ui/DeviceConnectionSidebar.qml b/src/kcm/ui/DeviceConnectionSidebar.qml
+index 2cc2f946d5c33ae3a3d4acaa49d5fadcb0eccb65..1c4663fa4f08fcffa617ac7b3d83d0ce315b8f05 100644
+--- a/src/kcm/ui/DeviceConnectionSidebar.qml
++++ b/src/kcm/ui/DeviceConnectionSidebar.qml
+@@ -9,6 +9,7 @@ import org.kde.kirigami as Kirigami
+ import org.kde.bigscreen as Bigscreen
+ import org.kde.bluezqt as BluezQt
+ import org.kde.plasma.components as PlasmaComponents
++import org.kde.plasma.private.bluetooth as PlasmaBt
+ 
+ import "script.js" as Script
+ 
+@@ -31,7 +32,7 @@ Bigscreen.SidebarOverlay {
+             connecting = false
+             disconnecting = false
+             if (call.error) {
+-                errorMessage.text = call.errorText
++                errorMessage.text = PlasmaBt.Utils.errorText(call)
+                 errorMessage.visible = true
+             }
+         })
+diff --git a/src/kcm/ui/General.qml b/src/kcm/ui/General.qml
+index 5cca9059767e7a7bb3ffaad62c2ba697e1e67a36..e2bf7c91ff556f77a171a69adf8c980fd93eefa2 100644
+--- a/src/kcm/ui/General.qml
++++ b/src/kcm/ui/General.qml
+@@ -27,6 +27,23 @@ KCMUtils.SimpleKCM {
+     // Somehow even the name won't update in the ComboBox
+     readonly property BluezQt.Adapter adapter: BluezQt.Manager.adapters[box.currentIndex] ?? null
+ 
++    headerPaddingEnabled: false // Let the InlineMessage touch the edges
++    header: Kirigami.InlineMessage {
++        id: errorMessage
++        position: Kirigami.InlineMessage.Position.Header
++        type: Kirigami.MessageType.Error
++        showCloseButton: true
++    }
++
++    Connections {
++        target: kcm
++
++        function onErrorOccured(errorText: string): void {
++            errorMessage.text = errorText
++            errorMessage.visible = true
++        }
++    }
++
+     Kirigami.Form {
+         Kirigami.FormGroup {
+             Kirigami.FormEntry {
+@@ -62,7 +79,24 @@ KCMUtils.SimpleKCM {
+                 contentItem: QQC2.Switch {
+                     text: i18nc("@option:check switch", "Make visible to other devices")
+                     checked: root.adapter.discoverable
+-                    onToggled: root.adapter.discoverable = checked
++                    onToggled: {
++                        if (checked) {
++                            root.adapter.discoverableTimeout = 0
++                        }
++                        root.adapter.discoverable = checked
++                    }
++                }
++            }
++            Kirigami.FormEntry {
++                visible: kcm.internetSharingAvailable
++                subtitle: i18nc("@info", "Paired devices can connect to the Internet through this computer")
++                contentItem: QQC2.Switch {
++                    text: i18nc("@option:check switch", "Share Internet connection")
++                    checked: kcm.internetSharing
++                    onToggled: {
++                        kcm.internetSharing = checked
++                        checked = Qt.binding(() => kcm.internetSharing)
++                    }
+                 }
+             }
+         }
+diff --git a/src/kcm/ui/main.qml b/src/kcm/ui/main.qml
+index 4f885674d699c61549e27bbf79ebe18272e94dfa..5f30de94937a3ef5e5af7b652f757d1838ad2c84 100644
+--- a/src/kcm/ui/main.qml
++++ b/src/kcm/ui/main.qml
+@@ -62,7 +62,7 @@ KCMUtils.ScrollViewKCM {
+         call.finished.connect(call => {
+             busyIndicator.running = false
+             if (call.error) {
+-                errorMessage.text = call.errorText
++                errorMessage.text = Utils.errorText(call)
+                 errorMessage.visible = true
+             }
+         })
+@@ -127,6 +127,16 @@ KCMUtils.ScrollViewKCM {
+             anchors.centerIn: parent
+         }
+ 
++        Kirigami.PlaceholderMessage {
++            id: serviceNotRunningMessage
++            visible: !BluezQt.Manager.operational && !noBluetoothMessage.visible
++            icon.name: "network-bluetooth-inactive"
++            text: i18n("The Bluetooth service is not running")
++            explanation: i18n("Bluetooth devices cannot be used until the Bluetooth system service is started")
++            width: parent.width - (Kirigami.Units.largeSpacing * 4)
++            anchors.centerIn: parent
++        }
++
+         Kirigami.PlaceholderMessage {
+             id: bluetoothDisabledMessage
+             visible: BluezQt.Manager.operational && !BluezQt.Manager.bluetoothOperational && !noBluetoothMessage.visible
+@@ -145,7 +155,7 @@ KCMUtils.ScrollViewKCM {
+         }
+ 
+         Kirigami.PlaceholderMessage {
+-            visible: !noBluetoothMessage.visible && !bluetoothDisabledMessage.visible && list.count === 0
++            visible: !noBluetoothMessage.visible && !serviceNotRunningMessage.visible && !bluetoothDisabledMessage.visible && list.count === 0
+             icon.name: "network-bluetooth-activated"
+             text: i18nc("@info:status", "No devices paired")
+             explanation: xi18nc("@info:usagetip", "Click <interface>Pair Device…</interface> to pair some")
+@@ -167,6 +177,15 @@ KCMUtils.ScrollViewKCM {
+             sourceModel: BluezQt.DevicesModel { }
+         }
+ 
++        // An adapter change updates its devices one by one, which the dynamic sort can't follow
++        Connections {
++            target: BluezQt.Manager
++
++            function onAdapterChanged(): void {
++                devicesModel.invalidate();
++            }
++        }
++
+         section.property: "Section"
+         section.delegate: Kirigami.ListSectionHeader {
+             required property string section
+@@ -217,6 +236,7 @@ KCMUtils.ScrollViewKCM {
+                                 return "network-connect-symbolic";
+                             }
+                         }
++                        enabled: delegate.model.Blocked || delegate.model.AdapterPowered
+ 
+                         onTriggered: {
+                             if (delegate.model.Blocked) {
+diff --git a/src/kcm/ui/script.js b/src/kcm/ui/script.js
+index 3dc3811eb7f9be9bd7cca4d55480112c9fa2db0f..a64f21d4f1b0f4ce82991269fbe68d46b6337be5 100644
+--- a/src/kcm/ui/script.js
++++ b/src/kcm/ui/script.js
+@@ -58,7 +58,8 @@ function deviceTypeToString(device) {
+         if (uuids.includes(BluezQt.Services.HumanInterfaceDevice)) {
+             profiles.push(i18n("Input"));
+         }
+-        if (uuids.includes(BluezQt.Services.AdvancedAudioDistribution)) {
++        if (uuids.includes(BluezQt.Services.AdvancedAudioDistribution)
++            || uuids.includes(BluezQt.Services.PublishedAudioCapabilities.toUpperCase())) {
+             profiles.push(i18n("Audio"));
+         }
+         if (uuids.includes(BluezQt.Services.Nap)) {
+diff --git a/src/kded/CMakeLists.txt b/src/kded/CMakeLists.txt
+index 844dc81113b786a54621a8bc5c8d4e4ab2e7c5dd..e44b93d882c07c1ca246e8c4d06f0d60dda914f2 100644
+--- a/src/kded/CMakeLists.txt
++++ b/src/kded/CMakeLists.txt
+@@ -36,8 +36,11 @@ target_link_libraries(kded_bluedevil
+     KF6::ConfigGui
+     KF6::CoreAddons
+     KF6::DBusAddons
++    KF6::GlobalAccel
+     KF6::I18n
+     KF6::KIOCore
+     KF6::KIOFileWidgets
+     KF6::Notifications
+ )
++
++install(FILES plasma-workspace-bluedevil.conf DESTINATION ${KDE_INSTALL_SYSTEMDUSERUNITDIR}/plasma-workspace.target.d RENAME bluedevil.conf)
+diff --git a/src/kded/bluedevildaemon.cpp b/src/kded/bluedevildaemon.cpp
+index 2fdcede25231d58c6ddd7fef9a0c8f035751aee0..3e845902bb9867af9222f44ba90ccb19c59cd249 100644
+--- a/src/kded/bluedevildaemon.cpp
++++ b/src/kded/bluedevildaemon.cpp
+@@ -15,10 +15,16 @@
+ #include "obexftp.h"
+ #include "version.h"
+ 
++#include <QAction>
++#include <QDBusConnection>
++#include <QDBusMessage>
+ #include <QDBusMetaType>
++#include <QDBusPendingCall>
++#include <QElapsedTimer>
+ #include <QTimer>
+ 
+ #include <KAboutData>
++#include <KGlobalAccel>
+ #include <KLocalizedString>
+ #include <KPluginFactory>
+ 
+@@ -27,6 +33,7 @@
+ #include <BluezQt/InitManagerJob>
+ #include <BluezQt/InitObexManagerJob>
+ #include <BluezQt/PendingCall>
++#include <BluezQt/Rfkill>
+ 
+ K_PLUGIN_FACTORY_WITH_JSON(BlueDevilFactory, "bluedevil.json", registerPlugin<BlueDevilDaemon>();)
+ 
+@@ -41,6 +48,8 @@ struct BlueDevilDaemon::Private {
+     BluezQt::ObexManager *m_obexManager = nullptr;
+ 
+     QTimer m_timer;
++    QTimer m_toggleTimer;
++    QElapsedTimer m_blockedChangeTimer;
+     ObexFtp *m_obexFtp = nullptr;
+     ObexAgent *m_obexAgent = nullptr;
+     BluezAgent *m_bluezAgent = nullptr;
+@@ -64,6 +73,21 @@ BlueDevilDaemon::BlueDevilDaemon(QObject *parent, const QList<QVariant> &)
+     d->m_timer.setSingleShot(true);
+     connect(&d->m_timer, &QTimer::timeout, this, &BlueDevilDaemon::stopDiscovering);
+ 
++    // The kernel (rfkill-input) or the firmware often toggles Bluetooth by itself when the
++    // Bluetooth key is pressed, so only toggle it if it didn't change around the key press.
++    d->m_toggleTimer.setSingleShot(true);
++    d->m_toggleTimer.setInterval(300);
++    connect(&d->m_toggleTimer, &QTimer::timeout, this, &BlueDevilDaemon::toggleBluetooth);
++    connect(d->m_manager, &BluezQt::Manager::bluetoothBlockedChanged, this, &BlueDevilDaemon::bluetoothBlockedChanged);
++
++    QAction *toggleAction = new QAction(this);
++    toggleAction->setObjectName(QStringLiteral("toggle_bluetooth"));
++    toggleAction->setText(i18nc("@action global shortcut", "Toggle Bluetooth"));
++    toggleAction->setProperty("componentName", QStringLiteral("bluedevil"));
++    toggleAction->setProperty("componentDisplayName", i18nc("@title global shortcut category", "Bluetooth"));
++    connect(toggleAction, &QAction::triggered, this, &BlueDevilDaemon::toggleBluetoothTriggered);
++    KGlobalAccel::setGlobalShortcut(toggleAction, QKeySequence(Qt::Key_Bluetooth));
++
+     KAboutData aboutData(QStringLiteral("bluedevildaemon"),
+                          i18n("Bluetooth Daemon"),
+                          QStringLiteral(BLUEDEVIL_VERSION_STRING),
+@@ -249,6 +273,57 @@ void BlueDevilDaemon::obexAgentRegistered(BluezQt::PendingCall *call)
+     }
+ }
+ 
++void BlueDevilDaemon::toggleBluetoothTriggered()
++{
++    if (d->m_blockedChangeTimer.isValid() && d->m_blockedChangeTimer.elapsed() < d->m_toggleTimer.interval()) {
++        d->m_blockedChangeTimer.invalidate();
++        showBluetoothOsd(!d->m_manager->isBluetoothBlocked());
++        return;
++    }
++
++    d->m_toggleTimer.start();
++}
++
++void BlueDevilDaemon::bluetoothBlockedChanged(bool blocked)
++{
++    if (d->m_toggleTimer.isActive()) {
++        d->m_toggleTimer.stop();
++        showBluetoothOsd(!blocked);
++        return;
++    }
++
++    d->m_blockedChangeTimer.start();
++}
++
++void BlueDevilDaemon::toggleBluetooth()
++{
++    const BluezQt::Rfkill::State state = d->m_manager->rfkill()->state();
++    if (state != BluezQt::Rfkill::Unblocked && state != BluezQt::Rfkill::SoftBlocked) {
++        return;
++    }
++
++    const bool enable = !d->m_manager->isBluetoothOperational();
++
++    d->m_manager->setBluetoothBlocked(!enable);
++
++    const auto adapters = d->m_manager->adapters();
++    for (const BluezQt::AdapterPtr &adapter : adapters) {
++        adapter->setPowered(enable);
++    }
++
++    showBluetoothOsd(enable);
++}
++
++void BlueDevilDaemon::showBluetoothOsd(bool enabled)
++{
++    QDBusMessage message = QDBusMessage::createMethodCall(QStringLiteral("org.kde.plasmashell"),
++                                                          QStringLiteral("/org/kde/osdService"),
++                                                          QStringLiteral("org.kde.osdService"),
++                                                          QStringLiteral("bluetoothEnabledChanged"));
++    message.setArguments({enabled});
++    QDBusConnection::sessionBus().asyncCall(message);
++}
++
+ DeviceInfo BlueDevilDaemon::deviceToInfo(BluezQt::DevicePtr device) const
+ {
+     DeviceInfo info;
+diff --git a/src/kded/bluedevildaemon.h b/src/kded/bluedevildaemon.h
+index 2d42827549598de016948dd915d494100d05b21e..178bd5b3b97909f16e1deca3cb4669690928f3ed 100644
+--- a/src/kded/bluedevildaemon.h
++++ b/src/kded/bluedevildaemon.h
+@@ -68,8 +68,13 @@ private Q_SLOTS:
+     void agentRequestedDefault(BluezQt::PendingCall *call);
+     void obexAgentRegistered(BluezQt::PendingCall *call);
+ 
++    void toggleBluetoothTriggered();
++    void bluetoothBlockedChanged(bool blocked);
++    void toggleBluetooth();
++
+ private:
+     DeviceInfo deviceToInfo(BluezQt::DevicePtr device) const;
++    void showBluetoothOsd(bool enabled);
+ 
+ private:
+     struct Private;
+diff --git a/src/kded/bluezagent.cpp b/src/kded/bluezagent.cpp
+index 79ad504995e1499b00b9dd4b4664ec6e60c7afd5..0d9d247ad2b1e64ca1a1ae6e4b1148899e8912a7 100644
+--- a/src/kded/bluezagent.cpp
++++ b/src/kded/bluezagent.cpp
+@@ -17,6 +17,7 @@
+ #include <QStandardPaths>
+ 
+ #include <BluezQt/Device>
++#include <BluezQt/PendingCall>
+ 
+ BluezAgent::BluezAgent(QObject *parent)
+     : BluezQt::Agent(parent)
+@@ -49,11 +50,35 @@ static void processAuthorizationRequest(BluezQt::DevicePtr device, const BluezQt
+     }
+ }
+ 
++void BluezAgent::trustOncePaired(BluezQt::DevicePtr device)
++{
++    disconnect(device.data(), &BluezQt::Device::pairedChanged, this, nullptr);
++    connect(
++        device.data(),
++        &BluezQt::Device::pairedChanged,
++        this,
++        [this, device = device.data()](bool paired) {
++            if (paired) {
++                // The device may already connect before BlueZ knows that it is trusted
++                m_deviceBeingTrusted = device;
++                connect(device->setTrusted(true), &BluezQt::PendingCall::finished, this, [this] {
++                    m_deviceBeingTrusted = nullptr;
++                });
++            }
++        },
++        Qt::SingleShotConnection);
++}
++
+ void BluezAgent::authorizeService(BluezQt::DevicePtr device, const QString &uuid, const BluezQt::Request<> &request)
+ {
+     // TODO: Show user the Service UUID
+     qCDebug(BLUEDEVIL_KDED_LOG) << "AGENT-AuthorizeService" << device->name() << "Service:" << uuid;
+ 
++    if (device == m_deviceBeingTrusted) {
++        request.accept();
++        return;
++    }
++
+     // "Connect automatically" is off for paired devices that are not trusted
+     if (device->isPaired() && !device->isTrusted()) {
+         qCDebug(BLUEDEVIL_KDED_LOG) << "Auto-connect disabled for" << device->name() << "- silently rejecting" << uuid;
+@@ -72,9 +97,10 @@ void BluezAgent::requestPinCode(BluezQt::DevicePtr device, const BluezQt::Reques
+     qCDebug(BLUEDEVIL_KDED_LOG) << "AGENT-RequestPinCode " << device->name();
+ 
+     RequestPin *helper = new RequestPin(device, false, this);
+-    connect(helper, &RequestPin::done, this, [request](const QString &result) {
++    connect(helper, &RequestPin::done, this, [this, device, request](const QString &result) {
+         if (!result.isEmpty()) {
+             qCDebug(BLUEDEVIL_KDED_LOG) << "Introducing PIN...";
++            trustOncePaired(device);
+             request.accept(result);
+             return;
+         }
+@@ -89,11 +115,12 @@ void BluezAgent::requestPasskey(BluezQt::DevicePtr device, const BluezQt::Reques
+     qCDebug(BLUEDEVIL_KDED_LOG) << "AGENT-RequestPasskey " << device->name();
+ 
+     RequestPin *helper = new RequestPin(device, true, this);
+-    connect(helper, &RequestPin::done, this, [request](const QString &result) {
++    connect(helper, &RequestPin::done, this, [this, device, request](const QString &result) {
+         bool ok;
+         quint32 passkey = result.toInt(&ok);
+         if (ok) {
+             qCDebug(BLUEDEVIL_KDED_LOG) << "Introducing PassKey...";
++            trustOncePaired(device);
+             request.accept(passkey);
+             return;
+         }
+@@ -108,9 +135,10 @@ void BluezAgent::requestConfirmation(BluezQt::DevicePtr device, const QString &p
+     qCDebug(BLUEDEVIL_KDED_LOG) << "AGENT-RequestConfirmation " << device->name() << passkey;
+ 
+     RequestConfirmation *helper = new RequestConfirmation(device, passkey, this);
+-    connect(helper, &RequestConfirmation::done, this, [request](RequestConfirmation::Result result) {
++    connect(helper, &RequestConfirmation::done, this, [this, device, request](RequestConfirmation::Result result) {
+         if (result == RequestConfirmation::Accept) {
+             qCDebug(BLUEDEVIL_KDED_LOG) << "Accepting request";
++            trustOncePaired(device);
+             request.accept();
+             return;
+         }
+@@ -124,6 +152,8 @@ void BluezAgent::requestAuthorization(BluezQt::DevicePtr device, const BluezQt::
+ {
+     qCDebug(BLUEDEVIL_KDED_LOG) << "AGENT-RequestAuthorization";
+ 
++    disconnect(device.data(), &BluezQt::Device::pairedChanged, this, nullptr);
++
+     RequestAuthorization *helper = new RequestAuthorization(device, this);
+     connect(helper, &RequestAuthorization::done, this, [device, request](RequestAuthorization::Result result) {
+         processAuthorizationRequest(device, request, result);
+diff --git a/src/kded/bluezagent.h b/src/kded/bluezagent.h
+index 4c1ea51c91945e454f2e87fa7475fa50fef54878..0918e5d74b56ebc44c589a377700e8bbd5cf4369 100644
+--- a/src/kded/bluezagent.h
++++ b/src/kded/bluezagent.h
+@@ -31,4 +31,9 @@ public:
+ Q_SIGNALS:
+     void agentReleased();
+     void agentCanceled();
++
++private:
++    void trustOncePaired(BluezQt::DevicePtr device);
++
++    BluezQt::Device *m_deviceBeingTrusted = nullptr;
+ };
+diff --git a/src/kded/devicemonitor.cpp b/src/kded/devicemonitor.cpp
+index 4958e3b3384751fba930cd58a672dc68b0a61d0b..20865ebe9b2f8b39348f156f9dd5490a9e40a7c8 100644
+--- a/src/kded/devicemonitor.cpp
++++ b/src/kded/devicemonitor.cpp
+@@ -10,6 +10,11 @@
+ #include "bluedevildaemon.h"
+ #include "bluedevilglobalsettings.h"
+ 
++#include <QDBusConnection>
++#include <QDBusMessage>
++#include <QDBusPendingCallWatcher>
++#include <QDBusPendingReply>
++#include <QDateTime>
+ #include <QTimer>
+ 
+ #include <KConfigGroup>
+@@ -70,6 +75,29 @@ DeviceMonitor::DeviceMonitor(BlueDevilDaemon *daemon)
+                                          this,
+                                          SLOT(login1PrepareForShutdown(bool)));
+ 
++    // Watch our session, so we can save our state when another user's session takes over
++    // the seat and restore it when we are back
++    QDBusMessage message = QDBusMessage::createMethodCall(QStringLiteral("org.freedesktop.login1"),
++                                                          QStringLiteral("/org/freedesktop/login1"),
++                                                          QStringLiteral("org.freedesktop.login1.Manager"),
++                                                          QStringLiteral("GetSession"));
++    message << QStringLiteral("auto");
++    auto watcher = new QDBusPendingCallWatcher(QDBusConnection::systemBus().asyncCall(message), this);
++    connect(watcher, &QDBusPendingCallWatcher::finished, this, [this](QDBusPendingCallWatcher *watcher) {
++        watcher->deleteLater();
++        const QDBusPendingReply<QDBusObjectPath> reply = *watcher;
++        if (reply.isError()) {
++            qCDebug(BLUEDEVIL_KDED_LOG) << "Cannot get the login session:" << reply.error().message();
++            return;
++        }
++        QDBusConnection::systemBus().connect(QStringLiteral("org.freedesktop.login1"),
++                                             reply.value().path(),
++                                             QStringLiteral("org.freedesktop.DBus.Properties"),
++                                             QStringLiteral("PropertiesChanged"),
++                                             this,
++                                             SLOT(login1SessionPropertiesChanged(QString, QVariantMap, QStringList)));
++    });
++
+     // Before setting the initial state, we need to wait for the manager to be operational
+     if (m_manager->isOperational()) {
+         setInitialState();
+@@ -100,7 +128,7 @@ void DeviceMonitor::setInitialState()
+         restoreConnectedDevices();
+         // restoreAdapter() is scheduled to be called after 1 second when adapterAdded is emitted,
+         // so we need to save state to make sure that adapter won't be turned off after restoreAdapter()
+-        saveState();
++        saveInitialState(true);
+     } else if (GlobalSettings::launchState() == GlobalSettings::Disable) {
+         // Turn off everything and block Bluetooth
+         for (BluezQt::AdapterPtr adapter : m_manager->adapters()) {
+@@ -109,10 +137,25 @@ void DeviceMonitor::setInitialState()
+         m_manager->setBluetoothBlocked(true);
+         // restoreAdapter() is scheduled to be called after 1 second when adapterAdded is emitted,
+         // so we need to save state to make sure that adapter won't be turned on after restoreAdapter()
+-        saveState();
++        saveInitialState(false);
+     }
+ }
+ 
++void DeviceMonitor::saveInitialState(bool enabled)
++{
++    // Unblocking and powering on or off are asynchronous, so save the state setInitialState() asked
++    // for: saveState() would read the old one and restoreAdapter() would then bring it back
++    KConfigGroup adaptersGroup = GlobalSettings::self()->config()->group("Adapters");
++
++    GlobalSettings::setBluetoothBlocked(!enabled);
++    for (BluezQt::AdapterPtr adapter : m_manager->adapters()) {
++        const QString key = QStringLiteral("%1_powered").arg(adapter->address());
++        adaptersGroup.writeEntry<bool>(key, enabled);
++    }
++
++    GlobalSettings::self()->save();
++}
++
+ KFilePlacesModel *DeviceMonitor::places()
+ {
+     if (!m_places) {
+@@ -142,7 +185,12 @@ void DeviceMonitor::deviceAdded(BluezQt::DevicePtr device)
+     updateDevicePlace(device);
+     org::kde::KDirNotify::emitFilesAdded(QUrl(QStringLiteral("bluetooth:/")));
+ 
++    if (device->isConnected()) {
++        saveLastConnected(device);
++    }
++
+     connect(device.data(), &BluezQt::Device::connectedChanged, this, &DeviceMonitor::deviceConnectedChanged);
++    connect(device.data(), &BluezQt::Device::disconnected, this, &DeviceMonitor::deviceDisconnected);
+ }
+ 
+ void DeviceMonitor::deviceConnectedChanged(bool connected)
+@@ -152,6 +200,41 @@ void DeviceMonitor::deviceConnectedChanged(bool connected)
+ 
+     BluezQt::DevicePtr device = static_cast<BluezQt::Device *>(sender())->toSharedPtr();
+     updateDevicePlace(device);
++    saveLastConnected(device);
++}
++
++void DeviceMonitor::saveLastConnected(BluezQt::DevicePtr device)
++{
++    if (!device->isPaired()) {
++        return;
++    }
++
++    // Written on connect and on disconnect, so it is the last time the device was in use
++    KConfigGroup group = GlobalSettings::self()->config()->group(QStringLiteral("LastConnected"));
++    group.writeEntry(device->address(), QDateTime::currentDateTimeUtc(), KConfig::Notify);
++    group.sync();
++}
++
++void DeviceMonitor::deviceDisconnected(const QString &reason)
++{
++    Q_ASSERT(qobject_cast<BluezQt::Device *>(sender()));
++
++    if (reason != QLatin1String("org.bluez.Reason.Timeout")) {
++        return;
++    }
++
++    const QString address = static_cast<BluezQt::Device *>(sender())->address();
++    GlobalSettings::self()->load();
++    if (!GlobalSettings::lockScreenDevices().contains(address)) {
++        return;
++    }
++
++    qCDebug(BLUEDEVIL_KDED_LOG) << "Locking the screen because" << address << "went out of range";
++    QDBusMessage message = QDBusMessage::createMethodCall(QStringLiteral("org.freedesktop.ScreenSaver"),
++                                                          QStringLiteral("/ScreenSaver"),
++                                                          QStringLiteral("org.freedesktop.ScreenSaver"),
++                                                          QStringLiteral("Lock"));
++    QDBusConnection::sessionBus().asyncCall(message);
+ }
+ 
+ void DeviceMonitor::login1PrepareForSleep(bool active)
+@@ -185,9 +268,32 @@ void DeviceMonitor::login1PrepareForShutdown(bool active)
+     m_isShuttingDown = active;
+ }
+ 
++void DeviceMonitor::login1SessionPropertiesChanged(const QString &interface, const QVariantMap &changedProperties, const QStringList &)
++{
++    if (!m_isParentValid || interface != QLatin1String("org.freedesktop.login1.Session")) {
++        return;
++    }
++
++    const auto active = changedProperties.constFind(QStringLiteral("Active"));
++    if (active == changedProperties.constEnd() || active->toBool() == m_isSessionActive) {
++        return;
++    }
++
++    if (active->toBool()) {
++        qCDebug(BLUEDEVIL_KDED_LOG) << "Session became active";
++        m_isSessionActive = true;
++        restoreState();
++    } else {
++        qCDebug(BLUEDEVIL_KDED_LOG) << "Session became inactive";
++        saveState();
++        m_isSessionActive = false;
++    }
++}
++
+ void DeviceMonitor::saveState()
+ {
+-    if (m_isShuttingDown) {
++    // While another user's session is active, the adapter state is theirs, not ours
++    if (m_isShuttingDown || !m_isSessionActive) {
+         return;
+     }
+ 
+@@ -221,20 +327,35 @@ void DeviceMonitor::saveState()
+ 
+ void DeviceMonitor::restoreState()
+ {
++    if (!m_isSessionActive) {
++        return;
++    }
++
+     KConfigGroup adaptersGroup = GlobalSettings::self()->config()->group("Adapters");
+ 
+     // Restore blocked/unblocked state
+     m_manager->setBluetoothBlocked(GlobalSettings::bluetoothBlocked());
+ 
++    bool poweringOn = false;
++
+     Q_FOREACH (BluezQt::AdapterPtr adapter, m_manager->adapters()) {
+         const QString key = QStringLiteral("%1_powered").arg(adapter->address());
+ 
+         if (adaptersGroup.hasKey(key)) {
+-            adapter->setPowered(adaptersGroup.readEntry<bool>(key, true));
++            const bool powered = adaptersGroup.readEntry<bool>(key, true);
++            BluezQt::PendingCall *call = adapter->setPowered(powered);
++
++            // Devices can't be connected before the adapter is on, e.g. after another user turned it off
++            if (powered && !adapter->isPowered()) {
++                connect(call, &BluezQt::PendingCall::finished, this, &DeviceMonitor::restoreConnectedDevices);
++                poweringOn = true;
++            }
+         }
+     }
+ 
+-    restoreConnectedDevices();
++    if (!poweringOn) {
++        restoreConnectedDevices();
++    }
+ }
+ 
+ void DeviceMonitor::restoreConnectedDevices()
+@@ -251,9 +372,18 @@ void DeviceMonitor::restoreConnectedDevices()
+ 
+ void DeviceMonitor::restoreAdapter(BluezQt::AdapterPtr adapter)
+ {
++    if (!m_isSessionActive || m_manager->isBluetoothBlocked()) {
++        return;
++    }
++
+     KConfigGroup adaptersGroup = GlobalSettings::self()->config()->group("Adapters");
+ 
+     const QString &key = QStringLiteral("%1_powered").arg(adapter->address());
++
++    if (!adaptersGroup.hasKey(key)) {
++        return;
++    }
++
+     const bool powered = adaptersGroup.readEntry<bool>(key, true);
+     BluezQt::PendingCall *call = adapter->setPowered(powered);
+ 
+@@ -293,6 +423,8 @@ void DeviceMonitor::updateDevicePlace(BluezQt::DevicePtr device)
+             QString icon = device->icon();
+             if (icon == QLatin1String("phone")) {
+                 icon.prepend(QLatin1String("smart")); // Better breeze icon
++            } else if (icon == QLatin1String("preferences-system-bluetooth")) {
++                icon = QStringLiteral("network-bluetooth"); // Symbolic, like the other places
+             }
+             places()->addPlace(device->name(), url, icon);
+         }
+diff --git a/src/kded/devicemonitor.h b/src/kded/devicemonitor.h
+index 7f5cf333d0ef88d6cc4c6057c8e2a2068b80475f..5650f040b225682785c78f57a164ecd765030d04 100644
+--- a/src/kded/devicemonitor.h
++++ b/src/kded/devicemonitor.h
+@@ -33,11 +33,14 @@ private Q_SLOTS:
+     void deviceAdded(BluezQt::DevicePtr device);
+ 
+     void deviceConnectedChanged(bool connected);
++    void deviceDisconnected(const QString &reason);
+     void login1PrepareForSleep(bool active);
+     void login1PrepareForShutdown(bool active);
++    void login1SessionPropertiesChanged(const QString &interface, const QVariantMap &changedProperties, const QStringList &);
+ 
+ private:
+     void setInitialState();
++    void saveInitialState(bool enabled);
+ 
+     void restoreState();
+     void restoreConnectedDevices();
+@@ -45,6 +48,7 @@ private:
+ 
+     void clearPlaces();
+     void updateDevicePlace(BluezQt::DevicePtr device);
++    void saveLastConnected(BluezQt::DevicePtr device);
+ 
+     KFilePlacesModel *places();
+ 
+@@ -52,5 +56,6 @@ private:
+     bool m_isParentValid;
+     bool m_isShuttingDown = false;
+     QDeadlineTimer m_resumeDeadline;
++    bool m_isSessionActive = true;
+     KFilePlacesModel *m_places = nullptr;
+ };
+diff --git a/src/kded/plasma-workspace-bluedevil.conf b/src/kded/plasma-workspace-bluedevil.conf
+new file mode 100644
+index 0000000000000000000000000000000000000000..a4cb80e487d6bec28662b8de597f244dd6804fe4
+--- /dev/null
++++ b/src/kded/plasma-workspace-bluedevil.conf
+@@ -0,0 +1,3 @@
++[Unit]
++# BlueZ's mpris-proxy exports the media players of connected devices as MPRIS players
++Wants=mpris-proxy.service
+diff --git a/src/kio/bluetooth/CMakeLists.txt b/src/kio/bluetooth/CMakeLists.txt
+index a23be998b1b48b42829604b5397177112e4f517a..de4bbdafeeba5ca0244a7674c756440f607e877f 100644
+--- a/src/kio/bluetooth/CMakeLists.txt
++++ b/src/kio/bluetooth/CMakeLists.txt
+@@ -14,15 +14,12 @@ target_link_libraries(kio_bluetooth
+     Qt::Core
+     Qt::DBus
+ 
++    KF6::BluezQt
+     KF6::ConfigGui
+     KF6::I18n
+     KF6::KIOCore
+ )
+ 
+-target_include_directories(kio_bluetooth
+-    PUBLIC $<TARGET_PROPERTY:KF6::BluezQt,INTERFACE_INCLUDE_DIRECTORIES>
+-)
+-
+ ########### install files ###############
+ install(TARGETS kio_bluetooth DESTINATION ${KDE_INSTALL_PLUGINDIR}/kf6/kio)
+ install(FILES bluetooth-network.desktop DESTINATION ${KDE_INSTALL_DATADIR}/remoteview)
+diff --git a/src/kio/bluetooth/bluetooth.json b/src/kio/bluetooth/bluetooth.json
+index 4ae8c0e70f10b38cdb63552bb40eae6c008a9df9..60075b10f1736cf5190874aeffa2dd90445a2ca4 100644
+--- a/src/kio/bluetooth/bluetooth.json
++++ b/src/kio/bluetooth/bluetooth.json
+@@ -2,7 +2,7 @@
+     "KDE-KIO-Protocols": {
+         "bluetooth": {
+             "Icon": "preferences-system-bluetooth",
+-            "copyFromFile": false,
++            "copyFromFile": true,
+             "copyToFile": false,
+             "deleting": false,
+             "input": "none",
+@@ -17,7 +17,7 @@
+             "output": "filesystem",
+             "protocol": "bluetooth",
+             "reading": true,
+-            "writing": false
++            "writing": true
+         }
+     }
+ }
+diff --git a/src/kio/bluetooth/kiobluetooth.cpp b/src/kio/bluetooth/kiobluetooth.cpp
+index 553fe615300c50bc072d97cb3bbc5316239057c9..bc4bc7c8cd6d7294bfc6ab4a70448e7cb746096f 100644
+--- a/src/kio/bluetooth/kiobluetooth.cpp
++++ b/src/kio/bluetooth/kiobluetooth.cpp
+@@ -13,10 +13,21 @@
+ 
+ #include <QCoreApplication>
+ #include <QDBusMetaType>
++#include <QEventLoop>
++#include <QFile>
++#include <QTemporaryDir>
+ #include <QThread>
+ 
++#include <algorithm>
++
+ #include <KLocalizedString>
+ 
++#include <BluezQt/InitObexManagerJob>
++#include <BluezQt/ObexManager>
++#include <BluezQt/ObexObjectPush>
++#include <BluezQt/ObexSession>
++#include <BluezQt/ObexTransfer>
++#include <BluezQt/PendingCall>
+ #include <BluezQt/Services>
+ 
+ // Pseudo plugin class to embed meta data
+@@ -26,6 +37,23 @@ class KIOPluginForMetaData : public QObject
+     Q_PLUGIN_METADATA(IID "org.kde.kio.worker.bluetooth" FILE "bluetooth.json")
+ };
+ 
++static bool supportsObjectPush(const DeviceInfo &device)
++{
++    return device[QStringLiteral("UUIDs")].split(QLatin1Char(',')).contains(BluezQt::Services::ObexObjectPush);
++}
++
++static KIO::UDSEntry deviceEntry(const DeviceInfo &device)
++{
++    KIO::UDSEntry entry;
++    entry.fastInsert(KIO::UDSEntry::UDS_NAME, device[QStringLiteral("name")]);
++    entry.fastInsert(KIO::UDSEntry::UDS_ICON_NAME, device[QStringLiteral("icon")]);
++    entry.fastInsert(KIO::UDSEntry::UDS_FILE_TYPE, S_IFDIR);
++    // Files copied into a device that supports Object Push are sent to it
++    entry.fastInsert(KIO::UDSEntry::UDS_ACCESS, S_IRUSR | S_IRGRP | S_IROTH | (supportsObjectPush(device) ? S_IWUSR : 0));
++    entry.fastInsert(KIO::UDSEntry::UDS_MIME_TYPE, QStringLiteral("inode/vnd.kde.bluedevil.device"));
++    return entry;
++}
++
+ extern "C" int Q_DECL_EXPORT kdemain(int argc, char **argv)
+ {
+     QCoreApplication app(argc, argv);
+@@ -104,6 +132,10 @@ KIO::WorkerResult KioBluetooth::listRemoteDeviceServices()
+ 
+     qCDebug(BLUETOOTH) << "Num of supported services: " << services.size();
+ 
++    KIO::UDSEntry dotEntry = deviceEntry(info);
++    dotEntry.replace(KIO::UDSEntry::UDS_NAME, QStringLiteral("."));
++    listEntry(dotEntry);
++
+     int i = 1;
+     totalSize(services.count());
+ 
+@@ -176,13 +208,8 @@ void KioBluetooth::listDevice(const DeviceInfo device)
+     QString target = QStringLiteral("bluetooth://");
+     target.append(QString(device[QStringLiteral("address")]).replace(QLatin1Char(':'), QLatin1Char('-')) + QLatin1Char('/'));
+ 
+-    KIO::UDSEntry entry;
++    KIO::UDSEntry entry = deviceEntry(device);
+     entry.fastInsert(KIO::UDSEntry::UDS_URL, target);
+-    entry.fastInsert(KIO::UDSEntry::UDS_NAME, device[QStringLiteral("name")]);
+-    entry.fastInsert(KIO::UDSEntry::UDS_ICON_NAME, device[QStringLiteral("icon")]);
+-    entry.fastInsert(KIO::UDSEntry::UDS_FILE_TYPE, S_IFDIR);
+-    entry.fastInsert(KIO::UDSEntry::UDS_ACCESS, S_IRUSR | S_IRGRP | S_IROTH);
+-    entry.fastInsert(KIO::UDSEntry::UDS_MIME_TYPE, QStringLiteral("inode/vnd.kde.bluedevil.device"));
+     listEntry(entry);
+ }
+ 
+@@ -202,6 +229,12 @@ KIO::WorkerResult KioBluetooth::listDir(const QUrl &url)
+     }
+ 
+     if (!m_hasCurrentHost) {
++        KIO::UDSEntry entry;
++        entry.fastInsert(KIO::UDSEntry::UDS_NAME, QStringLiteral("."));
++        entry.fastInsert(KIO::UDSEntry::UDS_FILE_TYPE, S_IFDIR);
++        entry.fastInsert(KIO::UDSEntry::UDS_ACCESS, S_IRUSR | S_IRGRP | S_IROTH);
++        listEntry(entry);
++
+         listDownload();
+         listDevices();
+         return KIO::WorkerResult::pass();
+@@ -213,9 +246,140 @@ KIO::WorkerResult KioBluetooth::listDir(const QUrl &url)
+ KIO::WorkerResult KioBluetooth::stat(const QUrl &url)
+ {
+     qCDebug(BLUETOOTH) << "Stat: " << url;
++
++    if (m_hasCurrentHost && url.path().length() <= 1) {
++        const DeviceInfo &info = m_kded->device(m_currentHostAddress).value();
++        if (info.isEmpty()) {
++            return KIO::WorkerResult::fail(KIO::ERR_DOES_NOT_EXIST, url.toDisplayString());
++        }
++        statEntry(deviceEntry(info));
++    } else if (m_hasCurrentHost && !m_supportedServices.contains(url.fileName())) {
++        return KIO::WorkerResult::fail(KIO::ERR_DOES_NOT_EXIST, url.toDisplayString());
++    }
+     return KIO::WorkerResult::pass();
+ }
+ 
++KIO::WorkerResult KioBluetooth::copy(const QUrl &src, const QUrl &dest, int permissions, KIO::JobFlags flags)
++{
++    Q_UNUSED(permissions)
++    Q_UNUSED(flags)
++
++    qCDebug(BLUETOOTH) << "Copy: " << src << dest;
++
++    // Object Push sends a file under its own name, KIO copies renamed files through put()
++    if (!canSendTo(dest) || dest.fileName() != src.fileName()) {
++        return KIO::WorkerResult::fail(KIO::ERR_UNSUPPORTED_ACTION, dest.toDisplayString());
++    }
++    return sendFile(src.toLocalFile());
++}
++
++KIO::WorkerResult KioBluetooth::put(const QUrl &url, int permissions, KIO::JobFlags flags)
++{
++    Q_UNUSED(permissions)
++    Q_UNUSED(flags)
++
++    qCDebug(BLUETOOTH) << "Put: " << url;
++
++    if (!canSendTo(url)) {
++        return KIO::WorkerResult::fail(KIO::ERR_UNSUPPORTED_ACTION, url.toDisplayString());
++    }
++
++    QTemporaryDir dir;
++    QFile file(dir.filePath(url.fileName()));
++    if (!file.open(QIODevice::WriteOnly)) {
++        return KIO::WorkerResult::fail(KIO::ERR_CANNOT_OPEN_FOR_WRITING, file.fileName());
++    }
++
++    int result;
++    do {
++        QByteArray buffer;
++        dataReq();
++        result = readData(buffer);
++        if (result > 0 && file.write(buffer) == -1) {
++            return KIO::WorkerResult::fail(KIO::ERR_CANNOT_WRITE, file.fileName());
++        }
++    } while (result > 0);
++    file.close();
++
++    if (result < 0) {
++        return KIO::WorkerResult::fail(KIO::ERR_CANNOT_WRITE, url.toDisplayString());
++    }
++    return sendFile(file.fileName());
++}
++
++bool KioBluetooth::canSendTo(const QUrl &url)
++{
++    return m_hasCurrentHost && url.adjusted(QUrl::RemoveFilename).path() == QLatin1String("/")
++        && supportsObjectPush(m_kded->device(m_currentHostAddress).value());
++}
++
++KIO::WorkerResult KioBluetooth::sendFile(const QString &fileName)
++{
++    m_kded->stopDiscovering();
++
++    BluezQt::ObexManager manager;
++    BluezQt::InitObexManagerJob *initJob = manager.init();
++    initJob->exec();
++    if (initJob->error() || !manager.isOperational()) {
++        return KIO::WorkerResult::fail(KIO::ERR_WORKER_DEFINED, i18n("Obexd service is not running."));
++    }
++
++    BluezQt::PendingCall *sessionCall;
++    while (true) {
++        sessionCall = manager.createSession(m_currentHostAddress, {{QStringLiteral("Target"), QStringLiteral("opp")}});
++        sessionCall->waitForFinished();
++
++        // The device refuses a second connection while another file is being sent to it, so wait for that to finish
++        const auto sessions = manager.sessions();
++        if (!sessionCall->error() || std::none_of(sessions.cbegin(), sessions.cend(), [this](const BluezQt::ObexSessionPtr &session) {
++                return session->destination().compare(m_currentHostAddress, Qt::CaseInsensitive) == 0
++                    && session->target().compare(BluezQt::Services::ObexObjectPush, Qt::CaseInsensitive) == 0;
++            })) {
++            break;
++        }
++        QEventLoop loop;
++        connect(&manager, &BluezQt::ObexManager::sessionRemoved, &loop, &QEventLoop::quit);
++        loop.exec();
++    }
++    if (sessionCall->error()) {
++        qCWarning(BLUETOOTH) << "Error creating session" << sessionCall->errorText();
++        return KIO::WorkerResult::fail(KIO::ERR_CANNOT_CONNECT, m_currentHostAddress);
++    }
++    const QDBusObjectPath session = sessionCall->value().value<QDBusObjectPath>();
++
++    BluezQt::ObexObjectPush objectPush(session);
++    BluezQt::PendingCall *sendCall = objectPush.sendFile(fileName);
++    sendCall->waitForFinished();
++
++    KIO::WorkerResult result = KIO::WorkerResult::pass();
++    if (sendCall->error()) {
++        qCWarning(BLUETOOTH) << "Error sending file" << sendCall->errorText();
++        result = KIO::WorkerResult::fail(KIO::ERR_CANNOT_WRITE, fileName);
++    } else {
++        const BluezQt::ObexTransferPtr transfer = sendCall->value().value<BluezQt::ObexTransferPtr>();
++        totalSize(transfer->size());
++
++        QEventLoop loop;
++        connect(transfer.data(), &BluezQt::ObexTransfer::transferredChanged, &loop, [this](quint64 transferred) {
++            processedSize(transferred);
++        });
++        connect(transfer.data(), &BluezQt::ObexTransfer::statusChanged, &loop, [&loop](BluezQt::ObexTransfer::Status status) {
++            if (status == BluezQt::ObexTransfer::Complete || status == BluezQt::ObexTransfer::Error) {
++                loop.quit();
++            }
++        });
++        if (transfer->status() != BluezQt::ObexTransfer::Complete && transfer->status() != BluezQt::ObexTransfer::Error) {
++            loop.exec();
++        }
++        if (transfer->status() != BluezQt::ObexTransfer::Complete) {
++            result = KIO::WorkerResult::fail(KIO::ERR_WORKER_DEFINED, i18n("Bluetooth transfer failed"));
++        }
++    }
++
++    manager.removeSession(session)->waitForFinished();
++    return result;
++}
++
+ KIO::WorkerResult KioBluetooth::get(const QUrl &url)
+ {
+     m_kded->stopDiscovering();
+diff --git a/src/kio/bluetooth/kiobluetooth.h b/src/kio/bluetooth/kiobluetooth.h
+index 133b5876cb20b715ea7e07dab80271ad19e71e8b..d8e28ed4fa2ed4b58620be2c5499678287f9e623 100644
+--- a/src/kio/bluetooth/kiobluetooth.h
++++ b/src/kio/bluetooth/kiobluetooth.h
+@@ -55,6 +55,12 @@ public:
+ 
+     KIO::WorkerResult stat(const QUrl &url) override;
+ 
++    /**
++     * Files copied into a remote device directory are sent to that device over Object Push.
++     */
++    KIO::WorkerResult copy(const QUrl &src, const QUrl &dest, int permissions, KIO::JobFlags flags) override;
++    KIO::WorkerResult put(const QUrl &url, int permissions, KIO::JobFlags flags) override;
++
+     /**
+      * As at the momento we don't handle more than one level url paths, @p setHost has not much
+      * difference with @p listDir
+@@ -88,6 +94,9 @@ public Q_SLOTS:
+     void listDevice(const DeviceInfo device);
+ 
+ private:
++    bool canSendTo(const QUrl &url);
++    [[nodiscard]] KIO::WorkerResult sendFile(const QString &fileName);
++
+     /**
+      * This is set to true when @p setHost is called to list a given remote device, like for example
+      * 00:2a:5E:8e:6e:f5. If listing the remote devices (bluetooth:/ uri), it's set back to false.
+diff --git a/src/sendfile/CMakeLists.txt b/src/sendfile/CMakeLists.txt
+index be064dfd689e801228cad27865c32ea10255e914..7bde22abf3270c6187eea8e6d2da971d5f831041 100644
+--- a/src/sendfile/CMakeLists.txt
++++ b/src/sendfile/CMakeLists.txt
+@@ -32,6 +32,7 @@ target_link_libraries(bluedevil-sendfile
+     Qt::DBus
+     Qt::Widgets
+ 
++    KF6::Archive
+     KF6::BluezQt
+     KF6::CoreAddons
+     KF6::DBusAddons
+diff --git a/src/sendfile/pages/connectingpage.cpp b/src/sendfile/pages/connectingpage.cpp
+index dc01397d8bb6bf9c76485f94ef8133ade29770a7..9550c186a591f86e06e8652174da7b56a4c38bb7 100644
+--- a/src/sendfile/pages/connectingpage.cpp
++++ b/src/sendfile/pages/connectingpage.cpp
+@@ -13,11 +13,15 @@
+ 
+ #include <QDBusObjectPath>
+ 
++#include <algorithm>
++
+ #include <KLocalizedString>
+ 
+ #include <BluezQt/Device>
+ #include <BluezQt/InitObexManagerJob>
++#include <BluezQt/ObexSession>
+ #include <BluezQt/PendingCall>
++#include <BluezQt/Services>
+ 
+ ConnectingPage::ConnectingPage(SendFileWizard *wizard)
+     : QWizardPage(wizard)
+@@ -54,15 +58,37 @@ void ConnectingPage::initJobResult(BluezQt::InitObexManagerJob *job)
+         return;
+     }
+ 
++    m_manager = job->manager();
++    connect(m_manager, &BluezQt::ObexManager::sessionRemoved, this, [this] {
++        if (m_waiting) {
++            createSession();
++        }
++    });
++
++    createSession();
++}
++
++void ConnectingPage::createSession()
++{
++    m_waiting = false;
++    connLabel->setText(i18nc("Connecting to a Bluetooth device", "Connecting to %1…", m_device->name()));
++
+     // Create ObjectPush session
+     QVariantMap map;
+     map[QStringLiteral("Target")] = QStringLiteral("opp");
+-    BluezQt::PendingCall *call = job->manager()->createSession(m_device->address(), map);
++    BluezQt::PendingCall *call = m_manager->createSession(m_device->address(), map);
+     connect(call, &BluezQt::PendingCall::finished, this, &ConnectingPage::createSessionFinished);
+ }
+ 
+ void ConnectingPage::createSessionFinished(BluezQt::PendingCall *call)
+ {
++    // The device refuses a second connection while another file is being sent to it, so wait for that to finish
++    if (call->error() && isSendingToDevice()) {
++        m_waiting = true;
++        connLabel->setText(i18nc("Waiting for a Bluetooth device", "Waiting for the current transfer to %1 to finish…", m_device->name()));
++        return;
++    }
++
+     if (call->error()) {
+         qCWarning(BLUEDEVIL_SENDFILE_LOG) << "Error creating session" << call->errorText();
+         m_wizard->setErrorMessage(call->errorText());
+@@ -73,6 +99,15 @@ void ConnectingPage::createSessionFinished(BluezQt::PendingCall *call)
+     m_wizard->startTransfer(call->value().value<QDBusObjectPath>());
+ }
+ 
++bool ConnectingPage::isSendingToDevice() const
++{
++    const auto sessions = m_manager->sessions();
++    return std::any_of(sessions.cbegin(), sessions.cend(), [this](const BluezQt::ObexSessionPtr &session) {
++        return session->destination().compare(m_device->address(), Qt::CaseInsensitive) == 0
++            && session->target().compare(BluezQt::Services::ObexObjectPush, Qt::CaseInsensitive) == 0;
++    });
++}
++
+ QList<QWizard::WizardButton> ConnectingPage::wizardButtonsLayout() const
+ {
+     QList<QWizard::WizardButton> list;
+diff --git a/src/sendfile/pages/connectingpage.h b/src/sendfile/pages/connectingpage.h
+index eac578844099adf7783e230875c408c886aac6a0..796909655b2811e80978215b3e555f238a7729d1 100644
+--- a/src/sendfile/pages/connectingpage.h
++++ b/src/sendfile/pages/connectingpage.h
+@@ -30,10 +30,14 @@ public:
+ private Q_SLOTS:
+     void initJobResult(BluezQt::InitObexManagerJob *job);
+     void createSessionFinished(BluezQt::PendingCall *call);
++    void createSession();
+ 
+ private:
+     QList<QWizard::WizardButton> wizardButtonsLayout() const;
++    bool isSendingToDevice() const;
+ 
+     SendFileWizard *const m_wizard;
+     BluezQt::DevicePtr m_device;
++    BluezQt::ObexManager *m_manager = nullptr;
++    bool m_waiting = false;
+ };
+diff --git a/src/sendfile/pages/selectdeviceandfilespage.cpp b/src/sendfile/pages/selectdeviceandfilespage.cpp
+index 4e029875035d532d37586b5f0c2fa5fb1326877e..02256e47c8df3f9ca540e0fcdb502e08b8b0f35a 100644
+--- a/src/sendfile/pages/selectdeviceandfilespage.cpp
++++ b/src/sendfile/pages/selectdeviceandfilespage.cpp
+@@ -37,6 +37,7 @@ SelectDeviceAndFilesPage::SelectDeviceAndFilesPage(SendFileWizard *wizard)
+     selectBtn->setIcon(QIcon::fromTheme(QStringLiteral("document-open")));
+ 
+     connect(widget, &DiscoverWidget::deviceSelected, this, &SelectDeviceAndFilesPage::deviceSelected);
++    connect(compressCheckBox, &QCheckBox::toggled, m_wizard, &SendFileWizard::setCompressFiles);
+     connect(selectBtn, &QPushButton::clicked, this, &SelectDeviceAndFilesPage::openFileDialog);
+ }
+ 
+diff --git a/src/sendfile/pages/selectdevicepage.cpp b/src/sendfile/pages/selectdevicepage.cpp
+index 9654b2750b4329390edd8c9b8f1b23bff10a823c..b204cbb59cc342f48219d883b4c184559e352051 100644
+--- a/src/sendfile/pages/selectdevicepage.cpp
++++ b/src/sendfile/pages/selectdevicepage.cpp
+@@ -31,6 +31,7 @@ SelectDevicePage::SelectDevicePage(SendFileWizard *wizard)
+     selectBtn->setHidden(true);
+     selectLbl->setHidden(true);
+     connect(widget, &DiscoverWidget::deviceSelected, this, &SelectDevicePage::deviceSelected);
++    connect(compressCheckBox, &QCheckBox::toggled, m_wizard, &SendFileWizard::setCompressFiles);
+ }
+ 
+ void SelectDevicePage::deviceSelected(BluezQt::DevicePtr device)
+diff --git a/src/sendfile/pages/selectfilediscover.ui b/src/sendfile/pages/selectfilediscover.ui
+index 274b1df0be126d0212e899c9e36579310b211800..6240ccd04b1ecc797693d5f60cd08888e65afe67 100644
+--- a/src/sendfile/pages/selectfilediscover.ui
++++ b/src/sendfile/pages/selectfilediscover.ui
+@@ -113,6 +113,13 @@
+      </layout>
+     </widget>
+    </item>
++   <item>
++    <widget class="QCheckBox" name="compressCheckBox">
++     <property name="text">
++      <string>Compress files into a ZIP archive</string>
++     </property>
++    </widget>
++   </item>
+   </layout>
+  </widget>
+  <customwidgets>
+diff --git a/src/sendfile/pages/selectfilespage.cpp b/src/sendfile/pages/selectfilespage.cpp
+index 6c0d834180992e190bbf043e0d13a5667214dbe4..bc3f6e15d72af00baddcee155db317b38093a54c 100644
+--- a/src/sendfile/pages/selectfilespage.cpp
++++ b/src/sendfile/pages/selectfilespage.cpp
+@@ -15,6 +15,7 @@
+ #include <KFileWidget>
+ #include <KLocalizedString>
+ 
++#include <QCheckBox>
+ #include <QStandardPaths>
+ #include <QVBoxLayout>
+ 
+@@ -30,6 +31,12 @@ SelectFilesPage::SelectFilesPage(QWidget *parent)
+ 
+     connect(m_files, &KFileWidget::selectionChanged, this, &SelectFilesPage::selectionChanged);
+ 
++    auto compressCheckBox = new QCheckBox(i18n("Compress files into a ZIP archive"));
++    m_files->setCustomWidget(compressCheckBox);
++    connect(compressCheckBox, &QCheckBox::toggled, this, [this](bool checked) {
++        static_cast<SendFileWizard *>(wizard())->setCompressFiles(checked);
++    });
++
+     QVBoxLayout *layout = new QVBoxLayout(this);
+     layout->addWidget(m_files);
+     layout->setContentsMargins(0, 0, 0, 0);
+diff --git a/src/sendfile/sendfilesjob.cpp b/src/sendfile/sendfilesjob.cpp
+index 0823968e80b63f20078a4f6b703937df98292ab6..cb869125102c9565004b554af7d6d83fe636004c 100644
+--- a/src/sendfile/sendfilesjob.cpp
++++ b/src/sendfile/sendfilesjob.cpp
+@@ -41,10 +41,18 @@ SendFilesJob::SendFilesJob(const QStringList &files, BluezQt::DevicePtr device,
+     }
+ 
+     setCapabilities(Killable);
++    // A transfer the receiver refuses fails within a fraction of a second. Without this, the job tracker waits
++    // 500 ms before showing a job and silently drops the ones that fail before, so the user never learns of it.
++    setProperty("immediateProgressReporting", true);
+ 
+     m_objectPush = new BluezQt::ObexObjectPush(session, this);
+ }
+ 
++void SendFilesJob::setSourceName(const QString &name)
++{
++    m_sourceName = name;
++}
++
+ void SendFilesJob::start()
+ {
+     QMetaObject::invokeMethod(this, "doStart", Qt::QueuedConnection);
+@@ -58,6 +66,16 @@ bool SendFilesJob::doKill()
+     return true;
+ }
+ 
++QString SendFilesJob::refusedFile() const
++{
++    return m_refusedFile;
++}
++
++QStringList SendFilesJob::remainingFiles() const
++{
++    return m_files;
++}
++
+ void SendFilesJob::doStart()
+ {
+     qCDebug(BLUEDEVIL_SENDFILE_LOG) << "SendFilesJob-DoStart";
+@@ -81,7 +99,7 @@ void SendFilesJob::nextJob()
+ 
+     Q_EMIT description(this,
+                        i18n("Sending file over Bluetooth"),
+-                       std::pair<QString, QString>(i18nc("File transfer origin", "From"), m_currentFile),
++                       std::pair<QString, QString>(i18nc("File transfer origin", "From"), m_sourceName.isEmpty() ? m_currentFile : m_sourceName),
+                        std::pair<QString, QString>(i18nc("File transfer destination", "To"), m_device->name()));
+ 
+     BluezQt::PendingCall *call = m_objectPush->sendFile(m_currentFile);
+@@ -151,6 +169,9 @@ void SendFilesJob::statusChanged(BluezQt::ObexTransfer::Status status)
+ 
+     case BluezQt::ObexTransfer::Error:
+         qCDebug(BLUEDEVIL_SENDFILE_LOG) << "SendFilesJob-Transfer Error";
++        if (m_currentFileProgress == 0) {
++            m_refusedFile = m_currentFile;
++        }
+         setError(UserDefinedError);
+         setErrorText(i18n("Bluetooth transfer failed"));
+         emitResult();
+diff --git a/src/sendfile/sendfilesjob.h b/src/sendfile/sendfilesjob.h
+index 8e84b98c05c88b401846857ee4dd197c30724050..f1bb5ab968f3694d13fcc54ee9884dfa8a1e4205 100644
+--- a/src/sendfile/sendfilesjob.h
++++ b/src/sendfile/sendfilesjob.h
+@@ -29,9 +29,15 @@ class SendFilesJob : public KJob
+ public:
+     explicit SendFilesJob(const QStringList &files, BluezQt::DevicePtr device, const QDBusObjectPath &session, QObject *parent = nullptr);
+ 
++    void setSourceName(const QString &name);
++
+     void start() override;
+     bool doKill() override;
+ 
++    // The file the receiver refused before any of it was sent, if any
++    QString refusedFile() const;
++    QStringList remainingFiles() const;
++
+ private Q_SLOTS:
+     void doStart();
+     void nextJob();
+@@ -47,6 +53,8 @@ private:
+     QStringList m_files;
+     QList<quint64> m_filesSizes;
+     QString m_currentFile;
++    QString m_sourceName;
++    QString m_refusedFile;
+     quint64 m_progress;
+     quint64 m_totalSize;
+     qulonglong m_speedBytes;
+diff --git a/src/sendfile/sendfilewizard.cpp b/src/sendfile/sendfilewizard.cpp
+index 34b503eed957339b2ef3481a6513d0130bfb4e7a..3503148d336be0f47fe46186da38684cd62cda03 100644
+--- a/src/sendfile/sendfilewizard.cpp
++++ b/src/sendfile/sendfilewizard.cpp
+@@ -18,12 +18,17 @@
+ #include "pages/selectfilespage.h"
+ 
+ #include <QApplication>
++#include <QDir>
++#include <QFileInfo>
+ #include <QPushButton>
++#include <QTemporaryDir>
+ #include <QUrl>
+ 
+ #include <KIO/JobTracker>
+ #include <KLocalizedString>
++#include <KMessageBox>
+ #include <KStatusBarJobTracker>
++#include <KZip>
+ 
+ #include <BluezQt/Adapter>
+ #include <BluezQt/Device>
+@@ -89,6 +94,11 @@ void SendFileWizard::setFiles(const QStringList &files)
+     m_files = files;
+ }
+ 
++void SendFileWizard::setCompressFiles(bool compress)
++{
++    m_compressFiles = compress;
++}
++
+ BluezQt::DevicePtr SendFileWizard::device() const
+ {
+     return m_device;
+@@ -111,13 +121,112 @@ void SendFileWizard::startTransfer(const QDBusObjectPath &session)
+         return;
+     }
+ 
+-    m_job = new SendFilesJob(m_files, m_device, session);
+-    connect(m_job, &SendFilesJob::destroyed, qApp, &QCoreApplication::quit);
++    QStringList files = m_files;
++    if (m_compressFiles) {
++        const QString archive = createArchive();
++        if (archive.isEmpty()) {
++            next();
++            return;
++        }
++        files = {archive};
++    }
++
++    m_session = session;
++    startJob(files);
++
++    done(1);
++}
++
++void SendFileWizard::startJob(const QStringList &files)
++{
++    m_job = new SendFilesJob(files, m_device, m_session);
++    if (m_compressFiles) {
++        m_job->setSourceName(QFileInfo(files.first()).fileName());
++    }
++    connect(m_job, &KJob::result, this, &SendFileWizard::jobResult);
+ 
+     KIO::getJobTracker()->registerJob(m_job);
+     m_job->start();
++}
+ 
+-    done(1);
++void SendFileWizard::jobResult(KJob *job)
++{
++    auto sendJob = static_cast<SendFilesJob *>(job);
++    m_job = nullptr;
++    m_tempDir.reset();
++
++    // Receivers such as Android phones refuse files by their extension, a copy named *.txt is accepted
++    const QFileInfo refusedFile(sendJob->refusedFile());
++    if (refusedFile.fileName().isEmpty() || refusedFile.suffix().compare(QLatin1String("txt"), Qt::CaseInsensitive) == 0) {
++        m_archiveDir.reset();
++        connect(job, &QObject::destroyed, qApp, &QCoreApplication::quit);
++        return;
++    }
++
++    const QStringList remainingFiles = sendJob->remainingFiles();
++    QMetaObject::invokeMethod(
++        this,
++        [this, refusedFile, remainingFiles]() {
++            offerRenamedCopy(refusedFile, remainingFiles);
++        },
++        Qt::QueuedConnection);
++}
++
++void SendFileWizard::offerRenamedCopy(const QFileInfo &file, const QStringList &remainingFiles)
++{
++    const QString copyName = file.fileName() + QLatin1String(".txt");
++    const auto answer = KMessageBox::questionTwoActions(nullptr,
++                                                        xi18nc("@info",
++                                                               "<para>%1 did not accept the file <filename>%2</filename>.</para>"
++                                                               "<para>Some devices only accept certain types of files. You can send a copy named "
++                                                               "<filename>%3</filename> instead, and rename it back to <filename>%2</filename> "
++                                                               "on the device.</para>",
++                                                               m_device->name(),
++                                                               file.fileName(),
++                                                               copyName),
++                                                        i18nc("@title:window", "File Not Accepted"),
++                                                        KGuiItem(i18nc("@action:button", "Send Renamed Copy"), QStringLiteral("document-send")),
++                                                        KStandardGuiItem::cancel());
++
++    if (answer == KMessageBox::PrimaryAction) {
++        m_tempDir = std::make_unique<QTemporaryDir>();
++        const QString copyPath = m_tempDir->filePath(copyName);
++        if (m_tempDir->isValid() && QFile::copy(file.filePath(), copyPath)) {
++            startJob(QStringList{copyPath} + remainingFiles);
++            return;
++        }
++        m_tempDir.reset();
++    }
++
++    m_archiveDir.reset();
++    qApp->quit();
++}
++
++QString SendFileWizard::createArchive()
++{
++    const QFileInfo firstFile(m_files.first());
++    QString archiveName = m_files.count() == 1 ? firstFile.completeBaseName() : firstFile.absoluteDir().dirName();
++    if (archiveName.isEmpty()) {
++        archiveName = i18nc("@item default name of the archive with the sent files", "Files");
++    }
++
++    m_archiveDir = std::make_unique<QTemporaryDir>();
++    KZip zip(m_archiveDir->filePath(archiveName + QStringLiteral(".zip")));
++
++    bool ok = m_archiveDir->isValid() && zip.open(QIODevice::WriteOnly);
++    for (const QString &file : std::as_const(m_files)) {
++        ok = ok && zip.addLocalFile(file, QFileInfo(file).fileName());
++    }
++    ok = zip.close() && ok;
++
++    if (!ok) {
++        qCWarning(BLUEDEVIL_SENDFILE_LOG) << "Error creating archive" << zip.fileName() << zip.errorString();
++        m_failPage->setErrorMessage(i18n("The files could not be compressed: %1", zip.errorString()));
++        m_archiveDir.reset();
++        return QString();
++    }
++
++    return zip.fileName();
+ }
+ 
+ void SendFileWizard::initJobResult(BluezQt::InitManagerJob *job)
+@@ -190,7 +299,8 @@ void SendFileWizard::initWizard()
+     }
+ 
+     addPage(new ConnectingPage(this));
+-    addPage(new FailPage(this));
++    m_failPage = new FailPage(this);
++    addPage(m_failPage);
+ 
+     // Only show wizard after init is completed
+     show();
+diff --git a/src/sendfile/sendfilewizard.h b/src/sendfile/sendfilewizard.h
+index 9d646a5eb971990e8b265136277d7f1ef002c115..d5672b8a4149c870b41c9dd3da366bb1deac1a10 100644
+--- a/src/sendfile/sendfilewizard.h
++++ b/src/sendfile/sendfilewizard.h
+@@ -9,17 +9,24 @@
+ 
+ #pragma once
+ 
++#include <QDBusObjectPath>
+ #include <QObject>
+ #include <QStringList>
++#include <QTemporaryDir>
+ #include <QWizard>
+ 
++#include <memory>
++
+ #include <BluezQt/Manager>
+ #include <BluezQt/PendingCall>
+ 
+ #include "discoverwidget.h"
+ 
+-class QDBusObjectPath;
++class QFileInfo;
+ 
++class KJob;
++
++class FailPage;
+ class SendFilesJob;
+ 
+ class SendFileWizard : public QWizard
+@@ -37,6 +44,8 @@ public:
+     QStringList files() const;
+     void setFiles(const QStringList &files);
+ 
++    void setCompressFiles(bool compress);
++
+     BluezQt::DevicePtr device() const;
+     void setDevice(BluezQt::DevicePtr device);
+ 
+@@ -52,15 +61,25 @@ private Q_SLOTS:
+     void initJobResult(BluezQt::InitManagerJob *job);
+     void slotServicePendingCallFinished(BluezQt::PendingCall *call);
+     void initWizard();
++    void jobResult(KJob *job);
+ 
+ private:
++    QString createArchive();
++    void startJob(const QStringList &files);
++    void offerRenamedCopy(const QFileInfo &file, const QStringList &remainingFiles);
++
+     const QString m_deviceUrl;
+     QStringList m_files;
++    bool m_compressFiles = false;
++    std::unique_ptr<QTemporaryDir> m_archiveDir;
+     QString m_errorMessage;
+ 
+     BluezQt::Manager *m_manager = nullptr;
+     BluezQt::DevicePtr m_device;
+     SendFilesJob *m_job = nullptr;
++    FailPage *m_failPage = nullptr;
++    QDBusObjectPath m_session;
++    std::unique_ptr<QTemporaryDir> m_tempDir;
+ 
+     bool m_obexServiceInitialized = false;
+     BluezQt::PendingCall::Error m_obexdServiceError = BluezQt::PendingCall::NoError;
+diff --git a/src/settings/bluedevilglobalsettings.kcfg b/src/settings/bluedevilglobalsettings.kcfg
+index d89d9811f64132e15660b197a9eb1591d4cdcc05..97439d36ae1438ed7815789d26b49b08452ef0f5 100644
+--- a/src/settings/bluedevilglobalsettings.kcfg
++++ b/src/settings/bluedevilglobalsettings.kcfg
+@@ -24,5 +24,8 @@ xsi:schemaLocation="http://www.kde.org/standards/kcfg/1.0
+         <entry name="connectedDevices" type="StringList">
+             <default>QStringList()</default>
+         </entry>
++        <entry name="lockScreenDevices" type="StringList">
++            <label>Devices that lock the screen when they go out of range</label>
++        </entry>
+     </group>
+ </kcfg>
+diff --git a/src/wizard/pages/discover.cpp b/src/wizard/pages/discover.cpp
+index dbf59b7478fead1d1980b173e3f542bae0e6bba5..93eb009c7b0ad28df835be52185f7a6fda12bcd6 100644
+--- a/src/wizard/pages/discover.cpp
++++ b/src/wizard/pages/discover.cpp
+@@ -10,10 +10,16 @@
+ #include "../wizardagent.h"
+ #include "bluedevil_wizard.h"
+ 
++#include <limits>
++
+ #include <QAction>
++#include <QApplication>
+ #include <QRegularExpressionValidator>
+ #include <QScroller>
+ #include <QSortFilterProxyModel>
++#include <QStyledItemDelegate>
++
++#include <limits>
+ 
+ #include <KLocalizedString>
+ #include <KMessageWidget>
+@@ -23,6 +29,21 @@
+ #include <BluezQt/DevicesModel>
+ #include <BluezQt/Manager>
+ 
++static bool displayRoleIsAddress(const QModelIndex &idx)
++{
++    return idx.data(Qt::DisplayRole).toString() == idx.data(BluezQt::DevicesModel::AddressRole).toString().replace(QLatin1Char(':'), QLatin1Char('-'));
++}
++
++static QString deviceDisplayName(const QModelIndex &idx)
++{
++    if (displayRoleIsAddress(idx)) {
++        return i18nc("@item:inlistbox Bluetooth device that has no name, %1 is its address",
++                     "Unknown device (%1)",
++                     idx.data(BluezQt::DevicesModel::AddressRole).toString());
++    }
++    return idx.data(Qt::DisplayRole).toString();
++}
++
+ class DevicesProxyModel : public QSortFilterProxyModel
+ {
+ public:
+@@ -64,6 +85,12 @@ void DevicesProxyModel::setDevicesModel(BluezQt::DevicesModel *model)
+ QVariant DevicesProxyModel::data(const QModelIndex &index, int role) const
+ {
+     switch (role) {
++    case Qt::DisplayRole:
++        if (index.data(BluezQt::DevicesModel::PairedRole).toBool()) {
++            return i18nc("@item:inlistbox %1 is a device name", "%1 (paired)", deviceDisplayName(mapToSource(index)));
++        }
++        return deviceDisplayName(mapToSource(index));
++
+     case Qt::DecorationRole:
+         return QIcon::fromTheme(index.data(BluezQt::DevicesModel::IconRole).toString(), QIcon::fromTheme(QStringLiteral("preferences-system-bluetooth")));
+ 
+@@ -74,10 +101,6 @@ QVariant DevicesProxyModel::data(const QModelIndex &index, int role) const
+ 
+ bool DevicesProxyModel::lessThan(const QModelIndex &left, const QModelIndex &right) const
+ {
+-    auto displayRoleIsAddress = [](const QModelIndex &idx) -> bool {
+-        return idx.data(Qt::DisplayRole).toString() == idx.data(BluezQt::DevicesModel::AddressRole).toString().replace(':', '-');
+-    };
+-
+     const bool leftIsAddress = displayRoleIsAddress(left);
+     const bool rightIsAddress = displayRoleIsAddress(right);
+ 
+@@ -100,9 +123,12 @@ bool DevicesProxyModel::filterAcceptsRow(int sourceRow, const QModelIndex &sourc
+ {
+     QModelIndex index = sourceModel()->index(sourceRow, 0, sourceParent);
+ 
+-    bool devicePaired = index.data(BluezQt::DevicesModel::PairedRole).toBool();
+-    bool deviceTrusted = index.data(BluezQt::DevicesModel::TrustedRole).toBool();
+-    if (devicePaired || deviceTrusted) {
++    // Paired devices are only offered for pairing again when they were found by the current scan
++    const bool devicePaired = index.data(BluezQt::DevicesModel::PairedRole).toBool();
++    const bool deviceTrusted = index.data(BluezQt::DevicesModel::TrustedRole).toBool();
++    const bool deviceConnected = index.data(BluezQt::DevicesModel::ConnectedRole).toBool();
++    const bool deviceDiscovered = index.data(BluezQt::DevicesModel::RssiRole).toInt() != std::numeric_limits<qint16>::min();
++    if ((devicePaired || deviceTrusted) && (deviceConnected || !deviceDiscovered)) {
+         return false;
+     }
+ 
+@@ -113,8 +139,9 @@ bool DevicesProxyModel::filterAcceptsRow(int sourceRow, const QModelIndex &sourc
+     }
+ 
+     if (!m_searchString.isEmpty()) {
+-        const QString displayString = index.data(Qt::DisplayRole).toString();
+-        if (!displayString.contains(m_searchString, Qt::CaseInsensitive)) {
++        const QString displayString = deviceDisplayName(index);
++        if (!displayString.contains(m_searchString, Qt::CaseInsensitive)
++            && !index.data(Qt::DisplayRole).toString().contains(m_searchString, Qt::CaseInsensitive)) {
+             return false;
+         }
+     }
+@@ -162,6 +189,63 @@ void DevicesProxyModel::setShowUnnamedDevices(bool showAll)
+     invalidateRowsFilter();
+ }
+ 
++class DeviceDelegate : public QStyledItemDelegate
++{
++public:
++    using QStyledItemDelegate::QStyledItemDelegate;
++
++    void paint(QPainter *painter, const QStyleOptionViewItem &option, const QModelIndex &index) const override;
++
++    QSize sizeHint(const QStyleOptionViewItem &option, const QModelIndex &index) const override
++    {
++        // Names are elided before the signal icon, so rows never need to be wider than the view
++        return QSize(0, QStyledItemDelegate::sizeHint(option, index).height());
++    }
++};
++
++void DeviceDelegate::paint(QPainter *painter, const QStyleOptionViewItem &option, const QModelIndex &index) const
++{
++    QStyleOptionViewItem opt(option);
++    initStyleOption(&opt, index);
++    const QStyle *style = opt.widget ? opt.widget->style() : QApplication::style();
++
++    const qint16 rssi = index.data(BluezQt::DevicesModel::RssiRole).toInt();
++    if (rssi == std::numeric_limits<qint16>::min()) {
++        style->drawControl(QStyle::CE_ItemViewItem, &opt, painter, opt.widget);
++        return;
++    }
++
++    int strength;
++    if (rssi >= -60) {
++        strength = 100;
++    } else if (rssi >= -70) {
++        strength = 80;
++    } else if (rssi >= -80) {
++        strength = 60;
++    } else {
++        strength = 40;
++    }
++    const QString iconName = QStringLiteral("network-wireless-%1").arg(strength);
++
++    const int margin = style->pixelMetric(QStyle::PM_FocusFrameHMargin, &opt, opt.widget) + 1;
++    const QSize iconSize = opt.decorationSize / 2;
++
++    const QRect iconRect = QStyle::alignedRect(opt.direction, Qt::AlignRight | Qt::AlignVCenter, iconSize, opt.rect.adjusted(margin, 0, -margin, 0));
++
++    // Keep the device name clear of the signal icon
++    QRect textRect = style->subElementRect(QStyle::SE_ItemViewItemText, &opt, opt.widget);
++    if (opt.direction == Qt::RightToLeft) {
++        textRect.setLeft(iconRect.right() + margin);
++    } else {
++        textRect.setRight(iconRect.left() - margin);
++    }
++    opt.text = opt.fontMetrics.elidedText(opt.text, opt.textElideMode, textRect.width() - 2 * margin);
++    style->drawControl(QStyle::CE_ItemViewItem, &opt, painter, opt.widget);
++
++    const QIcon::Mode mode = opt.state & QStyle::State_Selected ? QIcon::Selected : QIcon::Normal;
++    QIcon::fromTheme(iconName).paint(painter, iconRect, Qt::AlignCenter, mode);
++}
++
+ DiscoverPage::DiscoverPage(BlueWizard *parent)
+     : QWizardPage(parent)
+     , m_wizard(parent)
+@@ -171,6 +255,7 @@ DiscoverPage::DiscoverPage(BlueWizard *parent)
+     setTitle(i18n("Select a device"));
+ 
+     deviceView->setModel(m_model);
++    deviceView->setItemDelegate(new DeviceDelegate(deviceView));
+ 
+     connect(deviceView->selectionModel(), &QItemSelectionModel::currentChanged, this, &DiscoverPage::indexSelected);
+     connect(deviceView, &QListView::doubleClicked, this, &DiscoverPage::itemDoubleClicked);
+@@ -238,7 +323,7 @@ void DiscoverPage::initializePage()
+ 
+ bool DiscoverPage::isComplete() const
+ {
+-    if (!m_wizard->device() || m_wizard->device()->isPaired()) {
++    if (!m_wizard->device()) {
+         return false;
+     }
+ 
+@@ -265,11 +350,8 @@ int DiscoverPage::nextId() const
+ 
+     BluezQt::DevicePtr device = m_wizard->device();
+ 
+-    if (device->isPaired()) {
+-        return BlueWizard::Discover;
+-    }
+-
+-    if (m_adapter && m_adapter->isDiscovering()) {
++    // A paired device is removed and found again by the pairing page, which needs discovery
++    if (m_adapter && m_adapter->isDiscovering() && !device->isPaired()) {
+         qCDebug(BLUEDEVIL_WIZARD_LOG) << "Stopping scanning";
+         m_adapter->stopDiscovery();
+     }
+@@ -353,14 +435,7 @@ void DiscoverPage::usableAdapterChanged(BluezQt::AdapterPtr adapter)
+ 
+ void DiscoverPage::checkAdapters()
+ {
+-    bool error = false;
+-
+-    Q_FOREACH (BluezQt::AdapterPtr adapter, m_manager->adapters()) {
+-        if (!adapter->isPowered() || !adapter->isPairable()) {
+-            error = true;
+-            break;
+-        }
+-    }
++    const bool error = m_adapter ? !m_adapter->isPairable() : !m_manager->adapters().isEmpty();
+ 
+     delete m_warningWidget;
+     m_warningWidget = nullptr;
+@@ -391,6 +466,11 @@ void DiscoverPage::fixAdaptersError()
+ {
+     m_manager->setBluetoothBlocked(false);
+ 
++    if (m_adapter) {
++        m_adapter->setPairable(true);
++        return;
++    }
++
+     Q_FOREACH (BluezQt::AdapterPtr adapter, m_manager->adapters()) {
+         adapter->setPowered(true);
+         adapter->setPairable(true);
+diff --git a/src/wizard/pages/pairing.cpp b/src/wizard/pages/pairing.cpp
+index 81aa14f798e59a6e02f2725670f5997e2cf73a6b..272e4b76d1ca98066062b4cd1e6bc25f8030fed3 100644
+--- a/src/wizard/pages/pairing.cpp
++++ b/src/wizard/pages/pairing.cpp
+@@ -12,11 +12,13 @@
+ #include "bluedevil_wizard.h"
+ 
+ #include <QPushButton>
++#include <QTimer>
+ 
+ #include <KLocalizedString>
+ #include <KStandardGuiItem>
+ 
+ #include <BluezQt/Adapter>
++#include <BluezQt/Device>
+ #include <BluezQt/PendingCall>
+ 
+ PairingPage::PairingPage(BlueWizard *parent)
+@@ -62,10 +64,61 @@ void PairingPage::initializePage()
+     connect(m_wizard->agent(), &WizardAgent::pinRequested, this, &PairingPage::pinRequested);
+     connect(m_wizard->agent(), &WizardAgent::confirmationRequested, this, &PairingPage::confirmationRequested);
+ 
++    if (m_device->isPaired()) {
++        removeAndPair();
++        return;
++    }
++
++    pair();
++}
++
++void PairingPage::pair()
++{
+     BluezQt::PendingCall *pairCall = m_device->pair();
+     connect(pairCall, &BluezQt::PendingCall::finished, this, &PairingPage::pairingFinished);
+ }
+ 
++void PairingPage::removeAndPair()
++{
++    // BlueZ refuses to pair a device again, so forget the old pairing and wait for the scan to find it again
++    const BluezQt::AdapterPtr adapter = m_device->adapter();
++    const QString address = m_device->address();
++
++    m_deviceAddedConnection = connect(adapter.data(), &BluezQt::Adapter::deviceAdded, this, [this, adapter, address](BluezQt::DevicePtr device) {
++        if (device->address() != address) {
++            return;
++        }
++        disconnect(m_deviceAddedConnection);
++
++        if (adapter->isDiscovering()) {
++            adapter->stopDiscovery();
++        }
++
++        m_device = device;
++        m_wizard->setDevice(device);
++        pair();
++    });
++
++    // A device that is not in pairing mode won't be found again, tell the user instead of only waiting
++    QTimer::singleShot(std::chrono::seconds(15), this, [this] {
++        if (m_deviceAddedConnection) {
++            connectingLbl->setText(i18n("%1 is no longer paired and was not found. Put it in pairing mode to pair it again.", m_device->name()));
++        }
++    });
++
++    if (!adapter->isDiscovering()) {
++        adapter->startDiscovery();
++    }
++
++    BluezQt::PendingCall *removeCall = adapter->removeDevice(m_device);
++    connect(removeCall, &BluezQt::PendingCall::finished, this, [this](BluezQt::PendingCall *call) {
++        if (call->error()) {
++            disconnect(m_deviceAddedConnection);
++            pairingFinished(call);
++        }
++    });
++}
++
+ void PairingPage::pairingFinished(BluezQt::PendingCall *call)
+ {
+     qCDebug(BLUEDEVIL_WIZARD_LOG) << "Pairing finished:";
+@@ -143,6 +196,13 @@ void PairingPage::notMatchClicked()
+ 
+ void PairingPage::cancelClicked()
+ {
++    if (m_deviceAddedConnection) {
++        disconnect(m_deviceAddedConnection);
++        m_success = false;
++        m_wizard->next();
++        return;
++    }
++
+     m_device->cancelPairing();
+ }
+ 
+diff --git a/src/wizard/pages/pairing.h b/src/wizard/pages/pairing.h
+index 1f278bd51ff1cb00f4bdf9458008e8e59b313cc0..d9992f1af1a37b77783c464502c3dd6d8fb6606a 100644
+--- a/src/wizard/pages/pairing.h
++++ b/src/wizard/pages/pairing.h
+@@ -36,10 +36,13 @@ public Q_SLOTS:
+     void cancelClicked();
+ 
+ private:
++    void pair();
++    void removeAndPair();
+     QList<QWizard::WizardButton> wizardButtonsLayout() const;
+ 
+     BlueWizard *const m_wizard;
+     BluezQt::DevicePtr m_device;
+     BluezQt::Request<> m_req;
++    QMetaObject::Connection m_deviceAddedConnection;
+     bool m_success = false;
+ };
+diff --git a/src/wizard/pages/pairing.ui b/src/wizard/pages/pairing.ui
+index 0c771c959706d95bcc7d62d95ae3ade25f80f9a0..d585b72d96caa3dd95d8155b0eddcc5fd7fb3031 100644
+--- a/src/wizard/pages/pairing.ui
++++ b/src/wizard/pages/pairing.ui
+@@ -16,6 +16,9 @@
+      <property name="textFormat">
+       <enum>Qt::PlainText</enum>
+      </property>
++     <property name="wordWrap">
++      <bool>true</bool>
++     </property>
+     </widget>
+    </item>
+    <item>

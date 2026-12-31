@@ -1,0 +1,113 @@
+From 169072023eb27b03b89d824fb40448bdcc9317f9 Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Wed, 09 Dec 2026 12:20:03 +0000
+Subject: [PATCH] kded: Limit reconnected devices to 100% when volume isn't raised
+
+Devices that came back after "Raise maximum volume" was disabled kept
+the volume above 100% that the server restores for them. Bring them back
+to 100% when they appear or global mute ends, like the applet's toggle.
+
+BUG: 529168
+---
+diff --git a/src/kded/audioshortcutsservice.cpp b/src/kded/audioshortcutsservice.cpp
+index 4d9b054b7a8a8474880774ee954b9dd0d146c026..025b93281912cea52f2348e50c3f29f3c4ca842c 100644
+--- a/src/kded/audioshortcutsservice.cpp
++++ b/src/kded/audioshortcutsservice.cpp
+@@ -19,6 +19,7 @@
+ #include <QGuiApplication>
+ #include <QIcon>
+ #include <QStringBuilder>
++#include <QTimer>
+ 
+ #include <KConfigGroup>
+ #include <KGlobalAccel>
+@@ -43,6 +44,8 @@
+ 
+ K_PLUGIN_CLASS_WITH_JSON(AudioShortcutsService, "audioshortcutsservice.json")
+ 
++using namespace std::chrono_literals;
++
+ constexpr QLatin1String OSD_DBUS_SERVICE = "org.kde.plasmashell"_L1;
+ constexpr QLatin1String OSD_DBUS_PATH = "/org/kde/osdService"_L1;
+ constexpr QLatin1String LOGIN1_SERVICE = "org.freedesktop.login1"_L1;
+@@ -948,6 +951,30 @@ bool AudioShortcutsService::isPushToTalkExcluded(const QModelIndex &index) const
+     return m_globalConfig->pushToTalkExcludedSources().contains(name);
+ }
+ 
++void AudioShortcutsService::limitToMaximumVolume(PulseAudioQt::Device *device)
++{
++    if (!m_globalConfig->raiseMaximumVolume() && device->volume() > PulseAudioQt::normalVolume()) {
++        device->setVolume(PulseAudioQt::normalVolume());
++    }
++}
++
++void AudioShortcutsService::limitNewDeviceToMaximumVolume(PulseAudioQt::Device *device)
++{
++    limitToMaximumVolume(device);
++
++    // The saved volume of a device that came back is only restored right after it appeared
++    auto restoreWindow = new QObject(device);
++    connect(
++        device,
++        &PulseAudioQt::Device::volumeChanged,
++        restoreWindow,
++        [this, device] {
++            limitToMaximumVolume(device);
++        },
++        Qt::SingleShotConnection);
++    QTimer::singleShot(2s, restoreWindow, &QObject::deleteLater);
++}
++
+ void AudioShortcutsService::handleNewSink(const QModelIndex &parent, int first, int last)
+ {
+     Q_UNUSED(parent)
+@@ -961,6 +988,9 @@ void AudioShortcutsService::handleNewSink(const QModelIndex &parent, int first,
+             m_newSinks.insert(m_sinkModel->data(index, m_sinkModel->role("Name"_ba)).toString());
+         }
+         applyGlobalSinkMute(index, globalMute, globalMuteMutedDevices);
++        if (!globalMute) {
++            limitNewDeviceToMaximumVolume(index.data(PulseAudioQt::AbstractModel::PulseObjectRole).value<PulseAudioQt::Device *>());
++        }
+     }
+ 
+     m_globalConfig->setGlobalMuteSinksMutedDevices(globalMuteMutedDevices);
+@@ -980,6 +1010,9 @@ void AudioShortcutsService::handleNewSource(const QModelIndex &parent, int first
+             m_newSources.insert(m_sourceModel->data(index, m_sourceModel->role("Name"_ba)).toString());
+         }
+         applyGlobalSourceMute(index, globalMicMute, globalMicMuteMutedDevices);
++        if (!globalMicMute) {
++            limitNewDeviceToMaximumVolume(index.data(PulseAudioQt::AbstractModel::PulseObjectRole).value<PulseAudioQt::Device *>());
++        }
+     }
+ 
+     m_globalConfig->setGlobalMuteSourcesMutedDevices(globalMicMuteMutedDevices);
+@@ -1101,6 +1134,7 @@ void AudioShortcutsService::disableGlobalSinkMute(bool feedback)
+     m_newSinks.clear();
+     for (int i = 0; i < m_sinkModel->rowCount(); ++i) {
+         applyGlobalSinkMute(m_sinkModel->index(i, 0), false, globalMuteMutedDevices);
++        limitToMaximumVolume(m_sinkModel->index(i, 0).data(PulseAudioQt::AbstractModel::PulseObjectRole).value<PulseAudioQt::Device *>());
+     }
+ 
+     m_globalConfig->setGlobalMuteSinksMutedDevices(globalMuteMutedDevices);
+@@ -1128,6 +1162,7 @@ void AudioShortcutsService::disableGlobalSourceMute(bool unmutePreferred)
+ 
+     for (int i = 0; i < m_sourceModel->rowCount(); ++i) {
+         applyGlobalSourceMute(m_sourceModel->index(i, 0), false, globalMicMuteMutedDevices);
++        limitToMaximumVolume(m_sourceModel->index(i, 0).data(PulseAudioQt::AbstractModel::PulseObjectRole).value<PulseAudioQt::Device *>());
+     }
+ 
+     m_globalConfig->setGlobalMuteSourcesMutedDevices(globalMicMuteMutedDevices);
+diff --git a/src/kded/audioshortcutsservice.h b/src/kded/audioshortcutsservice.h
+index e46f3c3ac30ef30fde663285b403eccb388beffe..ba714a0ad3a198e3052f682506a62d130efcede8 100644
+--- a/src/kded/audioshortcutsservice.h
++++ b/src/kded/audioshortcutsservice.h
+@@ -109,6 +109,8 @@ private:
+     void applyGlobalSinkMute(const QModelIndex &index, const bool globalMute, QStringList &globalMuteMutedDevices);
+     void applyGlobalSourceMute(const QModelIndex &index, const bool globalMute, QStringList &globalMuteMutedDevices);
+     bool isPushToTalkExcluded(const QModelIndex &index) const;
++    void limitToMaximumVolume(PulseAudioQt::Device *device);
++    void limitNewDeviceToMaximumVolume(PulseAudioQt::Device *device);
+     void handleNewSink(const QModelIndex &parent, int first, int last);
+     void handleNewSource(const QModelIndex &parent, int first, int last);
+     void handleSinkDataChanged(const QModelIndex &topLeft, const QModelIndex &bottomRight, const QList<int> &roles);
+

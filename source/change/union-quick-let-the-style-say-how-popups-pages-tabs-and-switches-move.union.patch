@@ -1,0 +1,1525 @@
+From 1cc425ac62c8fbd8e6adc4cbdb36f2e920a25dd6 Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Tue, 22 Dec 2026 20:11:15 +0000
+Subject: [PATCH] Quick: Let the style say how popups, pages, tabs and switches move
+
+Popups, pages, drawers, the handle of a switch, the highlight of tabs and
+progress bars moved with durations and curves that were in the code, and
+did not use the setting for the speed of animations. They now have the
+transitions of the style, for opacity and translate, which can be
+different in every style and are part of the documentation.
+
+TransitionAnimation makes these transitions available in QML, including
+springs and delays.
+---
+diff --git a/autotests/output/quick/CMakeLists.txt b/autotests/output/quick/CMakeLists.txt
+index e7a4275ee68293b8df2d2b5cd9dc045949b8e8c5..c942d607b0c2c7fa28a31a4f6cac0aea2932319b 100644
+--- a/autotests/output/quick/CMakeLists.txt
++++ b/autotests/output/quick/CMakeLists.txt
+@@ -22,6 +22,12 @@ ecm_add_test(TestQuickElement.cpp
+ target_include_directories(TestQuickElement PRIVATE ${CMAKE_SOURCE_DIR}/src/output/qtquick/plugin)
+ add_dependencies(TestQuickElement UnionQuickImplplugin)
+ 
++ecm_add_test(TestQuickAnimations.cpp
++    ENVIRONMENT "UNION_DISABLE_STYLE_CACHE=1" "UNION_DISABLE_INPUT_PLUGINS=1" "UNION_STYLE_NAME=test" "QML_IMPORT_PATH=${CMAKE_BINARY_DIR}/bin"
++    LINK_LIBRARIES Qt6::Test Qt6::Quick Union::Union
++)
++add_dependencies(TestQuickAnimations UnionQuickImplplugin UnionQuickStyleplugin)
++
+ ecm_add_test(TestPositionerLayout.cpp LINK_LIBRARIES Qt6::Test Qt6::Quick Union::Union)
+ 
+ ecm_add_test(TEST_NAME TestMnemonics
+diff --git a/autotests/output/quick/TestQuickAnimations.cpp b/autotests/output/quick/TestQuickAnimations.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..5e206ec76871835e83f31e2a633d72c8c54cf41d
+--- /dev/null
++++ b/autotests/output/quick/TestQuickAnimations.cpp
+@@ -0,0 +1,218 @@
++// SPDX-License-Identifier: LGPL-2.1-only OR LGPL-3.0-only OR LicenseRef-KDE-Accepted-LGPL
++// SPDX-FileCopyrightText: 2026 Niccolò Venerandi <niccolo@venerandi.com>
++
++#include <QQmlComponent>
++#include <QQmlEngine>
++#include <QQuickItem>
++#include <QQuickWindow>
++#include <QtTest>
++
++#include <Style.h>
++#include <StyleLoader.h>
++#include <StyleRegistry.h>
++
++using namespace Qt::StringLiterals;
++using namespace Union;
++
++// None of this depends on what controls look like.
++class TestStyleLoader : public StyleLoader
++{
++public:
++    bool load(std::shared_ptr<Style> style) override
++    {
++        Q_UNUSED(style)
++        return true;
++    }
++};
++
++/*
++ * Tests what moves in controls. Popups are part of TestQuickPopup.
++ */
++class TestQuickAnimations : public QObject
++{
++    Q_OBJECT
++
++private:
++    // Returns the first item in another one that has a property.
++    static QQuickItem *find(QQuickItem *item, const char *property)
++    {
++        if (item->metaObject()->indexOfProperty(property) >= 0) {
++            return item;
++        }
++        const auto children = item->childItems();
++        for (const auto child : children) {
++            if (const auto result = find(child, property)) {
++                return result;
++            }
++        }
++        return nullptr;
++    }
++
++    static QPoint center(QQuickItem *item)
++    {
++        return item->mapToScene(item->boundingRect().center()).toPoint();
++    }
++
++    QQmlEngine m_engine;
++    std::unique_ptr<QQuickWindow> m_window;
++
++private Q_SLOTS:
++    void initTestCase()
++    {
++        const auto testStyle = Style::create(std::filesystem::path("test"), std::make_unique<TestStyleLoader>());
++        QVERIFY(testStyle->load());
++        StyleRegistry::instance()->load();
++        StyleRegistry::instance()->addStyle(testStyle);
++    }
++
++    void init()
++    {
++        QQmlComponent component{&m_engine};
++        component.setData(R"(
++            import QtQuick
++            import org.kde.union as Union
++
++            Window {
++                id: window
++                property Item onOff: Union.Switch {
++                    parent: window.contentItem
++                    width: 100
++                    height: 30
++                }
++                property Item tabs: Union.TabBar {
++                    parent: window.contentItem
++                    y: 50
++                    width: 300
++                    Union.TabButton { width: 60 }
++                    Union.TabButton { width: 100 }
++                }
++                width: 400
++                height: 300
++            }
++        )"_ba,
++                          QUrl{});
++        m_window.reset(qobject_cast<QQuickWindow *>(component.create()));
++        QVERIFY2(m_window, qPrintable(component.errorString()));
++    }
++
++    void cleanup()
++    {
++        m_window.reset();
++    }
++
++    void testSwitch()
++    {
++        const auto control = m_window->property("onOff").value<QQuickItem *>();
++        const auto handle = find(control, "minimumX");
++        QVERIFY(handle);
++        const auto position = [&]() {
++            return handle->property("position").toReal();
++        };
++
++        // Nothing moves before the window is visible.
++        control->setProperty("checked", true);
++        QCOMPARE(position(), 1.0);
++
++        m_window->show();
++        QVERIFY(QTest::qWaitForWindowExposed(m_window.get()));
++        QCOMPARE(position(), 1.0);
++
++        control->setProperty("checked", false);
++        QCOMPARE(position(), 1.0);
++        QTRY_VERIFY(position() < 1.0);
++        QVERIFY(position() > 0.0);
++        QTRY_COMPARE(position(), 0.0);
++
++        // If it is changed again while it moves, it goes to where it is now.
++        control->setProperty("checked", true);
++        QTRY_VERIFY(position() > 0.0);
++        control->setProperty("checked", false);
++        QTRY_COMPARE(position(), 0.0);
++        QTest::qWait(50);
++        QCOMPARE(position(), 0.0);
++
++        // It follows the pointer without a delay.
++        QTest::mousePress(m_window.get(), Qt::LeftButton, Qt::NoModifier, center(control));
++        QVERIFY(control->property("pressed").toBool());
++        control->setProperty("position", 0.5);
++        QCOMPARE(position(), 0.5);
++    }
++
++    // The handle always ends where it belongs.
++    void testToggle_data()
++    {
++        QTest::addColumn<bool>("checked");
++        QTest::addColumn<bool>("useKeyboard");
++
++        QTest::addRow("off, pointer") << false << false;
++        QTest::addRow("on, pointer") << true << false;
++        QTest::addRow("off, keyboard") << false << true;
++        QTest::addRow("on, keyboard") << true << true;
++    }
++
++    void testToggle()
++    {
++        QFETCH(bool, checked);
++        QFETCH(bool, useKeyboard);
++
++        const auto control = m_window->property("onOff").value<QQuickItem *>();
++        const auto handle = find(control, "minimumX");
++        QVERIFY(handle);
++        control->setProperty("checked", checked);
++        m_window->show();
++        QVERIFY(QTest::qWaitForWindowExposed(m_window.get()));
++        control->forceActiveFocus();
++
++        for (int i = 0; i < 3; ++i) {
++            if (useKeyboard) {
++                QTest::keyClick(m_window.get(), Qt::Key_Space);
++            } else {
++                QTest::mouseClick(m_window.get(), Qt::LeftButton, Qt::NoModifier, center(control));
++            }
++            checked = !checked;
++            QCOMPARE(control->property("checked").toBool(), checked);
++            QTRY_COMPARE(handle->property("position").toReal(), checked ? 1.0 : 0.0);
++            QTest::qWait(50);
++            QCOMPARE(handle->property("position").toReal(), checked ? 1.0 : 0.0);
++        }
++    }
++
++    void testTabs()
++    {
++        const auto tabs = m_window->property("tabs").value<QQuickItem *>();
++        const auto first = tabs->property("currentItem").value<QQuickItem *>();
++        QVERIFY(first);
++
++        m_window->show();
++        QVERIFY(QTest::qWaitForWindowExposed(m_window.get()));
++        const auto highlight = find(tabs, "endX");
++        QVERIFY(highlight);
++        const auto geometry = [&]() {
++            return highlight->mapRectToItem(first->parentItem(), QRectF{QPointF{}, highlight->size()});
++        };
++        const auto tabGeometry = [](QQuickItem *tab) {
++            return QRectF{tab->position(), tab->size()};
++        };
++        QCOMPARE(geometry(), tabGeometry(first));
++
++        // It moves from one tab to the other.
++        tabs->setProperty("currentIndex", 1);
++        const auto second = tabs->property("currentItem").value<QQuickItem *>();
++        QCOMPARE_NE(second, first);
++        QCOMPARE(geometry().x(), first->x());
++        QCOMPARE(geometry().width(), first->width());
++        QTRY_VERIFY(geometry().x() > first->x());
++        QVERIFY(geometry().x() < second->x());
++        QTRY_COMPARE(geometry(), tabGeometry(second));
++
++        // But not if only the size of the tabs changes.
++        first->setWidth(90);
++        second->setWidth(130);
++        QTRY_VERIFY(second->x() >= 90.0);
++        QCOMPARE(geometry(), tabGeometry(second));
++    }
++};
++
++QTEST_MAIN(TestQuickAnimations)
++
++#include "TestQuickAnimations.moc"
+diff --git a/doc/elements.qdoc b/doc/elements.qdoc
+index 1603d32361281a158c18879f032513e5fb7df8da..5ad2a8c21f44883c930fbd586b6aa7cdd13e8475 100644
+--- a/doc/elements.qdoc
++++ b/doc/elements.qdoc
+@@ -3076,6 +3076,12 @@ The draggable area between two splits.
+ 
+ A stack of pages with the top-most page visible.
+ 
++The parts \c{next} and \c{previous} say how pages come and go. They have the
++\c{translate} and \c{opacity} of a page that isn't visible, and the
++\c{transition} of both. \c{new} and \c{old} are for a page that replaces another one
++without being before or after it.
++
++
+ \table
+ \row
+     \li \b{Type}
+@@ -3091,6 +3097,10 @@ A stack of pages with the top-most page visible.
+ \row
+     \li{2, 1} Enabled
+ 
++\row
++    \li{1, 1} \b{Hints}
++    \li \b vertical
++    \li Set when the next page is below the current one instead of beside it. (Plasma only)
+ 
+ 
+ \endtable
+diff --git a/src/output/qtquick/plugin/CMakeLists.txt b/src/output/qtquick/plugin/CMakeLists.txt
+index 26ebf2617fa1688a472838f8601a3e99cc214ef5..5f25777424d50651478f236356966e3f7bc84f5d 100644
+--- a/src/output/qtquick/plugin/CMakeLists.txt
++++ b/src/output/qtquick/plugin/CMakeLists.txt
+@@ -26,6 +26,10 @@ target_sources(UnionQuickImpl PRIVATE
+     Icon.cpp
+     StyleHints.cpp
+     StyleHints.h
++    TransitionAnimation.cpp
++    TransitionAnimation.h
++    TransitionJob.cpp
++    TransitionJob.h
+     WheelHandler.cpp
+     WheelHandler.h
+     WindowHandler.cpp
+@@ -48,6 +52,13 @@ target_sources(UnionQuickImpl PRIVATE
+     scenegraph/BoxNode.h
+ )
+ 
++ecm_target_qml_sources(UnionQuickImpl SOURCES
++    PageTransition.qml
++    PopupOverlay.qml
++    PopupTransition.qml
++    TabHighlight.qml
++)
++
+ target_sources(UnionQuickImplplugin PRIVATE
+     UnionPlugin.cpp
+ )
+diff --git a/src/output/qtquick/plugin/PageTransition.qml b/src/output/qtquick/plugin/PageTransition.qml
+new file mode 100644
+index 0000000000000000000000000000000000000000..8a5128f2a5eb2ee7d0cc8c0d2dd64993c45e94c1
+--- /dev/null
++++ b/src/output/qtquick/plugin/PageTransition.qml
+@@ -0,0 +1,71 @@
++// SPDX-License-Identifier: LGPL-2.1-only OR LGPL-3.0-only OR LicenseRef-KDE-Accepted-LGPL
++// SPDX-FileCopyrightText: 2026 Niccolò Venerandi <niccolo@venerandi.com>
++
++import QtQuick
++import QtQuick.Templates as T
++
++import org.kde.union.impl as Union
++
++/*!
++    \qmltype PageTransition
++    \inqmlmodule org.kde.union.impl
++    \ingroup qtquick-core
++
++    \brief How a page of a view comes or goes.
++
++    The page moves between its place and that of a sub-element of the view, and
++    its opacity changes to that of the sub-element.
++
++    This has to be declared in the view, which has to be a StackView element.
++ */
++Transition {
++    id: root
++
++    /*!
++        The view that the page is in.
++     */
++    required property T.Control view
++
++    /*!
++        The sub-element for where the page is while it isn't visible: "next" or
++        "previous", or "new" or "old" if it isn't after or before the other one.
++     */
++    required property string part
++
++    /*!
++        Whether the page comes, instead of going there.
++     */
++    property bool enters: false
++
++    readonly property QtObject __part: QtObject {
++        id: part
++
++        Union.Element.subElement: root.part
++
++        readonly property var display: Union.Style.properties.display
++        readonly property real x: (root.view.mirrored ? -1 : 1) * (display.translateX?.resolve(root.view.width) ?? 0)
++        readonly property real y: display.translateY?.resolve(root.view.height) ?? 0
++        readonly property real opacity: display.opacity ?? 1
++    }
++
++    Union.TransitionAnimation {
++        style: part.Union.Style
++        property: "x"
++        transition: "translate-x"
++        from: root.enters ? part.x : 0
++        to: root.enters ? 0 : part.x
++    }
++    Union.TransitionAnimation {
++        style: part.Union.Style
++        property: "y"
++        transition: "translate-y"
++        from: root.enters ? part.y : 0
++        to: root.enters ? 0 : part.y
++    }
++    Union.TransitionAnimation {
++        style: part.Union.Style
++        property: "opacity"
++        from: root.enters ? part.opacity : 1
++        to: root.enters ? 1 : part.opacity
++    }
++}
+diff --git a/src/output/qtquick/plugin/PopupOverlay.qml b/src/output/qtquick/plugin/PopupOverlay.qml
+new file mode 100644
+index 0000000000000000000000000000000000000000..9349e895cc7fc0137a22de565a84263b86d132b3
+--- /dev/null
++++ b/src/output/qtquick/plugin/PopupOverlay.qml
+@@ -0,0 +1,26 @@
++// SPDX-License-Identifier: LGPL-2.1-only OR LGPL-3.0-only OR LicenseRef-KDE-Accepted-LGPL
++// SPDX-FileCopyrightText: 2026 Niccolò Venerandi <niccolo@venerandi.com>
++
++import QtQuick
++
++import org.kde.union.impl as Union
++
++/*!
++    \qmltype PopupOverlay
++    \inqmlmodule org.kde.union.impl
++    \ingroup qtquick-core
++
++    \brief What is between a popup and the rest of the window.
++ */
++Union.StyledRectangle {
++    id: root
++
++    Union.Element.type: "Overlay"
++
++    Behavior on opacity {
++        Union.TransitionAnimation {
++            style: root.Union.Style
++            transition: "opacity"
++        }
++    }
++}
+diff --git a/src/output/qtquick/plugin/PopupTransition.qml b/src/output/qtquick/plugin/PopupTransition.qml
+new file mode 100644
+index 0000000000000000000000000000000000000000..80c97d2c977275cb608eeb2ed62b365970142cad
+--- /dev/null
++++ b/src/output/qtquick/plugin/PopupTransition.qml
+@@ -0,0 +1,60 @@
++// SPDX-License-Identifier: LGPL-2.1-only OR LGPL-3.0-only OR LicenseRef-KDE-Accepted-LGPL
++// SPDX-FileCopyrightText: 2026 Niccolò Venerandi <niccolo@venerandi.com>
++
++import QtQuick
++import QtQuick.Templates as T
++
++import org.kde.union.impl as Union
++
++/*!
++    \qmltype PopupTransition
++    \inqmlmodule org.kde.union.impl
++    \ingroup qtquick-core
++
++    \brief Fades a popup in or out.
++
++    This does nothing if the popup is a window of its own, as it is up to the
++    compositor to animate these.
++ */
++Transition {
++    id: root
++
++    /*!
++        The popup to fade.
++     */
++    required property T.Popup popup
++
++    /*!
++        Whether this is the transition for when the popup is closed.
++     */
++    property bool closes: false
++
++    readonly property bool isItem: popup.background?.Window.window === popup.parent?.Window.window
++    readonly property real fullOpacity: popup.Union.Style.properties.display.opacity ?? 1
++
++    // If it is opened or closed before the other transition is done, continue from what is visible.
++    property real startOpacity: 0
++    property bool isClosing: false
++    readonly property Connections connections: Connections {
++        target: root.popup
++
++        function onAboutToShow() {
++            root.startOpacity = root.isClosing ? root.popup.opacity : 0
++            root.isClosing = false
++        }
++        function onAboutToHide() {
++            root.startOpacity = root.popup.opacity
++            root.isClosing = true
++        }
++        function onClosed() {
++            root.isClosing = false
++        }
++    }
++
++    Union.TransitionAnimation {
++        style: root.isItem ? root.popup.Union.Style : null
++        property: "opacity"
++        from: root.isItem ? root.startOpacity : root.fullOpacity
++        to: root.isItem && root.closes ? 0 : root.fullOpacity
++    }
++}
+diff --git a/src/output/qtquick/plugin/QuickStyle.cpp b/src/output/qtquick/plugin/QuickStyle.cpp
+index 22f46521e445a6bf97b94a169d9695bc1119aa87..ff1231da3a8192ae58b66c50941c00b2cbe40c87 100644
+--- a/src/output/qtquick/plugin/QuickStyle.cpp
++++ b/src/output/qtquick/plugin/QuickStyle.cpp
+@@ -7,7 +7,9 @@
+ #include <QQmlEngine>
+ 
+ #include <EventHelper.h>
++#include <PlatformPlugin.h>
+ #include <Style.h>
++#include <StyleRegistry.h>
+ 
+ #include "QuickElement.h"
+ 
+@@ -18,6 +20,22 @@ UNIONQUICKIMPL_EXPORT QEvent::Type QuickStyleUpdatedEvent::s_type = QEvent::None
+ UNIONQUICKIMPL_EXPORT QEvent::Type QuickStyleColorsChangedEvent::s_type = QEvent::None;
+ static EventTypeRegistration<QuickStyleUpdatedEvent, QuickStyleColorsChangedEvent> quickStyleEventRegistration;
+ 
++TransitionTimings::TransitionTimings(const StylePropertyGroupPtr &properties)
++    : m_properties(properties)
++{
++}
++
++int TransitionTimings::duration(const QString &property) const
++{
++    const auto transition = Transition::find(m_properties.get(), property.toUtf8());
++    return qRound(transition.duration.count() * transition.easing.end() * StyleRegistry::instance()->platform()->animationSpeedMultiplier());
++}
++
++QEasingCurve TransitionTimings::easing(const QString &property) const
++{
++    return Transition::find(m_properties.get(), property.toUtf8()).easing.toEasingCurve();
++}
++
+ QuickStyle::QuickStyle(QQmlEngine *engine, QObject *parent)
+     : QQuickAttachedPropertyPropagator(parent)
+     , m_engine(engine)
+@@ -27,6 +45,7 @@ QuickStyle::QuickStyle(QQmlEngine *engine, QObject *parent)
+     })
+ {
+     m_properties = std::make_unique<StylePropertyGroupQuick>(this);
++    connect(m_properties->display(), &DisplayPropertyGroupQuick::transitionsChanged, this, &QuickStyle::transitionsChanged);
+ 
+     initialize();
+     watchAncestors();
+@@ -39,6 +58,11 @@ StylePropertyGroupQuick *QuickStyle::properties() const
+     return m_properties.get();
+ }
+ 
++TransitionTimings QuickStyle::transitions() const
++{
++    return TransitionTimings{queryProperties()};
++}
++
+ Union::ElementQuery *QuickStyle::query() const
+ {
+     if (m_element) {
+diff --git a/src/output/qtquick/plugin/QuickStyle.h b/src/output/qtquick/plugin/QuickStyle.h
+index bf8b3a80aa9837d0d4c84e6733e512631a91183e..493ee342dd4894357de1f2453904bda5a86742ec 100644
+--- a/src/output/qtquick/plugin/QuickStyle.h
++++ b/src/output/qtquick/plugin/QuickStyle.h
+@@ -3,6 +3,7 @@
+ 
+ #pragma once
+ 
++#include <QEasingCurve>
+ #include <QEvent>
+ #include <QObject>
+ #include <QQmlEngine>
+@@ -27,6 +28,36 @@ namespace Quick
+ 
+ class QuickElement;
+ 
++/*!
++ * \qmlvaluetype transitionTimings
++ * \inqmlmodule org.kde.union.impl
++ * \ingroup qtquick-core
++ *
++ * \brief The transitions of a style, for animations in QML.
++ *
++ * \sa TransitionAnimation
++ */
++class UNIONQUICKIMPL_EXPORT TransitionTimings
++{
++    Q_GADGET
++    QML_VALUE_TYPE(transitionTimings)
++
++public:
++    TransitionTimings(const Union::StylePropertyGroupPtr &properties = nullptr);
++
++    /*!
++     * Returns how many milliseconds a \a property needs to change, given the
++     * speed of animations of the user. This is 0 without a transition.
++     *
++     * Only use this and easing() for what TransitionAnimation can't animate.
++     */
++    Q_INVOKABLE int duration(const QString &property) const;
++    Q_INVOKABLE QEasingCurve easing(const QString &property) const;
++
++private:
++    Union::StylePropertyGroupPtr m_properties;
++};
++
+ /*!
+  * \qmltype Style
+  * \inqmlmodule org.kde.union.impl
+@@ -57,6 +88,16 @@ public:
+     Q_PROPERTY(Union::Quick::StylePropertyGroupQuick *properties READ properties CONSTANT)
+     StylePropertyGroupQuick *properties() const;
+ 
++    /*!
++     * \qmlattachedproperty transitionTimings Style::transitions
++     *
++     * How long it takes to change properties of the attached item, for what is
++     * not animated as a part of \l properties.
++     */
++    Q_PROPERTY(Union::Quick::TransitionTimings transitions READ transitions NOTIFY transitionsChanged)
++    TransitionTimings transitions() const;
++    Q_SIGNAL void transitionsChanged();
++
+     /*!
+      * The ElementQuery associated with this instance.
+      *
+diff --git a/src/output/qtquick/plugin/StyleHints.cpp b/src/output/qtquick/plugin/StyleHints.cpp
+index 1e27f336edbc350fe692680a0aa9b5c5614312d0..75d3f8871b3e130cdd101af8fead56ca031ffc3e 100644
+--- a/src/output/qtquick/plugin/StyleHints.cpp
++++ b/src/output/qtquick/plugin/StyleHints.cpp
+@@ -11,6 +11,8 @@
+ #include <PlatformPlugin.h>
+ #include <StyleRegistry.h>
+ 
++#include "ControlTypes.h"
++
+ using namespace Union;
+ using namespace Union::Quick;
+ 
+@@ -121,6 +123,12 @@ qreal StyleHints::animationSpeedMultiplier()
+     return StyleRegistry::instance()->platform()->animationSpeedMultiplier();
+ }
+ 
++bool StyleHints::isShown() const
++{
++    const auto item = qobject_cast<QQuickItem *>(parent());
++    return item && Union::Quick::isShown(item);
++}
++
+ StyleHints *StyleHints::qmlAttachedProperties(QObject *parent)
+ {
+     return new StyleHints(parent);
+diff --git a/src/output/qtquick/plugin/StyleHints.h b/src/output/qtquick/plugin/StyleHints.h
+index fab27b252a990291dad45c2634c5c12d1eb315a8..d1467e39c06629a74ef2fb8d5c704e6f1c8d5f2b 100644
+--- a/src/output/qtquick/plugin/StyleHints.h
++++ b/src/output/qtquick/plugin/StyleHints.h
+@@ -115,6 +115,14 @@ public:
+     qreal animationSpeedMultiplier();
+     Q_SIGNAL void animationSpeedMultiplierChanged();
+ 
++    /*!
++     * \qmlattachedmethod bool StyleHints::isShown()
++     *
++     * Whether the item that this is attached to is currently on the screen, so
++     * that it makes sense to animate a change of it.
++     */
++    Q_INVOKABLE bool isShown() const;
++
+     /*!
+      * \qmlattachedsignal StyleHints::updated
+      *
+diff --git a/src/output/qtquick/plugin/TabHighlight.qml b/src/output/qtquick/plugin/TabHighlight.qml
+new file mode 100644
+index 0000000000000000000000000000000000000000..b5a960de5b361939065b666ab742cb3a16de38bf
+--- /dev/null
++++ b/src/output/qtquick/plugin/TabHighlight.qml
+@@ -0,0 +1,101 @@
++// SPDX-License-Identifier: LGPL-2.1-only OR LGPL-3.0-only OR LicenseRef-KDE-Accepted-LGPL
++// SPDX-FileCopyrightText: 2026 Niccolò Venerandi <niccolo@venerandi.com>
++
++import QtQuick
++import QtQuick.Templates as T
++
++import org.kde.union.impl as Union
++
++/*!
++    \qmltype TabHighlight
++    \inqmlmodule org.kde.union.impl
++    \ingroup qtquick-core
++
++    \brief The highlight of a tab bar, which moves to the current tab.
++
++    This draws the sub-element "Highlight" of the element that it is in. It
++    should be the \c{highlight} of the view of the tab bar, whose
++    \c{highlightMoveDuration} and \c{highlightResizeDuration} should be 0. The
++    animations of the view would also run when the tab bar is resized.
++ */
++Item {
++    id: root
++
++    required property T.TabBar control
++
++    property Item tab: null
++    // The view has moved this to the current tab already, so the highlight has a position of its own.
++    property real position: 0
++    property real extent: 0
++
++    readonly property real tabX: tab?.x ?? x
++    readonly property real tabWidth: tab?.width ?? width
++    onTabXChanged: moveToTab(animation.running)
++    onTabWidthChanged: moveToTab(animation.running)
++
++    function moveToTab(animated: bool): void {
++        if (animated) {
++            // The bindings of the animations may not have been evaluated again yet.
++            positionAnimation.to = tabX
++            extentAnimation.to = tabWidth
++            animation.restart()
++        } else {
++            animation.stop()
++            position = tabX
++            extent = tabWidth
++        }
++    }
++
++    function moveToCurrentTab(): void {
++        const newTab = control.currentItem
++        if (newTab === tab) {
++            return
++        }
++        // Nothing moves if there was no tab before or nobody has seen it.
++        const animated = tab && newTab && Union.StyleHints.isShown()
++        const start = Qt.point(position, extent)
++        tab = newTab
++        position = start.x
++        extent = start.y
++        moveToTab(animated)
++    }
++
++    Component.onCompleted: moveToCurrentTab()
++    Connections {
++        target: root.control
++        function onCurrentItemChanged() { root.moveToCurrentTab() }
++    }
++
++    ParallelAnimation {
++        id: animation
++
++        Union.TransitionAnimation {
++            id: positionAnimation
++            target: root
++            property: "position"
++            style: rectangle.Union.Style
++            transition: "translate"
++        }
++        Union.TransitionAnimation {
++            id: extentAnimation
++            target: root
++            property: "extent"
++            style: rectangle.Union.Style
++            transition: "translate"
++        }
++    }
++
++    Union.StyledRectangle {
++        id: rectangle
++
++        Union.Element.subElement: "Highlight"
++        Union.Element.states {
++            highlighted: root.control.currentItem !== null
++            enabled: root.control.enabled
++        }
++
++        x: root.position - root.x
++        width: root.extent
++        height: root.height
++    }
++}
+diff --git a/src/output/qtquick/plugin/TransitionAnimation.cpp b/src/output/qtquick/plugin/TransitionAnimation.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..49a8f9ae8a32a4c4d8f5966a287200cdca95e435
+--- /dev/null
++++ b/src/output/qtquick/plugin/TransitionAnimation.cpp
+@@ -0,0 +1,62 @@
++// SPDX-License-Identifier: LGPL-2.1-only OR LGPL-3.0-only OR LicenseRef-KDE-Accepted-LGPL
++// SPDX-FileCopyrightText: 2026 Niccolò Venerandi <niccolo@venerandi.com>
++
++#include "TransitionAnimation.h"
++
++#include <private/qparallelanimationgroupjob_p.h>
++
++#include "TransitionJob.h"
++
++using namespace Union;
++using namespace Union::Quick;
++
++TransitionAnimation::TransitionAnimation(QObject *parent)
++    : QQuickNumberAnimation(parent)
++{
++}
++
++QuickStyle *TransitionAnimation::style() const
++{
++    return m_style;
++}
++
++void TransitionAnimation::setStyle(QuickStyle *newStyle)
++{
++    if (newStyle == m_style) {
++        return;
++    }
++
++    m_style = newStyle;
++    Q_EMIT styleChanged();
++}
++
++QString TransitionAnimation::transitionProperty() const
++{
++    return m_transitionProperty;
++}
++
++void TransitionAnimation::setTransitionProperty(const QString &newProperty)
++{
++    if (newProperty == m_transitionProperty) {
++        return;
++    }
++
++    m_transitionProperty = newProperty;
++    Q_EMIT transitionChanged();
++}
++
++QAbstractAnimationJob *TransitionAnimation::transition(QQuickStateActions &actions, QQmlProperties &modified, TransitionDirection, QObject *defaultTarget)
++{
++    const auto hasFrom = QQuickPropertyAnimation::from().isValid();
++
++    const auto group = new QParallelAnimationGroupJob;
++    for (const auto &action : createTransitionActions(actions, modified, defaultTarget)) {
++        const auto name = m_transitionProperty.isEmpty() ? action.property.name() : m_transitionProperty;
++        const auto transition = TransitionJob::findTransition(m_style, name.toUtf8());
++        const auto from = hasFrom ? std::optional{action.fromValue.toReal()} : std::nullopt;
++        group->appendAnimation(new TransitionJob{action.property, from, action.toValue.toReal(), transition});
++    }
++    return initInstance(group);
++}
++
++#include "moc_TransitionAnimation.cpp"
+diff --git a/src/output/qtquick/plugin/TransitionAnimation.h b/src/output/qtquick/plugin/TransitionAnimation.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..1b10b931157dbbd3a8e7fd631828b20f1b8f11f2
+--- /dev/null
++++ b/src/output/qtquick/plugin/TransitionAnimation.h
+@@ -0,0 +1,70 @@
++// SPDX-License-Identifier: LGPL-2.1-only OR LGPL-3.0-only OR LicenseRef-KDE-Accepted-LGPL
++// SPDX-FileCopyrightText: 2026 Niccolò Venerandi <niccolo@venerandi.com>
++
++#pragma once
++
++#include <QPointer>
++#include <private/qquickanimation_p.h>
++#include <qqmlregistration.h>
++
++#include "QuickStyle.h"
++
++#include "unionquickimpl_export.h"
++
++namespace Union
++{
++namespace Quick
++{
++
++/*!
++ * \qmltype TransitionAnimation
++ * \inqmlmodule org.kde.union.impl
++ * \inherits NumberAnimation
++ * \ingroup qtquick-core
++ *
++ * \brief A NumberAnimation with the duration, delay and easing curve from the
++ * \c{transition} of a style.
++ *
++ * If that is a spring, it continues with the position and the speed of whatever
++ * other TransitionAnimation has been moving the same property until now, even if
++ * \c{from} is something else.
++ */
++class UNIONQUICKIMPL_EXPORT TransitionAnimation : public QQuickNumberAnimation
++{
++    Q_OBJECT
++    QML_ELEMENT
++
++public:
++    explicit TransitionAnimation(QObject *parent = nullptr);
++
++    /*!
++     * \qmlproperty Style TransitionAnimation::style
++     *
++     * The style of what is animated. Without one everything happens at once.
++     */
++    Q_PROPERTY(Union::Quick::QuickStyle *style READ style WRITE setStyle NOTIFY styleChanged REQUIRED)
++    QuickStyle *style() const;
++    void setStyle(QuickStyle *newStyle);
++    Q_SIGNAL void styleChanged();
++
++    /*!
++     * \qmlproperty string TransitionAnimation::transition
++     *
++     * The property in the style. This is \c{translate} for anything that moves,
++     * and by default the property that is animated.
++     */
++    Q_PROPERTY(QString transition READ transitionProperty WRITE setTransitionProperty NOTIFY transitionChanged)
++    QString transitionProperty() const;
++    void setTransitionProperty(const QString &newProperty);
++    Q_SIGNAL void transitionChanged();
++
++    QAbstractAnimationJob *
++    transition(QQuickStateActions &actions, QQmlProperties &modified, TransitionDirection direction, QObject *defaultTarget = nullptr) override;
++
++private:
++    QPointer<QuickStyle> m_style;
++    QString m_transitionProperty;
++};
++
++}
++}
+diff --git a/src/output/qtquick/plugin/TransitionJob.cpp b/src/output/qtquick/plugin/TransitionJob.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..adb53d17fb96366285dceef633125febc1c9d735
+--- /dev/null
++++ b/src/output/qtquick/plugin/TransitionJob.cpp
+@@ -0,0 +1,146 @@
++// SPDX-License-Identifier: LGPL-2.1-only OR LGPL-3.0-only OR LicenseRef-KDE-Accepted-LGPL
++// SPDX-FileCopyrightText: 2026 Niccolò Venerandi <niccolo@venerandi.com>
++
++#include "TransitionJob.h"
++
++#include <chrono>
++#include <cmath>
++
++#include <QHash>
++#include <QPointer>
++#include <private/qqmlproperty_p.h>
++
++#include <PlatformPlugin.h>
++#include <StyleRegistry.h>
++
++#include "QuickStyle.h"
++
++using namespace Union;
++using namespace Union::Quick;
++using namespace std::chrono_literals;
++
++using Clock = std::chrono::steady_clock;
++
++namespace
++{
++/*
++ * Where a property was in the last frame, and how fast. If it stopped
++ * longer ago it does not move any more.
++ */
++struct Movement {
++    QPointer<QObject> object;
++    const QAbstractAnimationJob *job = nullptr;
++    qreal position = 0.0;
++    qreal speed = 0.0;
++    Clock::time_point stopTime;
++
++    bool isMoving() const
++    {
++        return object && speed != 0.0 && (job || Clock::now() - stopTime < 32ms);
++    }
++};
++using Movements = QHash<std::pair<QObject *, int>, Movement>;
++Q_GLOBAL_STATIC(Movements, movements)
++
++void writeProperty(const QQmlProperty &property, qreal value)
++{
++    QQmlPropertyPrivate::write(property, value, QQmlPropertyData::BypassInterceptor | QQmlPropertyData::DontRemoveBinding);
++}
++}
++
++TransitionJob::TransitionJob(const QQmlProperty &property, std::optional<qreal> from, qreal to, const Transition &transition)
++    : m_property(property)
++    , m_key(property.object(), property.index())
++    , m_from(from)
++    , m_transition(transition)
++    , m_spring{.to = to}
++{
++}
++
++TransitionJob::~TransitionJob()
++{
++    stopMoving();
++}
++
++int TransitionJob::duration() const
++{
++    return std::ceil(m_transition.delay.count() + m_transition.duration.count() * m_transition.easing.end());
++}
++
++Transition TransitionJob::findTransition(QuickStyle *style, QByteArrayView name)
++{
++    auto transition = Transition::find(style ? style->queryProperties().get() : nullptr, name);
++    const auto speed = StyleRegistry::instance()->platform()->animationSpeedMultiplier();
++    transition.duration = std::chrono::milliseconds{qRound(transition.duration.count() * speed)};
++    transition.delay = std::chrono::milliseconds{qRound(std::max<double>(transition.delay.count(), 0.0) * speed)};
++    return transition;
++}
++
++void TransitionJob::shift(const QQmlProperty &property, qreal amount)
++{
++    if (const auto movement = movements->find({property.object(), property.index()}); movement != movements->end()) {
++        movement->position += amount;
++    }
++    writeProperty(property, property.read().toReal() + amount);
++}
++
++void TransitionJob::updateState(State newState, State oldState)
++{
++    if (newState == Running && oldState == Stopped) {
++        m_hasStarted = false;
++    } else if (newState == Stopped) {
++        stopMoving();
++    }
++}
++
++void TransitionJob::updateCurrentTime(int time)
++{
++    if (!m_hasStarted) {
++        prepare();
++    } else if (movements->value(m_key).job != this) {
++        return;
++    }
++
++    const auto elapsed = time - m_delay;
++    const auto progress = elapsed > 0.0 ? elapsed / m_transition.duration.count() : 0.0;
++    if (time >= duration() || progress >= m_transition.easing.end()) {
++        write(m_spring.to, 0.0);
++    } else if (m_transition.easing.isSpring) {
++        write(m_spring.position(progress), m_spring.speed(progress) / m_transition.duration.count());
++    } else {
++        write(std::lerp(m_spring.from, m_spring.to, m_transition.easing.value(progress)), 0.0);
++    }
++}
++
++void TransitionJob::prepare()
++{
++    m_hasStarted = true;
++    m_delay = m_transition.delay.count();
++    m_spring.from = m_from ? *m_from : m_property.read().toReal();
++    m_spring.initialSpeed = 0.0;
++
++    movements->removeIf([](const auto &movement) {
++        return !movement->job && !movement->isMoving();
++    });
++    if (const auto movement = movements->constFind(m_key); m_transition.easing.isSpring && movement != movements->cend() && movement->isMoving()) {
++        m_spring.from = movement->position;
++        m_spring.initialSpeed = movement->speed * m_transition.duration.count();
++        // Something that moves already can't wait.
++        m_delay = 0.0;
++    }
++}
++
++void TransitionJob::write(qreal position, qreal speed)
++{
++    movements->insert(m_key, Movement{.object = m_property.object(), .job = this, .position = position, .speed = speed, .stopTime = {}});
++    // Something that is connected to the property can delete the animation.
++    writeProperty(m_property, position);
++}
++
++void TransitionJob::stopMoving()
++{
++    if (const auto movement = movements->find(m_key); movement != movements->end() && movement->job == this) {
++        movement->job = nullptr;
++        movement->stopTime = Clock::now();
++    }
++}
+diff --git a/src/output/qtquick/plugin/TransitionJob.h b/src/output/qtquick/plugin/TransitionJob.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..dc565cd90b86c7ee50c8b813c8a509d244d1e648
+--- /dev/null
++++ b/src/output/qtquick/plugin/TransitionJob.h
+@@ -0,0 +1,65 @@
++// SPDX-License-Identifier: LGPL-2.1-only OR LGPL-3.0-only OR LicenseRef-KDE-Accepted-LGPL
++// SPDX-FileCopyrightText: 2026 Niccolò Venerandi <niccolo@venerandi.com>
++
++#pragma once
++
++#include <optional>
++#include <utility>
++
++#include <QQmlProperty>
++#include <private/qabstractanimationjob_p.h>
++
++#include <Spring.h>
++#include <Transition.h>
++
++namespace Union
++{
++namespace Quick
++{
++
++class QuickStyle;
++
++/*
++ * Moves a single property. Unlike the jobs of Qt, this knows the speed. If the
++ * same property is moved by more than one of these, only the last one does.
++ */
++class TransitionJob : public QAbstractAnimationJob
++{
++public:
++    TransitionJob(const QQmlProperty &property, std::optional<qreal> from, qreal to, const Union::Transition &transition);
++    ~TransitionJob() override;
++
++    int duration() const override;
++
++    /*
++     * The transition of a style for a property, with the animation speed of the
++     * system. Without a style it takes no time.
++     */
++    static Union::Transition findTransition(QuickStyle *style, QByteArrayView name);
++
++    /*
++     * Changes a property that may be moving by some amount at once.
++     */
++    static void shift(const QQmlProperty &property, qreal amount);
++
++protected:
++    void updateState(State newState, State oldState) override;
++    void updateCurrentTime(int time) override;
++
++private:
++    void prepare();
++    void write(qreal position, qreal speed);
++    void stopMoving();
++
++    const QQmlProperty m_property;
++    const std::pair<QObject *, int> m_key;
++    const std::optional<qreal> m_from;
++    const Union::Transition m_transition;
++    double m_delay = 0.0;
++    // Also has the start and the end if the easing curve is something else.
++    Union::Spring m_spring;
++    bool m_hasStarted = false;
++};
++
++}
++}
+diff --git a/src/output/qtquick/style/BusyIndicator.qml b/src/output/qtquick/style/BusyIndicator.qml
+index 963a0295dfe6be0ad37e3e8807910e32b0fd2a23..a7aed1162c5be891bfed79d830cc9da007176832 100644
+--- a/src/output/qtquick/style/BusyIndicator.qml
++++ b/src/output/qtquick/style/BusyIndicator.qml
+@@ -48,14 +48,14 @@ T.BusyIndicator {
+             smooth: true
+ 
+             RotationAnimator on rotation {
+-                running: control.running
++                running: control.running && duration > 0
+                 loops: Animation.Infinite
+ 
+                 property int rotationStart: ((new Date().valueOf() % duration) / duration) * 360;
+ 
+                 from: rotationStart
+                 to: rotationStart + 360
+-                duration: 2000
++                duration: 2000 * control.Union.StyleHints.animationSpeedMultiplier
+             }
+         }
+     }
+diff --git a/src/output/qtquick/style/Dialog.qml b/src/output/qtquick/style/Dialog.qml
+index 34e4b91f41c29658d90bf4e09b562a648df6849a..32a2a77a238b87d42fc440d45e64e1c30461c76b 100644
+--- a/src/output/qtquick/style/Dialog.qml
++++ b/src/output/qtquick/style/Dialog.qml
+@@ -39,6 +39,14 @@ T.Dialog {
+     topInset: Union.Style.properties.layout.inset.top
+     bottomInset: Union.Style.properties.layout.inset.bottom
+ 
++    enter: Union.PopupTransition {
++        popup: control
++    }
++    exit: Union.PopupTransition {
++        popup: control
++        closes: true
++    }
++
+     background: Union.StyledRectangle {
+         // Explicitly bind to the style instance of the main Dialog item.
+         // This ensures that even when the dialog is a Window type or the content
+@@ -57,19 +65,6 @@ T.Dialog {
+         visible: count > 0
+     }
+ 
+-    T.Overlay.modal: Union.StyledRectangle {
+-        Union.Element.type: "Overlay"
+-        Union.Element.hints: [
+-            Union.ElementHint { name: "dialog" },
+-            Union.ElementHint { name: "modal" }
+-        ]
+-    }
+-
+-    T.Overlay.modeless: Union.StyledRectangle {
+-        Union.Element.type: "Overlay"
+-        Union.Element.hints: [
+-            Union.ElementHint { name: "dialog" },
+-            Union.ElementHint { name: "modeless" }
+-        ]
+-    }
++    T.Overlay.modal: Union.PopupOverlay { Union.Element.additionalHints: ["dialog", "modal"] }
++    T.Overlay.modeless: Union.PopupOverlay { Union.Element.additionalHints: ["dialog", "modeless"] }
+ }
+diff --git a/src/output/qtquick/style/Drawer.qml b/src/output/qtquick/style/Drawer.qml
+index 6dfbd8d5dba68255f017e6e908c3fff50f21117f..42503d21c6cf6d238f0f09bc77d45b25839213fd 100644
+--- a/src/output/qtquick/style/Drawer.qml
++++ b/src/output/qtquick/style/Drawer.qml
+@@ -44,12 +44,16 @@ T.Drawer {
+     spacing: Union.Style.properties.layout.spacing
+ 
+     enter: Transition {
+-        enabled: Union.StyleHints.animationSpeedMultiplier > 0
+-        SmoothedAnimation { velocity: 5 }
++        Union.TransitionAnimation {
++            style: control.Union.Style
++            transition: "translate"
++        }
+     }
+     exit: Transition {
+-        enabled: Union.StyleHints.animationSpeedMultiplier > 0
+-        SmoothedAnimation { velocity: 5 }
++        Union.TransitionAnimation {
++            style: control.Union.Style
++            transition: "translate"
++        }
+     }
+ 
+     background: Union.StyledRectangle { }
+diff --git a/src/output/qtquick/style/Menu.qml b/src/output/qtquick/style/Menu.qml
+index e06ed7461f3a377798eb1d3934b90913b5bfbf14..1682309052f9c1b93eeab9ad6509d004808eb9ec 100644
+--- a/src/output/qtquick/style/Menu.qml
++++ b/src/output/qtquick/style/Menu.qml
+@@ -38,6 +38,14 @@ T.Menu {
+     // positioned correctly.
+     margins: 0
+ 
++    enter: Union.PopupTransition {
++        popup: control
++    }
++    exit: Union.PopupTransition {
++        popup: control
++        closes: true
++    }
++
+     delegate: MenuItem { }
+ 
+     contentItem: ListView {
+diff --git a/src/output/qtquick/style/Popup.qml b/src/output/qtquick/style/Popup.qml
+index e6b336a8fea4ec039c7059850bf9865fda894adb..0a9445a5ecab995a6e9e2a4f58167a0c1f72e44b 100644
+--- a/src/output/qtquick/style/Popup.qml
++++ b/src/output/qtquick/style/Popup.qml
+@@ -28,6 +28,14 @@ T.Popup {
+     topPadding: Union.Style.properties.layout.padding.top
+     bottomPadding:  Union.Style.properties.layout.padding.bottom
+ 
++    enter: Union.PopupTransition {
++        popup: control
++    }
++    exit: Union.PopupTransition {
++        popup: control
++        closes: true
++    }
++
+     background: Union.StyledRectangle {
+         // Explicitly bind to the style instance of the main Popup item.
+         // This ensures that even when the popup is a Window type or the content
+@@ -36,13 +44,6 @@ T.Popup {
+         style: control.Union.Style
+     }
+ 
+-    T.Overlay.modal: Union.StyledRectangle {
+-        Union.Element.type: "Overlay"
+-        Union.Element.hints: Union.ElementHint { name: "modal" }
+-    }
+-
+-    T.Overlay.modeless: Union.StyledRectangle {
+-        Union.Element.type: "Overlay"
+-        Union.Element.hints: Union.ElementHint { name: "modeless" }
+-    }
++    T.Overlay.modal: Union.PopupOverlay { Union.Element.additionalHints: ["modal"] }
++    T.Overlay.modeless: Union.PopupOverlay { Union.Element.additionalHints: ["modeless"] }
+ }
+diff --git a/src/output/qtquick/style/ProgressBar.qml b/src/output/qtquick/style/ProgressBar.qml
+index 1b6154ea4b56011c5ded77c965525dd9e4a68192..8e62a319887fbb853bbc9afddf1bb0166b29f00a 100644
+--- a/src/output/qtquick/style/ProgressBar.qml
++++ b/src/output/qtquick/style/ProgressBar.qml
+@@ -49,7 +49,16 @@ T.ProgressBar {
+         from: control.from
+         to: control.to
+         startPosition: control.indeterminate ? indeterminatePosition : 0
+-        endPosition: control.indeterminate ? -1 : control.position
++        endPosition: control.indeterminate ? -1 : position
++
++        property real position: control.position
++        Behavior on position {
++            enabled: background.visible && (background.Window.window?.visible ?? false) && !control.indeterminate
++            Union.TransitionAnimation {
++                style: control.Union.Style
++                transition: "translate"
++            }
++        }
+         tickMarkStepSize: control.Union.StyleHints.tickMarkStepSize
+ 
+         // TODO: Some way of controlling what kind of animation to use from
+@@ -57,15 +66,15 @@ T.ProgressBar {
+         property real indeterminatePosition: 0
+         SequentialAnimation on indeterminatePosition {
+             loops: Animation.Infinite
+-            running: control.indeterminate && control.visible
++            running: control.indeterminate && control.visible && control.Union.StyleHints.animationSpeedMultiplier > 0
+ 
+             NumberAnimation {
+-                duration: 1000
++                duration: 1000 * control.Union.StyleHints.animationSpeedMultiplier
+                 easing.type: Easing.InOutSine
+                 to: 1.0
+             }
+             NumberAnimation {
+-                duration: 1000
++                duration: 1000 * control.Union.StyleHints.animationSpeedMultiplier
+                 easing.type: Easing.InOutSine
+                 to: 0
+             }
+diff --git a/src/output/qtquick/style/StackView.qml b/src/output/qtquick/style/StackView.qml
+index 414b3784dd6aaaac17124efc3f4be7ffe75666e0..87c1ed87e419d899c53beb1485565e41467fec15 100644
+--- a/src/output/qtquick/style/StackView.qml
++++ b/src/output/qtquick/style/StackView.qml
+@@ -19,6 +19,10 @@ T.StackView {
+         enabled: control.enabled
+     }
+ 
++    Union.Element.hints: [
++        Union.ElementHint { name: "vertical"; when: control.orientation === Qt.Vertical }
++    ]
++
+     implicitWidth: Math.max(implicitBackgroundWidth + leftInset + rightInset,
+                             implicitContentWidth + leftPadding + rightPadding)
+     implicitHeight: Math.max(implicitBackgroundHeight + topInset + bottomInset,
+@@ -41,97 +45,15 @@ T.StackView {
+ 
+     background: Union.StyledRectangle { }
+ 
+-    // TODO: Find some way of getting this value from input.
+-    property int __longDuration: 400 * Union.StyleHints.animationSpeedMultiplier
++    // These are only a part of the StackView of PlasmaComponents: the direction in which pages move,
++    // and whether the style moves everything, not only pages.
++    property int orientation: Qt.Horizontal
++    readonly property bool isStyled: Union.Style.transitions.duration("translate") > 0
+ 
+-    pushEnter: Transition {
+-        NumberAnimation {
+-            property: "x"
+-            from: (control.mirrored ? -0.5 : 0.5) * control.width
+-            to: 0
+-            duration: control.__longDuration
+-            easing.type: Easing.OutCubic
+-        }
+-        NumberAnimation {
+-            property: "opacity"
+-            from: 0.0; to: 1.0
+-            duration: control.__longDuration
+-            easing.type: Easing.OutCubic
+-        }
+-    }
+-    pushExit: Transition {
+-        NumberAnimation {
+-            property: "x"
+-            from: 0
+-            to: (control.mirrored ? -0.5 : 0.5) * -control.width
+-            duration: control.__longDuration
+-            easing.type: Easing.OutCubic
+-        }
+-        NumberAnimation {
+-            property: "opacity"
+-            from: 1.0; to: 0.0
+-            duration: control.__longDuration
+-            easing.type: Easing.OutCubic
+-        }
+-    }
+-    popEnter: Transition {
+-        NumberAnimation {
+-            property: "x"
+-            from: (control.mirrored ? -0.5 : 0.5) * -control.width
+-            to: 0
+-            duration: control.__longDuration
+-            easing.type: Easing.OutCubic
+-        }
+-        NumberAnimation {
+-            property: "opacity"
+-            from: 0.0; to: 1.0
+-            duration: control.__longDuration
+-            easing.type: Easing.OutCubic
+-        }
+-    }
+-    popExit: Transition {
+-        NumberAnimation {
+-            property: "x"
+-            from: 0
+-            to: (control.mirrored ? -0.5 : 0.5) * control.width
+-            duration: control.__longDuration
+-            easing.type: Easing.OutCubic
+-        }
+-        NumberAnimation {
+-            property: "opacity"
+-            from: 1.0; to: 0.0
+-            duration: control.__longDuration
+-            easing.type: Easing.OutCubic
+-        }
+-    }
+-    replaceEnter: Transition {
+-        NumberAnimation {
+-            property: "x"
+-            from: (control.mirrored ? -0.5 : 0.5) * control.width
+-            to: 0
+-            duration: control.__longDuration
+-            easing.type: Easing.OutCubic
+-        }
+-        NumberAnimation {
+-            property: "opacity"
+-            from: 0.0; to: 1.0
+-            duration: control.__longDuration
+-            easing.type: Easing.OutCubic
+-        }
+-    }
+-    replaceExit: Transition {
+-        NumberAnimation {
+-            property: "x"
+-            from: 0
+-            to: (control.mirrored ? -0.5 : 0.5) * -control.width
+-            duration: control.__longDuration
+-            easing.type: Easing.OutCubic
+-        }
+-        NumberAnimation {
+-            property: "opacity"
+-            from: 1.0; to: 0.0
+-            duration: control.__longDuration
+-            easing.type: Easing.OutCubic
+-        }
+-    }
++    pushEnter: Union.PageTransition { view: control; part: "next"; enters: true }
++    pushExit: Union.PageTransition { view: control; part: "previous" }
++    popEnter: Union.PageTransition { view: control; part: "previous"; enters: true }
++    popExit: Union.PageTransition { view: control; part: "next" }
++    replaceEnter: Union.PageTransition { view: control; part: "new"; enters: true }
++    replaceExit: Union.PageTransition { view: control; part: "old" }
+ }
+diff --git a/src/output/qtquick/style/SwipeView.qml b/src/output/qtquick/style/SwipeView.qml
+index 0732f8df9dc3aa32295f6379690077df5f8f3803..a8d74b7c5edf0b97db571686726e8f0b5c28f55f 100644
+--- a/src/output/qtquick/style/SwipeView.qml
++++ b/src/output/qtquick/style/SwipeView.qml
+@@ -56,7 +56,7 @@ T.SwipeView {
+         highlightRangeMode: ListView.StrictlyEnforceRange
+         preferredHighlightBegin: 0
+         preferredHighlightEnd: 0
+-        highlightMoveDuration: 250
++        highlightMoveDuration: control.Union.Style.transitions.duration("translate")
+         maximumFlickVelocity: 4 * (control.orientation === Qt.Horizontal ? width : height)
+     }
+ }
+diff --git a/src/output/qtquick/style/TabBar.qml b/src/output/qtquick/style/TabBar.qml
+index a5cdb2da7363288a9e47716446e7094bdb50de4b..3cdc36a5c040bfcb673b1ec79eac422f82ad3798 100644
+--- a/src/output/qtquick/style/TabBar.qml
++++ b/src/output/qtquick/style/TabBar.qml
+@@ -56,20 +56,18 @@ T.TabBar {
+         flickableDirection: Flickable.AutoFlickIfNeeded
+         snapMode: ListView.SnapToItem
+ 
+-        highlightMoveDuration: 0 // TODO: make styleable
++        // The highlight has its own animation
++        highlightMoveDuration: 0
+         highlightRangeMode: ListView.ApplyRange
+         preferredHighlightBegin: 40
+         preferredHighlightEnd: width - 40
+-        highlightResizeDuration: 0 // TODO: make styleable
++        highlightResizeDuration: 0
+ 
+         // Some styles use list view highlights, some don't
+-        highlight: Union.StyledRectangle {
++        highlight: Union.TabHighlight {
++            control: control
+             id: highlight
+-            Union.Element.subElement: "Highlight"
+-            Union.Element.states {
+-                highlighted: control.currentItem !== null
+                 enabled: highlight.enabled
+-            }
+         }
+     }
+ 
+diff --git a/src/output/qtquick/style/ToolTip.qml b/src/output/qtquick/style/ToolTip.qml
+index 68cd7cd546e399309c12e1bd8a1c0d3ffb558b27..393212a5e52b68763b0f083172fefdfd75d93af4 100644
+--- a/src/output/qtquick/style/ToolTip.qml
++++ b/src/output/qtquick/style/ToolTip.qml
+@@ -79,6 +79,14 @@ T.ToolTip {
+         }
+     }
+ 
++    enter: Union.PopupTransition {
++        popup: control
++    }
++    exit: Union.PopupTransition {
++        popup: control
++        closes: true
++    }
++
+     background: Union.StyledRectangle {}
+ 
+ }
+diff --git a/tools/elementdocgenerator/05_application.yml b/tools/elementdocgenerator/05_application.yml
+index 4f0f0c988a72b791152e06ca62fdbd1833ee7689..1f16b37eb1e89ecf286ee0cf5d30e5752e819a96 100644
+--- a/tools/elementdocgenerator/05_application.yml
++++ b/tools/elementdocgenerator/05_application.yml
+@@ -452,7 +452,13 @@
+ 
+ -   name: StackView
+     group: Application Structure
+-    description: A stack of pages with the top-most page visible.
++    description: |
++        A stack of pages with the top-most page visible.
++
++        The parts \c{next} and \c{previous} say how pages come and go. They have the
++        \c{translate} and \c{opacity} of a page that isn't visible, and the
++        \c{transition} of both. \c{new} and \c{old} are for a page that replaces another one
++        without being before or after it.
+ 
+     type: StackView
+     states:
+@@ -460,6 +466,8 @@
+     -   ActiveFocus
+     -   VisualFocus
+     -   Enabled
++    hints:
++        vertical: Set when the next page is below the current one instead of beside it. (Plasma only)
+ 
+ -   name: StackedWidget
+     group: Application Structure
+

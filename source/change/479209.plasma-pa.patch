@@ -1,0 +1,136 @@
+From 1d7a039ea1046a4de1ea7e1a454fed0e0e4cdb58 Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Thu, 24 Dec 2026 20:59:34 +0000
+Subject: [PATCH] preferreddevice: allow choosing the output device the volume keys control
+
+The volume keys, the tray icon's scroll wheel and its volume indicator
+always followed the default output device. Add a setting to the Volume
+Controls page to pick another device for them, falling back to default.
+
+BUG: 479209
+---
+diff --git a/src/globalconfig.kcfg b/src/globalconfig.kcfg
+index 5bcbe8c249d3c4c682f36b226941abcf8621c42f..3f239d6c6b9967bde3ed3a82366539541691503e 100644
+--- a/src/globalconfig.kcfg
++++ b/src/globalconfig.kcfg
+@@ -50,6 +50,9 @@
+             <label>Mute actions mute all devices instead of only the default one.</label>
+             <default>true</default>
+         </entry>
++        <entry name="PreferredSink" type="String">
++            <label>Name of the output device controlled by the volume keys and the tray icon. Empty for the default output device.</label>
++        </entry>
+         <entry name="GlobalMuteSinks" type="Bool">
+             <label>Mute all audio.</label>
+             <default>false</default>
+diff --git a/src/kcm/ui/VolumeControlsConfig.qml b/src/kcm/ui/VolumeControlsConfig.qml
+index 1373a84966135d48d342965162f72957f040842d..b27821f0f161487c5438a02bd970f94bcaa5df0e 100644
+--- a/src/kcm/ui/VolumeControlsConfig.qml
++++ b/src/kcm/ui/VolumeControlsConfig.qml
+@@ -10,7 +10,7 @@ import QtQuick.Controls as QQC2
+ import org.kde.kirigami as Kirigami
+ import org.kde.plasma.private.volume
+ 
+-Kirigami.Page {
++Kirigami.ScrollablePage {
+     id: volumeControlsConfigPage
+     title: i18nc("@title:window page title", "Volume Controls")
+ 
+@@ -52,6 +52,38 @@ Kirigami.Page {
+                 }
+             }
+ 
++            Kirigami.FormEntry {
++                title: i18nc("@label:listbox", "Volume keys and tray icon control:")
++                contentItem: QQC2.ComboBox {
++                    textRole: "text"
++                    valueRole: "name"
++                    model: {
++                        const options = [{ text: i18nc("@item:inlistbox", "Default output device"), name: "" }];
++                        for (let i = 0; i < sinkInstantiator.count; ++i) {
++                            const sink = sinkInstantiator.objectAt(i);
++                            if (sink) {
++                                options.push({ text: sink.description, name: sink.name });
++                            }
++                        }
++                        if (!options.some(option => option.name === config.preferredSink)) {
++                            options.push({ text: config.preferredSink, name: config.preferredSink });
++                        }
++                        return options;
++                    }
++                    currentIndex: model.findIndex(option => option.name === config.preferredSink)
++                    onActivated: { config.preferredSink = currentValue; config.save() }
++
++                    Instantiator {
++                        id: sinkInstantiator
++                        model: SinkModel {}
++                        delegate: QtObject {
++                            readonly property string name: model.Name
++                            readonly property string description: model.Description
++                        }
++                    }
++                }
++            }
++
+             Kirigami.FormSeparator {}
+ 
+             Kirigami.FormEntry {
+diff --git a/src/preferreddevice.cpp b/src/preferreddevice.cpp
+index 74fd8708906477b222b49f7d0ce1d4d761f6187c..057323559267d573b0cae49fed9c1a6f496e09b3 100644
+--- a/src/preferreddevice.cpp
++++ b/src/preferreddevice.cpp
+@@ -4,6 +4,8 @@
+ 
+ #include "preferreddevice.h"
+ 
++#include <algorithm>
++
+ #include <PulseAudioQt/Context>
+ #include <PulseAudioQt/Server>
+ #include <PulseAudioQt/Sink>
+@@ -13,6 +15,9 @@ PreferredDevice::PreferredDevice(QObject *parent)
+     : QObject(parent)
+ {
+     connect(PulseAudioQt::Context::instance()->server(), &PulseAudioQt::Server::defaultSinkChanged, this, &PreferredDevice::updatePreferredSink);
++    connect(PulseAudioQt::Context::instance(), &PulseAudioQt::Context::sinkAdded, this, &PreferredDevice::updatePreferredSink);
++    connect(PulseAudioQt::Context::instance(), &PulseAudioQt::Context::sinkRemoved, this, &PreferredDevice::updatePreferredSink);
++    connect(&m_config, &GlobalConfig::PreferredSinkChanged, this, &PreferredDevice::updatePreferredSink);
+     connect(PulseAudioQt::Context::instance()->server(), &PulseAudioQt::Server::defaultSourceChanged, this, &PreferredDevice::updatePreferredSource);
+ 
+     updatePreferredSink();
+@@ -32,6 +37,13 @@ PulseAudioQt::Source *PreferredDevice::source() const
+ void PreferredDevice::updatePreferredSink()
+ {
+     auto sink = PulseAudioQt::Context::instance()->server()->defaultSink();
++    if (const QString preferredName = m_config.preferredSink(); !preferredName.isEmpty()) {
++        const auto sinks = PulseAudioQt::Context::instance()->sinks();
++        const auto it = std::ranges::find(sinks, preferredName, &PulseAudioQt::Sink::name);
++        if (it != sinks.cend()) {
++            sink = *it;
++        }
++    }
+     if (sink != m_sink) {
+         m_sink = sink;
+         Q_EMIT sinkChanged();
+diff --git a/src/preferreddevice.h b/src/preferreddevice.h
+index d57079096640d423ab3d5cc420a546643be87551..b142c0341ae2580d159cd473a31a4d314603b858 100644
+--- a/src/preferreddevice.h
++++ b/src/preferreddevice.h
+@@ -10,6 +10,8 @@
+ #include <PulseAudioQt/Sink>
+ #include <PulseAudioQt/Source>
+ 
++#include "globalconfig.h"
++
+ class PreferredDevice : public QObject
+ {
+     Q_OBJECT
+@@ -29,6 +31,7 @@ Q_SIGNALS:
+ private:
+     void updatePreferredSink();
+     void updatePreferredSource();
++    GlobalConfig m_config;
+     PulseAudioQt::Sink *m_sink = nullptr;
+     PulseAudioQt::Source *m_source = nullptr;
+ };
+

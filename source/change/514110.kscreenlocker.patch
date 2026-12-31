@@ -1,0 +1,121 @@
+From e3f3753e99af9c287fc5423fce1f4dcf4bdd20f9 Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Tue, 22 Dec 2026 11:56:10 +0000
+Subject: [PATCH] ksldapp: restart the greeter when it never shows the lock screen
+
+Some drivers keep the greeter from ever presenting a frame, leaving a
+black screen. The greeter now tells ksld about its first frame, and ksld
+kills it after 10 s without one so it restarts with software rendering.
+
+BUG: 514110
+BUG: 529074
+---
+diff --git a/greeter/greeterapp.cpp b/greeter/greeterapp.cpp
+index 298b5d13aa7d42d53de8cc81fbb4dd25d6836a82..97544041c4575242fd2a8ab1b0a3eeed99c99b39 100644
+--- a/greeter/greeterapp.cpp
++++ b/greeter/greeterapp.cpp
+@@ -350,6 +350,10 @@ void UnlockApp::initialViewSetup()
+     for (QScreen *screen : screens()) {
+         handleScreen(screen);
+     }
++    // Without a usable screen there is no first frame for ksld to wait for
++    if (m_views.isEmpty()) {
++        std::cout << "Shown" << std::endl;
++    }
+     connect(this, &UnlockApp::screenAdded, this, &UnlockApp::handleScreen);
+ }
+ 
+@@ -531,6 +535,9 @@ QQuickView *UnlockApp::createViewForScreen(QScreen *screen)
+ 
+ void UnlockApp::markViewsAsVisible(QQuickItem *view)
+ {
++    // Tell ksld that the lock screen is on screen
++    std::cout << "Shown" << std::endl;
++
+     QQmlProperty showProperty(view, QStringLiteral("viewVisible"));
+     showProperty.write(true);
+     // random state update, actually rather required on init only
+diff --git a/ksldapp.cpp b/ksldapp.cpp
+index d5e056bcdc81d00cae892412e883031ac7416c26..0d5cf49d44026689a6d40f53c427c23551b9c5ad 100644
+--- a/ksldapp.cpp
++++ b/ksldapp.cpp
+@@ -66,6 +66,7 @@ KSldApp::KSldApp(QObject *parent)
+     , m_lockGrace(0)
+     , m_inGraceTime(false)
+     , m_graceTimer(new QTimer(this))
++    , m_greeterShownTimer(new QTimer(this))
+     , m_inhibitCounter(0)
+     , m_logind(nullptr)
+     , m_greeterEnv(QProcessEnvironment::systemEnvironment())
+@@ -156,6 +157,14 @@ void KSldApp::initialize()
+     m_lockedTimer.invalidate();
+     m_graceTimer->setSingleShot(true);
+     connect(m_graceTimer, &QTimer::timeout, this, &KSldApp::endGraceTime);
++    // Some graphics drivers hang the greeter before it shows its first frame, which
++    // leaves a black screen; kill it so that it gets restarted with software rendering
++    m_greeterShownTimer->setSingleShot(true);
++    m_greeterShownTimer->setInterval(std::chrono::seconds(10));
++    connect(m_greeterShownTimer, &QTimer::timeout, this, [this] {
++        qCWarning(KSCREENLOCKER) << "Greeter did not show the lock screen in time. Killing it.";
++        m_lockProcess->kill();
++    });
+     // create our D-Bus interface
+     new Interface(this);
+ 
+@@ -295,6 +304,7 @@ void KSldApp::doUnlock()
+     qCDebug(KSCREENLOCKER) << "Unlocking now.";
+     m_emergencyLockWindow.reset();
+     m_lockState = Unlocked;
++    m_greeterShownTimer->stop();
+     m_lockedTimer.invalidate();
+     m_greeterCrashedCounter = 0;
+     endGraceTime();
+@@ -331,13 +341,18 @@ void KSldApp::createLockProcess()
+     process->setReadChannel(QProcess::StandardOutput);
+     auto finishedSignal = static_cast<void (QProcess::*)(int, QProcess::ExitStatus)>(&QProcess::finished);
+     connect(process, &QProcess::readyRead, this, [this, process] {
+-        const auto str = QString::fromLocal8Bit(process->readLine());
+-        if (str == QStringLiteral("Unlocked\n")) {
+-            lockProcessRequestedUnlock();
++        while (process->canReadLine()) {
++            const auto str = QString::fromLocal8Bit(process->readLine());
++            if (str == QStringLiteral("Shown\n")) {
++                m_greeterShownTimer->stop();
++            } else if (str == QStringLiteral("Unlocked\n")) {
++                lockProcessRequestedUnlock();
++            }
+         }
+     });
+     connect(process, finishedSignal, this, [this](int exitCode, QProcess::ExitStatus exitStatus) {
+         qCDebug(KSCREENLOCKER) << "Greeter process exitted with status:" << exitStatus << "exit code:" << exitCode;
++        m_greeterShownTimer->stop();
+ 
+         if (s_lockProcessRequestedExit) {
+             qCDebug(KSCREENLOCKER) << "Lock process had requested exit; we already did the unlock process elsewhere";
+@@ -467,6 +482,9 @@ void KSldApp::startLockProcess(EstablishLock establishLock)
+     pthread_sigmask(SIG_BLOCK, &blockedSignals, &oldSignals);
+     m_lockProcess->start(greeterPath, args);
+     pthread_sigmask(SIG_SETMASK, &oldSignals, nullptr);
++    if (!m_forceSoftwareRendering) {
++        m_greeterShownTimer->start();
++    }
+ }
+ 
+ void KSldApp::userActivity()
+diff --git a/ksldapp.h b/ksldapp.h
+index dea9476922b28437660eafd1fa1bfb1dafbfc863..502f54111aea44b9abe9007ae7e32795ce09dd60 100644
+--- a/ksldapp.h
++++ b/ksldapp.h
+@@ -351,6 +351,11 @@ private:
+      **/
+     QTimer *m_graceTimer;
+ 
++    /**
++     * @brief Timer that kills the greeter if it does not show its first frame in time.
++     */
++    QTimer *m_greeterShownTimer;
++
+     /**
+      * @brief The counter for inhibiting screen locking.
+      *
+

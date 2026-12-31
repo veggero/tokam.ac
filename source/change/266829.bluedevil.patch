@@ -1,0 +1,128 @@
+From 6fd09213f22f2fc82274103536252636ab333363 Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Thu, 24 Dec 2026 16:30:55 +0000
+Subject: [PATCH] kcm, kded: lock the screen when a chosen device goes out of range
+
+There was no way to lock the screen when walking away with a paired
+phone or watch. Their device page now has a switch for it, and kded
+locks the screen when BlueZ says that device's link timed out.
+
+BUG: 266829
+---
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index fc3867636d154e13d53c0bfc5d343251fe5adf63..c0cba2f2a24e936585d2ed34e6dfa2b89c6ee13c 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -5,7 +5,7 @@ set(PROJECT_VERSION "6.8.80")
+ 
+ set(PROJECT_DEP_VERSION "6.7.90")
+ set(QT_MIN_VERSION "6.11.0")
+-set(KF6_MIN_VERSION "6.30.0")
++set(KF6_MIN_VERSION "6.34.0")
+ set(KDE_COMPILERSETTINGS_LEVEL "5.82")
+ 
+ set(CMAKE_CXX_STANDARD 20)
+diff --git a/src/kcm/ui/Device.qml b/src/kcm/ui/Device.qml
+index 3bbc0b07f7d577a8a5e0b6a9a5fd8b43c3b4b0d4..d59bf0dd57ffdaa9d5f81cf562368cd5b024f09f 100644
+--- a/src/kcm/ui/Device.qml
++++ b/src/kcm/ui/Device.qml
+@@ -232,6 +232,23 @@ KCMUtils.SimpleKCM {
+                     }
+                 }
+ 
++                Kirigami.FormEntry {
++                    visible: root.device.type === BluezQt.Device.Phone || root.device.type === BluezQt.Device.Wearable
++                    subtitle: i18nc("@info", "For example when you walk away from the computer with it.")
++                    contentItem: QQC2.Switch {
++                        text: i18nc("@option:check", "Lock screen when out of range")
++                        checked: GlobalSettings.lockScreenDevices.includes(root.device.address)
++                        onToggled: {
++                            const devices = GlobalSettings.lockScreenDevices.filter(address => address !== root.device.address);
++                            if (checked) {
++                                devices.push(root.device.address);
++                            }
++                            GlobalSettings.lockScreenDevices = devices;
++                            GlobalSettings.save();
++                        }
++                    }
++                }
++
+                 Kirigami.FormSeparator { visible:  sendFileEntry.visible || napEntry.visible || dunEntry.visible}
+ 
+                 Kirigami.FormEntry {
+diff --git a/src/kded/devicemonitor.cpp b/src/kded/devicemonitor.cpp
+index 4958e3b3384751fba930cd58a672dc68b0a61d0b..7ba5f1239939208d5b70b3268809f76564e0f009 100644
+--- a/src/kded/devicemonitor.cpp
++++ b/src/kded/devicemonitor.cpp
+@@ -10,6 +10,8 @@
+ #include "bluedevildaemon.h"
+ #include "bluedevilglobalsettings.h"
+ 
++#include <QDBusConnection>
++#include <QDBusMessage>
+ #include <QTimer>
+ 
+ #include <KConfigGroup>
+@@ -143,6 +145,7 @@ void DeviceMonitor::deviceAdded(BluezQt::DevicePtr device)
+     org::kde::KDirNotify::emitFilesAdded(QUrl(QStringLiteral("bluetooth:/")));
+ 
+     connect(device.data(), &BluezQt::Device::connectedChanged, this, &DeviceMonitor::deviceConnectedChanged);
++    connect(device.data(), &BluezQt::Device::disconnected, this, &DeviceMonitor::deviceDisconnected);
+ }
+ 
+ void DeviceMonitor::deviceConnectedChanged(bool connected)
+@@ -154,6 +157,28 @@ void DeviceMonitor::deviceConnectedChanged(bool connected)
+     updateDevicePlace(device);
+ }
+ 
++void DeviceMonitor::deviceDisconnected(const QString &reason)
++{
++    Q_ASSERT(qobject_cast<BluezQt::Device *>(sender()));
++
++    if (reason != QLatin1String("org.bluez.Reason.Timeout")) {
++        return;
++    }
++
++    const QString address = static_cast<BluezQt::Device *>(sender())->address();
++    GlobalSettings::self()->load();
++    if (!GlobalSettings::lockScreenDevices().contains(address)) {
++        return;
++    }
++
++    qCDebug(BLUEDEVIL_KDED_LOG) << "Locking the screen because" << address << "went out of range";
++    QDBusMessage message = QDBusMessage::createMethodCall(QStringLiteral("org.freedesktop.ScreenSaver"),
++                                                          QStringLiteral("/ScreenSaver"),
++                                                          QStringLiteral("org.freedesktop.ScreenSaver"),
++                                                          QStringLiteral("Lock"));
++    QDBusConnection::sessionBus().asyncCall(message);
++}
++
+ void DeviceMonitor::login1PrepareForSleep(bool active)
+ {
+     if (!m_isParentValid) {
+diff --git a/src/kded/devicemonitor.h b/src/kded/devicemonitor.h
+index 7f5cf333d0ef88d6cc4c6057c8e2a2068b80475f..2c7415d1d5ca752b6dd3c2587718ffe1c2df1748 100644
+--- a/src/kded/devicemonitor.h
++++ b/src/kded/devicemonitor.h
+@@ -33,6 +33,7 @@ private Q_SLOTS:
+     void deviceAdded(BluezQt::DevicePtr device);
+ 
+     void deviceConnectedChanged(bool connected);
++    void deviceDisconnected(const QString &reason);
+     void login1PrepareForSleep(bool active);
+     void login1PrepareForShutdown(bool active);
+ 
+diff --git a/src/settings/bluedevilglobalsettings.kcfg b/src/settings/bluedevilglobalsettings.kcfg
+index d89d9811f64132e15660b197a9eb1591d4cdcc05..97439d36ae1438ed7815789d26b49b08452ef0f5 100644
+--- a/src/settings/bluedevilglobalsettings.kcfg
++++ b/src/settings/bluedevilglobalsettings.kcfg
+@@ -24,5 +24,8 @@ xsi:schemaLocation="http://www.kde.org/standards/kcfg/1.0
+         <entry name="connectedDevices" type="StringList">
+             <default>QStringList()</default>
+         </entry>
++        <entry name="lockScreenDevices" type="StringList">
++            <label>Devices that lock the screen when they go out of range</label>
++        </entry>
+     </group>
+ </kcfg>
+

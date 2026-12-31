@@ -1,0 +1,336 @@
+From 3e9f688d7c309314a8306ad5f91d38063653e646 Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Thu, 24 Dec 2026 21:00:18 +0000
+Subject: [PATCH] usbprotection: block new USB devices while the screen is locked
+
+With USBGuard, a device plugged into a locked machine was allowed as if
+the user were there. This kded module switches USBGuard to blocking new
+devices while locked, and keeps a state file to undo it after a crash.
+
+BUG: 454479
+---
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 83920c8bbfe567e3b2d8eb19c716ab0e3f63a19a..6d4ee7f28262349395f718397d41baab95c15226 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -477,6 +477,7 @@ add_subdirectory(plasmacalendarintegration)
+ add_subdirectory(appiumtests)
+ 
+ add_subdirectory(devicenotifications)
++add_subdirectory(usbprotection)
+ 
+ add_subdirectory(ksecretprompter)
+ 
+diff --git a/usbprotection/CMakeLists.txt b/usbprotection/CMakeLists.txt
+new file mode 100644
+index 0000000000000000000000000000000000000000..686b997bb7412be1ec19c7cc52c616e671c217fe
+--- /dev/null
++++ b/usbprotection/CMakeLists.txt
+@@ -0,0 +1,12 @@
++add_definitions(-DTRANSLATION_DOMAIN=\"kded_usbprotection\")
++
++kcoreaddons_add_plugin(usbprotection SOURCES usbprotection.cpp usbprotection.h INSTALL_NAMESPACE "kf6/kded")
++
++target_link_libraries(usbprotection
++    Qt6::DBus
++    KF6::ConfigCore
++    KF6::DBusAddons
++    KF6::CoreAddons
++    KF6::I18n
++    KF6::Notifications
++)
+diff --git a/usbprotection/Messages.sh b/usbprotection/Messages.sh
+new file mode 100644
+index 0000000000000000000000000000000000000000..4fb97f18de7adf2cd893cefad56646a0cfdd2e89
+--- /dev/null
++++ b/usbprotection/Messages.sh
+@@ -0,0 +1,2 @@
++#! /usr/bin/env bash
++$XGETTEXT *.cpp -o $podir/kded_usbprotection.pot
+diff --git a/usbprotection/usbprotection.cpp b/usbprotection/usbprotection.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..d3b09a2738ef18367b7e4adecdfcdbac8efa1f67
+--- /dev/null
++++ b/usbprotection/usbprotection.cpp
+@@ -0,0 +1,219 @@
++/*
++    SPDX-FileCopyrightText: 2026 Niccolò Venerandi <niccolo@venerandi.com>
++
++    SPDX-License-Identifier: GPL-2.0-only OR GPL-3.0-only OR LicenseRef-KDE-Accepted-GPL
++*/
++
++#include "usbprotection.h"
++
++#include <QDBusConnection>
++#include <QDBusMetaType>
++#include <QDBusPendingCallWatcher>
++#include <QDBusPendingReply>
++#include <QDBusServiceWatcher>
++
++#include <KLocalizedString>
++#include <KNotification>
++#include <KPluginFactory>
++#include <KSharedConfig>
++
++#include <algorithm>
++
++K_PLUGIN_CLASS_WITH_JSON(UsbProtection, "usbprotection.json")
++
++using namespace Qt::StringLiterals;
++using UsbGuardDeviceList = QList<std::pair<uint, QString>>;
++
++static const QString s_screenSaverService = u"org.freedesktop.ScreenSaver"_s;
++static const QString s_screenSaverPath = u"/ScreenSaver"_s;
++static const QString s_usbGuardService = u"org.usbguard1"_s;
++static const QString s_usbGuardPath = u"/org/usbguard1"_s;
++static const QString s_usbGuardDevicesPath = u"/org/usbguard1/Devices"_s;
++static const QString s_usbGuardDevicesInterface = u"org.usbguard.Devices1"_s;
++static const QString s_insertedDevicePolicy = u"InsertedDevicePolicy"_s;
++static const QString s_applyPolicy = u"apply-policy"_s;
++static const QString s_block = u"block"_s;
++static const QString s_blockedKey = u"InsertedDevicesBlocked"_s;
++
++// USBGuard's DevicePresenceChanged event and device policy target values
++constexpr uint s_eventInsert = 1;
++constexpr uint s_targetAllow = 0;
++constexpr uint s_targetBlock = 1;
++
++// HID keyboards, with and without boot protocol
++static const QStringList s_keyboardInterfaces = {u"03:00:01"_s, u"03:01:01"_s};
++
++static QDBusPendingCall usbGuardCall(const QString &path, const QString &interface, const QString &method, const QList<QVariant> &arguments)
++{
++    QDBusMessage message = QDBusMessage::createMethodCall(s_usbGuardService, path, interface, method);
++    message.setArguments(arguments);
++    return QDBusConnection::systemBus().asyncCall(message);
++}
++
++static bool isOnlyKeyboard(const QString &withInterface)
++{
++    // A single interface, or a set like "{ 03:01:01 03:01:02 }"
++    const QStringList interfaces = QString(withInterface).remove(u'{').remove(u'}').split(u' ', Qt::SkipEmptyParts);
++    return std::ranges::any_of(interfaces,
++                               [](const QString &interface) {
++                                   return s_keyboardInterfaces.contains(interface);
++                               })
++        && std::ranges::all_of(interfaces, [](const QString &interface) {
++               return interface.startsWith(u"03:");
++           });
++}
++
++UsbProtection::UsbProtection(QObject *parent, const QList<QVariant> &)
++    : KDEDModule(parent)
++    , m_state(KSharedConfig::openStateConfig(u"plasmausbprotectionstaterc"_s), u"General"_s)
++{
++    qDBusRegisterMetaType<QMap<QString, QString>>();
++    qDBusRegisterMetaType<UsbGuardDeviceList>();
++
++    QDBusConnection::sessionBus().connect(s_screenSaverService, s_screenSaverPath, s_screenSaverService, u"ActiveChanged"_s, this, SLOT(setLocked(bool)));
++    QDBusConnection::systemBus().connect(s_usbGuardService,
++                                         s_usbGuardDevicesPath,
++                                         s_usbGuardDevicesInterface,
++                                         u"DevicePresenceChanged"_s,
++                                         this,
++                                         SLOT(onDevicePresenceChanged(uint, uint, uint, QString, QMap<QString, QString>)));
++
++    // Also catches up after the screen locker restarted, which locks again if the session was locked
++    auto watcher = new QDBusServiceWatcher(s_screenSaverService, QDBusConnection::sessionBus(), QDBusServiceWatcher::WatchForRegistration, this);
++    connect(watcher, &QDBusServiceWatcher::serviceRegistered, this, &UsbProtection::queryLocked);
++    queryLocked();
++}
++
++void UsbProtection::queryLocked()
++{
++    const QDBusMessage message = QDBusMessage::createMethodCall(s_screenSaverService, s_screenSaverPath, s_screenSaverService, u"GetActive"_s);
++    auto watcher = new QDBusPendingCallWatcher(QDBusConnection::sessionBus().asyncCall(message), this);
++    connect(watcher, &QDBusPendingCallWatcher::finished, this, [this](QDBusPendingCallWatcher *watcher) {
++        watcher->deleteLater();
++        const QDBusPendingReply<bool> reply = *watcher;
++        if (!reply.isError()) {
++            setLocked(reply.value());
++        }
++    });
++}
++
++void UsbProtection::setLocked(bool locked)
++{
++    m_locked = locked;
++    if (locked) {
++        startBlocking();
++    } else {
++        stopBlocking();
++    }
++}
++
++void UsbProtection::startBlocking()
++{
++    if (m_blocking || !KConfig(u"kscreenlockerrc"_s).group(u"Daemon"_s).readEntry("BlockUsbDevicesWhileLocked", true)) {
++        return;
++    }
++    auto watcher = new QDBusPendingCallWatcher(usbGuardCall(s_usbGuardPath, s_usbGuardService, u"getParameter"_s, {s_insertedDevicePolicy}), this);
++    connect(watcher, &QDBusPendingCallWatcher::finished, this, [this](QDBusPendingCallWatcher *watcher) {
++        watcher->deleteLater();
++        const QDBusPendingReply<QString> reply = *watcher;
++        if (reply.isError() || !m_locked || m_blocking) {
++            return;
++        }
++        if (reply.value() == s_block && m_state.readEntry(s_blockedKey, false)) {
++            m_blocking = true;
++        } else if (reply.value() == s_applyPolicy) {
++            // Any other policy was set on purpose, so it is left alone
++            setInsertedDevicePolicy(s_block);
++        }
++    });
++}
++
++void UsbProtection::stopBlocking()
++{
++    m_blocking = false;
++    if (m_blockedDevices > 0) {
++        KNotification::event(KNotification::Notification,
++                             i18np("USB device blocked", "USB devices blocked", m_blockedDevices),
++                             i18np("A USB device was connected while the screen was locked. Disconnect and reconnect it to use it.",
++                                   "%1 USB devices were connected while the screen was locked. Disconnect and reconnect them to use them.",
++                                   m_blockedDevices),
++                             u"drive-removable-media-usb"_s);
++        m_blockedDevices = 0;
++    }
++    if (m_state.readEntry(s_blockedKey, false)) {
++        setInsertedDevicePolicy(s_applyPolicy);
++    }
++}
++
++void UsbProtection::setInsertedDevicePolicy(const QString &policy)
++{
++    auto watcher = new QDBusPendingCallWatcher(usbGuardCall(s_usbGuardPath, s_usbGuardService, u"setParameter"_s, {s_insertedDevicePolicy, policy}), this);
++    connect(watcher, &QDBusPendingCallWatcher::finished, this, [this, policy](QDBusPendingCallWatcher *watcher) {
++        watcher->deleteLater();
++        if (watcher->isError()) {
++            qWarning() << "Could not set USBGuard's InsertedDevicePolicy to" << policy << watcher->error().message();
++            return;
++        }
++        const bool blocked = policy == s_block;
++        m_state.writeEntry(s_blockedKey, blocked);
++        m_state.sync();
++        if (blocked) {
++            m_blocking = true;
++            if (!m_locked) {
++                stopBlocking();
++            }
++        }
++    });
++}
++
++void UsbProtection::onDevicePresenceChanged(uint id, uint event, uint target, const QString &deviceRule, const QMap<QString, QString> &attributes)
++{
++    Q_UNUSED(deviceRule)
++    if (!m_blocking || event != s_eventInsert || target != s_targetBlock) {
++        return;
++    }
++
++    // Internal devices can show up again after resuming from sleep
++    const QString connectType = attributes.value(u"with-connect-type"_s);
++    if (connectType == u"hardwired" || connectType == u"not used") {
++        allowDevice(id);
++        return;
++    }
++
++    if (!isOnlyKeyboard(attributes.value(u"with-interface"_s))) {
++        m_blockedDevices++;
++        return;
++    }
++
++    // Allow a keyboard only if there is no other one to unlock the session with
++    const QString allowedKeyboards = u"allow with-interface one-of { %1 }"_s.arg(s_keyboardInterfaces.join(u' '));
++    auto watcher = new QDBusPendingCallWatcher(usbGuardCall(s_usbGuardDevicesPath, s_usbGuardDevicesInterface, u"listDevices"_s, {allowedKeyboards}), this);
++    connect(watcher, &QDBusPendingCallWatcher::finished, this, [this, id](QDBusPendingCallWatcher *watcher) {
++        watcher->deleteLater();
++        const QDBusPendingReply<UsbGuardDeviceList> reply = *watcher;
++        if (!m_blocking) {
++            return;
++        }
++        if (reply.isError() || !reply.value().isEmpty()) {
++            m_blockedDevices++;
++        } else {
++            allowDevice(id);
++        }
++    });
++}
++
++void UsbProtection::allowDevice(uint id)
++{
++    auto watcher =
++        new QDBusPendingCallWatcher(usbGuardCall(s_usbGuardDevicesPath, s_usbGuardDevicesInterface, u"applyDevicePolicy"_s, {id, s_targetAllow, false}), this);
++    connect(watcher, &QDBusPendingCallWatcher::finished, this, [id](QDBusPendingCallWatcher *watcher) {
++        watcher->deleteLater();
++        if (watcher->isError()) {
++            qWarning() << "Could not allow USB device" << id << watcher->error().message();
++        }
++    });
++}
++
++#include "usbprotection.moc"
++
++#include "moc_usbprotection.cpp"
+diff --git a/usbprotection/usbprotection.h b/usbprotection/usbprotection.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..718eadacd6ecbbb52e19a520f0aa72109d9fc426
+--- /dev/null
++++ b/usbprotection/usbprotection.h
+@@ -0,0 +1,42 @@
++/*
++    SPDX-FileCopyrightText: 2026 Niccolò Venerandi <niccolo@venerandi.com>
++
++    SPDX-License-Identifier: GPL-2.0-only OR GPL-3.0-only OR LicenseRef-KDE-Accepted-GPL
++*/
++
++#pragma once
++
++#include <KConfigGroup>
++#include <KDEDModule>
++
++/**
++ * Blocks USB devices connected while the screen is locked, through USBGuard.
++ *
++ * While locked, USBGuard's InsertedDevicePolicy is switched from apply-policy to block,
++ * and restored on unlock. A state file remembers the switch, so that it is undone even if
++ * the session crashed while locked. A keyboard is still allowed if no other keyboard is
++ * connected, so that the session can always be unlocked.
++ */
++class UsbProtection : public KDEDModule
++{
++    Q_OBJECT
++
++public:
++    UsbProtection(QObject *parent, const QList<QVariant> &);
++
++private Q_SLOTS:
++    void setLocked(bool locked);
++    void onDevicePresenceChanged(uint id, uint event, uint target, const QString &deviceRule, const QMap<QString, QString> &attributes);
++
++private:
++    void queryLocked();
++    void startBlocking();
++    void stopBlocking();
++    void setInsertedDevicePolicy(const QString &policy);
++    void allowDevice(uint id);
++
++    KConfigGroup m_state;
++    bool m_locked = false;
++    bool m_blocking = false;
++    int m_blockedDevices = 0;
++};
+diff --git a/usbprotection/usbprotection.json b/usbprotection/usbprotection.json
+new file mode 100644
+index 0000000000000000000000000000000000000000..e30dd03c6a51d857512e7186024d366f888d8587
+--- /dev/null
++++ b/usbprotection/usbprotection.json
+@@ -0,0 +1,7 @@
++{
++    "KPlugin": {
++        "Description": "Blocks USB devices connected while the screen is locked, using USBGuard",
++        "Name": "USB Device Protection"
++    },
++    "X-KDE-Kded-autoload": true
++}
+

@@ -1,0 +1,183 @@
+From 0d39f0cc54a56b16d0f80efd317d3af111fb51a8 Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Thu, 26 Nov 2026 17:57:13 +0000
+Subject: [PATCH] Add a D-Bus method to insert text into the focused window
+
+Clipboard managers had no way to paste a chosen entry into the window
+they were opened from. insertText() commits text to the active window,
+never the desktop, and holds it until a just-focused client catches up.
+
+BUG: 427214
+---
+diff --git a/src/dbusinterface.cpp b/src/dbusinterface.cpp
+index 390ecd313a6ec46a5e0709de96354fe4afc9a3ac..6785d0a19a5c0e422729bce158616f70f51b5e3f 100644
+--- a/src/dbusinterface.cpp
++++ b/src/dbusinterface.cpp
+@@ -18,6 +18,7 @@
+ #include "core/output.h"
+ #include "core/renderbackend.h"
+ #include "debug_console.h"
++#include "inputmethod.h"
+ #include "kwinadaptor.h"
+ #include "main.h"
+ #include "minimizeall.h"
+@@ -194,6 +195,17 @@ QVariantMap DBusInterface::getWindowInfo(const QString &uuid)
+     }
+ }
+ 
++void DBusInterface::insertText(const QString &text)
++{
++    const Window *window = workspace()->activeWindow();
++    if (!window || window->isDesktop()) {
++        return;
++    }
++    if (auto inputMethod = kwinApp()->inputMethod(); inputMethod && !text.isEmpty()) {
++        inputMethod->sendText(text);
++    }
++}
++
+ void DBusInterface::showDesktop(bool show)
+ {
+     workspace()->setShowingDesktop(show, true);
+diff --git a/src/dbusinterface.h b/src/dbusinterface.h
+index dbc9ef857854e9d80a0ed874cb3ece4fd84b39b4..c93b3b679d0b98bb34886044fb7961dac0cc2c1a 100644
+--- a/src/dbusinterface.h
++++ b/src/dbusinterface.h
+@@ -96,6 +96,14 @@ public Q_SLOTS: // METHODS
+      */
+     Q_NOREPLY void toggleMinimizeAll();
+ 
++    /**
++     * Inserts @p text into the focused window, as if it had been typed.
++     *
++     * The text is committed through the text input protocol if the window supports it,
++     * otherwise it is typed with key events. Nothing is inserted if no window or the desktop is active.
++     */
++    Q_NOREPLY void insertText(const QString &text);
++
+ Q_SIGNALS:
+     void showingDesktopChanged(bool showing);
+     void minimizingAllChanged(bool minimizing);
+diff --git a/src/inputmethod.cpp b/src/inputmethod.cpp
+index 45cb76fc3a17d553d18c472b228467b0c36a416e..60972b2b1027aaf7e4cf0636c1852fc8da027c8a 100644
+--- a/src/inputmethod.cpp
++++ b/src/inputmethod.cpp
+@@ -54,6 +54,8 @@
+ #include <unistd.h>
+ #include <xkbcommon/xkbcommon-keysyms.h>
+ 
++using namespace std::chrono_literals;
++
+ namespace KWin
+ {
+ 
+@@ -93,6 +95,14 @@ void InputMethod::init()
+     connect(&m_inputMethodCrashTimer, &QTimer::timeout, this, [this] {
+         m_inputMethodCrashes = 0;
+     });
++
++    m_waitingTextTimer.setSingleShot(true);
++    connect(&m_waitingTextTimer, &QTimer::timeout, this, [this] {
++        m_textInputStateUpdated = true;
++        if (!m_waitingText.isEmpty()) {
++            commitString(m_serial++, std::exchange(m_waitingText, QString()));
++        }
++    });
+ #if KWIN_BUILD_SCREENLOCKER
+     connect(ScreenLocker::KSldApp::self(), &ScreenLocker::KSldApp::aboutToLock, this, &InputMethod::hide);
+ #endif
+@@ -353,6 +363,8 @@ void InputMethod::handleFocusedSurfaceChanged()
+         || seat->textInputV3()->clientSupportsTextInput(client)
+         || m_internalContext->isEnabled();
+ 
++    m_textInputStateUpdated = !ret;
++
+     if (ret != m_activeClientSupportsTextInput) {
+         m_activeClientSupportsTextInput = ret;
+         Q_EMIT activeClientSupportsTextInputChanged();
+@@ -401,6 +413,10 @@ void InputMethod::contentTypeChanged()
+ 
+ void InputMethod::textInputInterfaceV2StateUpdated(quint32 serial, TextInputV2Interface::UpdateReason reason)
+ {
++    if (reason == TextInputV2Interface::UpdateReason::StateEnter || reason == TextInputV2Interface::UpdateReason::StateFull) {
++        textInputStateUpdated();
++    }
++
+     auto t2 = waylandServer()->seat()->textInputV2();
+     auto inputContext = waylandServer()->inputMethod()->context();
+     if (!inputContext) {
+@@ -434,6 +450,9 @@ void InputMethod::textInputInterfaceV3EnabledChanged()
+ {
+     auto t3 = waylandServer()->seat()->textInputV3();
+     refreshActive();
++    if (t3->isEnabled()) {
++        textInputStateUpdated();
++    }
+     if (t3->isEnabled() && t3->implicitShowPanelRequired()) {
+         show();
+     } else {
+@@ -515,7 +534,22 @@ void InputMethod::keysymReceived(quint32 serial, quint32 time, quint32 sym, Keyb
+ 
+ void InputMethod::sendText(const QString &text)
+ {
+-    commitString(m_serial++, text);
++    if (m_textInputStateUpdated) {
++        commitString(m_serial++, text);
++        return;
++    }
++    m_waitingText += text;
++    if (!m_waitingTextTimer.isActive()) {
++        m_waitingTextTimer.start(500ms);
++    }
++}
++
++void InputMethod::textInputStateUpdated()
++{
++    m_textInputStateUpdated = true;
++    if (!m_waitingText.isEmpty()) {
++        m_waitingTextTimer.start(0ms);
++    }
+ }
+ 
+ void InputMethod::commitString(quint32 serial, const QString &text)
+diff --git a/src/inputmethod.h b/src/inputmethod.h
+index 8398e1477c1c880018cc201457c740da7bc05ec2..c05b09a7d569aa767a008aef7bcc6a5eb1091ee4 100644
+--- a/src/inputmethod.h
++++ b/src/inputmethod.h
+@@ -284,6 +284,7 @@ private:
+     void refreshActive();
+     void forwardKeyToEffects(KWin::KeyboardKeyState state, int keyCode, int keySym);
+     void forwardKeySym(int keySym);
++    void textInputStateUpdated();
+ 
+     // buffered till the preedit text is set
+     struct
+@@ -296,6 +297,12 @@ private:
+     // TextInputV3 does not have a flag for this, so we have to handle it in the compositor
+     QString m_pendingText = QString();
+ 
++    // A client that just got focus drops text committed before it has caught up with the
++    // focus change, so text from sendText() waits until it updates its text input state
++    QString m_waitingText;
++    QTimer m_waitingTextTimer;
++    bool m_textInputStateUpdated = true;
++
+     VirtualKeyboardVisibility m_virtualKeyboardVisibility = VirtualKeyboardVisibility::NonMouseInput;
+     quint32 m_serial = 0;
+     QPointer<InputPanelV1Window> m_panel;
+diff --git a/src/org.kde.KWin.xml b/src/org.kde.KWin.xml
+index fd86c36067ca76c64b3f9b1bb479999ed4d37947..78f44132713124d2a48ecd984c408c1696b6b619 100644
+--- a/src/org.kde.KWin.xml
++++ b/src/org.kde.KWin.xml
+@@ -41,6 +41,10 @@
+         <annotation name="org.freedesktop.DBus.Method.NoReply" value="true"/>
+         <arg name="showing" type="b" direction="in"/>
+     </method>
++    <method name="insertText">
++        <annotation name="org.freedesktop.DBus.Method.NoReply" value="true"/>
++        <arg name="text" type="s" direction="in"/>
++    </method>
+     <signal name="showingDesktopChanged">
+         <arg name="showing" type="b" direction="out"/>
+     </signal>
+

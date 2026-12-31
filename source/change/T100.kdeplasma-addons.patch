@@ -1,0 +1,106 @@
+From 5b8f3bbb328a6e093fef6bf69c7b84888c2f1071 Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Tue, 29 Dec 2026 19:27:31 +0000
+Subject: [PATCH] runners/converter: fix units that end with a conversion word
+
+"10 sq in" or "5 cu in" gave no results: the "in" of the inches was
+taken for the conversion word, which left "sq" as the unit. Accept a
+conversion word only when what comes before it is a valid unit.
+---
+diff --git a/runners/converter/autotests/converterrunnertest.cpp b/runners/converter/autotests/converterrunnertest.cpp
+index e434ca7b6573ff8076609a7610faa70782da3266..2e139351beea933541824dfdbad128e41ef7e3ee 100644
+--- a/runners/converter/autotests/converterrunnertest.cpp
++++ b/runners/converter/autotests/converterrunnertest.cpp
+@@ -23,6 +23,7 @@ private Q_SLOTS:
+     void testLettersAndCurrency();
+     void testCurrencyUnitBeforeValue();
+     void testFractionsWithoutSpecifiedTarget();
++    void testConversionWordInUnitWithoutSpecifiedTarget();
+     void testQuery_data();
+     void testQuery();
+     void testInvalidQuery_data();
+@@ -107,6 +108,20 @@ void ConverterRunnerTest::testFractionsWithoutSpecifiedTarget()
+     QCOMPARE(manager->matches().count(), lengthCategory.mostCommonUnits().count() - 1);
+ }
+ 
++/**
++ * Test if a unit that ends with a conversion word gets parsed when there is no target unit
++ */
++void ConverterRunnerTest::testConversionWordInUnitWithoutSpecifiedTarget()
++{
++    Converter converter;
++
++    launchQuery(QStringLiteral("10 sq in"));
++    QCOMPARE(manager->matches().count(), converter.category(KUnitConversion::AreaCategory).mostCommonUnits().count());
++
++    launchQuery(QStringLiteral("5 cu in"));
++    QCOMPARE(manager->matches().count(), converter.category(KUnitConversion::VolumeCategory).mostCommonUnits().count());
++}
++
+ void ConverterRunnerTest::testQuery_data()
+ {
+     QTest::addColumn<QString>("query");
+@@ -127,6 +142,10 @@ void ConverterRunnerTest::testQuery_data()
+     QTest::newRow("test arrow conversion") << QStringLiteral("1m->cm") << QStringLiteral("100 centimeters (cm)");
+     QTest::newRow("test same input unit as conversion word") << QStringLiteral("12 in in ft") << QStringLiteral("1 feet (ft)");
+     QTest::newRow("test same output unit as conversion word") << QStringLiteral("1 ft in in") << QStringLiteral("12 inches (in)");
++    QTest::newRow("test conversion word in input unit") << QStringLiteral("10 sq in to cm2") << QStringLiteral("64.516 square centimeters (cm²)");
++    QTest::newRow("test conversion word in input unit before a symbol")
++        << QStringLiteral("10 sq in > cm2") << QStringLiteral("64.516 square centimeters (cm²)");
++    QTest::newRow("test conversion word in output unit") << QStringLiteral("64.516 cm2 in sq in") << QStringLiteral("10 square inches (in²)");
+     QTest::newRow("test scientific notation") << QStringLiteral("1.2e6cm in km") << QStringLiteral("12 kilometers (km)");
+     QTest::newRow("test negative scientific notation") << QStringLiteral("2.5E-5km=mm") << QStringLiteral("25 millimeters (mm)");
+     QTest::newRow("test scientific notation with the + sign") << QStringLiteral("8e+7mm3 => l") << QStringLiteral("80 liters (l)");
+diff --git a/runners/converter/converterrunner.cpp b/runners/converter/converterrunner.cpp
+index 5b7d565354e1c859bc0376e92544d3d951589ac1..6c43428646891b47182120c5f709895e68e08500 100644
+--- a/runners/converter/converterrunner.cpp
++++ b/runners/converter/converterrunner.cpp
+@@ -207,6 +207,11 @@ std::pair<bool, double> ConverterRunner::getValidatedNumberValue(const QString &
+     }
+ }
+ 
++bool ConverterRunner::isValidUnit(const QString &unit) const
++{
++    return !unit.isEmpty() && (compatibleUnits.contains(unit.toUpper()) || converter->categoryForUnit(unit).id() != KUnitConversion::InvalidCategory);
++}
++
+ std::pair<QStringView, QStringView> ConverterRunner::parseQueryUnits(const QStringView beforeValue, const QStringView afterValue)
+ {
+     if (!beforeValue.isEmpty()) {
+@@ -220,19 +225,14 @@ std::pair<QStringView, QStringView> ConverterRunner::parseQueryUnits(const QStri
+         return {QStringView(), QStringView()};
+     }
+ 
+-    // Searches for a suitable match for the conversion operator
++    // The conversion words can also be a part of the unit (eg. `sq in`), so use the first match that comes after a valid unit
+     QRegularExpressionMatchIterator it = conversionOperatorRegex.globalMatchView(afterValue);
+     while (it.hasNext()) {
+         const auto match = it.next();
+-        if (match.capturedStart() == 0) {
+-            continue;
++        const QStringView inputUnit = afterValue.first(match.capturedStart()).trimmed();
++        if (isValidUnit(inputUnit.toString())) {
++            return {inputUnit, afterValue.sliced(match.capturedEnd()).trimmed()};
+         }
+-
+-        // Continue only if the next match is directly behind this match and is not at the end of the string
+-        if (it.hasNext() && match.capturedEnd() == it.peekNext().capturedStart() && it.peekNext().capturedEnd() != afterValue.length()) {
+-            continue;
+-        }
+-        return {afterValue.first(match.capturedStart()).trimmed(), afterValue.sliced(match.capturedEnd()).trimmed()};
+     }
+ 
+     return {afterValue, QStringView()};
+diff --git a/runners/converter/converterrunner.h b/runners/converter/converterrunner.h
+index e8d88a1d2fbfaa1fa067fa57a5b75578d38a7455..96c378df7b87ab06c2d6f389898906b25aeb432f 100644
+--- a/runners/converter/converterrunner.h
++++ b/runners/converter/converterrunner.h
+@@ -51,6 +51,7 @@ private:
+     const KRunner::Actions actionList;
+     std::pair<bool, double> stringToDouble(const QStringView &value);
+     std::pair<bool, double> getValidatedNumberValue(const QString &value);
++    bool isValidUnit(const QString &unit) const;
+     std::pair<QStringView, QStringView> parseQueryUnits(const QStringView beforeValue, const QStringView afterValue);
+     QList<KUnitConversion::Unit> createResultUnits(QString &outputUnitString, const KUnitConversion::UnitCategory &category);
+ };
+

@@ -1,0 +1,693 @@
+From 22b4640ce902a27797ca7d8417c9dc661cf60970 Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Sat, 21 Nov 2026 18:38:59 +0000
+Subject: [PATCH] kded: allow unlocking gocryptfs vaults with a FIDO2 security key
+
+Vaults could only be unlocked with a typed password. gocryptfs can
+derive the vault key from a FIDO2 security key, so creating and
+importing vaults now offers it, and unlocking asks for a touch and PIN.
+
+BUG: 523610
+---
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 96fcb0a8377798e1f985617b65da09df0d2144d0..df2525b19b9cf51de14b7c632fc7136736aa80c1 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -60,6 +60,7 @@ find_package(KF6 ${KF6_MIN_VERSION} REQUIRED COMPONENTS
+     ItemModels
+     KIO
+     Notifications
++    Pty
+     Service
+ )
+ 
+diff --git a/kded/CMakeLists.txt b/kded/CMakeLists.txt
+index 7a086def0736dfe093fd2401f42363aef795a1d7..1c66fbb8e126d5c628bbbc6cb6954c213e20fddb 100644
+--- a/kded/CMakeLists.txt
++++ b/kded/CMakeLists.txt
+@@ -104,6 +104,7 @@ target_link_libraries(kded_plasmavault
+     KF6::KIOCore
+     KF6::KIOWidgets
+     KF6::Notifications
++    KF6::Pty
+     KF6::Service
+     KSysGuard::ProcessCore
+ )
+diff --git a/kded/engine/backend_p.cpp b/kded/engine/backend_p.cpp
+index a5fbc4b366227e3586c53fbb92e71778e60d2577..ce65285f161a55bf3c05e3362a33054df6a388cd 100644
+--- a/kded/engine/backend_p.cpp
++++ b/kded/engine/backend_p.cpp
+@@ -22,6 +22,18 @@ Backend::~Backend()
+ {
+ }
+ 
++bool Backend::usesSecurityKey(const Device &device) const
++{
++    Q_UNUSED(device);
++    return false;
++}
++
++bool Backend::securityKeyNeedsPin(const Device &device) const
++{
++    Q_UNUSED(device);
++    return false;
++}
++
+ QStringList Backend::availableBackends()
+ {
+     return {QStringLiteral("encfs"), QStringLiteral("cryfs"), QStringLiteral("gocryptfs")};
+diff --git a/kded/engine/backend_p.h b/kded/engine/backend_p.h
+index cf83b7e24c2f788c8598e560288da21b238364ab..3743d16c9b24909c92b6874604cd5f8604915a3b 100644
+--- a/kded/engine/backend_p.h
++++ b/kded/engine/backend_p.h
+@@ -31,6 +31,11 @@ public:
+     virtual bool isOpened(const MountPoint &mountPoint) const = 0;
+     virtual void lockMountPoint(const MountPoint &mountPoint, bool lock) const = 0;
+ 
++    // Whether the vault is unlocked with a FIDO2 security key instead of a
++    // password, and whether the key then also needs its PIN
++    virtual bool usesSecurityKey(const Device &device) const;
++    virtual bool securityKeyNeedsPin(const Device &device) const;
++
+     virtual FutureResult<> initialize(const QString &name, const Device &device, const MountPoint &mountPoint, const Vault::Payload &payload) = 0;
+ 
+     virtual FutureResult<> import(const QString &name, const Device &device, const MountPoint &mountPoint, const Vault::Payload &payload) = 0;
+diff --git a/kded/engine/backends/gocryptfs/gocryptfsbackend.cpp b/kded/engine/backends/gocryptfs/gocryptfsbackend.cpp
+index 61f98555a22ad826a85254687e47fc231e199b29..fd4b3e29eb51e9726573bad810ace50168c27fcb 100644
+--- a/kded/engine/backends/gocryptfs/gocryptfsbackend.cpp
++++ b/kded/engine/backends/gocryptfs/gocryptfsbackend.cpp
+@@ -7,11 +7,17 @@
+ #include "gocryptfsbackend.h"
+ 
+ #include <QDir>
++#include <QJsonArray>
++#include <QJsonDocument>
++#include <QJsonObject>
+ #include <QProcess>
++#include <QStandardPaths>
+ 
+ #include <KConfigGroup>
+ #include <KLocalizedString>
+ #include <KMountPoint>
++#include <KPtyDevice>
++#include <KPtyProcess>
+ #include <KSharedConfig>
+ 
+ #include <algorithm>
+@@ -52,8 +58,44 @@ enum class ExitCode : int {
+ 
+     // fsck found errors
+     FsckError = 26,
++
++    // Talking to the FIDO2 security key failed
++    SecurityKeyError = 31,
+ };
+ 
++static QJsonObject readConfig(const QString &path)
++{
++    QFile config(path);
++    if (!config.open(QIODevice::ReadOnly)) {
++        return {};
++    }
++    return QJsonDocument::fromJson(config.readAll()).object();
++}
++
++static Result<> securityKeyResult(QProcess *process, Result<> (*otherwise)(QProcess *))
++{
++    const auto exitCode = static_cast<ExitCode>(process->exitCode());
++
++    if (process->exitStatus() != QProcess::NormalExit) {
++        return otherwise(process);
++    }
++
++    switch (exitCode) {
++    case ExitCode::WrongPassword:
++        return Result<>::error(Error::BackendError, i18n("This security key cannot unlock the vault."));
++
++    case ExitCode::SecurityKeyError:
++        return Result<>::error(Error::CommandError,
++                               process->property("pinRequested").toBool() ? i18n("Check the PIN and touch the security key when it blinks.")
++                                                                          : i18n("Touch the security key when it blinks, and check that it is the right key."),
++                               process->readAllStandardOutput(),
++                               process->readAllStandardError());
++
++    default:
++        return otherwise(process);
++    }
++}
++
+ GocryptfsBackend::GocryptfsBackend()
+ {
+ }
+@@ -68,11 +110,37 @@ Backend::Ptr GocryptfsBackend::instance()
+ }
+ 
+ FutureResult<> GocryptfsBackend::mount(const Device &device, const MountPoint &mountPoint, const Vault::Payload &payload)
++{
++    const bool useSecurityKey = isInitialized(device) ? usesSecurityKey(device) : payload[KEY_SECURITY_KEY].toBool();
++
++    if (!useSecurityKey) {
++        return mount(device, mountPoint, payload, QString());
++    }
++
++    if (QStandardPaths::findExecutable(QStringLiteral("fido2-token")).isEmpty()) {
++        return errorResult(Error::BackendError, i18n("Using a security key requires the FIDO2 command line tools (fido2-tools) to be installed."));
++    }
++
++    // Use the first security key that is plugged in
++    return makeFuture(process(QStringLiteral("fido2-token"), {QStringLiteral("-L")}, {}), [this, device, mountPoint, payload](QProcess *process) {
++        const auto firstKey = process->readAllStandardOutput().split('\n').constFirst();
++        const auto securityKey = QString::fromLocal8Bit(firstKey.left(firstKey.indexOf(':')));
++
++        if (securityKey.isEmpty()) {
++            return Result<>::error(Error::BackendError, i18n("No security key found. Plug in your security key and try again."));
++        }
++
++        return AsynQt::await(mount(device, mountPoint, payload, securityKey));
++    });
++}
++
++FutureResult<> GocryptfsBackend::mount(const Device &device, const MountPoint &mountPoint, const Vault::Payload &payload, const QString &securityKey)
+ {
+     QDir dir;
+ 
+     const auto password = payload[KEY_PASSWORD].toString();
+     const auto autoLockTimeout = payload[KEY_AUTOLOCKTIMEOUT].toInt();
++    const auto pin = payload[KEY_SECURITY_KEY_PIN].toString();
+ 
+     if (!dir.mkpath(device.data()) || !dir.mkpath(mountPoint.data())) {
+         return errorResult(Error::BackendError, i18n("Failed to create directories, check your permissions"));
+@@ -93,7 +161,13 @@ FutureResult<> GocryptfsBackend::mount(const Device &device, const MountPoint &m
+         arguments << device.data() // cypher data directory
+                   << mountPoint.data(); // mount point
+ 
+-        auto mountProcess = gocryptfs(arguments);
++        auto mountProcess = gocryptfs(arguments, securityKey, pin);
++
++        if (!securityKey.isEmpty()) {
++            return makeFuture(mountProcess, [](QProcess *process) {
++                return securityKeyResult(process, hasProcessFinishedSuccessfully);
++            });
++        }
+ 
+         auto mountResult = makeFuture(mountProcess, hasProcessFinishedSuccessfully);
+ 
+@@ -105,10 +179,13 @@ FutureResult<> GocryptfsBackend::mount(const Device &device, const MountPoint &m
+         // Initialise cipherdir
+         setupMountPoint(mountPoint);
+ 
+-        auto initProcess = gocryptfs({
+-            "-init",
+-            device.data(),
+-        });
++        auto initProcess = gocryptfs(
++            {
++                "-init",
++                device.data(),
++            },
++            securityKey,
++            pin);
+ 
+         auto initResult = makeFuture(initProcess, [this, device, mountPoint, payload](QProcess *process) {
+             auto const exitCode = static_cast<ExitCode>(process->exitCode());
+@@ -126,6 +203,9 @@ FutureResult<> GocryptfsBackend::mount(const Device &device, const MountPoint &m
+             case ExitCode::CannotWriteConfig:
+                 return Result<>::error(Error::BackendError, i18n("Cannot write gocryptfs.conf inside cipher directory, check your permissions."));
+ 
++            case ExitCode::SecurityKeyError:
++                return securityKeyResult(process, hasProcessFinishedSuccessfully);
++
+             default:
+                 return Result<>::error(Error::CommandError,
+                                        i18n("Unable to perform the operation (error code %1).", QString::number((int)exitCode)),
+@@ -135,7 +215,7 @@ FutureResult<> GocryptfsBackend::mount(const Device &device, const MountPoint &m
+         });
+ 
+         // Write password twice (insert and confirm)
+-        for (int i = 0; i < 2; ++i) {
++        for (int i = 0; securityKey.isEmpty() && i < 2; ++i) {
+             initProcess->write(password.toUtf8() + "\n");
+         }
+ 
+@@ -245,6 +325,17 @@ bool GocryptfsBackend::isInitialized(const Device &device) const
+     return gocryptfsConfig.exists();
+ }
+ 
++bool GocryptfsBackend::usesSecurityKey(const Device &device) const
++{
++    return readConfig(getConfigFilePath(device)).value(QLatin1String("FeatureFlags")).toArray().contains(QLatin1String("FIDO2"));
++}
++
++bool GocryptfsBackend::securityKeyNeedsPin(const Device &device) const
++{
++    const auto fido2 = readConfig(getConfigFilePath(device)).value(QLatin1String("FIDO2")).toObject();
++    return fido2.value(QLatin1String("AssertOptions")).toArray().contains(QLatin1String("pin=true"));
++}
++
+ QProcess *GocryptfsBackend::gocryptfs(const QStringList &arguments) const
+ {
+     auto config = KSharedConfig::openConfig(PLASMAVAULT_CONFIG_FILE);
+@@ -269,6 +360,33 @@ bool GocryptfsBackend::isAllowOtherPermitted() const
+     return false;
+ }
+ 
++QProcess *GocryptfsBackend::gocryptfs(const QStringList &arguments, const QString &securityKey, const QString &pin) const
++{
++    if (securityKey.isEmpty()) {
++        return gocryptfs(arguments);
++    }
++
++    auto config = KSharedConfig::openConfig(PLASMAVAULT_CONFIG_FILE);
++    KConfigGroup backendConfig(config, "GocryptfsBackend");
++
++    // fido2-cred and fido2-assert ask for the PIN of the key on the
++    // terminal, so give them one
++    auto result = new KPtyProcess();
++    result->setPtyChannels(KPtyProcess::NoChannels);
++    result->setOutputChannelMode(KProcess::SeparateChannels);
++    result->setProgram(QStringLiteral("gocryptfs"));
++    result->setArguments(QStringList{QStringLiteral("-fido2"), securityKey} + arguments + backendConfig.readEntry("extraMountOptions", QStringList{}));
++
++    QObject::connect(result->pty(), &QIODevice::readyRead, result, [result, pin] {
++        if (result->pty()->readAll().contains("PIN")) {
++            result->setProperty("pinRequested", true);
++            result->pty()->write(pin.toUtf8() + "\n");
++        }
++    });
++
++    return result;
++}
++
+ QString GocryptfsBackend::getConfigFilePath(const Device &device) const
+ {
+     return device.data() + QStringLiteral("/gocryptfs.conf");
+diff --git a/kded/engine/backends/gocryptfs/gocryptfsbackend.h b/kded/engine/backends/gocryptfs/gocryptfsbackend.h
+index 72748b4a3f76085fc3cd7262ed6020eebe96cba8..a45976f91fafe60865097709458c5fc4a751aed9 100644
+--- a/kded/engine/backends/gocryptfs/gocryptfsbackend.h
++++ b/kded/engine/backends/gocryptfs/gocryptfsbackend.h
+@@ -30,11 +30,16 @@ public:
+         return QStringLiteral("gocryptfs");
+     }
+ 
++    bool usesSecurityKey(const Device &device) const override;
++    bool securityKeyNeedsPin(const Device &device) const override;
++
+ protected:
+     FutureResult<> mount(const Device &device, const MountPoint &mountPoint, const Vault::Payload &payload) override;
+ 
+ private:
++    FutureResult<> mount(const Device &device, const MountPoint &mountPoint, const Vault::Payload &payload, const QString &securityKey);
+     QProcess *gocryptfs(const QStringList &arguments) const;
++    QProcess *gocryptfs(const QStringList &arguments, const QString &securityKey, const QString &pin) const;
+     QString getConfigFilePath(const Device &device) const;
+     bool isAllowOtherPermitted() const;
+ };
+diff --git a/kded/engine/vault.cpp b/kded/engine/vault.cpp
+index 8cc9d4e43f91f93d3752bec3bbffc4d7657d825e..024e87238d32e5a4c8eee2d62db2908d655d3d9d 100644
+--- a/kded/engine/vault.cpp
++++ b/kded/engine/vault.cpp
+@@ -284,14 +284,19 @@ public:
+ 
+         // Reading the mount data from the config
+         KConfigGroup vaultConfig(config, device.data());
+-        vaultData.name          = vaultConfig.readEntry(CFG_NAME, name);
+-        vaultData.backendName   = vaultConfig.readEntry(CFG_BACKEND, backendName);
+-        vaultData.activities    = vaultConfig.readEntry(CFG_ACTIVITIES, activities);
+-        vaultData.isOfflineOnly = vaultConfig.readEntry(CFG_OFFLINEONLY, isOfflineOnly);
+-        vaultData.usesFirewallPanicMode = vaultConfig.readEntry(CFG_FIREWALLPANICMODE, usesFirewallPanicMode);
+-        vaultData.autoLockTimeout = vaultConfig.readEntry(CFG_AUTOLOCKTIMEOUT, autoLockTimeout);
++        // When creating or importing, the payload replaces whatever
++        // an earlier failed attempt left in the config
++        const auto readEntry = [&](const char *key, const auto &value) {
++            return payload.isEmpty() ? vaultConfig.readEntry(key, value) : value;
++        };
++        vaultData.name = readEntry(CFG_NAME, name);
++        vaultData.backendName = readEntry(CFG_BACKEND, backendName);
++        vaultData.activities = readEntry(CFG_ACTIVITIES, activities);
++        vaultData.isOfflineOnly = readEntry(CFG_OFFLINEONLY, isOfflineOnly);
++        vaultData.usesFirewallPanicMode = readEntry(CFG_FIREWALLPANICMODE, usesFirewallPanicMode);
++        vaultData.autoLockTimeout = readEntry(CFG_AUTOLOCKTIMEOUT, autoLockTimeout);
+ 
+-        const QString configuredMountPoint = vaultConfig.readEntry(CFG_MOUNT_POINT, mountPoint.data());
++        const QString configuredMountPoint = readEntry(CFG_MOUNT_POINT, mountPoint.data());
+         vaultData.mountPoint = MountPoint(relocateFromOldHome(configuredMountPoint));
+         const QString actualMountPoint = vaultData.mountPoint.data();
+         vaultConfig.writeEntry(CFG_MOUNT_POINT, actualMountPoint);
+@@ -856,7 +861,15 @@ QString Vault::backend() const
+     return d->data->backendName;
+ }
+ 
++bool Vault::usesSecurityKey() const
++{
++    return d->data && d->data->backend->usesSecurityKey(d->device);
++}
+ 
++bool Vault::securityKeyNeedsPin() const
++{
++    return d->data && d->data->backend->securityKeyNeedsPin(d->device);
++}
+ 
+ bool Vault::isBusy() const
+ {
+@@ -899,6 +912,12 @@ VaultInfo Vault::info() const
+ 
+ void Vault::updateStatus()
+ {
++    // A busy vault updates its status when the operation finishes, until
++    // then the mount point must not be locked under it
++    if (isBusy()) {
++        return;
++    }
++
+     d->updateStatus();
+ }
+ 
+diff --git a/kded/engine/vault.h b/kded/engine/vault.h
+index 37339d09948eb2e564d73f471dad7d00e31d2648..1482a9bc4793e63fd7af4aab951c41918ca42df5 100644
+--- a/kded/engine/vault.h
++++ b/kded/engine/vault.h
+@@ -33,6 +33,8 @@ namespace PlasmaVault
+ #define KEY_OFFLINEONLY "vault-offline-only"
+ #define KEY_FIREWALLPANICMODE "vault-firewall-panic-mode"
+ #define KEY_AUTOLOCKTIMEOUT "vault-auto-lock-timeout"
++#define KEY_SECURITY_KEY "vault-security-key"
++#define KEY_SECURITY_KEY_PIN "vault-security-key-pin"
+ 
+ class Vault : public QObject
+ {
+@@ -93,6 +95,9 @@ public Q_SLOTS:
+     Device device() const;
+     QString backend() const;
+ 
++    bool usesSecurityKey() const;
++    bool securityKeyNeedsPin() const;
++
+     MountPoint mountPoint() const;
+     void setMountPoint(const MountPoint &mountPoint);
+ 
+diff --git a/kded/ui/mountdialog.cpp b/kded/ui/mountdialog.cpp
+index 05a2f4e68988a797167ab91ffb3843683b2c7ddf..942ed468a366fe5a982b8d2100dd3e87b69fd204 100644
+--- a/kded/ui/mountdialog.cpp
++++ b/kded/ui/mountdialog.cpp
+@@ -52,6 +52,16 @@ MountDialog::MountDialog(PlasmaVault::Vault *vault)
+     m_ui.formLayout->addRow(QString(), m_errorLabel);
+     m_ui.vaultName->setText(vault->name());
+ 
++    if (vault->usesSecurityKey()) {
++        m_usesSecurityKey = true;
++        m_ui.label->setText(i18n("Plug in your security key to unlock this vault:"));
++        m_ui.pwdLabel->setText(i18n("Key PIN:"));
++
++        const bool needsPin = vault->securityKeyNeedsPin();
++        m_ui.pwdLabel->setVisible(needsPin);
++        m_ui.password->setVisible(needsPin);
++    }
++
+     QStyleOption option;
+     option.initFrom(this);
+     const int iconSize = style()->pixelMetric(QStyle::PM_MessageBoxIconSize, &option, this);
+@@ -67,7 +77,16 @@ void MountDialog::accept()
+     m_ui.password->lineEdit()->setEchoMode(QLineEdit::Password);
+     m_ui.password->lineEdit()->setCursor(Qt::WaitCursor);
+     QString pwd = m_ui.password->password();
+-    auto future = m_vault->open({{KEY_PASSWORD, pwd}});
++
++    if (m_usesSecurityKey) {
++        m_errorLabel->setMessageType(KMessageWidget::Information);
++        m_errorLabel->setIcon(QIcon::fromTheme(QStringLiteral("dialog-information")));
++        m_errorLabel->setText(i18n("Touch your security key when it blinks."));
++        m_errorLabel->removeAction(m_detailsAction);
++        m_errorLabel->setVisible(true);
++    }
++
++    auto future = m_vault->open({{m_usesSecurityKey ? KEY_SECURITY_KEY_PIN : KEY_PASSWORD, pwd}});
+     const auto result = AsynQt::await(future);
+ 
+     unsetCursor();
+@@ -81,6 +100,8 @@ void MountDialog::accept()
+         m_ui.password->lineEdit()->setText({});
+         m_ui.password->lineEdit()->setFocus();
+ 
++        m_errorLabel->setMessageType(KMessageWidget::Error);
++        m_errorLabel->setIcon(QIcon::fromTheme("dialog-error"));
+         m_errorLabel->setText(i18n("Failed to unlock: %1", m_lastError.message()));
+         m_errorLabel->setVisible(true);
+ 
+diff --git a/kded/ui/mountdialog.h b/kded/ui/mountdialog.h
+index 3e6b383f8ec789740c5ec590b3d8a127ff84a8f6..2d734ff7110c5ec93eec042713e03bea1c25fab9 100644
+--- a/kded/ui/mountdialog.h
++++ b/kded/ui/mountdialog.h
+@@ -35,6 +35,7 @@ private:
+     KMessageWidget *m_errorLabel;
+     QAction *m_detailsAction;
+     PlasmaVault::Error m_lastError;
++    bool m_usesSecurityKey = false;
+ };
+ 
+ #endif
+diff --git a/kded/ui/passwordchooserwidget.cpp b/kded/ui/passwordchooserwidget.cpp
+index a89f8d928fcae2e5e38a5b4fe53614df361de753..72726731a139bd99eccc8c254dd31d7e8bc354ba 100644
+--- a/kded/ui/passwordchooserwidget.cpp
++++ b/kded/ui/passwordchooserwidget.cpp
+@@ -8,22 +8,46 @@
+ 
+ #include "ui_passwordchooserwidget.h"
+ 
++#include <KLocalizedString>
++
+ class PasswordChooserWidget::Private
+ {
+ public:
+     Ui::PasswordChooserWidget ui;
+ };
+ 
+-PasswordChooserWidget::PasswordChooserWidget()
++PasswordChooserWidget::PasswordChooserWidget(bool allowSecurityKey)
+     : DialogDsl::DialogModule(false)
+     , d(new Private())
+ {
+     d->ui.setupUi(this);
+ 
+-    connect(d->ui.editPassword, &KNewPasswordWidget::passwordStatusChanged, this, [&] {
++    d->ui.unlockMethod->setVisible(allowSecurityKey);
++    d->ui.editPin->lineEdit()->setPlaceholderText(i18n("Only if the key has a PIN"));
++
++    auto updateValidity = [this] {
++        if (d->ui.radioSecurityKey->isChecked()) {
++            setIsValid(true);
++            return;
++        }
++
+         const auto status = d->ui.editPassword->passwordStatus();
+-        setIsValid(status == KNewPasswordWidget::StrongPassword || status == KNewPasswordWidget::WeakPassword);
+-    });
++        setIsValid(!d->ui.editPassword->password().isEmpty() && (status == KNewPasswordWidget::StrongPassword || status == KNewPasswordWidget::WeakPassword));
++    };
++
++    auto updateUnlockMethod = [this, updateValidity] {
++        const bool useSecurityKey = d->ui.radioSecurityKey->isChecked();
++        d->ui.label->setVisible(!useSecurityKey);
++        d->ui.editPassword->setVisible(!useSecurityKey);
++        d->ui.securityKeyLabel->setVisible(useSecurityKey);
++        d->ui.securityKeyPin->setVisible(useSecurityKey);
++        updateValidity();
++    };
++
++    connect(d->ui.editPassword, &KNewPasswordWidget::passwordStatusChanged, this, updateValidity);
++    connect(d->ui.radioSecurityKey, &QRadioButton::toggled, this, updateUnlockMethod);
++
++    updateUnlockMethod();
+ }
+ 
+ PasswordChooserWidget::~PasswordChooserWidget()
+@@ -32,6 +56,10 @@ PasswordChooserWidget::~PasswordChooserWidget()
+ 
+ PlasmaVault::Vault::Payload PasswordChooserWidget::fields() const
+ {
++    if (d->ui.radioSecurityKey->isChecked()) {
++        return {{KEY_SECURITY_KEY, true}, {KEY_SECURITY_KEY_PIN, d->ui.editPin->password()}};
++    }
++
+     return {{KEY_PASSWORD, d->ui.editPassword->password()}};
+ }
+ 
+diff --git a/kded/ui/passwordchooserwidget.h b/kded/ui/passwordchooserwidget.h
+index cd9969de28db05cf6c9396302b2ae626ef29c987..ebe3dc8381f33b8169bfb661eb9a8918b9ca57cd 100644
+--- a/kded/ui/passwordchooserwidget.h
++++ b/kded/ui/passwordchooserwidget.h
+@@ -14,7 +14,7 @@ class PasswordChooserWidget : public DialogDsl::DialogModule
+     Q_OBJECT
+ 
+ public:
+-    PasswordChooserWidget();
++    explicit PasswordChooserWidget(bool allowSecurityKey = false);
+     ~PasswordChooserWidget() override;
+ 
+     PlasmaVault::Vault::Payload fields() const override;
+@@ -24,10 +24,10 @@ private:
+     QScopedPointer<Private> d;
+ };
+ 
+-inline DialogDsl::ModuleFactory passwordChooser()
++inline DialogDsl::ModuleFactory passwordChooser(bool allowSecurityKey = false)
+ {
+     return [=] {
+-        return new PasswordChooserWidget();
++        return new PasswordChooserWidget(allowSecurityKey);
+     };
+ }
+ 
+diff --git a/kded/ui/passwordchooserwidget.ui b/kded/ui/passwordchooserwidget.ui
+index 5b0f25c177c258b6e8cdfb1793ec2292e01322a2..8bc114ad10645bcce3db49be925d4838dc8ea1ab 100644
+--- a/kded/ui/passwordchooserwidget.ui
++++ b/kded/ui/passwordchooserwidget.ui
+@@ -16,6 +16,55 @@ SPDX-License-Identifier: GPL-2.0-only OR GPL-3.0-only OR LicenseRef-KDE-Accepted
+    </rect>
+   </property>
+   <layout class="QVBoxLayout" name="verticalLayout">
++   <item>
++    <widget class="QWidget" name="unlockMethod" native="true">
++     <layout class="QHBoxLayout" name="unlockMethodLayout">
++      <property name="leftMargin">
++       <number>0</number>
++      </property>
++      <property name="topMargin">
++       <number>0</number>
++      </property>
++      <property name="rightMargin">
++       <number>0</number>
++      </property>
++      <property name="bottomMargin">
++       <number>0</number>
++      </property>
++      <item>
++       <widget class="QLabel" name="unlockMethodLabel">
++        <property name="text">
++         <string>Unlock with:</string>
++        </property>
++       </widget>
++      </item>
++      <item>
++       <widget class="QRadioButton" name="radioPassword">
++        <property name="text">
++         <string>Password</string>
++        </property>
++        <property name="checked">
++         <bool>true</bool>
++        </property>
++       </widget>
++      </item>
++      <item>
++       <widget class="QRadioButton" name="radioSecurityKey">
++        <property name="text">
++         <string>FIDO2 security key</string>
++        </property>
++       </widget>
++      </item>
++      <item>
++       <spacer name="unlockMethodSpacer">
++        <property name="orientation">
++         <enum>Qt::Horizontal</enum>
++        </property>
++       </spacer>
++      </item>
++     </layout>
++    </widget>
++   </item>
+    <item>
+     <widget class="QLabel" name="label">
+      <property name="text">
+@@ -29,6 +78,54 @@ SPDX-License-Identifier: GPL-2.0-only OR GPL-3.0-only OR LicenseRef-KDE-Accepted
+    <item>
+     <widget class="KNewPasswordWidget" name="editPassword"/>
+    </item>
++   <item>
++    <widget class="QLabel" name="securityKeyLabel">
++     <property name="text">
++      <string>Plug in your security key. You will need to touch it a few times while the vault is created, and every time you unlock it. If you lose the key, there is no way to unlock the vault and your data is as good as gone.</string>
++     </property>
++     <property name="wordWrap">
++      <bool>true</bool>
++     </property>
++    </widget>
++   </item>
++   <item>
++    <widget class="QWidget" name="securityKeyPin" native="true">
++     <layout class="QFormLayout" name="securityKeyPinLayout">
++      <property name="leftMargin">
++       <number>0</number>
++      </property>
++      <property name="topMargin">
++       <number>0</number>
++      </property>
++      <property name="rightMargin">
++       <number>0</number>
++      </property>
++      <property name="bottomMargin">
++       <number>0</number>
++      </property>
++      <item row="0" column="0">
++       <widget class="QLabel" name="pinLabel">
++        <property name="text">
++         <string>Key PIN:</string>
++        </property>
++        <property name="buddy">
++         <cstring>editPin</cstring>
++        </property>
++       </widget>
++      </item>
++      <item row="0" column="1">
++       <widget class="KPasswordLineEdit" name="editPin"/>
++      </item>
++     </layout>
++    </widget>
++   </item>
++   <item>
++    <spacer name="verticalSpacer">
++     <property name="orientation">
++      <enum>Qt::Vertical</enum>
++     </property>
++    </spacer>
++   </item>
+   </layout>
+  </widget>
+  <customwidgets>
+@@ -37,6 +134,11 @@ SPDX-License-Identifier: GPL-2.0-only OR GPL-3.0-only OR LicenseRef-KDE-Accepted
+    <extends>QWidget</extends>
+    <header>knewpasswordwidget.h</header>
+   </customwidget>
++  <customwidget>
++   <class>KPasswordLineEdit</class>
++   <extends>QWidget</extends>
++   <header>kpasswordlineedit.h</header>
++  </customwidget>
+  </customwidgets>
+  <resources/>
+  <connections/>
+diff --git a/kded/ui/vaultcreationwizard.cpp b/kded/ui/vaultcreationwizard.cpp
+index 34ab5d2cf9c086cfcabda328f7f43d7174331d18..4eeb3244b48327e2b8bec5b2a888e8ce126d5e04 100644
+--- a/kded/ui/vaultcreationwizard.cpp
++++ b/kded/ui/vaultcreationwizard.cpp
+@@ -33,7 +33,7 @@ class VaultCreationWizard::Private : public WBASE(VaultCreationWizard)
+ {
+ public:
+     Logic logic{{"gocryptfs" / i18n("gocryptfs"),
+-                 {step{passwordChooser()},
++                 {step{passwordChooser(true)},
+                   step{directoryPairChooser(DirectoryPairChooserWidget::AutoFillPaths | DirectoryPairChooserWidget::ShowDevicePicker
+                                             | DirectoryPairChooserWidget::ShowMountPointPicker | DirectoryPairChooserWidget::RequireEmptyDevice
+                                             | DirectoryPairChooserWidget::RequireEmptyMountPoint)},
+diff --git a/kded/ui/vaultimportingwizard.cpp b/kded/ui/vaultimportingwizard.cpp
+index f495121e82db6151a58789a3064ec1a5a9ae8094..119c560f3f009dbec265fba9026f0ed7930520aa 100644
+--- a/kded/ui/vaultimportingwizard.cpp
++++ b/kded/ui/vaultimportingwizard.cpp
+@@ -48,7 +48,7 @@ public:
+                 {"gocryptfs" / i18n("gocryptfs"),
+                  {step{directoryPairChooser(DirectoryPairChooserWidget::ShowDevicePicker | DirectoryPairChooserWidget::ShowMountPointPicker
+                                             | DirectoryPairChooserWidget::RequireExistingDevice | DirectoryPairChooserWidget::RequireEmptyMountPoint)},
+-                  step{passwordChooser()},
++                  step{passwordChooser(true)},
+                   step{activitiesChooser(), offlineOnlyChooser(), autoLockChooser()}}}};
+ 
+     Private(VaultImportingWizard *parent)
+

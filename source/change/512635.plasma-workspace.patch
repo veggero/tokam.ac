@@ -1,0 +1,82 @@
+From 050ae6e6f8caa145b03efa89b17ae3e81124d03b Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Thu, 24 Dec 2026 16:14:46 +0000
+Subject: [PATCH] freespacenotifier: don't keep automounted partitions mounted forever
+
+Checking free space every minute goes through the mount point, which
+resets the idle timer of autofs mounts like systemd's /boot and /efi
+automounts, so they never got unmounted. Check those only when mounted.
+
+BUG: 512635
+---
+diff --git a/freespacenotifier/freespacenotifier.cpp b/freespacenotifier/freespacenotifier.cpp
+index aa2f94893627ff60406e2dc71a9c2a38317bb194..bcc133a534f5db71d64798f2d59f76fbfdbe5ff3 100644
+--- a/freespacenotifier/freespacenotifier.cpp
++++ b/freespacenotifier/freespacenotifier.cpp
+@@ -34,15 +34,17 @@
+ 
+ #include "settings.h"
+ 
+-FreeSpaceNotifier::FreeSpaceNotifier(const QString &udi, const QString &path, const KLocalizedString &notificationText, QObject *parent)
++FreeSpaceNotifier::FreeSpaceNotifier(const QString &udi, const QString &path, const KLocalizedString &notificationText, bool checkPeriodically, QObject *parent)
+     : QObject(parent)
+     , m_udi(udi)
+     , m_path(path)
+     , m_notificationText(notificationText)
+ {
+     checkFreeDiskSpace();
+-    connect(&m_timer, &QTimer::timeout, this, &FreeSpaceNotifier::checkFreeDiskSpace);
+-    m_timer.start(std::chrono::minutes(1));
++    if (checkPeriodically) {
++        connect(&m_timer, &QTimer::timeout, this, &FreeSpaceNotifier::checkFreeDiskSpace);
++        m_timer.start(std::chrono::minutes(1));
++    }
+ }
+ 
+ FreeSpaceNotifier::~FreeSpaceNotifier()
+diff --git a/freespacenotifier/freespacenotifier.h b/freespacenotifier/freespacenotifier.h
+index e4206d27eee3e95e5758777426ebf9167489b5d1..aabbdcf3a9f463315c3bff24bb57b55d011386a8 100644
+--- a/freespacenotifier/freespacenotifier.h
++++ b/freespacenotifier/freespacenotifier.h
+@@ -22,7 +22,11 @@ class FreeSpaceNotifier : public QObject
+     Q_OBJECT
+ 
+ public:
+-    explicit FreeSpaceNotifier(const QString &udi, const QString &path, const KLocalizedString &notificationText, QObject *parent = nullptr);
++    explicit FreeSpaceNotifier(const QString &udi,
++                               const QString &path,
++                               const KLocalizedString &notificationText,
++                               bool checkPeriodically,
++                               QObject *parent = nullptr);
+     ~FreeSpaceNotifier() override;
+ 
+ Q_SIGNALS:
+diff --git a/freespacenotifier/module.cpp b/freespacenotifier/module.cpp
+index 3401819164e2c47867137804b900d5994eb3d77a..306e1be5b450c4dd42ec30a0f9cf5d68387a1b13 100644
+--- a/freespacenotifier/module.cpp
++++ b/freespacenotifier/module.cpp
+@@ -22,6 +22,8 @@
+ #include <QFile>
+ #include <QtConcurrent>
+ 
++#include <algorithm>
++
+ #include "kded_interface.h"
+ 
+ #include "ui_freespacenotifier_prefs_base.h"
+@@ -125,7 +127,13 @@ void FreeSpaceNotifierModule::startTracking(const QString &udi)
+     } else if (access->filePath() == QDir::homePath()) {
+         message = ki18n("Your Home folder is running out of disk space; %1 MiB of space remaining (%2%).");
+     }
+-    auto *notifier = new FreeSpaceNotifier(udi, access->filePath(), message, this);
++    // Checking an automounted file system every minute would keep it from ever being unmounted when idle,
++    // so it is only checked when it gets mounted
++    const KMountPoint::List mountPoints = KMountPoint::currentMountPoints();
++    const bool automounted = std::ranges::any_of(mountPoints, [access](const KMountPoint::Ptr &mountPoint) {
++        return mountPoint->mountType() == QLatin1String("autofs") && mountPoint->mountPoint() == access->filePath();
++    });
++    auto *notifier = new FreeSpaceNotifier(udi, access->filePath(), message, !automounted, this);
+     connect(notifier, &FreeSpaceNotifier::configureRequested, this, &FreeSpaceNotifierModule::showConfiguration);
+     m_notifiers.insert(udi, notifier);
+ }
+

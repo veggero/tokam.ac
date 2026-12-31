@@ -1,0 +1,108 @@
+From 53479fc1ce743ef69d56c3443a4b89e2e12fdd24 Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Wed, 09 Dec 2026 15:37:31 +0000
+Subject: [PATCH] applets/systemtray: Match background apps to tray icons by Flatpak id
+
+The background app entry was only hidden when the portal listed the
+exact Flatpak instance that owns the tray icon, which fails for apps
+started before the portal or run as several instances, so match the id.
+
+BUG: 529886
+---
+diff --git a/applets/systemtray/statusnotifieritemsource.cpp b/applets/systemtray/statusnotifieritemsource.cpp
+index fb0302a81854e8cec23290c5e9309ad5f7e10aaa..1614b69b3987d6b26498e834b10ae2d23f6ed6a8 100644
+--- a/applets/systemtray/statusnotifieritemsource.cpp
++++ b/applets/systemtray/statusnotifieritemsource.cpp
+@@ -135,6 +135,7 @@ StatusNotifierItemSource::StatusNotifierItemSource(const QString &notifierItemId
+         const QSettings flatpakInfo(flatpakInfoPath, QSettings::IniFormat);
+         const auto instance = flatpakInfo.value("Instance/instance-id").toString();
+         m_flatpakInstance = instance;
++        m_flatpakAppId = flatpakInfo.value("Application/name").toString();
+         if (!instance.isEmpty()) {
+             qCDebug(SYSTEM_TRAY) << "StatusNotifierItem" << notifierItemId << "is a flatpak" << instance;
+             m_flatpakRoot = "/proc/"_L1 + QString::number(pid.value()) + "/root"_L1;
+@@ -656,4 +657,9 @@ QString StatusNotifierItemSource::flatpakInstance() const
+     return m_flatpakInstance;
+ }
+ 
++QString StatusNotifierItemSource::flatpakAppId() const
++{
++    return m_flatpakAppId;
++}
++
+ #include "moc_statusnotifieritemsource.cpp"
+diff --git a/applets/systemtray/statusnotifieritemsource.h b/applets/systemtray/statusnotifieritemsource.h
+index 76889c76f7cd8c2a29f0eab8852b82758a490312..65d4a4945d748e64f61a5bc772b853802da0ac95 100644
+--- a/applets/systemtray/statusnotifieritemsource.h
++++ b/applets/systemtray/statusnotifieritemsource.h
+@@ -49,6 +49,7 @@ public:
+     QString toolTipTitle() const;
+     QString windowId() const;
+     QString flatpakInstance() const;
++    QString flatpakAppId() const;
+ 
+ Q_SIGNALS:
+     void contextMenuReady(QMenu *menu);
+@@ -99,4 +100,5 @@ private:
+     QString m_windowId;
+     QString m_flatpakInstance;
+     QString m_flatpakRoot;
++    QString m_flatpakAppId;
+ };
+diff --git a/applets/systemtray/systemtraymodel.cpp b/applets/systemtray/systemtraymodel.cpp
+index 1d7cca485071f0dff1e64c855eb69c7223bf8e02..11f11b574f9da0a6eb38527744a48294736b55ad 100644
+--- a/applets/systemtray/systemtraymodel.cpp
++++ b/applets/systemtray/systemtraymodel.cpp
+@@ -734,9 +734,10 @@ BackgroundAppsFilteredModel::BackgroundAppsFilteredModel(BackgroundAppsModel *so
+     : QSortFilterProxyModel(parent)
+ {
+     connect(StatusNotifierItemHost::self(), &StatusNotifierItemHost::itemAdded, this, [this](const QString &item) {
+-        if (auto instance = StatusNotifierItemHost::self()->itemForService(item)->flatpakInstance(); !instance.isEmpty()) {
++        auto source = StatusNotifierItemHost::self()->itemForService(item);
++        if (auto instance = source->flatpakInstance(); !instance.isEmpty()) {
+             beginFilterChange();
+-            m_flatpaksWithSni.push_back({.flatpakInstance = instance, .sniId = item});
++            m_flatpaksWithSni.push_back({.flatpakInstance = instance, .flatpakAppId = source->flatpakAppId(), .sniId = item});
+             endFilterChange();
+         }
+     });
+@@ -749,8 +750,9 @@ BackgroundAppsFilteredModel::BackgroundAppsFilteredModel(BackgroundAppsModel *so
+     });
+     const auto registeredSnis = StatusNotifierItemHost::self()->services();
+     for (const auto &service : registeredSnis) {
+-        if (auto instance = StatusNotifierItemHost::self()->itemForService(service)->flatpakInstance(); !instance.isEmpty()) {
+-            m_flatpaksWithSni.push_back({.flatpakInstance = instance, .sniId = service});
++        auto source = StatusNotifierItemHost::self()->itemForService(service);
++        if (auto instance = source->flatpakInstance(); !instance.isEmpty()) {
++            m_flatpaksWithSni.push_back({.flatpakInstance = instance, .flatpakAppId = source->flatpakAppId(), .sniId = service});
+         }
+     }
+     setSourceModel(sourceModel);
+@@ -758,9 +760,11 @@ BackgroundAppsFilteredModel::BackgroundAppsFilteredModel(BackgroundAppsModel *so
+ 
+ bool BackgroundAppsFilteredModel::filterAcceptsRow(int source_row, const QModelIndex &source_parent) const
+ {
+-    auto instances = sourceModel()->index(source_row, 0, source_parent).data(static_cast<int>(BackgroundAppsModel::Role::FlatpakInstances)).toStringList();
+-    return std::ranges::none_of(m_flatpaksWithSni, [&instances](const Info &info) {
+-        return instances.contains(info.flatpakInstance);
++    const auto index = sourceModel()->index(source_row, 0, source_parent);
++    const auto instances = index.data(static_cast<int>(BackgroundAppsModel::Role::FlatpakInstances)).toStringList();
++    const auto appId = index.data(static_cast<int>(BaseModel::BaseRole::ItemId)).toString();
++    return std::ranges::none_of(m_flatpaksWithSni, [&instances, &appId](const Info &info) {
++        return instances.contains(info.flatpakInstance) || (!info.flatpakAppId.isEmpty() && info.flatpakAppId == appId);
+     });
+ }
+ 
+diff --git a/applets/systemtray/systemtraymodel.h b/applets/systemtray/systemtraymodel.h
+index f0bb56f23f20d1605efdb7786adab8c189bbd009..8e773838f14ab2e670a67d7d812f3dc8c44433d4 100644
+--- a/applets/systemtray/systemtraymodel.h
++++ b/applets/systemtray/systemtraymodel.h
+@@ -196,6 +196,7 @@ public:
+ private:
+     struct Info {
+         QString flatpakInstance;
++        QString flatpakAppId;
+         QString sniId;
+     };
+     QList<Info> m_flatpaksWithSni;
+

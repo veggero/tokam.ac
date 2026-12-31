@@ -1,0 +1,176 @@
+From 9343a64e4278ad46954969336bd6fb3bbad8cdde Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Thu, 24 Dec 2026 16:07:08 +0000
+Subject: [PATCH] shell: keep desktop and panel views while all screens are gone
+
+When every output disappears at once, as on a VT switch since KWin 6.8,
+the shell destroyed all desktop and panel views and rebuilt them once
+outputs were back. Removed views are now kept hidden and reused then.
+
+BUG: 527597
+---
+diff --git a/shell/shellcorona.cpp b/shell/shellcorona.cpp
+index 4a8fda3e14e95dafc65d37e3c9e74c081d2cdd87..97ef6b1105fa2b8c08b6ba0bb0d1adbc2476e626 100644
+--- a/shell/shellcorona.cpp
++++ b/shell/shellcorona.cpp
+@@ -165,6 +165,9 @@ void ShellCorona::init()
+     m_waitingPanelsTimer.setInterval(250ms);
+     connect(&m_waitingPanelsTimer, &QTimer::timeout, this, &ShellCorona::createWaitingPanels);
+ 
++    m_parkedViewsTimer.setSingleShot(true);
++    connect(&m_parkedViewsTimer, &QTimer::timeout, this, &ShellCorona::destroyParkedViews);
++
+     connect(this, &Corona::containmentAdded, this, [this](Plasma::Containment *cont) {
+         if (cont->containmentType() == Plasma::Containment::Panel || cont->containmentType() == Plasma::Containment::CustomPanel) {
+             connect(cont, &QObject::destroyed, this, &ShellCorona::panelContainmentDestroyed);
+@@ -1160,6 +1163,7 @@ void ShellCorona::destroyDesktopsAndPanels()
+     // First clear the members, then delete them.
+     auto desktopViewForScreen = std::move(m_desktopViewForScreen);
+     qDeleteAll(desktopViewForScreen);
++    qDeleteAll(std::exchange(m_parkedDesktopViews, {}));
+     for (const auto panelViews = std::move(m_additionalPanelViews); auto panelView : panelViews) {
+         panelView->disconnect(this);
+         delete panelView;
+@@ -1168,6 +1172,12 @@ void ShellCorona::destroyDesktopsAndPanels()
+         panelView->disconnect(this);
+         delete panelView;
+     }
++    for (const auto panelViews = std::exchange(m_parkedPanelViews, {}); PanelView *panelView : panelViews) {
++        if (panelView) {
++            panelView->disconnect(this);
++            delete panelView;
++        }
++    }
+ 
+     m_waitingPanels.clear();
+ }
+@@ -1598,9 +1608,9 @@ void ShellCorona::removeDesktop(DesktopView *desktopView)
+         PanelView *panelView = it.value();
+ 
+         if (panelView->containment()->screen() == screenId) {
+-            m_waitingPanels << panelView->containment();
+             it.remove();
+-            panelView->destroy();
++            panelView->setVisible(false);
++            m_parkedPanelViews << panelView;
+             if (m_screensWithUiReady.contains(screenId)) {
+                 m_screensWithUiReady.remove(screenId);
+                 if (wasReady) {
+@@ -1611,11 +1621,25 @@ void ShellCorona::removeDesktop(DesktopView *desktopView)
+         }
+     }
+ 
+-    desktopView->destroy();
++    desktopView->setVisible(false);
++    m_parkedDesktopViews << desktopView;
+ 
+     checkAllDesktopsUiReady();
+ }
+ 
++void ShellCorona::destroyParkedViews()
++{
++    for (PanelView *panelView : std::exchange(m_parkedPanelViews, {})) {
++        if (panelView) {
++            m_waitingPanels << panelView->containment();
++            panelView->destroy();
++        }
++    }
++    for (DesktopView *desktopView : std::exchange(m_parkedDesktopViews, {})) {
++        desktopView->destroy();
++    }
++}
++
+ PanelView *ShellCorona::panelView(Plasma::Containment *containment) const
+ {
+     return m_panelViews.value(containment);
+@@ -1791,9 +1815,16 @@ void ShellCorona::handleScreenOrderChanged(QList<QScreen *> screens)
+ 
+     m_screenReorderInProgress = true;
+ 
+-    // First: reassign existing views if applicable, otherwise remove them
++    // First: reassign existing and parked views if applicable, otherwise remove them
+     auto allDesktops = m_desktopViewForScreen.values();
+     m_desktopViewForScreen.clear();
++    for (DesktopView *v : std::exchange(m_parkedDesktopViews, {})) {
++        if (v->containment()) {
++            allDesktops << v;
++        } else {
++            v->destroy();
++        }
++    }
+     for (auto *v : allDesktops) {
+         const int screenNumber = v->containment()->screen();
+         if (screenNumber >= 0 && screenNumber < screens.count()) {
+@@ -1808,6 +1839,16 @@ void ShellCorona::handleScreenOrderChanged(QList<QScreen *> screens)
+     // Doing it here as m_panelViews might already have been modified by the step before
+     auto allPanels = m_panelViews.values();
+     m_panelViews.clear();
++    for (PanelView *v : std::exchange(m_parkedPanelViews, {})) {
++        if (!v) {
++            continue;
++        }
++        if (v->containment()) {
++            allPanels << v;
++        } else {
++            v->destroy();
++        }
++    }
+     for (auto *v : allPanels) {
+         const int screenNumber = v->containment()->screen();
+         if (screenNumber >= 0 && screenNumber < screens.count()) {
+@@ -1815,8 +1856,8 @@ void ShellCorona::handleScreenOrderChanged(QList<QScreen *> screens)
+             v->setVisible(true);
+             m_panelViews[v->containment()] = v;
+         } else {
+-            m_waitingPanels << v->containment();
+-            v->destroy();
++            v->setVisible(false);
++            m_parkedPanelViews << v;
+         }
+     }
+ 
+@@ -1827,6 +1868,13 @@ void ShellCorona::handleScreenOrderChanged(QList<QScreen *> screens)
+         }
+     }
+ 
++    // All screens can go away for a while (e.g. on a VT switch), keep their views until screens are back
++    if (screens.isEmpty()) {
++        m_parkedViewsTimer.stop();
++    } else if (!m_parkedDesktopViews.isEmpty() || !m_parkedPanelViews.isEmpty()) {
++        m_parkedViewsTimer.start();
++    }
++
+     m_screenReorderInProgress = false;
+     Q_EMIT screenOrderChanged(screens);
+ 
+diff --git a/shell/shellcorona.h b/shell/shellcorona.h
+index b93e64b0dacfe9ad0f25157460db902726088bad..ae9bd678eb84bb659602a8cc4400c2eebfd1314f 100644
+--- a/shell/shellcorona.h
++++ b/shell/shellcorona.h
+@@ -127,6 +127,7 @@ public:
+     Plasma::Containment *setContainmentTypeForScreen(uint screen, const QString &plugin);
+ 
+     void removeDesktop(DesktopView *desktopView);
++    void destroyParkedViews();
+ 
+     /**
+      * @returns a new containment associated with the specified @p activity and @p screen.
+@@ -387,6 +388,9 @@ private:
+     QList<QPointer<Plasma::Containment>> m_waitingPanels;
+     // Where addPanel() puts the next panel, instead of a free edge of the active screen
+     std::optional<std::pair<QScreen *, Plasma::Types::Location>> m_nextPanelPlacement;
++    // Hidden views of removed screens, reused if the screens come back before they are destroyed
++    QList<DesktopView *> m_parkedDesktopViews;
++    QList<QPointer<PanelView>> m_parkedPanelViews;
+     QHash<QString, QString> m_activityContainmentPlugins;
+     QAction *m_addPanelAction;
+     std::unique_ptr<QMenu> m_addPanelsMenu;
+@@ -396,6 +400,7 @@ private:
+     bool m_editModeShowedDesktop = false;
+ 
+     QTimer m_waitingPanelsTimer;
++    QTimer m_parkedViewsTimer;
+     QTimer m_appConfigSyncTimer;
+ 
+     // For getting the active window on Wayland
+

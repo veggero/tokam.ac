@@ -1,0 +1,119 @@
+From 3c5e0a488ed8e5eb3bba578ae7486ffdf99b1a77 Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Sat, 21 Nov 2026 13:21:20 +0000
+Subject: [PATCH] applets/systemtray: load "Always shown" D-Bus activated applets
+
+Applets like Media Player were only loaded while their D-Bus service was
+running, so setting them to "Always shown" did nothing until a player
+appeared. Now such applets are also loaded whenever they're always shown.
+
+BUG: 444710
+---
+diff --git a/applets/systemtray/dbusserviceobserver.cpp b/applets/systemtray/dbusserviceobserver.cpp
+index 70f5058592a1d3c4613fe30d44d9a06e8d33b98c..b249ca9f7880893c07b755df2197f53440bb925e 100644
+--- a/applets/systemtray/dbusserviceobserver.cpp
++++ b/applets/systemtray/dbusserviceobserver.cpp
+@@ -83,6 +83,11 @@ bool DBusServiceObserver::isDBusActivable(const QString &pluginId)
+     return m_dbusActivatableTasks.contains(pluginId);
+ }
+ 
++bool DBusServiceObserver::isServiceRunning(const QString &pluginId) const
++{
++    return m_dbusServiceCounts.value(pluginId) > 0;
++}
++
+ /* Loading and unloading Plasmoids when dbus services come and go
+  *
+  * This works as follows:
+diff --git a/applets/systemtray/dbusserviceobserver.h b/applets/systemtray/dbusserviceobserver.h
+index 8a098b36d5e9bfe18238c6233943fd2094174d59..90cc4a25dec038151a31177beb4d961bbeee6a69 100644
+--- a/applets/systemtray/dbusserviceobserver.h
++++ b/applets/systemtray/dbusserviceobserver.h
+@@ -28,6 +28,7 @@ public:
+     void registerPlugin(const KPluginMetaData &pluginMetaData);
+     void unregisterPlugin(const QString &pluginId);
+     bool isDBusActivable(const QString &pluginId);
++    bool isServiceRunning(const QString &pluginId) const;
+ 
+ Q_SIGNALS:
+     void serviceStarted(const QString &pluginId);
+diff --git a/applets/systemtray/plasmoidregistry.cpp b/applets/systemtray/plasmoidregistry.cpp
+index 89e71254496178286ad1e48078d7c74163e819b4..4bc563ce5d4d629a83ea25ab089d52fae8de275c 100644
+--- a/applets/systemtray/plasmoidregistry.cpp
++++ b/applets/systemtray/plasmoidregistry.cpp
+@@ -22,7 +22,11 @@ PlasmoidRegistry::PlasmoidRegistry(SystemTraySettings *settings, QObject *parent
+     , m_dbusObserver(new DBusServiceObserver(settings, this))
+ {
+     connect(m_dbusObserver, &DBusServiceObserver::serviceStarted, this, &PlasmoidRegistry::plasmoidEnabled);
+-    connect(m_dbusObserver, &DBusServiceObserver::serviceStopped, this, &PlasmoidRegistry::plasmoidStopped);
++    connect(m_dbusObserver, &DBusServiceObserver::serviceStopped, this, [this](const QString &pluginId) {
++        if (!m_settings->shownItems().contains(pluginId)) {
++            Q_EMIT plasmoidStopped(pluginId);
++        }
++    });
+ }
+ 
+ void PlasmoidRegistry::init()
+@@ -47,6 +51,7 @@ void PlasmoidRegistry::init()
+                                           SLOT(packageUninstalled(QString)));
+ 
+     connect(m_settings, &SystemTraySettings::enabledPluginsChanged, this, &PlasmoidRegistry::onEnabledPluginsChanged);
++    connect(m_settings, &SystemTraySettings::configurationChanged, this, &PlasmoidRegistry::onConfigurationChanged);
+ 
+     for (const auto &info : Plasma::PluginLoader::self()->listAppletMetaData(QString())) {
+         registerPlugin(info);
+@@ -70,7 +75,7 @@ bool PlasmoidRegistry::isSystemTrayApplet(const QString &pluginId)
+ void PlasmoidRegistry::onEnabledPluginsChanged(const QStringList &enabledPlugins, const QStringList &disabledPlugins)
+ {
+     for (const QString &pluginId : enabledPlugins) {
+-        if (m_systrayApplets.contains(pluginId) && !m_dbusObserver->isDBusActivable(pluginId)) {
++        if (m_systrayApplets.contains(pluginId) && (!m_dbusObserver->isDBusActivable(pluginId) || m_settings->shownItems().contains(pluginId))) {
+             Q_EMIT plasmoidEnabled(pluginId);
+         }
+     }
+@@ -81,6 +86,23 @@ void PlasmoidRegistry::onEnabledPluginsChanged(const QStringList &enabledPlugins
+     }
+ }
+ 
++void PlasmoidRegistry::onConfigurationChanged()
++{
++    // "Always shown" D-Bus activated plasmoids are loaded even when their service is not running
++    const QStringList shownItems = m_settings->shownItems();
++    const QStringList pluginIds = m_systrayApplets.keys();
++    for (const QString &pluginId : pluginIds) {
++        if (!m_settings->isEnabledPlugin(pluginId) || !m_dbusObserver->isDBusActivable(pluginId) || m_dbusObserver->isServiceRunning(pluginId)) {
++            continue;
++        }
++        if (shownItems.contains(pluginId)) {
++            Q_EMIT plasmoidEnabled(pluginId);
++        } else {
++            Q_EMIT plasmoidStopped(pluginId);
++        }
++    }
++}
++
+ void PlasmoidRegistry::packageInstalled(const QString &pluginId)
+ {
+     qCDebug(SYSTEM_TRAY) << "New package installed" << pluginId;
+@@ -133,7 +155,7 @@ void PlasmoidRegistry::registerPlugin(const KPluginMetaData &pluginMetaData)
+         }
+     }
+ 
+-    if (m_settings->isEnabledPlugin(pluginId) && !m_dbusObserver->isDBusActivable(pluginId)) {
++    if (m_settings->isEnabledPlugin(pluginId) && (!m_dbusObserver->isDBusActivable(pluginId) || m_settings->shownItems().contains(pluginId))) {
+         Q_EMIT plasmoidEnabled(pluginId);
+     }
+ }
+diff --git a/applets/systemtray/plasmoidregistry.h b/applets/systemtray/plasmoidregistry.h
+index 7faae8721fd7d6ec22b0f25078185939cfb226a1..15fb49887716b1af75e25b60c1370646e553144e 100644
+--- a/applets/systemtray/plasmoidregistry.h
++++ b/applets/systemtray/plasmoidregistry.h
+@@ -63,6 +63,7 @@ Q_SIGNALS:
+ 
+ private Q_SLOTS:
+     void onEnabledPluginsChanged(const QStringList &enabledPlugins, const QStringList &disabledPlugins);
++    void onConfigurationChanged();
+     void packageInstalled(const QString &pluginId);
+     void packageUninstalled(const QString &pluginId);
+ 
+

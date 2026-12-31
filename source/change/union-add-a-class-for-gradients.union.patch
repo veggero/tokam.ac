@@ -1,0 +1,1174 @@
+From 927d222c6a43b90bbd27d95f56b3f7a7e1afacf5 Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Tue, 22 Dec 2026 11:22:27 +0000
+Subject: [PATCH] Add a class for gradients
+
+A Gradient is what linear-gradient() and radial-gradient() of CSS
+describe. As its colors and positions depend on the color scheme and on
+the size of the element, resolved() returns them for a box, so that all
+outputs only need to paint simple gradients.
+
+The center of a radial gradient can also be the pointer, with "at
+pointer". That way a style can have light around it, with the same syntax
+as for any other gradient.
+---
+diff --git a/autotests/CMakeLists.txt b/autotests/CMakeLists.txt
+index 6e38441594306965c69512e1971e1381cf490153..8fc119573b67eac5a9377e20e196aec5b6ab4b3d 100644
+--- a/autotests/CMakeLists.txt
++++ b/autotests/CMakeLists.txt
+@@ -13,6 +13,7 @@ ecm_add_tests(
+     TestColor.cpp
+     TestBoxShadow.cpp
+     TestBoxShape.cpp
++    TestGradient.cpp
+     TestLruCache.cpp
+     TestStyleCache.cpp
+     TestStylePackage.cpp
+diff --git a/autotests/TestGradient.cpp b/autotests/TestGradient.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..b49a4f3ff062025205113509ab4d3310f49aeedf
+--- /dev/null
++++ b/autotests/TestGradient.cpp
+@@ -0,0 +1,231 @@
++// SPDX-License-Identifier: LGPL-2.1-only OR LGPL-3.0-only OR LicenseRef-KDE-Accepted-LGPL
++// SPDX-FileCopyrightText: 2026 Niccolò Venerandi <niccolo@venerandi.com>
++
++#include <QPainter>
++#include <QtTest>
++
++#include <Gradient.h>
++
++using namespace Union;
++using namespace Qt::StringLiterals;
++
++using Length = Gradient::Length;
++using Stops = QList<Gradient::ResolvedStop>;
++
++static const auto Black = Color::rgba(0, 0, 0, 255);
++static const auto White = Color::rgba(255, 255, 255, 255);
++static const auto Red = Color::rgba(255, 0, 0, 255);
++
++class TestGradient : public QObject
++{
++    Q_OBJECT
++private:
++    static bool fuzzyCompare(const QPointF &first, const QPointF &second)
++    {
++        return (first - second).manhattanLength() < 0.001;
++    }
++
++private Q_SLOTS:
++    void testLine_data()
++    {
++        QTest::addColumn<Gradient>("gradient");
++        QTest::addColumn<QPointF>("start");
++        QTest::addColumn<QPointF>("end");
++
++        const QList<Gradient::Stop> stops{{Black, {}}, {White, {}}};
++        QTest::addRow("default") << Gradient{.stops = stops} << QPointF{60, 20} << QPointF{60, 70};
++        QTest::addRow("0") << Gradient{.angle = 0, .stops = stops} << QPointF{60, 70} << QPointF{60, 20};
++        QTest::addRow("90") << Gradient{.angle = 90, .stops = stops} << QPointF{10, 45} << QPointF{110, 45};
++        QTest::addRow("-90") << Gradient{.angle = -90, .stops = stops} << QPointF{110, 45} << QPointF{10, 45};
++        // The length is |100 * sin(45)| + |50 * cos(45)|.
++        QTest::addRow("45") << Gradient{.angle = 45, .stops = stops} << QPointF{22.5, 82.5} << QPointF{97.5, 7.5};
++        QTest::addRow("to right") << Gradient{.to = Qt::RightEdge, .stops = stops} << QPointF{10, 45} << QPointF{110, 45};
++        // Perpendicular to the line between the top left and bottom right.
++        QTest::addRow("to top right") << Gradient{.to = Qt::TopEdge | Qt::RightEdge, .stops = stops} << QPointF{40, 85} << QPointF{80, 5};
++    }
++
++    void testLine()
++    {
++        QFETCH(Gradient, gradient);
++        QFETCH(QPointF, start);
++        QFETCH(QPointF, end);
++
++        const auto resolved = gradient.resolve(QRectF{10, 20, 100, 50});
++        QCOMPARE(resolved.type, Gradient::Type::Linear);
++        QVERIFY2(fuzzyCompare(resolved.start, start), qPrintable(QDebug::toString(resolved.start)));
++        QVERIFY2(fuzzyCompare(resolved.end, end), qPrintable(QDebug::toString(resolved.end)));
++        QCOMPARE(resolved.stops, (Stops{{0.0, Qt::black}, {1.0, Qt::white}}));
++    }
++
++    void testRadius_data()
++    {
++        QTest::addColumn<Gradient>("gradient");
++        QTest::addColumn<QPointF>("center");
++        QTest::addColumn<QSizeF>("radius");
++
++        using Extent = Gradient::Extent;
++        const auto radial = [](bool isCircle, Extent extent) {
++            Gradient result;
++            result.type = Gradient::Type::Radial;
++            result.isCircle = isCircle;
++            result.extent = extent;
++            result.centerX = Length{.fraction = 0.3};
++            result.centerY = Length{.pixels = 10};
++            result.stops = {{Black, {}}, {White, {}}};
++            return result;
++        };
++        const auto center = QPointF{40, 30};
++        const auto root = std::sqrt(2.0);
++
++        QTest::addRow("circle closest-side") << radial(true, Extent::ClosestSide) << center << QSizeF{10, 10};
++        QTest::addRow("circle farthest-side") << radial(true, Extent::FarthestSide) << center << QSizeF{70, 70};
++        QTest::addRow("circle closest-corner") << radial(true, Extent::ClosestCorner) << center << QSizeF{std::hypot(30, 10), std::hypot(30, 10)};
++        QTest::addRow("circle farthest-corner") << radial(true, Extent::FarthestCorner) << center << QSizeF{std::hypot(70, 40), std::hypot(70, 40)};
++        QTest::addRow("ellipse closest-side") << radial(false, Extent::ClosestSide) << center << QSizeF{30, 10};
++        QTest::addRow("ellipse farthest-side") << radial(false, Extent::FarthestSide) << center << QSizeF{70, 40};
++        QTest::addRow("ellipse farthest-corner") << radial(false, Extent::FarthestCorner) << center << QSizeF{70 * root, 40 * root};
++
++        auto explicitSize = radial(false, Extent::FarthestCorner);
++        explicitSize.radius = std::pair{Length{.fraction = 0.5}, Length{.pixels = 8}};
++        QTest::addRow("explicit") << explicitSize << center << QSizeF{50, 8};
++    }
++
++    void testRadius()
++    {
++        QFETCH(Gradient, gradient);
++        QFETCH(QPointF, center);
++        QFETCH(QSizeF, radius);
++
++        const auto resolved = gradient.resolve(QRectF{10, 20, 100, 50});
++        QCOMPARE(resolved.type, Gradient::Type::Radial);
++        QCOMPARE(resolved.start, center);
++        QCOMPARE(resolved.radius, radius);
++    }
++
++    void testStops_data()
++    {
++        QTest::addColumn<QList<Gradient::Stop>>("stops");
++        QTest::addColumn<Stops>("expected");
++
++        const auto percent = [](qreal value) {
++            return Length{.fraction = value / 100.0};
++        };
++        const auto pixels = [](qreal value) {
++            return Length{.pixels = value};
++        };
++
++        QTest::addRow("spread out") << QList<Gradient::Stop>{{Black, {}}, {White, {}}, {Red, {}}, {Black, percent(90)}, {White, {}}}
++                                    << Stops{{0.0, Qt::black}, {0.3, Qt::white}, {0.6, Qt::red}, {0.9, Qt::black}, {1.0, Qt::white}};
++        QTest::addRow("pixels") << QList<Gradient::Stop>{{Black, pixels(10)}, {White, pixels(25)}} << Stops{{0.2, Qt::black}, {0.5, Qt::white}};
++        QTest::addRow("hard edge") << QList<Gradient::Stop>{{Black, percent(0)}, {Black, percent(42)}, {White, percent(42)}, {White, percent(100)}}
++                                   << Stops{{0.0, Qt::black}, {0.42, Qt::black}, {0.42, Qt::white}, {1.0, Qt::white}};
++        QTest::addRow("backwards") << QList<Gradient::Stop>{{Black, percent(50)}, {White, percent(20)}, {Red, {}}}
++                                   << Stops{{0.5, Qt::black}, {0.5, Qt::white}, {1.0, Qt::red}};
++    }
++
++    void testStops()
++    {
++        QFETCH(QList<Gradient::Stop>, stops);
++        QFETCH(Stops, expected);
++
++        const auto resolved = Gradient{.stops = stops}.resolve(QRectF{0, 0, 100, 50});
++        QCOMPARE(resolved.stops.size(), expected.size());
++        for (int i = 0; i < expected.size(); ++i) {
++            QCOMPARE(resolved.stops.at(i).position, expected.at(i).position);
++            QCOMPARE(resolved.stops.at(i).color.rgba(), expected.at(i).color.rgba());
++        }
++    }
++
++    // Positions need to be between 0 and 1, so the gradient should be changed to
++    // match instead.
++    void testOutside()
++    {
++        Gradient gradient{.angle = 90, .stops = {{Black, Length{.fraction = -0.5}}, {White, Length{.fraction = 1.5}}}};
++        auto resolved = gradient.resolve(QRectF{0, 0, 100, 50});
++        QCOMPARE(resolved.start, QPointF(-50, 25));
++        QCOMPARE(resolved.end, QPointF(150, 25));
++        QCOMPARE(resolved.stops, (Stops{{0.0, Qt::black}, {1.0, Qt::white}}));
++
++        gradient.type = Gradient::Type::Radial;
++        gradient.radius = std::pair{Length{.pixels = 10}, Length{.pixels = 20}};
++        resolved = gradient.resolve(QRectF{0, 0, 100, 50});
++        QCOMPARE(resolved.start, QPointF(50, 25));
++        QCOMPARE(resolved.radius, QSizeF(15, 30));
++        QCOMPARE(resolved.stops.size(), 2);
++        QCOMPARE(resolved.stops.first().position, 0.0);
++        QCOMPARE(resolved.stops.first().color.lightness(), 64);
++        QCOMPARE(resolved.stops.last().position, 1.0);
++    }
++
++    void testPaint()
++    {
++        const QRectF rect{0, 0, 40, 10};
++        const auto paint = [&rect](const Gradient &gradient) {
++            QImage image{40, 10, QImage::Format_ARGB32_Premultiplied};
++            image.fill(Qt::transparent);
++            QPainter painter{&image};
++            painter.fillRect(rect, gradient.resolve(rect).toBrush());
++            return image;
++        };
++
++        // Both sides of a hard edge should not be mixed.
++        auto image = paint(Gradient{
++            .angle = 90,
++            .stops = {{Black, {}}, {Black, Length{.pixels = 10}}, {White, Length{.pixels = 10}}, {Red, Length{.pixels = 10}}, {Red, {}}},
++        });
++        QCOMPARE(image.pixelColor(9, 5), QColor{Qt::black});
++        QCOMPARE(image.pixelColor(10, 5), QColor{Qt::red});
++
++        // Even at the end.
++        image = paint(Gradient{.angle = 90, .stops = {{Black, {}}, {Red, Length{.fraction = 1.0}}, {White, Length{.fraction = 1.0}}}});
++        QVERIFY(image.pixelColor(38, 5).red() > 230);
++        QVERIFY(image.pixelColor(38, 5).green() < 10);
++
++        // Transparent colors should not have any influence on others.
++        image = paint(Gradient{.angle = 90, .stops = {{White, {}}, {Color::rgba(0, 0, 0, 0), {}}}});
++        const auto center = image.pixelColor(20, 5);
++        QVERIFY(std::abs(center.alpha() - 126) <= 2);
++        QVERIFY(center.red() >= 253);
++    }
++
++    void testDataStream()
++    {
++        Gradient radial;
++        radial.type = Gradient::Type::Radial;
++        radial.isCircle = true;
++        radial.extent = Gradient::Extent::ClosestSide;
++        radial.radius = std::pair{Length{.pixels = 4}, Length{.fraction = 0.5}};
++        radial.centerX = Length{.pixels = 12};
++        radial.stops = {{Black, {}}, {Color::rgba(1, 2, 3, 4), Length{.fraction = 0.2}}};
++
++        const QList<Gradient> gradients{
++            Gradient{.angle = 45, .to = Qt::TopEdge | Qt::RightEdge, .stops = {{White, Length{.pixels = 2}}, {Black, {}}}},
++            radial,
++        };
++
++        QByteArray data;
++        QDataStream writeStream(&data, QIODevice::WriteOnly);
++        writeStream << gradients;
++        QCOMPARE(writeStream.status(), QDataStream::Status::Ok);
++
++        QDataStream readStream(data);
++        QList<Gradient> result;
++        readStream >> result;
++        QCOMPARE(readStream.status(), QDataStream::Status::Ok);
++        QVERIFY(readStream.atEnd());
++        QCOMPARE(result, gradients);
++    }
++
++    void testToString()
++    {
++        QString result;
++        QTextStream stream(&result);
++        stream << Gradient{.angle = 90, .stops = {{Black, {}}, {White, Length{.fraction = 0.5}}}};
++        QVERIFY(result.startsWith(u"linear-gradient(90deg, "_s));
++        QVERIFY(result.endsWith(u" 50%)"_s));
++    }
++};
++
++QTEST_MAIN(TestGradient)
++
++#include "TestGradient.moc"
+diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
+index bf4711c9ed0756cafdb9451c252927ef365ae3ae..fba1e0a402c71eed7556cb5d32629b5fd3b16305 100644
+--- a/src/CMakeLists.txt
++++ b/src/CMakeLists.txt
+@@ -18,6 +18,7 @@ target_sources(Union PRIVATE
+     ColorSchemeScope.cpp
+     BoxShadow.cpp
+     BoxShape.cpp
++    Gradient.cpp
+     Length.cpp
+     PlatformPlugin.cpp
+     StyleCache.cpp
+@@ -46,10 +47,12 @@ target_sources(Union PUBLIC
+     ColorSchemeScope.h
+     BoxShadow.h
+     BoxShape.h
++    Gradient.h
+     Length.h
+     ApplicationThread.h
+     PluginRegistry.h
+     PlatformPlugin.h
++    Pointer.h
+     StylePackage.h
+     PackageHandler.h
+     Layouter.h
+diff --git a/src/Gradient.cpp b/src/Gradient.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..a1eb193a7a81982c60e92f68490889e4f8c7272d
+--- /dev/null
++++ b/src/Gradient.cpp
+@@ -0,0 +1,354 @@
++// SPDX-License-Identifier: LGPL-2.1-only OR LGPL-3.0-only OR LicenseRef-KDE-Accepted-LGPL
++// SPDX-FileCopyrightText: 2026 Niccolò Venerandi <niccolo@venerandi.com>
++
++#include "Gradient.h"
++
++#include <algorithm>
++#include <array>
++#include <cmath>
++#include <numbers>
++
++#include <QDataStream>
++#include <QLinearGradient>
++#include <QRadialGradient>
++#include <QTextStream>
++
++#include "QDataStreamExtras.h"
++
++using namespace Union;
++
++QColor Gradient::ResolvedStop::toQColor() const
++{
++    auto result = color;
++    result.setAlphaF(result.alphaF() * opacity);
++    return result;
++}
++
++// Determine the position of each color relative to the length of the gradient.
++static QList<Gradient::ResolvedStop> resolveStops(const QList<Gradient::Stop> &stops, qreal length)
++{
++    QList<Gradient::ResolvedStop> result;
++    if (stops.isEmpty()) {
++        return result;
++    }
++
++    const auto invalid = std::numeric_limits<qreal>::quiet_NaN();
++    result.reserve(stops.size());
++    for (const auto &stop : stops) {
++        const auto position = stop.position ? (length > 0.0 ? stop.position->fraction + stop.position->pixels / length : 0.0) : invalid;
++        result.append({.position = position, .color = stop.color.toQColor(), .opacity = stop.opacity});
++    }
++
++    if (std::isnan(result.first().position)) {
++        result.first().position = 0.0;
++    }
++    if (std::isnan(result.last().position)) {
++        result.last().position = 1.0;
++    }
++
++    // Positions can never go back.
++    qreal previous = result.first().position;
++    for (auto &stop : result) {
++        if (!std::isnan(stop.position)) {
++            stop.position = std::max(stop.position, previous);
++            previous = stop.position;
++        }
++    }
++
++    // Spread out those without position evenly.
++    for (qsizetype i = 1; i < result.size(); ++i) {
++        if (!std::isnan(result.at(i).position)) {
++            continue;
++        }
++
++        auto next = i;
++        while (std::isnan(result.at(next).position)) {
++            ++next;
++        }
++
++        const auto start = result.at(i - 1).position;
++        const auto step = (result.at(next).position - start) / (next - i + 1);
++        for (; i < next; ++i) {
++            result[i].position = result.at(i - 1).position + step;
++        }
++    }
++
++    return result;
++}
++
++static QPointF linearDirection(const Gradient &gradient, const QSizeF &size)
++{
++    const auto horizontal = gradient.to.testFlag(Qt::LeftEdge) ? -1.0 : (gradient.to.testFlag(Qt::RightEdge) ? 1.0 : 0.0);
++    const auto vertical = gradient.to.testFlag(Qt::TopEdge) ? -1.0 : (gradient.to.testFlag(Qt::BottomEdge) ? 1.0 : 0.0);
++    if (horizontal != 0.0 && vertical != 0.0) {
++        // The line between the other two corners should have the same color.
++        const auto length = std::hypot(size.width(), size.height());
++        return length > 0.0 ? QPointF{horizontal * size.height() / length, vertical * size.width() / length} : QPointF{0.0, 1.0};
++    } else if (horizontal != 0.0 || vertical != 0.0) {
++        return QPointF{horizontal, vertical};
++    }
++
++    // Avoid tiny errors for the most common directions.
++    const auto angle = std::fmod(std::fmod(gradient.angle, 360.0) + 360.0, 360.0);
++    if (angle == 0.0) {
++        return QPointF{0.0, -1.0};
++    } else if (angle == 90.0) {
++        return QPointF{1.0, 0.0};
++    } else if (angle == 180.0) {
++        return QPointF{0.0, 1.0};
++    } else if (angle == 270.0) {
++        return QPointF{-1.0, 0.0};
++    }
++
++    const auto radians = angle * std::numbers::pi / 180.0;
++    return QPointF{std::sin(radians), -std::cos(radians)};
++}
++
++static QSizeF radialSize(const Gradient &gradient, const QRectF &box, const QPointF &center)
++{
++    if (gradient.radius) {
++        return QSizeF{std::max(gradient.radius->first.resolve(box.width()), 0.0), std::max(gradient.radius->second.resolve(box.height()), 0.0)};
++    }
++
++    const auto left = std::abs(center.x() - box.left());
++    const auto right = std::abs(box.right() - center.x());
++    const auto top = std::abs(center.y() - box.top());
++    const auto bottom = std::abs(box.bottom() - center.y());
++
++    const bool closest = gradient.extent == Gradient::Extent::ClosestSide || gradient.extent == Gradient::Extent::ClosestCorner;
++    const bool corner = gradient.extent == Gradient::Extent::ClosestCorner || gradient.extent == Gradient::Extent::FarthestCorner;
++    const auto horizontal = closest ? std::min(left, right) : std::max(left, right);
++    const auto vertical = closest ? std::min(top, bottom) : std::max(top, bottom);
++
++    if (gradient.isCircle) {
++        auto radius = closest ? std::min(horizontal, vertical) : std::max(horizontal, vertical);
++        if (corner) {
++            radius = std::hypot(horizontal, vertical);
++        }
++        return QSizeF{radius, radius};
++    }
++
++    // An ellipse through a corner has the same aspect ratio as one that touches
++    // the sides, so it is always larger by the same factor.
++    return QSizeF{horizontal, vertical} * (corner ? std::numbers::sqrt2 : 1.0);
++}
++
++Gradient::Resolved Gradient::resolve(const QRectF &box, const Pointer &pointer) const
++{
++    Resolved result;
++    result.type = type;
++
++    if (stops.isEmpty()) {
++        return result;
++    }
++
++    if (isAtPointer && pointer.presence <= 0.0) {
++        result.stops = resolveStops(stops, 0.0).last(1);
++        return result;
++    }
++    result.presence = isAtPointer ? pointer.presence : 0.0;
++
++    QPointF line;
++    if (type == Type::Linear) {
++        // The gradient starts and ends where the lines through the corners that
++        // are perpendicular to its direction are.
++        const auto direction = linearDirection(*this, box.size());
++        const auto length = std::abs(box.width() * direction.x()) + std::abs(box.height() * direction.y());
++        line = direction * length;
++        result.start = box.center() - line / 2.0;
++        result.stops = resolveStops(stops, length);
++    } else {
++        result.start = isAtPointer ? pointer.position : box.topLeft() + QPointF{centerX.resolve(box.width()), centerY.resolve(box.height())};
++        result.radius = radialSize(*this, box, result.start);
++        result.stops = resolveStops(stops, result.radius.width());
++    }
++
++    // Colors can be anywhere, but most graphics systems only support positions
++    // between 0 and 1. A radial gradient has nothing below 0, so cut that off.
++    if (type == Type::Radial && result.stops.first().position < 0.0) {
++        auto color = result.stops.last().toQColor();
++        for (qsizetype i = 1; i < result.stops.size(); ++i) {
++            const auto &next = result.stops.at(i);
++            const auto &previous = result.stops.at(i - 1);
++            if (next.position > 0.0) {
++                color = Color::interpolate(previous.toQColor(), next.toQColor(), -previous.position / (next.position - previous.position));
++                break;
++            }
++        }
++        result.stops.removeIf([](const auto &stop) {
++            return stop.position <= 0.0;
++        });
++        result.stops.prepend({.position = 0.0, .color = color});
++    }
++
++    const auto first = std::min(result.stops.first().position, 0.0);
++    const auto last = std::max(result.stops.last().position, 1.0);
++    if (first < 0.0 || last > 1.0) {
++        for (auto &stop : result.stops) {
++            stop.position = (stop.position - first) / (last - first);
++        }
++        result.start += line * first;
++        line *= last - first;
++        result.radius *= last;
++    }
++
++    result.end = result.start + line;
++    return result;
++}
++
++static QColor colorAt(const QList<Gradient::ResolvedStop> &stops, qreal position)
++{
++    const auto next = std::ranges::upper_bound(stops, position, {}, &Gradient::ResolvedStop::position);
++    if (next == stops.begin() || next == stops.end()) {
++        return next == stops.end() ? stops.last().toQColor() : stops.first().toQColor();
++    }
++    const auto &previous = *std::prev(next);
++    return Color::interpolate(next->toQColor(), previous.toQColor(), (next->position - position) / (next->position - previous.position));
++}
++
++QBrush Gradient::Resolved::toBrush() const
++{
++    if (stops.isEmpty()) {
++        return Qt::NoBrush;
++    }
++
++    const auto setStops = [this](QGradient &gradient) {
++        // There are only straight lines between the stops of a QGradient. This many
++        // are within a single step of 8 bit colors of the curve.
++        static constexpr int SmoothStopCount = 16;
++        if (presence > 0.0) {
++            for (int i = 0; i <= SmoothStopCount; ++i) {
++                const auto position = qreal(i) / SmoothStopCount;
++                gradient.setColorAt(position, colorAt(stops, 1.0 - presence * Pointer::falloff(position, 1.0)));
++            }
++            return;
++        }
++
++        // QGradient replaces a color if there already is one at its position.
++        // The distance needs to be more than what it considers to be equal.
++        static constexpr qreal minimumDistance = 1e-5;
++        QGradientStops result;
++        for (const auto &stop : stops) {
++            auto adjusted = stop.position;
++            if (!result.isEmpty() && adjusted < result.last().first + minimumDistance) {
++                adjusted = result.last().first + minimumDistance;
++            }
++            result.append({std::min(adjusted, 1.0), stop.toQColor()});
++        }
++        // Make room at the end if there is none.
++        for (auto i = result.size() - 1; i > 0 && result.at(i - 1).first >= result.at(i).first; --i) {
++            result[i - 1].first = result.at(i).first - minimumDistance;
++        }
++        gradient.setStops(result);
++    };
++
++    if (type == Type::Linear) {
++        if (start == end) {
++            return stops.last().toQColor();
++        }
++        QLinearGradient gradient{start, end};
++        setStops(gradient);
++        return gradient;
++    }
++
++    if (radius.isEmpty()) {
++        return stops.last().toQColor();
++    }
++
++    QRadialGradient gradient{start, radius.width()};
++    setStops(gradient);
++    QBrush brush{gradient};
++    brush.setTransform(QTransform::fromTranslate(start.x(), start.y()).scale(1.0, radius.height() / radius.width()).translate(-start.x(), -start.y()));
++    return brush;
++}
++
++QTextStream &Union::operator<<(QTextStream &stream, const Gradient &gradient)
++{
++    if (gradient.type == Gradient::Type::Linear) {
++        stream << "linear-gradient(";
++        if (gradient.to) {
++            stream << "to" << (gradient.to.testFlag(Qt::TopEdge) ? " top" : "") << (gradient.to.testFlag(Qt::BottomEdge) ? " bottom" : "")
++                   << (gradient.to.testFlag(Qt::LeftEdge) ? " left" : "") << (gradient.to.testFlag(Qt::RightEdge) ? " right" : "");
++        } else {
++            stream << gradient.angle << "deg";
++        }
++    } else {
++        stream << "radial-gradient(" << (gradient.isCircle ? "circle" : "ellipse") << ' ';
++        if (gradient.radius) {
++            stream << gradient.radius->first << ' ' << gradient.radius->second;
++        } else {
++            static constexpr std::array names{"closest-side", "closest-corner", "farthest-side", "farthest-corner"};
++            stream << names.at(qToUnderlying(gradient.extent));
++        }
++        if (gradient.isAtPointer) {
++            stream << " at pointer";
++        } else {
++            stream << " at " << gradient.centerX << ' ' << gradient.centerY;
++        }
++    }
++
++    for (const auto &stop : gradient.stops) {
++        stream << ", ";
++        if (stop.opacity != 1.0) {
++            stream << "cross-fade(" << stop.color.toString() << ' ' << stop.opacity * 100.0 << "%)";
++        } else {
++            stream << stop.color.toString();
++        }
++        if (stop.position) {
++            stream << ' ' << stop.position.value();
++        }
++    }
++
++    return stream << ')';
++}
++
++static QDataStream &operator<<(QDataStream &stream, const Gradient::Stop &stop)
++{
++    stream << stop.color << stop.opacity << stop.position.has_value();
++    if (stop.position) {
++        stream << stop.position.value();
++    }
++    return stream;
++}
++
++static QDataStream &operator>>(QDataStream &stream, Gradient::Stop &stop)
++{
++    bool hasPosition = false;
++    stream >> stop.color >> stop.opacity >> hasPosition;
++    if (hasPosition) {
++        stream >> stop.position.emplace();
++    } else {
++        stop.position.reset();
++    }
++    return stream;
++}
++
++QDataStream &operator<<(QDataStream &stream, const Union::Gradient &gradient)
++{
++    stream << gradient.type << gradient.angle << gradient.to << gradient.isCircle << gradient.extent << gradient.radius.has_value();
++    if (gradient.radius) {
++        stream << gradient.radius->first << gradient.radius->second;
++    }
++    stream << gradient.centerX << gradient.centerY << gradient.isAtPointer << quint32(gradient.stops.size());
++    for (const auto &stop : gradient.stops) {
++        stream << stop;
++    }
++    return stream;
++}
++
++QDataStream &operator>>(QDataStream &stream, Union::Gradient &gradient)
++{
++    gradient = Gradient{};
++    bool hasRadius = false;
++    stream >> gradient.type >> gradient.angle >> gradient.to >> gradient.isCircle >> gradient.extent >> hasRadius;
++    if (hasRadius) {
++        auto &radius = gradient.radius.emplace();
++        stream >> radius.first >> radius.second;
++    }
++    quint32 count = 0;
++    stream >> gradient.centerX >> gradient.centerY >> gradient.isAtPointer >> count;
++    for (quint32 i = 0; i < count && stream.status() == QDataStream::Ok; ++i) {
++        stream >> gradient.stops.emplaceBack();
++    }
++    return stream;
++}
+diff --git a/src/Gradient.h b/src/Gradient.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..6e263a1364f700f6e837e25ea4ebbd1c3b3fc866
+--- /dev/null
++++ b/src/Gradient.h
+@@ -0,0 +1,189 @@
++// SPDX-License-Identifier: LGPL-2.1-only OR LGPL-3.0-only OR LicenseRef-KDE-Accepted-LGPL
++// SPDX-FileCopyrightText: 2026 Niccolò Venerandi <niccolo@venerandi.com>
++
++#pragma once
++
++#include <optional>
++
++#include <QBrush>
++#include <QList>
++#include <QPointF>
++#include <QSizeF>
++
++#include "Color.h"
++#include "Length.h"
++#include "Pointer.h"
++
++#include "union_export.h"
++
++class QDataStream;
++class QRectF;
++class QTextStream;
++
++namespace Union
++{
++
++/*!
++ * \class Union::Gradient
++ * \inmodule core
++ * \ingroup core-classes
++ *
++ * \brief A gradient that is part of the background of an element.
++ *
++ * This only describes the gradient. As the lengths in it can be relative to the
++ * box of an element, outputs should use resolve() to get something to render.
++ */
++struct UNION_EXPORT Gradient {
++    enum class Type : uint8_t {
++        Linear,
++        Radial,
++    };
++
++    /*!
++     * Which side or corner of the box the edge of a radial gradient touches.
++     */
++    enum class Extent : uint8_t {
++        ClosestSide,
++        ClosestCorner,
++        FarthestSide,
++        FarthestCorner,
++    };
++
++    using Length = Union::Length;
++
++    struct UNION_EXPORT Stop {
++        Color color;
++        /*!
++         * Where the color is. If this is not set, it is halfway between those
++         * around it.
++         */
++        std::optional<Length> position;
++        /*!
++         * What the opacity of the color is multiplied with.
++         *
++         * As this is separate, a transition can change the opacity independently
++         * of the color.
++         */
++        qreal opacity = 1.0;
++
++        bool operator==(const Stop &other) const = default;
++    };
++
++    /*!
++     * A color of a gradient for a specific box.
++     */
++    struct UNION_EXPORT ResolvedStop {
++        /*!
++         * Between 0 and 1.
++         */
++        qreal position = 0.0;
++        QColor color;
++        /*!
++         * What the opacity of the color is multiplied with.
++         */
++        qreal opacity = 1.0;
++
++        /*!
++         * Returns the color with this opacity.
++         */
++        QColor toQColor() const;
++
++        bool operator==(const ResolvedStop &other) const = default;
++    };
++
++    /*!
++     * A gradient for a box with a specific position and size.
++     */
++    struct UNION_EXPORT Resolved {
++        Type type = Type::Linear;
++        /*!
++         * The start of the line of a linear gradient, or the center of a radial gradient.
++         */
++        QPointF start;
++        /*!
++         * The end of the line of a linear gradient.
++         */
++        QPointF end;
++        /*!
++         * The size of a radial gradient in both directions.
++         */
++        QSizeF radius;
++        /*!
++         * The colors, sorted by position.
++         *
++         * Before the first and after the last position, the color remains the
++         * same. Several colors can have the same position, for a hard edge.
++         */
++        QList<ResolvedStop> stops;
++        /*!
++         * How much there is of the light that this gradient is, or 0 if it is not at
++         * the pointer.
++         *
++         * The falloff of the light determines which of the colors is where, instead of
++         * the distance. See Pointer::falloff().
++         */
++        qreal presence = 0.0;
++
++        /*!
++         * Returns a brush to paint the gradient with.
++         */
++        QBrush toBrush() const;
++
++        bool operator==(const Resolved &other) const = default;
++    };
++
++    Type type = Type::Linear;
++
++    /*!
++     * The direction of a linear gradient in degrees, with 0 being towards the
++     * top and 90 towards the right.
++     */
++    qreal angle = 180.0;
++    /*!
++     * The sides that a linear gradient goes to, instead of using an angle.
++     *
++     * If this contains two sides, the colors of the other two corners are
++     * exactly halfway.
++     */
++    Qt::Edges to;
++
++    /*!
++     * Whether a radial gradient is a circle rather than an ellipse.
++     */
++    bool isCircle = false;
++    /*!
++     * The size of a radial gradient, unless it has an explicit size.
++     */
++    Extent extent = Extent::FarthestCorner;
++    /*!
++     * The horizontal and vertical radius of a radial gradient.
++     */
++    std::optional<std::pair<Length, Length>> radius;
++    /*!
++     * The center of a radial gradient, relative to the top left of the box.
++     */
++    Length centerX{.fraction = 0.5};
++    Length centerY{.fraction = 0.5};
++    /*!
++     * Whether the center of a radial gradient is the pointer instead.
++     *
++     * Such a gradient is always smooth, as it is like a light.
++     */
++    bool isAtPointer = false;
++
++    QList<Stop> stops;
++
++    /*!
++     * Returns the gradient for an element with the given box. The position of
++     * \p pointer needs to be in the same coordinates.
++     */
++    Resolved resolve(const QRectF &box, const Pointer &pointer = Pointer{}) const;
++
++    bool operator==(const Gradient &other) const = default;
++};
++
++UNION_EXPORT QTextStream &operator<<(QTextStream &stream, const Gradient &gradient);
++}
++
++UNION_EXPORT QDataStream &operator<<(QDataStream &stream, const Union::Gradient &gradient);
++UNION_EXPORT QDataStream &operator>>(QDataStream &stream, Union::Gradient &gradient);
+diff --git a/src/Pointer.h b/src/Pointer.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..88098cb6165cacbbe661947bce7c0d2415670701
+--- /dev/null
++++ b/src/Pointer.h
+@@ -0,0 +1,53 @@
++// SPDX-License-Identifier: LGPL-2.1-only OR LGPL-3.0-only OR LicenseRef-KDE-Accepted-LGPL
++// SPDX-FileCopyrightText: 2026 Niccolò Venerandi <niccolo@venerandi.com>
++
++#pragma once
++
++#include <QPointF>
++
++namespace Union
++{
++
++/*!
++ * \class Union::Pointer
++ * \inmodule core
++ * \ingroup core-classes
++ *
++ * \brief The pointer, as seen by an element.
++ *
++ * \sa Union::PointerEffect
++ */
++struct Pointer {
++    QPointF position;
++    /*!
++     * How much of an effect it has, from 0 if there is no pointer to 1.
++     *
++     * This is somewhere between these for a moment after the pointer entered or
++     * left a window.
++     */
++    qreal presence = 0.0;
++    /*!
++     * How much of it belongs to another element inside of this one, from 0 to 1.
++     */
++    qreal nested = 0.0;
++
++    /*!
++     * Returns how much of an effect something has that ends at a certain \p radius,
++     * from 1 without any \p distance to 0.
++     */
++    static qreal falloff(qreal distance, qreal radius)
++    {
++        if (radius <= 0.0 || distance >= radius) {
++            return 0.0;
++        }
++
++        // Flat at both ends, so there is no visible edge.
++        const auto relative = distance / radius;
++        const auto root = 1.0 - relative * relative;
++        return root * root;
++    }
++
++    bool operator==(const Pointer &other) const = default;
++};
++
++}
+diff --git a/src/input/css/CMakeLists.txt b/src/input/css/CMakeLists.txt
+index db49e70d854f66cc58ddd1d6d9c518fd6bbc59b1..1c27c828bff5afaf689f0ca1290a2c4407a3b944 100644
+--- a/src/input/css/CMakeLists.txt
++++ b/src/input/css/CMakeLists.txt
+@@ -5,6 +5,8 @@
+ add_library(union-input-css-loader STATIC)
+ 
+ target_sources(union-input-css-loader PRIVATE
++    CssGradient.cpp
++    CssGradient.h
+     CssLoader.cpp
+     CssLoader.h
+ )
+diff --git a/src/input/css/CssGradient.cpp b/src/input/css/CssGradient.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..553d657200d56fc1eb8de7c7787774f9faae8e77
+--- /dev/null
++++ b/src/input/css/CssGradient.cpp
+@@ -0,0 +1,179 @@
++// SPDX-License-Identifier: LGPL-2.1-only OR LGPL-3.0-only OR LicenseRef-KDE-Accepted-LGPL
++// SPDX-FileCopyrightText: 2026 Niccolò Venerandi <niccolo@venerandi.com>
++
++#include "CssGradient.h"
++
++#include <algorithm>
++#include <array>
++#include <optional>
++#include <span>
++#include <string_view>
++
++#include <QtMath>
++
++#include "CssTypes.h"
++
++using namespace CssInput;
++using namespace std::string_view_literals;
++
++using Union::Gradient;
++
++using Values = std::span<const cssparser::Value>;
++using Type = cssparser::Value::Type;
++
++static bool isLength(const cssparser::Value &value)
++{
++    return value.type() == Type::Dimension || value.type() == Type::Integer;
++}
++
++static std::optional<Qt::Edge> toEdge(const cssparser::Value &value)
++{
++    const auto name = to_keyword(value);
++    if (name == "top"sv) {
++        return Qt::TopEdge;
++    } else if (name == "left"sv) {
++        return Qt::LeftEdge;
++    } else if (name == "right"sv) {
++        return Qt::RightEdge;
++    } else if (name == "bottom"sv) {
++        return Qt::BottomEdge;
++    }
++    return std::nullopt;
++}
++
++// Convert "<angle>" or "to <side> <side>?".
++static void setDirection(Gradient &gradient, Values values)
++{
++    if (isLength(values.front())) {
++        gradient.angle = to_degrees(values.front());
++        return;
++    }
++
++    for (const auto &value : values.subspan(1)) {
++        gradient.to |= toEdge(value).value();
++    }
++}
++
++// Convert one of the directions of a position, which is either a length or the
++// name of an edge that can have a distance after it.
++static Gradient::Length toPosition(Values values)
++{
++    const auto edge = toEdge(values.front());
++    if (!edge) {
++        return isLength(values.front()) ? to_length(values.front()) : Gradient::Length{.fraction = 0.5};
++    }
++
++    const auto distance = values.size() > 1 ? to_length(values[1]) : Gradient::Length{};
++    if (edge == Qt::RightEdge || edge == Qt::BottomEdge) {
++        return Gradient::Length{.fraction = 1.0 - distance.fraction, .pixels = -distance.pixels};
++    }
++    return distance;
++}
++
++// Convert a position, which has one or two values for each direction. If there
++// is only one value, the other direction is centered.
++static void setPosition(Gradient &gradient, Values values)
++{
++    const auto first = values.first((values.size() + 1) / 2);
++    const auto second = values.subspan(first.size());
++
++    gradient.centerX = toPosition(first);
++    gradient.centerY = second.empty() ? Gradient::Length{.fraction = 0.5} : toPosition(second);
++
++    // The horizontal direction is first, unless the names of the edges say
++    // otherwise.
++    const auto firstEdge = toEdge(first.front());
++    const auto secondEdge = second.empty() ? std::nullopt : toEdge(second.front());
++    if (firstEdge == Qt::TopEdge || firstEdge == Qt::BottomEdge || secondEdge == Qt::LeftEdge || secondEdge == Qt::RightEdge) {
++        std::swap(gradient.centerX, gradient.centerY);
++    }
++}
++
++// Convert "[circle | ellipse]? [<extent> | <length>{1,2}]? [at [pointer | <position>]]?".
++static void setShape(Gradient &gradient, Values values)
++{
++    static constexpr std::array extents{
++        std::pair{"closest-side"sv, Gradient::Extent::ClosestSide},
++        std::pair{"closest-corner"sv, Gradient::Extent::ClosestCorner},
++        std::pair{"farthest-side"sv, Gradient::Extent::FarthestSide},
++        std::pair{"farthest-corner"sv, Gradient::Extent::FarthestCorner},
++    };
++
++    const auto at = std::ranges::find(values, "at"sv, to_keyword);
++    if (at != values.end()) {
++        const auto position = Values{std::next(at), values.end()};
++        gradient.isAtPointer = to_keyword(position.front()) == "pointer"sv;
++        if (!gradient.isAtPointer) {
++            setPosition(gradient, position);
++        }
++    }
++
++    gradient.isCircle = false;
++    gradient.extent = Gradient::Extent::FarthestCorner;
++    std::vector<Gradient::Length> lengths;
++    for (const auto &value : Values{values.begin(), at}) {
++        const auto name = to_keyword(value);
++        if (isLength(value)) {
++            lengths.push_back(to_length(value));
++        } else if (const auto extent = std::ranges::find(extents, std::string_view{name}, &decltype(extents)::value_type::first); extent != extents.end()) {
++            gradient.extent = extent->second;
++        } else {
++            gradient.isCircle = name == "circle"sv;
++        }
++    }
++
++    // A single length is always a circle, and two are always an ellipse.
++    if (!lengths.empty()) {
++        gradient.isCircle = lengths.size() == 1;
++        gradient.radius = std::pair{lengths.front(), lengths.back()};
++    }
++}
++
++// Convert "<color>" or "cross-fade(<color> <percentage>)".
++static Gradient::Stop toStop(const cssparser::Value &value)
++{
++    if (value.type() == Type::Color) {
++        return Gradient::Stop{.color = to_color(value), .position = std::nullopt};
++    }
++
++    const auto arguments = value.get<std::shared_ptr<cssparser::Function>>()->arguments.front();
++    return Gradient::Stop{.color = to_color(arguments.front()), .position = std::nullopt, .opacity = to_number(arguments.back())};
++}
++
++Gradient CssInput::to_gradient(const cssparser::Value &value)
++{
++    const auto function = value.get<std::shared_ptr<cssparser::Function>>();
++
++    Gradient gradient;
++    gradient.type = function->name == "radial-gradient" ? Gradient::Type::Radial : Gradient::Type::Linear;
++
++    auto arguments = std::span{function->arguments};
++    // A color or a color with an opacity, which is a function.
++    const auto isColor = [](const cssparser::Value &value) {
++        return value.type() == Type::Color || value.type() == Type::Function;
++    };
++    if (std::ranges::none_of(arguments.front(), isColor)) {
++        if (gradient.type == Gradient::Type::Linear) {
++            setDirection(gradient, arguments.front());
++        } else {
++            setShape(gradient, arguments.front());
++        }
++        arguments = arguments.subspan(1);
++    }
++
++    for (const auto &values : arguments) {
++        // A color, with up to two positions either before or after it.
++        const auto stop = toStop(*std::ranges::find_if(values, isColor));
++        if (values.size() == 1) {
++            gradient.stops.append(stop);
++        }
++        for (const auto &value : values) {
++            if (isLength(value)) {
++                gradient.stops.append(stop);
++                gradient.stops.last().position = to_length(value);
++            }
++        }
++    }
++
++    return gradient;
++}
+diff --git a/src/input/css/CssGradient.h b/src/input/css/CssGradient.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..c6d675541cb26084793b9e4096b6271a023d4f69
+--- /dev/null
++++ b/src/input/css/CssGradient.h
+@@ -0,0 +1,19 @@
++// SPDX-License-Identifier: LGPL-2.1-only OR LGPL-3.0-only OR LicenseRef-KDE-Accepted-LGPL
++// SPDX-FileCopyrightText: 2026 Niccolò Venerandi <niccolo@venerandi.com>
++
++#pragma once
++
++#include <CssParser.h>
++
++#include <Gradient.h>
++
++namespace CssInput
++{
++
++/*
++ * Convert either linear-gradient() or radial-gradient() to a gradient. The
++ * value has to match the syntax of <gradient>.
++ */
++Union::Gradient to_gradient(const cssparser::Value &value);
++
++}
+diff --git a/src/input/css/CssTypes.h b/src/input/css/CssTypes.h
+index 49146452537d7a23db07e4ef1289cb6375e18e48..9c5a672cc1aa6342d96ec5f33d70550eaaa971f3 100644
+--- a/src/input/css/CssTypes.h
++++ b/src/input/css/CssTypes.h
+@@ -7,10 +7,12 @@
+ #include <filesystem>
+ 
+ #include <QMetaEnum>
++#include <QtMath>
+ 
+ #include <CssParser.h>
+ 
+ #include <Color.h>
++#include <Length.h>
+ 
+ namespace CssInput
+ {
+@@ -46,6 +48,12 @@ inline float to_px(const cssparser::Value &value)
+     return to_px(to_dimension(value));
+ }
+ 
++inline float to_degrees(const cssparser::Value &value)
++{
++    const auto dimension = to_dimension(value);
++    return dimension.unit() == cssparser::Dimension::Unit::Radians ? qRadiansToDegrees(dimension.value()) : dimension.value();
++}
++
+ /*
+  * Returns the part of a value that is relative to the size of a font. Here, a
+  * percentage is relative to that as well.
+@@ -70,6 +78,17 @@ inline float to_number(const cssparser::Value &value)
+     return to_dimension(value).value();
+ }
+ 
++/*
++ * Convert either a length in pixels or a percentage.
++ */
++inline Union::Length to_length(const cssparser::Value &value)
++{
++    if (to_dimension(value).unit() == cssparser::Dimension::Unit::Percent) {
++        return Union::Length{.fraction = to_number(value)};
++    }
++    return Union::Length{.pixels = to_px(value)};
++}
++
+ /*
+  * Returns the name of a keyword in lower case, or an empty string if the value
+  * is something else.
+

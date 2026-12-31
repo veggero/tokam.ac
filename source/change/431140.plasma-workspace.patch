@@ -1,0 +1,480 @@
+From dd90bcb9230429cfca971b9cdfe5649ed06b2753 Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Thu, 24 Dec 2026 18:24:55 +0000
+Subject: [PATCH] klipper: optionally keep a separate history for each activity
+
+The clipboard history was shared by all activities, so text copied in a
+private activity showed up in a work one. An opt-in setting now lists
+only the current activity's items and drops those of removed activities.
+
+BUG: 431140
+---
+diff --git a/klipper/configdialog.cpp b/klipper/configdialog.cpp
+index dc55310e80e10fd95b2cfe4900bf55018220e1c3..efeb5d1b46a37f65162b8bb210e529609c8273dd 100644
+--- a/klipper/configdialog.cpp
++++ b/klipper/configdialog.cpp
+@@ -86,6 +86,11 @@ GeneralWidget::GeneralWidget(QWidget *parent)
+     m_enableHistoryCb->setObjectName(QLatin1String("kcfg_KeepClipboardContents"));
+     layout->addRow(i18n("Clipboard history:"), m_enableHistoryCb);
+ 
++    item = KlipperSettings::self()->separateActivityHistoriesItem();
++    auto *separateActivitiesCb = new QCheckBox(item->label(), this);
++    separateActivitiesCb->setObjectName(QLatin1String("kcfg_SeparateActivityHistories"));
++    layout->addRow(QString(), separateActivitiesCb);
++
+     // Clipboard history size
+     item = KlipperSettings::self()->maxClipItemsItem();
+     m_historySizeSb = new QSpinBox(this);
+diff --git a/klipper/historymodel.cpp b/klipper/historymodel.cpp
+index a0d86ba5044defcbef9056d8b5d07ba342acfab3..1dac5de602473383adf7def441e3e45b2c15bfc0 100644
+--- a/klipper/historymodel.cpp
++++ b/klipper/historymodel.cpp
+@@ -213,10 +213,6 @@ HistoryModel::HistoryModel()
+             Q_EMIT changed(topLeft.row() == 0); // BUG 494031 the first item does not trigger rowsMoved
+         }
+     });
+-    connect(this, &HistoryModel::modelReset, this, [this] {
+-        Q_EMIT changed(true);
+-    });
+-
+     connect(this, &HistoryModel::changed, this, [this](bool isTop) {
+         const SystemClipboard::SelectionMode buffersWithoutPassword = buffersHolding(Holding::NoPassword);
+         // Nothing to restore into: both buffers hold a password, which is never in the history.
+@@ -297,57 +293,68 @@ void HistoryModel::clear()
+         m_items.clear();
+         m_starredCount = 0;
+         endResetModel();
++        Q_EMIT changed(true);
+     }
+     clearBuffers();
+ }
+ 
++QStringList HistoryModel::deleteItems(const QString &condition)
++{
++    QStringList uuids;
++    QSqlQuery query(m_db);
++    query.exec(u"SELECT uuid FROM main WHERE %1"_s.arg(condition));
++    while (query.next()) {
++        uuids.append(query.value(0).toString());
++    }
++
++    if (uuids.isEmpty()) {
++        return {};
++    }
++
++    // Delete items from database
++    {
++        TransactionGuard transaction(&m_db);
++        QStringList quotedUuids;
++        for (const QString &uuid : std::as_const(uuids)) {
++            quotedUuids.append(u'\'' + uuid + u'\'');
++        }
++        const QString uuidList = quotedUuids.join(u',');
++
++        if (!transaction.exec(u"DELETE FROM main WHERE uuid IN (%1)"_s.arg(uuidList))) {
++            return {};
++        }
++        if (!transaction.exec(u"DELETE FROM aux WHERE uuid IN (%1)"_s.arg(uuidList))) {
++            return {};
++        }
++    }
++
++    // Delete associated data folders
++    QList<QUrl> deletedDataFolders;
++    deletedDataFolders.reserve(uuids.size());
++    for (const QString &uuid : std::as_const(uuids)) {
++        deletedDataFolders.append(QUrl::fromLocalFile(m_dbFolder + u"/data/" + uuid + u'/'));
++    }
++    auto job = KIO::del(deletedDataFolders, KIO::HideProgressInfo);
++    ++m_pendingJobs;
++    connect(job, &KJob::finished, this, [this] {
++        --m_pendingJobs;
++    });
++
++    QSqlQuery(u"VACUUM"_s, m_db).exec();
++    return uuids;
++}
++
+ void HistoryModel::clearNonStarredHistory()
+ {
+     if (!m_db.isOpen()) {
+         return;
+     }
+ 
+-    // Get UUIDs of all non-starred items
+-    QStringList nonStarredUuids;
+-    QSqlQuery query(m_db);
+-    query.exec(u"SELECT uuid FROM main WHERE starred = 0 OR starred IS NULL"_s);
+-    while (query.next()) {
+-        nonStarredUuids.append(query.value(0).toString());
+-    }
+-
++    const QStringList nonStarredUuids = deleteItems(u"(starred = 0 OR starred IS NULL) AND "_s + activityFilter());
+     if (nonStarredUuids.isEmpty()) {
+         return; // No non-starred items to remove
+     }
+ 
+-    // Delete non-starred items from database
+-    {
+-        TransactionGuard transaction(&m_db);
+-        QStringList quotedUuids;
+-        for (const QString &uuid : std::as_const(nonStarredUuids)) {
+-            quotedUuids.append(u'\'' + uuid + u'\'');
+-        }
+-        const QString uuidList = quotedUuids.join(u',');
+-
+-        if (!transaction.exec(u"DELETE FROM main WHERE uuid IN (%1)"_s.arg(uuidList))) {
+-            return;
+-        }
+-        if (!transaction.exec(u"DELETE FROM aux WHERE uuid IN (%1)"_s.arg(uuidList))) {
+-            return;
+-        }
+-    }
+-
+-    // Delete associated data folders
+-    QList<QUrl> deletedDataFolders;
+-    deletedDataFolders.reserve(nonStarredUuids.size());
+-    for (const QString &uuid : std::as_const(nonStarredUuids)) {
+-        deletedDataFolders.append(QUrl::fromLocalFile(m_dbFolder + u"/data/" + uuid + u'/'));
+-    }
+-    auto job = KIO::del(deletedDataFolders, KIO::HideProgressInfo);
+-    ++m_pendingJobs;
+-    connect(job, &KJob::finished, this, [this] {
+-        --m_pendingJobs;
+-    });
+-
+     // Clear system clipboard in case it contains passwords, BUG 516403.
+     clearPasswords();
+ 
+@@ -360,8 +367,7 @@ void HistoryModel::clearNonStarredHistory()
+         }
+     }
+     endResetModel();
+-
+-    QSqlQuery(u"VACUUM"_s, m_db).exec();
++    Q_EMIT changed(true);
+ }
+ 
+ void HistoryModel::clearHistory()
+@@ -374,7 +380,9 @@ void HistoryModel::clearHistory()
+         return;
+     }
+ 
+-    auto *dialog = new KMessageDialog(KMessageDialog::WarningContinueCancel, i18n("Do you really want to clear and delete the entire clipboard history?"));
++    auto *dialog = new KMessageDialog(KMessageDialog::WarningContinueCancel,
++                                      m_activities ? i18n("Do you really want to clear and delete the clipboard history of this activity?")
++                                                   : i18n("Do you really want to clear and delete the entire clipboard history?"));
+     dialog->setAttribute(Qt::WA_DeleteOnClose);
+     dialog->setCaption(i18n("Clear Clipboard History"));
+     dialog->setButtons(KStandardGuiItem::del(), KGuiItem(), KStandardGuiItem::cancel());
+@@ -789,23 +797,40 @@ bool HistoryModel::insert(const QMimeData *mimeData, qreal timestamp)
+         return true;
+     }
+ 
+-    QStringList formats = mimeData->formats();
+-    if (formats.empty() || formats.size() > 50) [[unlikely]] {
+-        return false;
++    const QString activity = m_activities ? m_activities->currentActivity() : QString();
++    HistoryItemPtr item;
++    UpdateDatabaseJob *updateJob = nullptr;
++    if (m_activities) {
++        // The item is in the history of another activity, move it to this one
++        QSqlQuery query(m_db);
++        query.prepare(u"UPDATE main SET activity=? WHERE uuid=?"_s);
++        query.addBindValue(activity);
++        query.addBindValue(uuid);
++        if (query.exec() && query.numRowsAffected() > 0 && query.exec(u"SELECT * FROM main WHERE uuid='%1'"_s.arg(uuid)) && query.next()) {
++            item = HistoryItem::create(query);
++            m_starredCount = m_starredCount + (query.value(u"starred"_s).toBool() ? 1 : 0);
++        }
+     }
+ 
+-    const QString text = textFromMimeData(mimeData);
+-    auto item = std::make_shared<HistoryItem>(uuid, formats, text);
+-    auto updateJob = UpdateDatabaseJob::updateClipboard(this, &m_db, m_dbFolder, uuid, text, mimeData, timestamp);
+-    if (item->type() == HistoryItemType::Image) {
+-        connect(updateJob, &KJob::finished, this, [this, uuid](KJob *job) {
+-            if (job->error()) {
+-                return;
+-            }
+-            if (int row = indexOf(uuid); row >= 0) {
+-                Q_EMIT dataChanged(index(row), index(row), {Qt::DisplayRole, ImageUrlRole, ImageSizeRole});
+-            }
+-        });
++    if (!item) {
++        QStringList formats = mimeData->formats();
++        if (formats.empty() || formats.size() > 50) [[unlikely]] {
++            return false;
++        }
++
++        const QString text = textFromMimeData(mimeData);
++        item = std::make_shared<HistoryItem>(uuid, formats, text);
++        updateJob = UpdateDatabaseJob::updateClipboard(this, &m_db, m_dbFolder, uuid, text, mimeData, timestamp, activity);
++        if (item->type() == HistoryItemType::Image) {
++            connect(updateJob, &KJob::finished, this, [this, uuid](KJob *job) {
++                if (job->error()) {
++                    return;
++                }
++                if (int row = indexOf(uuid); row >= 0) {
++                    Q_EMIT dataChanged(index(row), index(row), {Qt::DisplayRole, ImageUrlRole, ImageSizeRole});
++                }
++            });
++        }
+     }
+ 
+     beginInsertRows(QModelIndex(), 0, 0);
+@@ -840,11 +865,13 @@ bool HistoryModel::insert(const QMimeData *mimeData, qreal timestamp)
+         // TODO: Consider implementing a separate starred item limit or warning mechanism
+     }
+ 
+-    ++m_pendingJobs;
+-    connect(updateJob, &KJob::finished, this, [this] {
+-        --m_pendingJobs;
+-    });
+-    updateJob->start();
++    if (updateJob) {
++        ++m_pendingJobs;
++        connect(updateJob, &KJob::finished, this, [this] {
++            --m_pendingJobs;
++        });
++        updateJob->start();
++    }
+ 
+     return true;
+ }
+@@ -889,6 +916,10 @@ bool HistoryModel::loadHistory()
+     // The main table only stores text data
+     query.exec(
+         u"CREATE TABLE IF NOT EXISTS main (uuid char(40) PRIMARY KEY, added_time REAL NOT NULL CHECK (added_time > 0), last_used_time REAL CHECK (last_used_time > 0), mimetypes TEXT NOT NULL, text NTEXT, starred BOOLEAN)"_s);
++    // The activity of an item, when each activity has its own history
++    if (!query.exec(u"SELECT activity FROM main LIMIT 0"_s)) {
++        query.exec(u"ALTER TABLE main ADD COLUMN activity TEXT"_s);
++    }
+     // The aux table stores data index
+     query.exec(u"CREATE TABLE IF NOT EXISTS aux (uuid char(40) NOT NULL, mimetype TEXT NOT NULL, data_uuid char(40) NOT NULL, PRIMARY KEY (uuid, mimetype))"_s);
+     // Save the latest version number
+@@ -914,14 +945,23 @@ bool HistoryModel::loadHistory()
+         }
+     }
+ 
+-    if (m_maxSize == 0) {
+-        return true;
++    loadItems();
++    if (!m_items.empty()) {
++        m_clip->setMimeData(m_items[0], SystemClipboard::SelectionMode(SystemClipboard::Clipboard | SystemClipboard::Selection));
+     }
+ 
++    return true;
++}
++
++void HistoryModel::loadItems()
++{
+     // The last row is either items.size() - 1 or m_maxSize - 1.
+     decltype(m_items) items;
+     int starredCount = 0;
+-    if (query.exec(u"SELECT * FROM main ORDER BY last_used_time DESC, added_time DESC LIMIT %1"_s.arg(QString::number(m_maxSize))) && query.isSelect()) {
++    QSqlQuery query(m_db);
++    if (m_maxSize > 0
++        && query.exec(u"SELECT * FROM main WHERE %1 ORDER BY last_used_time DESC, added_time DESC LIMIT %2"_s.arg(activityFilter(), QString::number(m_maxSize)))
++        && query.isSelect()) {
+         items.reserve(std::max(query.size(), 1));
+         while (query.next()) {
+             if (HistoryItemPtr item = HistoryItem::create(query)) {
+@@ -931,19 +971,10 @@ bool HistoryModel::loadHistory()
+         }
+     }
+ 
+-    if (items.empty()) {
+-        // special case - nothing to insert
+-        return true;
+-    }
+-
+     beginResetModel();
+     m_items = std::move(items);
+     m_starredCount = starredCount;
+     endResetModel();
+-
+-    m_clip->setMimeData(m_items[0], SystemClipboard::SelectionMode(SystemClipboard::Clipboard | SystemClipboard::Selection));
+-
+-    return true;
+ }
+ 
+ bool HistoryModel::saveClipboardHistory()
+@@ -964,6 +995,25 @@ void HistoryModel::loadSettings()
+     m_bKeepContents = KlipperSettings::keepClipboardContents();
+     m_bSynchronize = KlipperSettings::syncClipboards();
+     m_bActionOnSelection = KlipperSettings::actionOnSelection();
++    if (KlipperSettings::separateActivityHistories() != bool(m_activities)) {
++        if (KlipperSettings::separateActivityHistories()) {
++            m_activities = std::make_unique<KActivities::Consumer>();
++            // Only the list follows the activity, what was copied last stays in the clipboard
++            connect(m_activities.get(), &KActivities::Consumer::currentActivityChanged, this, &HistoryModel::loadItems);
++            connect(m_activities.get(), &KActivities::Consumer::activityRemoved, this, [this](const QString &activity) {
++                if (!deleteItems(u"activity='%1'"_s.arg(activity)).isEmpty()) {
++                    loadItems();
++                }
++            });
++        } else {
++            m_activities.reset();
++            // Back to one history for all activities
++            QSqlQuery(u"UPDATE main SET activity=NULL"_s, m_db).exec();
++        }
++        if (m_db.isOpen()) {
++            loadItems();
++        }
++    }
+ 
+     if (tracksBothBuffers() != trackedBothBuffers) {
+         bufferMarksChanged({InClipboardRole, InSelectionRole});
+@@ -1015,6 +1065,16 @@ KCoreConfigSkeleton *HistoryModel::settings()
+     return KlipperSettings::self();
+ }
+ 
++QString HistoryModel::activityFilter() const
++{
++    const QString activity = m_activities ? m_activities->currentActivity() : QString();
++    if (activity.isEmpty()) {
++        return u"1"_s;
++    }
++    // Items copied without a separate history are shown in every activity
++    return u"(activity IS NULL OR activity='%1')"_s.arg(activity);
++}
++
+ void HistoryModel::moveToTop(qsizetype row)
+ {
+     if (row >= m_items.size()) [[unlikely]] {
+diff --git a/klipper/historymodel.h b/klipper/historymodel.h
+index e441574acdbde7dceae58302ec89d87a6e8978db..4800e1717542aa63f365757fd34e2feba03dfa11 100644
+--- a/klipper/historymodel.h
++++ b/klipper/historymodel.h
+@@ -163,6 +163,16 @@ private:
+ 
+     void clearNonStarredHistory();
+ 
++    /**
++     * Deletes the items matching an SQL condition from the database and disk
++     * @return the UUIDs of the deleted items
++     */
++    QStringList deleteItems(const QString &condition);
++
++    /** SQL condition matching the items of the history shown in the current activity */
++    QString activityFilter() const;
++    void loadItems();
++
+     /**
+      * Check if the item is starred before removing
+      * @param uuid The UUID of the item to check
+@@ -180,6 +190,8 @@ private:
+     [[nodiscard]] SystemClipboard::SelectionMode buffersHolding(Holding holding) const;
+ 
+     std::shared_ptr<SystemClipboard> m_clip;
++    /** Only set when each activity has its own history */
++    std::unique_ptr<KActivities::Consumer> m_activities;
+     QList<std::shared_ptr<HistoryItem>> m_items;
+     QPointer<URLGrabber> m_urlGrabber;
+     KActivities::Consumer *m_activityConsumer = nullptr;
+diff --git a/klipper/klipper.kcfg b/klipper/klipper.kcfg
+index 5fc7e057bef768a6cba61f8316c9d79b1543c5ba..6f3287cd651cccfa68100d96abc7c99e2af1e4f1 100644
+--- a/klipper/klipper.kcfg
++++ b/klipper/klipper.kcfg
+@@ -14,6 +14,11 @@
+       <default>true</default>
+       <tooltip>Retain the clipboard history, so it will be available the next time you log in.</tooltip>
+     </entry>
++    <entry name="SeparateActivityHistories" type="Bool">
++      <label>Keep a separate history for each activity</label>
++      <default>false</default>
++      <tooltip>Only show the items copied in the current activity.</tooltip>
++    </entry>
+     <entry name="PreventEmptyClipboard" key="NoEmptyClipboard" type="Bool">
+       <label>Prevent the clipboard from being cleared</label>
+       <default>true</default>
+diff --git a/klipper/updateclipboardjob.cpp b/klipper/updateclipboardjob.cpp
+index 8deecfe676aa026a1271f0e5578797a41ad991ab..f41889d3c0261a52bc96d8b7b7db91ee11e34980 100644
+--- a/klipper/updateclipboardjob.cpp
++++ b/klipper/updateclipboardjob.cpp
+@@ -48,7 +48,8 @@ UpdateDatabaseJob *UpdateDatabaseJob::updateClipboard(QObject *parent,
+                                                       const QString &uuid,
+                                                       const QString &text,
+                                                       const QMimeData *mimeData,
+-                                                      qreal timestamp)
++                                                      qreal timestamp,
++                                                      const QString &activity)
+ {
+     QCryptographicHash hash(QCryptographicHash::Sha1);
+     std::list<MimeData> mimeDataList;
+@@ -178,7 +179,7 @@ UpdateDatabaseJob *UpdateDatabaseJob::updateClipboard(QObject *parent,
+         mimeDataList.emplace_back(MimeTypes::plainUtf8Text, QByteArray() /*Same uuid*/, QString::fromLatin1(hash.result().toHex()));
+     }
+ 
+-    return new UpdateDatabaseJob(parent, database, databaseFolder, uuid, text, std::move(mimeDataList), timestamp);
++    return new UpdateDatabaseJob(parent, database, databaseFolder, uuid, text, std::move(mimeDataList), timestamp, activity);
+ }
+ 
+ UpdateDatabaseJob::UpdateDatabaseJob(QObject *parent,
+@@ -187,7 +188,8 @@ UpdateDatabaseJob::UpdateDatabaseJob(QObject *parent,
+                                      const QString &uuid,
+                                      const QString &text,
+                                      std::list<MimeData> &&mimeDataList,
+-                                     qreal timestamp)
++                                     qreal timestamp,
++                                     const QString &activity)
+     : KCompositeJob(parent)
+     , m_db(database)
+     , m_uuid(uuid)
+@@ -195,6 +197,7 @@ UpdateDatabaseJob::UpdateDatabaseJob(QObject *parent,
+     , m_dataDir(databaseFolder + u"/data/")
+     , m_mimeDataList(std::move(mimeDataList))
+     , m_timestamp(timestamp)
++    , m_activity(activity)
+ {
+ }
+ 
+@@ -210,7 +213,7 @@ void UpdateDatabaseJob::start()
+     }
+ 
+     QSqlQuery query(*m_db);
+-    query.prepare(u"INSERT INTO main (uuid, added_time, last_used_time, mimetypes, text, starred) VALUES (?, ?, ?, ?, ?, ?)"_s);
++    query.prepare(u"INSERT INTO main (uuid, added_time, last_used_time, mimetypes, text, starred, activity) VALUES (?, ?, ?, ?, ?, ?, ?)"_s);
+     query.addBindValue(m_uuid);
+     if (m_timestamp == 0) [[likely]] {
+         query.addBindValue(QDateTime::currentMSecsSinceEpoch() / 1000.0);
+@@ -227,6 +230,7 @@ void UpdateDatabaseJob::start()
+                                        }));
+     query.addBindValue(m_text);
+     query.addBindValue(false); // New items are not starred by default
++    query.addBindValue(m_activity);
+     if (!query.exec()) {
+         setErrorText(query.lastError().text());
+         setError(DatabaseError);
+diff --git a/klipper/updateclipboardjob.h b/klipper/updateclipboardjob.h
+index d02ed625983400fb8b8848d97b1f9deb82bd8ee6..84503abe411c952f999d4a1ff5ae704f338d610b 100644
+--- a/klipper/updateclipboardjob.h
++++ b/klipper/updateclipboardjob.h
+@@ -39,7 +39,8 @@ public:
+                                               const QString &uuid,
+                                               const QString &text,
+                                               const QMimeData *mimeData,
+-                                              qreal timestamp);
++                                              qreal timestamp,
++                                              const QString &activity = QString());
+     ~UpdateDatabaseJob() override;
+ 
+     void start() override;
+@@ -51,7 +52,8 @@ protected:
+                                const QString &uuid,
+                                const QString &text,
+                                std::list<MimeData> &&mimeDataList,
+-                               qreal timestamp);
++                               qreal timestamp,
++                               const QString &activity);
+ 
+ private:
+     void onDataDirReady(KJob *job);
+@@ -63,4 +65,5 @@ private:
+     QString m_dataDir;
+     std::list<MimeData> m_mimeDataList;
+     qreal m_timestamp;
++    QString m_activity;
+ };
+

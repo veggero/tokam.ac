@@ -1,0 +1,157 @@
+From bee2fa419723b91d0c1b013fd31c61af3d7b8ac5 Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Tue, 22 Dec 2026 17:42:50 +0000
+Subject: [PATCH] Take the duration of animations from the style
+
+Fading messages took 500 ms and the flash of the matching bracket 250 ms,
+whatever the speed of animations is in System Settings, and the bracket
+flashed even without animations. Draw both 60 times per second instead of 25.
+
+With Breeze's default speed, messages now fade in 100 ms instead of 500 and the
+bracket, which grows and shrinks again, takes twice that.
+---
+diff --git a/autotests/src/messagetest.cpp b/autotests/src/messagetest.cpp
+index d51276cbcd91edf2718421457794e555f5a3a74a..49ebcc6be68493bc2648a78ac8db83f72d20abff 100644
+--- a/autotests/src/messagetest.cpp
++++ b/autotests/src/messagetest.cpp
+@@ -50,7 +50,7 @@ void MessageTest::testPostMessage()
+ 
+     QVERIFY(message != nullptr);
+     delete message;
+-    // fadeout animation takes 500 ms
++    // fadeout animation takes as long as the style says
+     QTRY_VERIFY_WITH_TIMEOUT(!view->messageWidget()->isVisible(), 1000);
+ }
+ 
+diff --git a/src/view/katefadeeffect.cpp b/src/view/katefadeeffect.cpp
+index 9682ab0efd50d3a33f4429d28de460eb7e4ac303..b2820a207bd04f57307feb3f8173e9c8f8fd231d 100644
+--- a/src/view/katefadeeffect.cpp
++++ b/src/view/katefadeeffect.cpp
+@@ -7,6 +7,7 @@
+ #include "katefadeeffect.h"
+ 
+ #include <QGraphicsOpacityEffect>
++#include <QStyle>
+ #include <QTimeLine>
+ #include <QWidget>
+ 
+@@ -15,8 +16,8 @@ KateFadeEffect::KateFadeEffect(QWidget *widget)
+     , m_widget(widget)
+     , m_effect(nullptr) // effect only exists during fading animation
+ {
+-    m_timeLine = new QTimeLine(500, this);
+-    m_timeLine->setUpdateInterval(40);
++    m_timeLine = new QTimeLine(1000, this); // the duration is set whenever it starts
++    m_timeLine->setUpdateInterval(1000 / 60);
+ 
+     connect(m_timeLine, &QTimeLine::valueChanged, this, &KateFadeEffect::opacityChanged);
+     connect(m_timeLine, &QTimeLine::finished, this, &KateFadeEffect::animationFinished);
+@@ -52,7 +53,7 @@ void KateFadeEffect::fadeIn()
+     // show widget and start fade in animation
+     m_widget->show();
+     m_timeLine->setDirection(QTimeLine::Forward);
+-    m_timeLine->start();
++    startTimeLine();
+ }
+ 
+ void KateFadeEffect::fadeOut()
+@@ -74,6 +75,13 @@ void KateFadeEffect::fadeOut()
+ 
+     // start fade out animation
+     m_timeLine->setDirection(QTimeLine::Backward);
++    startTimeLine();
++}
++
++void KateFadeEffect::startTimeLine()
++{
++    // the duration of a QTimeLine has to be more than 0
++    m_timeLine->setDuration(qMax(1, m_widget->style()->styleHint(QStyle::SH_Widget_Animation_Duration, nullptr, m_widget)));
+     m_timeLine->start();
+ }
+ 
+diff --git a/src/view/katefadeeffect.h b/src/view/katefadeeffect.h
+index b332ac0836444397370c810abe571ba1666d81cb..0dd289b2aaf743db3b4c707b48c3ca9fc26e7f47 100644
+--- a/src/view/katefadeeffect.h
++++ b/src/view/katefadeeffect.h
+@@ -86,6 +86,11 @@ protected Q_SLOTS:
+     void animationFinished();
+ 
+ private:
++    /**
++     * Starts the time line with the duration of animations of the style
++     */
++    void startTimeLine();
++
+     QPointer<QWidget> m_widget; ///< the fading widget
+     QTimeLine *m_timeLine; ///< update time line
+     QPointer<QGraphicsOpacityEffect> m_effect; ///< graphics opacity effect
+diff --git a/src/view/katetextanimation.cpp b/src/view/katetextanimation.cpp
+index 10559c042aee0f367ecffb72b7dbb37ee9a03ac2..323a2902709113c6a26d06f7e5b475e4c6b857ad 100644
+--- a/src/view/katetextanimation.cpp
++++ b/src/view/katetextanimation.cpp
+@@ -16,19 +16,20 @@
+ #include <QSizeF>
+ #include <QTimeLine>
+ 
+-KateTextAnimation::KateTextAnimation(KTextEditor::Range range, KTextEditor::Attribute::Ptr attribute, KTextEditor::ViewPrivate *view)
++KateTextAnimation::KateTextAnimation(KTextEditor::Range range, KTextEditor::Attribute::Ptr attribute, int duration, KTextEditor::ViewPrivate *view)
+     : QObject(view)
+     , m_range(range)
+     , m_text(view->document()->text(range))
+     , m_attribute(std::move(attribute))
+     , m_view(view)
+-    , m_timeLine(new QTimeLine(250, this))
++    , m_timeLine(new QTimeLine(duration, this))
+     , m_value(0.0)
+ {
+     connect(m_timeLine, &QTimeLine::valueChanged, this, &KateTextAnimation::nextFrame);
+     connect(m_timeLine, &QTimeLine::finished, this, &KateTextAnimation::deleteLater);
+ 
+     m_timeLine->setEasingCurve(QEasingCurve::SineCurve);
++    m_timeLine->setUpdateInterval(1000 / 60);
+     m_timeLine->start();
+ 
+     QObject::connect(view, &KTextEditor::View::destroyed, m_timeLine, &QTimeLine::stop);
+diff --git a/src/view/katetextanimation.h b/src/view/katetextanimation.h
+index 22aa738420fd432415460cf5d4816bf48bde72c7..9e7a3320538619c1ff2065997faf3602f74237f0 100644
+--- a/src/view/katetextanimation.h
++++ b/src/view/katetextanimation.h
+@@ -23,13 +23,12 @@ class QPainter;
+ 
+ /**
+  * This class is used to flash text in the text view.
+- * The duration of the flash animation is about 250 milliseconds.
+  * When the animation is finished, it deletes itself.
+  */
+ class KateTextAnimation : public QObject
+ {
+ public:
+-    KateTextAnimation(KTextEditor::Range range, KTextEditor::Attribute::Ptr attribute, KTextEditor::ViewPrivate *view);
++    KateTextAnimation(KTextEditor::Range range, KTextEditor::Attribute::Ptr attribute, int duration, KTextEditor::ViewPrivate *view);
+     ~KateTextAnimation() override;
+ 
+     // draw the text to highlight, given the current animation progress
+diff --git a/src/view/kateviewinternal.cpp b/src/view/kateviewinternal.cpp
+index e9426e3144d931c7d6c966bc0b3a543ac034b0e7..9567632210bd9bac5db79d23fcbec5a8b06b190d 100644
+--- a/src/view/kateviewinternal.cpp
++++ b/src/view/kateviewinternal.cpp
+@@ -4797,11 +4797,17 @@ void KateViewInternal::flashChar(const KTextEditor::Cursor pos, KTextEditor::Att
+         return;
+     }
+ 
++    // the character grows and gets smaller again
++    const int duration = 2 * style()->styleHint(QStyle::SH_Widget_Animation_Duration, nullptr, this);
++    if (duration <= 0) {
++        return;
++    }
++
+     KTextEditor::Range range(pos, KTextEditor::Cursor(pos.line(), pos.column() + 1));
+     if (m_textAnimation) {
+         m_textAnimation->deleteLater();
+     }
+-    m_textAnimation = new KateTextAnimation(range, std::move(attribute), view());
++    m_textAnimation = new KateTextAnimation(range, std::move(attribute), duration, view());
+ }
+ 
+ void KateViewInternal::showBracketMatchPreview()
+

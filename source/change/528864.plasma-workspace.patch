@@ -1,0 +1,178 @@
+From 9bb3faca87ef1ca2050eac5519c1973bead68c5b Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Sat, 28 Nov 2026 13:01:17 +0000
+Subject: [PATCH] shell: disable a widget for one session after it crashes Plasma
+
+A user-installed widget that crashed Plasma usually crashed it again on
+every restart, and nothing said which widget it was. The crash handler
+now logs it, and the next start shows it as disabled instead of loading.
+
+BUG: 528864
+---
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index f6943200df2790da69abd42a16385531c8e3af7b..f4bc83f0dc93ac135f1f59e62dfbb2e8a180989d 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -63,6 +63,7 @@ find_package(Qt6 ${QT_MIN_VERSION} CONFIG REQUIRED COMPONENTS
+                     ShaderTools Sql Svg Widgets)
+ 
+ find_package(Qt6GuiPrivate ${REQUIRED_QT_VERSION} REQUIRED NO_MODULE)
++find_package(Qt6QmlPrivate ${REQUIRED_QT_VERSION} REQUIRED NO_MODULE)
+ find_package(Qt6WaylandClientPrivate ${REQUIRED_QT_VERSION} REQUIRED NO_MODULE)
+ 
+ find_package(QCoro6 REQUIRED COMPONENTS Core)
+diff --git a/shell/CMakeLists.txt b/shell/CMakeLists.txt
+index 72a3daa6f4d054c4968f631408aa545038c2d5c2..bdcaf0701c183b2f6299f4cad82cf40be183e6fc 100644
+--- a/shell/CMakeLists.txt
++++ b/shell/CMakeLists.txt
+@@ -140,6 +140,7 @@ target_link_libraries(plasmashell PRIVATE
+  klipper
+  PW::LibTaskManager
+  Qt::GuiPrivate # qpa/qplatformwindow_p.h
++ Qt::QmlPrivate # private/qv4engine_p.h
+  Qt::Quick
+  Qt::DBus
+  Qt::WaylandClient
+diff --git a/shell/main.cpp b/shell/main.cpp
+index 8cc629770cf3ce59a1faffa053176689f381f8f4..df84ec76843015ee9e94b6b1cc27ea4b3ccf67de 100644
+--- a/shell/main.cpp
++++ b/shell/main.cpp
+@@ -198,6 +198,7 @@ int main(int argc, char *argv[])
+         if (!cliOptions.isSet(noRespawnOption)) {
+             KCrash::setFlags(KCrash::AutoRestart);
+         }
++        KCrash::setEmergencySaveFunction(ShellCorona::recordCrashedWidget);
+ 
+         // Tells libnotificationmanager that we're the only true application that may own notification and job progress services
+         qApp->setProperty("_plasma_dbus_master", true);
+diff --git a/shell/shellcorona.cpp b/shell/shellcorona.cpp
+index 97ef6b1105fa2b8c08b6ba0bb0d1adbc2476e626..3c5a3d3322072e649d7e4c716ded5ea55eef7f5c 100644
+--- a/shell/shellcorona.cpp
++++ b/shell/shellcorona.cpp
+@@ -30,8 +30,11 @@
+ #include <QQmlContext>
+ #include <QQuickItemGrabResult>
+ #include <QScreen>
++#include <QStandardPaths>
++#include <QThread>
+ #include <QUrl>
+ #include <QVariant>
++#include <private/qv4engine_p.h>
+ 
+ #include <KActionCollection>
+ #include <KAuthorized>
+@@ -97,6 +100,10 @@ using namespace std::chrono_literals;
+ using namespace Qt::StringLiterals;
+ 
+ static const int s_configSyncDelay = 10000; // 10 seconds
++static QQmlEngine *s_engine = nullptr;
++
++// Exported by QtQml for debuggers: the current JavaScript stack of an engine, innermost frame first
++extern "C" char *qt_v4StackTraceForEngine(void *executionEngine);
+ 
+ Q_DECLARE_METATYPE(QColor)
+ 
+@@ -144,6 +151,16 @@ ShellCorona::ShellCorona(QObject *parent)
+ 
+ void ShellCorona::init()
+ {
++    m_engine = PlasmaQuick::globalEngine();
++    s_engine = m_engine.get();
++
++    KConfigGroup stateGroup(KSharedConfig::openStateConfig(), u"General"_s);
++    m_crashedWidget = stateGroup.readEntry("CrashedWidget", QString());
++    if (!m_crashedWidget.isEmpty()) {
++        stateGroup.deleteEntry("CrashedWidget");
++        stateGroup.sync();
++    }
++
+ #if USE_SCRIPTING
+     connect(this, &Plasma::Corona::containmentCreated, this, [this](Plasma::Containment *c) {
+         executeSetupPlasmoidScript(c, c);
+@@ -172,6 +189,16 @@ void ShellCorona::init()
+         if (cont->containmentType() == Plasma::Containment::Panel || cont->containmentType() == Plasma::Containment::CustomPanel) {
+             connect(cont, &QObject::destroyed, this, &ShellCorona::panelContainmentDestroyed);
+         }
++        if (!m_crashedWidget.isEmpty()) {
++            const auto applets = cont->applets();
++            for (Plasma::Applet *applet : applets) {
++                if (applet->pluginMetaData().pluginId() == m_crashedWidget) {
++                    applet->setLaunchErrorMessage(
++                        i18n("%1 was disabled because it caused Plasma to crash. It will be loaded again the next time Plasma starts.",
++                             applet->pluginMetaData().name()));
++                }
++            }
++        }
+     });
+ 
+     m_desktopDefaultsConfig = KConfigGroup(KSharedConfig::openConfig(kPackage().filePath("defaults")), u"Desktop"_s);
+@@ -373,6 +400,7 @@ void ShellCorona::init()
+ ShellCorona::~ShellCorona()
+ {
+     m_closingDown = true;
++    s_engine = nullptr;
+     destroyDesktopsAndPanels();
+ 
+     while (!containments().isEmpty()) {
+@@ -3530,6 +3558,29 @@ void ShellCorona::activateLauncherMenu(const QString &screenName)
+     }
+ }
+ 
++void ShellCorona::recordCrashedWidget(int signal)
++{
++    Q_UNUSED(signal)
++    // Only the main thread runs widget code; another thread's crash can't be attributed to the code it happens to be running
++    if (!s_engine || !QThread::isMainThread() || !s_engine->handle()->currentStackFrame) {
++        return;
++    }
++
++    const QString stackTrace = QString::fromLocal8Bit(qt_v4StackTraceForEngine(s_engine->handle()));
++    const QString userPlasmoidsPath = u"file=\""_s + QStandardPaths::writableLocation(QStandardPaths::GenericDataLocation) + u"/plasma/plasmoids/"_s;
++    const qsizetype pathIndex = stackTrace.indexOf(userPlasmoidsPath);
++    if (pathIndex < 0) {
++        return;
++    }
++    const qsizetype idIndex = pathIndex + userPlasmoidsPath.size();
++    const QString pluginId = stackTrace.mid(idIndex, stackTrace.indexOf(u'/', idIndex) - idIndex);
++
++    fprintf(stderr, "plasmashell: crashed while running code of the widget %s\n", qPrintable(pluginId));
++    KConfigGroup stateGroup(KSharedConfig::openStateConfig(), u"General"_s);
++    stateGroup.writeEntry("CrashedWidget", pluginId);
++    stateGroup.sync();
++}
++
+ QString ShellCorona::defaultShell()
+ {
+     KSharedConfig::Ptr startupConf = KSharedConfig::openConfig(QStringLiteral("plasmashellrc"));
+diff --git a/shell/shellcorona.h b/shell/shellcorona.h
+index ae9bd678eb84bb659602a8cc4400c2eebfd1314f..2dac17b0dff2bfaf73e2834c785ec0ee0be775f4 100644
+--- a/shell/shellcorona.h
++++ b/shell/shellcorona.h
+@@ -15,6 +15,7 @@
+ #include <QDBusContext>
+ #include <QDBusVariant>
+ #include <QPointer>
++#include <QQmlEngine>
+ #include <QSet>
+ #include <QTimer>
+ 
+@@ -147,6 +148,9 @@ public:
+ 
+     static QString defaultShell();
+ 
++    // KCrash emergency save function: remembers which user-installed widget was running when Plasma crashed
++    static void recordCrashedWidget(int signal);
++
+     // Set all Desktop containments (for all activities) associated to a given screen to this new screen.
+     // swapping ones that had newScreen to oldScreen if existing. Panels are ignored
+     void swapDesktopScreens(uint oldScreen, uint newScreen);
+@@ -362,6 +366,8 @@ private:
+ #endif
+ 
+     KSharedConfig::Ptr m_config;
++    std::shared_ptr<QQmlEngine> m_engine;
++    QString m_crashedWidget;
+ 
+     // Accent color setting
+     KConfigWatcher::Ptr m_kdeGlobalsConfigWatcher;
+

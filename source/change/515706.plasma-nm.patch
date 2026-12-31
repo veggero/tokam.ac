@@ -1,0 +1,82 @@
+From 08179dc1f21ff7ccdf58d70059b001e200f7cda1 Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Sat, 28 Nov 2026 13:34:45 +0000
+Subject: [PATCH] openconnect: fix a crash, a hang and blank pages in SAML logins
+
+A stale WebAuth dialog pointer crashed kded, Connect during a SAML page
+never woke the worker and froze it, and retries made a second profile so
+pages stayed blank. Use QPointer, release the worker, reuse one profile.
+
+BUG: 515706
+---
+diff --git a/vpn/openconnect/openconnectauth.cpp b/vpn/openconnect/openconnectauth.cpp
+index bf066ea506500f2fc815e8e75537d10b657dd4fc..f5bdfb54941dbca229f386f860e8e5a5d80240d0 100644
+--- a/vpn/openconnect/openconnectauth.cpp
++++ b/vpn/openconnect/openconnectauth.cpp
+@@ -92,7 +92,8 @@ public:
+     QByteArray tokenMode;
+     Token token;
+     QAtomicPointer<QSemaphore> waitForWebEngineFinish;
+-    OpenconnectWebAuthDialog *authDialog;
++    QPointer<OpenconnectWebAuthDialog> authDialog;
++    QWebEngineProfile *webEngineProfile = nullptr;
+     struct oc_auth_form *form = nullptr;
+ 
+     enum LogLevels {
+@@ -370,6 +371,10 @@ void OpenconnectAuthWidget::connectHost()
+     Q_D(OpenconnectAuthWidget);
+ 
+     d->userQuit = true;
++    QSemaphore *webEngineCancel = d->waitForWebEngineFinish.fetchAndStoreRelaxed(nullptr);
++    if (webEngineCancel) {
++        webEngineCancel->release();
++    }
+     if (write(d->cancelPipes[1], "x", 1)) {
+         // not a lot we can do
+     }
+@@ -687,7 +692,7 @@ void OpenconnectAuthWidget::handleWebAuthUxStateChanged(QWebEngineWebAuthUxReque
+     if (QWebEngineWebAuthUxRequest::WebAuthUxState::Completed == state || QWebEngineWebAuthUxRequest::WebAuthUxState::Cancelled == state) {
+         if (d->authDialog)
+             d->authDialog->close();
+-    } else {
++    } else if (d->authDialog) {
+         d->authDialog->updateDisplay();
+     }
+ }
+@@ -697,23 +702,26 @@ void OpenconnectAuthWidget::openWebEngine(const char *loginUri, QSemaphore *wait
+     Q_D(OpenconnectAuthWidget);
+     d->waitForWebEngineFinish.storeRelease(waitForWebEngineFinish);
+     auto webEngineView = new QWebEngineView(this);
+-    QWebEngineProfile *profile = new QWebEngineProfile("plasma-nm-openconnect", this);
+-    QString persistentStoragePath = QStandardPaths::writableLocation(QStandardPaths::AppDataLocation);
+-    profile->setPersistentStoragePath(persistentStoragePath.append("/plasma-nm-openconnect"));
++    if (!d->webEngineProfile) {
++        d->webEngineProfile = new QWebEngineProfile("plasma-nm-openconnect", this);
++        QString persistentStoragePath = QStandardPaths::writableLocation(QStandardPaths::AppDataLocation);
++        d->webEngineProfile->setPersistentStoragePath(persistentStoragePath.append("/plasma-nm-openconnect"));
++        connect(d->webEngineProfile->cookieStore(), &QWebEngineCookieStore::cookieAdded, this, &OpenconnectAuthWidget::handleWebEngineCookie);
++    }
+ 
+     if (d->ui.chkStorePlaintextCookies->isChecked()) {
+-        profile->setPersistentCookiesPolicy(QWebEngineProfile::AllowPersistentCookies);
++        d->webEngineProfile->setPersistentCookiesPolicy(QWebEngineProfile::AllowPersistentCookies);
+     } else {
+-        profile->setPersistentCookiesPolicy(QWebEngineProfile::NoPersistentCookies);
++        d->webEngineProfile->setPersistentCookiesPolicy(QWebEngineProfile::NoPersistentCookies);
+     }
+-    QWebEnginePage *page = new QWebEnginePage(profile, this);
+-    QWebEngineCookieStore *cookieStore = profile->cookieStore();
++    d->webEngineProfile->cookieStore()->loadAllCookies();
++
++    // Owned by the view, so it is deleted together with it and before the profile
++    QWebEnginePage *page = new QWebEnginePage(d->webEngineProfile, webEngineView);
+ 
+     connect(webEngineView, &QWebEngineView::urlChanged, this, &OpenconnectAuthWidget::handleWebEngineUrl);
+     connect(page, &QWebEnginePage::loadingChanged, this, &OpenconnectAuthWidget::handleWebEngineLoad);
+     connect(page, &QWebEnginePage::webAuthUxRequested, this, &OpenconnectAuthWidget::handleWebAuthUxRequested);
+-    connect(cookieStore, &QWebEngineCookieStore::cookieAdded, this, &OpenconnectAuthWidget::handleWebEngineCookie);
+-    cookieStore->loadAllCookies();
+ 
+     webEngineView->setPage(page);
+     webEngineView->load(QUrl(loginUri, QUrl::TolerantMode));
+

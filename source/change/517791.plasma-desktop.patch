@@ -1,0 +1,481 @@
+From 7272a089acc99a00d57b1cb1aafacb21bbef9604 Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Sat, 21 Nov 2026 19:50:15 +0000
+Subject: [PATCH] kcms/keyboard: let users pick the flag shown for each layout
+
+The flag of a layout always came from its layout code, so there was no
+way to show a different one, for example to tell two variants apart. A
+flag button in each layout row now opens a searchable list of countries.
+
+BUG: 517791
+---
+diff --git a/applets/keyboardlayout/qml/configGeneral.qml b/applets/keyboardlayout/qml/configGeneral.qml
+index 1e4bbbd003d6eed26b0d327df4736779672e9faa..a64e35c90ca7ea9707fbce4de07f3167477d6478 100644
+--- a/applets/keyboardlayout/qml/configGeneral.qml
++++ b/applets/keyboardlayout/qml/configGeneral.qml
+@@ -58,7 +58,7 @@ SimpleKCM {
+                             id: flagImage
+                             implicitWidth: Kirigami.Units.iconSizes.medium
+                             implicitHeight: Kirigami.Units.iconSizes.medium
+-                            source: KCMKeyboard.Flags.getIcon(root.layoutShortName)
++                            source: KCMKeyboard.Flags.getIcon(KCMKeyboard.Flags.layoutFlags[keyboardLayout.layout] || root.layoutShortName)
+                             visible: valid
+                         }
+ 
+@@ -92,7 +92,7 @@ SimpleKCM {
+                         height: Kirigami.Units.iconSizes.medium
+                         anchors.left: parent.left
+                         anchors.leftMargin: showLabelOverFlag.indicator.width + showLabelOverFlag.spacing
+-                        source: KCMKeyboard.Flags.getIcon(root.layoutShortName)
++                        source: KCMKeyboard.Flags.getIcon(KCMKeyboard.Flags.layoutFlags[keyboardLayout.layout] || root.layoutShortName)
+                         visible: valid
+ 
+                         WorkspaceComponents.BadgeOverlay {
+diff --git a/applets/keyboardlayout/qml/main.qml b/applets/keyboardlayout/qml/main.qml
+index 273da0b95e985d2c82eb706f2cd37899c5ff73ac..aefe09edcb5cd1be99a537b77ce5ef345d79bd22 100644
+--- a/applets/keyboardlayout/qml/main.qml
++++ b/applets/keyboardlayout/qml/main.qml
+@@ -49,7 +49,7 @@ PlasmoidItem {
+                 required property int index
+ 
+                 text: longName
+-                icon.icon: KCMKeyboard.Flags.getIcon(shortName)
++                icon.icon: KCMKeyboard.Flags.getIcon(KCMKeyboard.Flags.layoutFlags[index] || shortName)
+                 onTriggered: {
+                     root.layoutSelected(index);
+                 }
+@@ -86,7 +86,7 @@ PlasmoidItem {
+             visible: valid && (Plasmoid.configuration.displayStyle === 1 || Plasmoid.configuration.displayStyle === 2)
+ 
+             active: switcher.containsMouse
+-            source: KCMKeyboard.Flags.getIcon(switcher.layoutNames.shortName)
++            source: KCMKeyboard.Flags.getIcon(KCMKeyboard.Flags.layoutFlags[switcher.keyboardLayout.layout] || switcher.layoutNames.shortName)
+ 
+             BadgeOverlay {
+                 anchors.bottom: parent.bottom
+diff --git a/kcms/keyboard/CMakeLists.txt b/kcms/keyboard/CMakeLists.txt
+index 5241a197d14cf2f73b35b4b34a4a00caa1770139..8c3200f8e5623e871f1f139c409556005a8b3dc1 100644
+--- a/kcms/keyboard/CMakeLists.txt
++++ b/kcms/keyboard/CMakeLists.txt
+@@ -60,6 +60,7 @@ target_link_libraries(kcm_keyboard_static
+     KF6::KCMUtils
+     KF6::GlobalAccel
+     KF6::I18n
++    KF6::I18nLocaleData
+     KF6::WindowSystem
+     KF6::XmlGui
+     KF6::GuiAddons
+diff --git a/kcms/keyboard/flags.cpp b/kcms/keyboard/flags.cpp
+index 74ba18bd73e687c0e91ac365f0b09d4e5263ecd3..bc6e4348815e269db8199d2d49c4846e46239992 100644
+--- a/kcms/keyboard/flags.cpp
++++ b/kcms/keyboard/flags.cpp
+@@ -7,8 +7,13 @@
+ 
+ #include "flags.h"
+ 
++#include <KConfigGroup>
++#include <KCountry>
+ #include <KCountryFlagEmojiIconEngine>
+ #include <KLocalizedString>
++#include <KSharedConfig>
++
++#include <QCollator>
+ 
+ #include <QPainter>
+ #include <QPixmap>
+@@ -20,6 +25,18 @@
+ #include "layoutunit.h"
+ #include "xkb_rules.h"
+ 
++Flags::Flags(QObject *parent)
++    : QObject(parent)
++    , m_configWatcher(KConfigWatcher::create(KSharedConfig::openConfig(QStringLiteral("kxkbrc"), KConfig::NoGlobals)))
++{
++    connect(m_configWatcher.data(), &KConfigWatcher::configChanged, this, [this](const KConfigGroup &group) {
++        if (group.name() == QLatin1String("Layout")) {
++            loadLayoutFlags();
++        }
++    });
++    loadLayoutFlags();
++}
++
+ QIcon Flags::getIcon(const QString &layout)
+ {
+     if (!iconMap.contains(layout)) {
+@@ -28,6 +45,43 @@ QIcon Flags::getIcon(const QString &layout)
+     return iconMap[layout];
+ }
+ 
++QStringList Flags::layoutFlags() const
++{
++    return m_layoutFlags;
++}
++
++void Flags::loadLayoutFlags()
++{
++    const KConfigGroup group = m_configWatcher->config()->group(QStringLiteral("Layout"));
++    const QStringList layouts = group.readEntry("LayoutList", QStringList());
++    QStringList flags = group.readEntry("Flags", QStringList());
++
++    if (flags.size() != layouts.size()) {
++        flags.clear();
++    }
++
++    if (flags != m_layoutFlags) {
++        m_layoutFlags = flags;
++        Q_EMIT layoutFlagsChanged();
++    }
++}
++
++QVariantList Flags::countries() const
++{
++    QList<KCountry> countries = KCountry::allCountries();
++    QCollator collator;
++    std::sort(countries.begin(), countries.end(), [&collator](const KCountry &a, const KCountry &b) {
++        return collator.compare(a.name(), b.name()) < 0;
++    });
++
++    QVariantList result;
++    result.reserve(countries.size());
++    for (const KCountry &country : std::as_const(countries)) {
++        result.append(QVariantMap{{QStringLiteral("code"), country.alpha2().toLower()}, {QStringLiteral("name"), country.name()}});
++    }
++    return result;
++}
++
+ QIcon Flags::createIcon(const QString &layout)
+ {
+     return QIcon(new KCountryFlagEmojiIconEngine(getCountryFromLayoutName(layout)));
+diff --git a/kcms/keyboard/flags.h b/kcms/keyboard/flags.h
+index 346cec00d3450c938b97fbc4dda6c36ce70a92e6..471cc577ebc192a135b7a0a9e9744c84f1d5da4e 100644
+--- a/kcms/keyboard/flags.h
++++ b/kcms/keyboard/flags.h
+@@ -6,10 +6,13 @@
+ 
+ #pragma once
+ 
++#include <KConfigWatcher>
++
+ #include <QIcon>
+ #include <QMap>
+ #include <QObject>
+ #include <QString>
++#include <QVariantList>
+ 
+ class LayoutUnit;
+ class KeyboardConfig;
+@@ -17,18 +20,28 @@ class KeyboardConfig;
+ class Flags : public QObject
+ {
+     Q_OBJECT
++    Q_PROPERTY(QStringList layoutFlags READ layoutFlags NOTIFY layoutFlagsChanged)
+ 
+ public:
+-    using QObject::QObject;
++    explicit Flags(QObject *parent = nullptr);
+ 
+     Q_INVOKABLE QIcon getIcon(const QString &layout);
++    Q_INVOKABLE QVariantList countries() const;
++
++    QStringList layoutFlags() const;
+ 
+     static QString getLongText(const LayoutUnit &layoutUnit);
+     static QString getShortText(const LayoutUnit &layoutUnit, const KeyboardConfig &keyboardConfig);
+ 
++Q_SIGNALS:
++    void layoutFlagsChanged();
++
+ private:
+     QIcon createIcon(const QString &layout);
+     QString getCountryFromLayoutName(const QString &fullLayoutName) const;
++    void loadLayoutFlags();
+ 
+     QMap<QString, QIcon> iconMap;
++    QStringList m_layoutFlags;
++    KConfigWatcher::Ptr m_configWatcher;
+ };
+diff --git a/kcms/keyboard/keyboard_config.cpp b/kcms/keyboard/keyboard_config.cpp
+index 14d745ddfd0a5b4eb9101c9666697a0cbd466aaa..45133ffb9f59ef38d4d3f80463a251f64b88f2bb 100644
+--- a/kcms/keyboard/keyboard_config.cpp
++++ b/kcms/keyboard/keyboard_config.cpp
+@@ -87,6 +87,7 @@ bool KeyboardConfig::layoutsSaveNeeded() const
+     bool isSaveNeeded = false;
+     for (int i = 0; i < m_layouts.size(); ++i) {
+         isSaveNeeded |= m_layouts.at(i).getDisplayName() != m_referenceLayouts.at(i).getDisplayName();
++        isSaveNeeded |= m_layouts.at(i).flag() != m_referenceLayouts.at(i).flag();
+         isSaveNeeded |= m_layouts.at(i).layout() != m_referenceLayouts.at(i).layout();
+         isSaveNeeded |= m_layouts.at(i).variant() != m_referenceLayouts.at(i).variant();
+ 
+@@ -110,10 +111,12 @@ void KeyboardConfig::save()
+     QStringList layoutList;
+     QStringList variants;
+     QStringList displayNames;
++    QStringList flags;
+     for (const LayoutUnit &layoutUnit : std::as_const(m_layouts)) {
+         layoutList.append(layoutUnit.layout());
+         variants.append(layoutUnit.variant());
+         displayNames.append(layoutUnit.getRawDisplayName());
++        flags.append(layoutUnit.flag());
+     }
+ 
+     // QStringLists with a single empty string are serialized as "\\0", avoid that
+@@ -125,10 +128,16 @@ void KeyboardConfig::save()
+     if (displayNames.size() == 1 && displayNames.constFirst().isEmpty()) {
+         displayNames.clear();
+     }
++    if (std::all_of(flags.cbegin(), flags.cend(), [](const QString &flag) {
++            return flag.isEmpty();
++        })) {
++        flags.clear();
++    }
+ 
+     m_settings->setLayoutList(layoutList);
+     m_settings->setVariantList(variants);
+     m_settings->setDisplayNames(displayNames);
++    m_settings->setFlags(flags);
+ 
+     m_settings->save();
+ }
+@@ -140,6 +149,7 @@ void KeyboardConfig::load()
+     const QStringList layoutStrings = m_settings->layoutList();
+     const QStringList variants = m_settings->variantList();
+     const QStringList names = m_settings->displayNames();
++    const QStringList flags = m_settings->flags();
+ 
+     m_layouts.clear();
+     for (int i = 0; i < layoutStrings.size(); ++i) {
+@@ -152,6 +162,10 @@ void KeyboardConfig::load()
+         if (i < names.size() && !names[i].isEmpty() && names[i] != m_layouts[i].layout()) {
+             m_layouts[i].setDisplayName(names[i]);
+         }
++
++        if (i < flags.size()) {
++            m_layouts[i].setFlag(flags[i]);
++        }
+     }
+ 
+     // layouts' shortcuts are retrieved from GlobalShortcuts in KCMKeyboardWidget
+diff --git a/kcms/keyboard/keyboardsettings.kcfg b/kcms/keyboard/keyboardsettings.kcfg
+index d17fecd1ff1d692c0ad44312a13b03c399389973..cc28e30bd8b3af05e58f52fd2bbafa37b040d23e 100644
+--- a/kcms/keyboard/keyboardsettings.kcfg
++++ b/kcms/keyboard/keyboardsettings.kcfg
+@@ -38,5 +38,8 @@ SPDX-License-Identifier: GPL-2.0-or-later
+     <entry name="displayNames" key="DisplayNames" type="StringList">
+     <default code="true">QStringList()</default>
+     </entry>
++    <entry name="flags" key="Flags" type="StringList">
++    <default code="true">QStringList()</default>
++    </entry>
+   </group>
+ </kcfg>
+diff --git a/kcms/keyboard/layoutunit.h b/kcms/keyboard/layoutunit.h
+index 6eaf7668fc3a0b2b606767517cd2a13ff896004d..d96b405cff49420a0124c7dfe043b6edcc01b05b 100644
+--- a/kcms/keyboard/layoutunit.h
++++ b/kcms/keyboard/layoutunit.h
+@@ -35,6 +35,15 @@ public:
+         m_displayName = name;
+     }
+ 
++    QString flag() const
++    {
++        return m_flag;
++    }
++    void setFlag(const QString &flag)
++    {
++        m_flag = flag;
++    }
++
+     void setShortcut(const QKeySequence &shortcut)
+     {
+         this->m_shortcut = shortcut;
+@@ -77,6 +86,7 @@ public:
+ 
+ private:
+     QString m_displayName;
++    QString m_flag;
+     QKeySequence m_shortcut;
+     QString m_layout;
+     QString m_variant;
+diff --git a/kcms/keyboard/ui/FlagDialog.qml b/kcms/keyboard/ui/FlagDialog.qml
+new file mode 100644
+index 0000000000000000000000000000000000000000..21f85e16145d8a9afc8e7ce6f5287b346e9b184c
+--- /dev/null
++++ b/kcms/keyboard/ui/FlagDialog.qml
+@@ -0,0 +1,54 @@
++/*
++    SPDX-FileCopyrightText: 2026 Niccolò Venerandi <niccolo@venerandi.com>
++
++    SPDX-License-Identifier: GPL-2.0-or-later
++*/
++
++import QtQuick
++import QtQuick.Controls as QQC2
++
++import org.kde.kirigami as Kirigami
++
++import org.kde.plasma.private.kcm_keyboard as KCMKeyboard
++
++Kirigami.SearchDialog {
++    id: dialog
++
++    required property string layout
++
++    signal flagSelected(string flag)
++
++    readonly property var countries: [{
++        code: "",
++        name: i18nc("@item:inlistbox use the flag that matches the keyboard layout", "Default")
++    }].concat(KCMKeyboard.Flags.countries())
++
++    searchFieldPlaceholderText: i18nc("@info:placeholder", "Search flags…")
++    emptyText: i18nc("@info:placeholder", "No flags found")
++
++    model: countries.filter(country => country.name.toLowerCase().includes(text.toLowerCase()))
++
++    onAccepted: currentItem?.clicked()
++
++    delegate: QQC2.ItemDelegate {
++        id: delegate
++
++        required property var modelData
++        required property int index
++
++        width: ListView.view.width
++        highlighted: ListView.isCurrentItem
++
++        text: modelData.name
++
++        contentItem: Kirigami.IconTitleSubtitle {
++            icon.source: KCMKeyboard.Flags.getIcon(delegate.modelData.code || dialog.layout)
++            title: delegate.text
++        }
++
++        onClicked: {
++            dialog.flagSelected(delegate.modelData.code);
++            dialog.close();
++        }
++    }
++}
+diff --git a/kcms/keyboard/ui/LayoutDelegate.qml b/kcms/keyboard/ui/LayoutDelegate.qml
+index dfa0310fdc5d48aa2b43e5f39d6fea636c20d1b4..267b65accf366433a5341b33d28f06dd9ae2366c 100644
+--- a/kcms/keyboard/ui/LayoutDelegate.qml
++++ b/kcms/keyboard/ui/LayoutDelegate.qml
+@@ -31,6 +31,7 @@ Item {
+     required property string variantName
+     required property string shortcut
+     required property string displayName
++    required property string flag
+ 
+     readonly property var view: ListView.view
+     readonly property int keySequenceItemWidth : keySequenceItem.implicitWidth
+@@ -68,10 +69,37 @@ Item {
+                 visible: itemDelegate.view.count > 1
+             }
+ 
+-            Kirigami.IconTitleSubtitle {
+-                icon.width: Kirigami.Units.iconSizes.smallMedium
+-                icon.height: Kirigami.Units.iconSizes.smallMedium
+-                icon.source: KCMKeyboard.Flags.getIcon(itemDelegate.layout)
++            QQC2.ToolButton {
++                contentItem: Item {
++                    implicitWidth: Kirigami.Units.iconSizes.smallMedium
++                    implicitHeight: Kirigami.Units.iconSizes.smallMedium
++
++                    Kirigami.Icon {
++                        anchors.centerIn: parent
++                        width: Kirigami.Units.iconSizes.smallMedium
++                        height: Kirigami.Units.iconSizes.smallMedium
++                        source: KCMKeyboard.Flags.getIcon(itemDelegate.flag || itemDelegate.layout)
++                    }
++                }
++                display: QQC2.AbstractButton.IconOnly
++                text: i18nc("@action:button", "Change Flag")
++                Accessible.name: i18nc("@action:button accessible", "Change flag of layout %1", itemDelegate.layoutName)
++
++                QQC2.ToolTip.text: text
++                QQC2.ToolTip.visible: hovered
++                QQC2.ToolTip.delay: Kirigami.Units.toolTipDelay
++
++                onClicked: {
++                    const dialog = flagDialogComponent.createObject(itemDelegate.view, {
++                        layout: itemDelegate.layout,
++                    });
++                    dialog.flagSelected.connect(flag => itemDelegate.model.flag = flag);
++                    dialog.closed.connect(dialog.destroy);
++                    dialog.open();
++                }
++            }
++
++            Kirigami.TitleSubtitle {
+                 title: itemDelegate.layoutName
+                 subtitle: itemDelegate.variantName
+                 Layout.fillWidth: true
+@@ -116,4 +144,12 @@ Item {
+             }
+         }
+     }
++
++    Component {
++        id: flagDialogComponent
++
++        FlagDialog {
++            parent: itemDelegate.QQC2.Overlay.overlay
++        }
++    }
+ }
+diff --git a/kcms/keyboard/userlayoutmodel.cpp b/kcms/keyboard/userlayoutmodel.cpp
+index e7139a0f6d5802ed9d238efb9be81c0cce29827e..00a41cc5aab384fdb109a71ce850d34ca14b3359 100644
+--- a/kcms/keyboard/userlayoutmodel.cpp
++++ b/kcms/keyboard/userlayoutmodel.cpp
+@@ -56,6 +56,8 @@ QVariant UserLayoutModel::data(const QModelIndex &index, int role) const
+         return QVariant::fromValue(layout.getDisplayName());
+     } else if (role == Roles::ShortcutRole) {
+         return QVariant::fromValue(layout.getShortcut());
++    } else if (role == Roles::FlagRole) {
++        return QVariant::fromValue(layout.flag());
+     }
+ 
+     return QVariant();
+@@ -63,7 +65,7 @@ QVariant UserLayoutModel::data(const QModelIndex &index, int role) const
+ 
+ bool UserLayoutModel::setData(const QModelIndex &index, const QVariant &value, int role)
+ {
+-    if (role != Roles::DisplayNameRole && role != Roles::ShortcutRole && role != Roles::VariantRole) {
++    if (role != Roles::DisplayNameRole && role != Roles::ShortcutRole && role != Roles::VariantRole && role != Roles::FlagRole) {
+         return false;
+     }
+ 
+@@ -86,6 +88,12 @@ bool UserLayoutModel::setData(const QModelIndex &index, const QVariant &value, i
+         return true;
+     }
+ 
++    if (role == Roles::FlagRole) {
++        layoutUnit.setFlag(value.toString());
++        Q_EMIT dataChanged(index, index, {Roles::FlagRole});
++        return true;
++    }
++
+     if (role == Roles::VariantRole) {
+         layoutUnit.setVariant(value.toString());
+         Q_EMIT dataChanged(index, index, {Roles::VariantRole, Roles::VariantNameRole});
+@@ -104,6 +112,7 @@ QHash<int, QByteArray> UserLayoutModel::roleNames() const
+         {Roles::VariantNameRole, QByteArrayLiteral("variantName")},
+         {Roles::DisplayNameRole, QByteArrayLiteral("displayName")},
+         {Roles::ShortcutRole, QByteArrayLiteral("shortcut")},
++        {Roles::FlagRole, QByteArrayLiteral("flag")},
+     };
+ }
+ 
+diff --git a/kcms/keyboard/userlayoutmodel.h b/kcms/keyboard/userlayoutmodel.h
+index 79897d2ebe366d6f1dfaf82f9ca03afce2dd8683..53c405338156e058341a27a60aef9f918c7af2e5 100644
+--- a/kcms/keyboard/userlayoutmodel.h
++++ b/kcms/keyboard/userlayoutmodel.h
+@@ -23,6 +23,7 @@ class UserLayoutModel final : public QAbstractListModel
+         VariantNameRole,
+         DisplayNameRole,
+         ShortcutRole,
++        FlagRole,
+     };
+ 
+ public:
+

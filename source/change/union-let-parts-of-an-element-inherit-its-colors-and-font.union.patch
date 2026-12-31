@@ -1,0 +1,183 @@
+From 7edf6d7f108f55854fae2bd2d63dc757b956e9f3 Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Tue, 22 Dec 2026 12:11:01 +0000
+Subject: [PATCH] Let parts of an element inherit its colors and font
+
+Like in CSS, the color, the accent color of icons and the font of an
+element are those of its parts too, unless a rule says something else for
+the part. Styles had to repeat them for each part, in each of the states
+that change them.
+---
+diff --git a/autotests/TestElementQuery.cpp b/autotests/TestElementQuery.cpp
+index a84b4917dc3bbbcbbf83b7da93d26d55e885dc39..2f528c7aaaf88c15bd527526b9b7a13d7725698d 100644
+--- a/autotests/TestElementQuery.cpp
++++ b/autotests/TestElementQuery.cpp
+@@ -5,9 +5,22 @@
+ 
+ #include <Element.h>
+ #include <ElementQuery.h>
++#include <Style.h>
++#include <StyleLoader.h>
++#include <StyleRule.h>
+ 
+ using namespace Qt::StringLiterals;
+ using namespace Union;
++using namespace Union::Properties;
++
++class EmptyLoader : public StyleLoader
++{
++public:
++    bool load([[maybe_unused]] std::shared_ptr<Style> style) override
++    {
++        return true;
++    }
++};
+ 
+ class TestElementQuery : public QObject
+ {
+@@ -26,6 +39,59 @@ private Q_SLOTS:
+         QVERIFY(!query.hasMatches());
+         QVERIFY(!query.properties());
+     }
++
++    void testInheritance()
++    {
++        const auto style = Style::create(std::filesystem::path{"test"}, std::make_unique<EmptyLoader>());
++        const auto addRule = [&style](const SelectorList &selectors, const QColor &color, std::optional<qreal> size, std::optional<QFont::Weight> weight) {
++            auto properties = std::make_unique<StylePropertyGroup>();
++            if (color.isValid()) {
++                properties->setDisplay(std::make_unique<DisplayPropertyGroup>());
++                properties->display()->setColor(Color::rgba(color.red(), color.green(), color.blue()));
++            }
++            properties->setText(std::make_unique<TextPropertyGroup>());
++            properties->text()->setFont(std::make_unique<FontPropertyGroup>());
++            properties->text()->font()->setSize(size);
++            properties->text()->font()->setWeight(weight);
++
++            const auto rule = StyleRule::create();
++            rule->setSelectors(selectors);
++            rule->setProperties(std::move(properties));
++            style->insert(rule);
++        };
++        const SelectorList button{Selector::create<SelectorType::Type>(Identifier{u"button"_s})};
++        const SelectorList checkedButton{Selector::create<SelectorType::Type>(Identifier{u"button"_s}),
++                                         Selector::create<SelectorType::State>(Element::State::Checked)};
++        const SelectorList text{Selector::create<SelectorType::SubElement>(Identifier{u"text"_s})};
++        addRule(button, Qt::red, 20, QFont::Normal);
++        addRule(checkedButton, Qt::green, {}, {});
++        addRule(text, {}, {}, QFont::Bold);
++
++        const auto element = Element::create();
++        element->setType(u"button"_s);
++        const auto part = Element::create();
++        part->setSubElement(u"text"_s);
++        ElementQuery query{style};
++        query.setElements({element, part});
++
++        QVERIFY(query.execute());
++        QCOMPARE(query.properties()->display()->color()->toQColor(), QColor(Qt::red));
++        QCOMPARE(query.properties()->text()->font()->size(), 20.0);
++        QCOMPARE(query.properties()->text()->font()->weight(), QFont::Bold);
++
++        element->setStates(Element::State::Checked);
++        QVERIFY(query.execute());
++        QCOMPARE(query.properties()->display()->color()->toQColor(), QColor(Qt::green));
++
++        // Only parts do that, not something in the button that is an element of its own
++        const auto label = Element::create();
++        label->setType(u"text"_s);
++        addRule({Selector::create<SelectorType::Type>(Identifier{u"text"_s})}, {}, 30, {});
++        query.setElements({element, label});
++        QVERIFY(query.execute());
++        QVERIFY(!query.properties()->display());
++        QCOMPARE(query.properties()->text()->font()->weight(), std::nullopt);
++    }
+ };
+ 
+ QTEST_GUILESS_MAIN(TestElementQuery)
+diff --git a/doc/css/support.qdoc b/doc/css/support.qdoc
+index 6b980ed1cc63c4dc4d29d6a3b1095368d8ae9679..1b5c3355a6e6c19f3c551474bdd6ed415cd23ac6 100644
+--- a/doc/css/support.qdoc
++++ b/doc/css/support.qdoc
+@@ -96,7 +96,8 @@ to be supported in future releases:
+ \list
+     \li Units other than \c{px}. In some places these are already somewhat
+         supported but may not work exactly the way you expect it to.
+-    \li Property inheritance.
++    \li Property inheritance. Only \c{color}, \c{icon-accent-color} and what
++        relates to the font are inherited, and only by the parts of an element.
+     \li \c{@media} queries.
+     \li Multiple background declarations.
+     \li \c{:first-child} and \c{:last-child} pseudo selectors.
+diff --git a/src/ElementQuery.cpp b/src/ElementQuery.cpp
+index f4272380616a240258422c557289445ed12348b5..519a84e6970c54e7d1af939d4c6e153c5baf5608 100644
+--- a/src/ElementQuery.cpp
++++ b/src/ElementQuery.cpp
+@@ -11,6 +11,37 @@
+ using namespace Union;
+ using namespace Union::Properties;
+ 
++// Parts have the color and the font of the element they are a part of, unless a
++// rule for the part says something else.
++static void inheritProperties(const StylePropertyGroup *parent, StylePropertyGroup *part)
++{
++    const auto color = parent->display() ? parent->display()->color() : std::nullopt;
++    if (color && !(part->display() && part->display()->color())) {
++        if (!part->display()) {
++            part->setDisplay(std::make_unique<DisplayPropertyGroup>());
++        }
++        part->display()->setColor(color);
++    }
++
++    const auto accentColor = parent->icon() ? parent->icon()->accentColor() : std::nullopt;
++    if (accentColor && !(part->icon() && part->icon()->accentColor())) {
++        if (!part->icon()) {
++            part->setIcon(std::make_unique<IconPropertyGroup>());
++        }
++        part->icon()->setAccentColor(accentColor);
++    }
++
++    if (const auto font = parent->text() ? parent->text()->font() : nullptr) {
++        if (!part->text()) {
++            part->setText(std::make_unique<TextPropertyGroup>());
++        }
++        if (!part->text()->font()) {
++            part->text()->setFont(std::make_unique<FontPropertyGroup>());
++        }
++        FontPropertyGroup::resolveProperties(font, part->text()->font());
++    }
++}
++
+ // There are properties that only change a part of the images that are otherwise
+ // specified, for example by a rule for another state.
+ static void overrideImages(BackgroundPropertyGroup *background)
+@@ -127,6 +158,14 @@ bool ElementQuery::execute()
+     overrideImages(d->properties->background());
+     overrideImages(d->properties->border());
+ 
++    if (d->elements.size() > 1 && !d->elements.constLast()->subElement().isEmpty()) {
++        ElementQuery parentQuery{d->style};
++        parentQuery.setElements(d->elements.first(d->elements.size() - 1));
++        if (parentQuery.execute() && parentQuery.hasMatches()) {
++            inheritProperties(parentQuery.properties().get(), d->properties.get());
++        }
++    }
++
+     ElementQueryPrivate::s_matchesCache.insert(cacheKey, d->properties);
+ 
+     return true;
+diff --git a/src/ElementQuery.h b/src/ElementQuery.h
+index 7a32c07e8b58e7aa1335c773f8d11541f992f8dc..6e725abf3a11bb2b4fd3c8660123cb3e4dd01de4 100644
+--- a/src/ElementQuery.h
++++ b/src/ElementQuery.h
+@@ -64,7 +64,8 @@ public:
+      * Execute the query.
+      *
+      * This will perform matching of style rules from the query's theme against
+-     * the list of elements in this query.
++     * the list of elements in this query. A sub-element inherits the color and
++     * the font of the element it belongs to.
+      *
+      * Returns true if the query was successful, false if nothing was matched.
+      */
+

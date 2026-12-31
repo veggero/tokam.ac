@@ -1,0 +1,175 @@
+From df5bb17b7bed93116fe6a1fe527fd944c49446b0 Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Tue, 15 Dec 2026 12:53:58 +0000
+Subject: [PATCH] kcm: make the switch on connect setting control the actual module
+
+PulseAudio's module-gsettings ignores this group and distributions load
+module-switch-on-connect themselves, so turning it off did nothing. Show
+whether the module is loaded, and load or unload it to match the choice.
+
+BUG: 460858
+---
+diff --git a/src/gsettingsitem.cpp b/src/gsettingsitem.cpp
+index b6a2bfcbc27ef9af108d5f3e17db3919be05d41a..9073aa6b743fccbc3686d6938f11478d538bb4c0 100644
+--- a/src/gsettingsitem.cpp
++++ b/src/gsettingsitem.cpp
+@@ -68,6 +68,21 @@ void GSettingsItem::set(const QString &key, const QVariant &val)
+     g_variant_unref(oldValue);
+ }
+ 
++bool GSettingsItem::isSet(const QString &key) const
++{
++    if (!m_settings) {
++        return false;
++    }
++
++    GVariant *userValue = g_settings_get_user_value(m_settings, key.toLatin1().data());
++    if (!userValue) {
++        return false;
++    }
++
++    g_variant_unref(userValue);
++    return true;
++}
++
+ bool GSettingsItem::isValid() const
+ {
+     return m_settings;
+diff --git a/src/gsettingsitem.h b/src/gsettingsitem.h
+index 583c195908febbef8d8e69b05268413225681ca7..b1b68f6f84fd1a4bef6f1ad605aebdac1a049fd8 100644
+--- a/src/gsettingsitem.h
++++ b/src/gsettingsitem.h
+@@ -24,6 +24,7 @@ public:
+ 
+     QVariant value(const QString &key) const;
+     void set(const QString &key, const QVariant &val);
++    bool isSet(const QString &key) const;
+ 
+     bool isValid() const;
+ 
+diff --git a/src/kded/audioshortcutsservice.h b/src/kded/audioshortcutsservice.h
+index 128486d34e30baab7bddd8259dbee8e08d11e601..96fc9a8f6ce6332c881e7c996ea4bad53adf775e 100644
+--- a/src/kded/audioshortcutsservice.h
++++ b/src/kded/audioshortcutsservice.h
+@@ -19,6 +19,7 @@
+ #include "KDBusPropertiesChangedAdaptor.h"
+ #include "combinedoutputs.h"
+ #include "globalconfig.h"
++#include "modulemanager.h"
+ #include "osdservice.h"
+ #include "preferreddevice.h"
+ #include "volumefeedback.h"
+@@ -116,6 +117,7 @@ private:
+     QString m_lastDefaultSinkName;
+     PreferredDevice m_preferredDevice;
+     CombinedOutputs m_combinedOutputs;
++    PulseAudioQt::ModuleManager m_moduleManager;
+     QMetaObject::Connection m_preferredSinkVolumeConnection;
+     std::unique_ptr<MutedMicrophoneReminder> m_mutedMicrophoneReminder;
+     JackDeviceSelector *m_jackDeviceSelector;
+diff --git a/src/modulemanager.cpp b/src/modulemanager.cpp
+index ffe98bb489fca8aea55a7c31117d2c67e4da5201..2f2ad88a2e30a92709b03f56fe5f94f58a3c6571 100644
+--- a/src/modulemanager.cpp
++++ b/src/modulemanager.cpp
+@@ -59,12 +59,13 @@ ModuleManager::ModuleManager(QObject *parent)
+     : QObject(parent)
+ {
+     m_combineSinks = new ConfigModule(QStringLiteral("combine"), QStringLiteral("module-combine-sink"), this);
+-    m_switchOnConnect = new ConfigModule(QStringLiteral("switch-on-connect"), QStringLiteral("module-switch-on-connect"), this);
++    m_switchOnConnect = new ConfigModule(QStringLiteral("switch-on-connect"), switchOnConnectModuleName(), this);
+     m_deviceManager = new ConfigModule(QStringLiteral("device-manager"), QStringLiteral("module-device-manager"), this);
+ 
+     connect(m_combineSinks, &ConfigModule::subtreeChanged, this, &ModuleManager::combineSinksChanged);
+     connect(m_switchOnConnect, &ConfigModule::subtreeChanged, this, &ModuleManager::switchOnConnectChanged);
+     connect(m_deviceManager, &ConfigModule::subtreeChanged, this, &ModuleManager::switchOnConnectChanged);
++    connect(this, &ModuleManager::loadedModulesChanged, this, &ModuleManager::switchOnConnectChanged);
+ 
+     connect(Context::instance()->server(), &Server::updated, this, &ModuleManager::serverUpdated);
+ 
+@@ -100,18 +101,45 @@ void ModuleManager::setCombineSinks(bool combineSinks)
+ 
+ bool ModuleManager::switchOnConnect() const
+ {
+-    // switch on connect and device-manager do the same task. Only one should be enabled
+-
+-    // Note on the first run m_deviceManager will appear to be disabled even though it's actually running
+-    // because there is no gconf entry, however m_switchOnConnect will only exist if set by Plasma PA
+-    // hence only check this entry
+-    return m_switchOnConnect->isEnabled();
++    // The module may also be loaded by the sound server's own configuration (e.g. default.pa), not only through Plasma PA
++    return m_loadedModules.contains(switchOnConnectModuleName());
+ }
+ 
+ void ModuleManager::setSwitchOnConnect(bool switchOnConnect)
+ {
++    // switch on connect and device-manager do the same task. Only one should be enabled
+     m_deviceManager->setEnabled(!switchOnConnect);
+     m_switchOnConnect->setEnabled(switchOnConnect);
++    applySwitchOnConnect();
++}
++
++void ModuleManager::applySwitchOnConnect()
++{
++    // module-gsettings only loads the module groups listed in PulseAudio's schema, which doesn't include this one,
++    // and the sound server's own configuration may load the module too, so follow the user's choice here
++    auto *context = Context::instance();
++    if (!settingsSupported() || context->state() != Context::State::Ready || context->server()->version().isEmpty()
++        || !m_switchOnConnect->isSet(QStringLiteral("enabled"))) {
++        return;
++    }
++
++    const bool enabled = m_switchOnConnect->isEnabled();
++    bool loaded = false;
++    const auto modules = context->modules();
++    for (Module *module : modules) {
++        if (module->name() != switchOnConnectModuleName()) {
++            continue;
++        }
++        if (enabled && !loaded) {
++            loaded = true;
++        } else {
++            context->unloadModule(module);
++        }
++    }
++
++    if (enabled && !loaded) {
++        context->loadModule(switchOnConnectModuleName(), QString());
++    }
+ }
+ 
+ QStringList ModuleManager::loadedModules() const
+@@ -127,6 +155,8 @@ void ModuleManager::updateLoadedModules()
+         m_loadedModules.append(module->name());
+     }
+     Q_EMIT loadedModulesChanged();
++
++    applySwitchOnConnect();
+ }
+ 
+ bool ModuleManager::configModuleLoaded() const
+@@ -138,6 +168,11 @@ QString ModuleManager::configModuleName() const
+ {
+     return QStringLiteral("module-gsettings");
+ }
++
++QString ModuleManager::switchOnConnectModuleName() const
++{
++    return QStringLiteral("module-switch-on-connect");
++}
+ }
+ 
+ #include "moc_modulemanager.cpp"
+diff --git a/src/modulemanager.h b/src/modulemanager.h
+index b5c3e5ac7af5eabc0a2e3dc49e44b25c5dc2754a..aa7d03d69d3407bce4669d5d09952be82a6840e5 100644
+--- a/src/modulemanager.h
++++ b/src/modulemanager.h
+@@ -51,6 +51,8 @@ Q_SIGNALS:
+ 
+ private:
+     void updateLoadedModules();
++    void applySwitchOnConnect();
++    QString switchOnConnectModuleName() const;
+ 
+     ConfigModule *m_combineSinks;
+     ConfigModule *m_switchOnConnect;
+

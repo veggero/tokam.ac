@@ -1,0 +1,309 @@
+From 99986564391db36af89be019301296172f286066 Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Thu, 24 Dec 2026 22:57:42 +0000
+Subject: [PATCH] notifications: summarize bursts of notifications from one application
+
+When an app sent many notifications at once, e.g. a chat app catching up
+after resume, every one popped up and they kept cycling for minutes.
+Now after four in a row the rest go to the history behind one summary.
+
+BUG: 441906
+---
+diff --git a/libnotificationmanager/abstractnotificationsmodel.cpp b/libnotificationmanager/abstractnotificationsmodel.cpp
+index 2478e73b75fffa1d0c2a87c789a342ab2288de5d..9ebf48b1c0e89a79ab2d658b2a761982f28c2da5 100644
+--- a/libnotificationmanager/abstractnotificationsmodel.cpp
++++ b/libnotificationmanager/abstractnotificationsmodel.cpp
+@@ -19,6 +19,7 @@
+ 
+ #include <KIO/CommandLauncherJob>
+ #include <KLocalizedString>
++#include <KNotification>
+ #include <KShell>
+ #include <KWaylandExtras>
+ #include <KWindowSystem>
+@@ -28,9 +29,15 @@
+ #include <functional>
+ 
+ using namespace std::chrono_literals;
++using namespace Qt::StringLiterals;
+ 
+ static constexpr int s_notificationsLimit = 1000;
+ 
++// How many notifications in a row, each within s_burstInterval of the previous one, an application may pop up,
++// the rest only go to the history behind a summary
++static constexpr int s_burstLimit = 4;
++static constexpr auto s_burstInterval = 1s;
++
+ using namespace NotificationManager;
+ 
+ AbstractNotificationsModel::Private::Private(AbstractNotificationsModel *q)
+@@ -136,9 +143,65 @@ void AbstractNotificationsModel::Private::onNotificationAdded(const Notification
+         }
+     }
+ 
++    const QString application = notification.desktopEntry().isEmpty() ? notification.applicationName() : notification.desktopEntry();
++    const bool collapsed = collapseBurst(application, notification);
++
+     q->beginInsertRows(QModelIndex(), notifications.count(), notifications.count());
+     notifications.append(std::move(notification));
++    if (collapsed) {
++        notifications.last().setExpired(true);
++    }
+     q->endInsertRows();
++
++    // Creating its popup can take a while, only count the time until the application sends the next one
++    bursts[application].lastAdded = QDateTime::currentDateTimeUtc();
++}
++
++bool AbstractNotificationsModel::Private::collapseBurst(const QString &application, const Notification &notification)
++{
++    // Only collapse notifications that would pop up and stay in the history: critical ones always pop up, low ones
++    // aren't kept by default, the Do Not Disturb summary already covers those added during inhibition, and expired
++    // ones, e.g. restored from the history, don't pop up anyway
++    if (notification.expired() || notification.urgency() != Notifications::NormalUrgency || notification.wasAddedDuringInhibition()
++        || settings.popupBlacklistedApplications().contains(notification.desktopEntry())
++        || settings.popupBlacklistedServices().contains(notification.notifyRcName())) {
++        return false;
++    }
++
++    Burst &burst = bursts[application];
++
++    // A burst goes on as long as each notification comes shortly after the previous one, or while its summary is shown
++    if (!burst.summary && (!burst.lastAdded.isValid() || notification.created() - burst.lastAdded >= s_burstInterval)) {
++        burst.count = 0;
++    }
++
++    if (++burst.count <= s_burstLimit) {
++        return false;
++    }
++
++    if (!burst.summary) {
++        burst.collapsed = 0;
++    }
++    ++burst.collapsed;
++
++    const QString text = i18ncp("@info", "%1 more notification from %2", "%1 more notifications from %2", burst.collapsed, notification.applicationName());
++    if (burst.summary) {
++        burst.summary->setText(text);
++        return true;
++    }
++
++    // Sending it can add the summary to this model right away, so don't keep a reference into bursts across it
++    const QString iconName = notification.applicationIconName();
++    KNotification *summary = Utils::sendSummaryNotification(u"burstSummary"_s,
++                                                            notification.applicationName(),
++                                                            text,
++                                                            iconName.isEmpty() ? u"preferences-desktop-notification-bell"_s : iconName,
++                                                            q,
++                                                            [this] {
++                                                                Q_EMIT q->showNotificationsRequested();
++                                                            });
++    bursts[application].summary = summary;
++    return true;
+ }
+ 
+ void AbstractNotificationsModel::Private::onNotificationReplaced(uint replacedId, const Notification &notification)
+diff --git a/libnotificationmanager/abstractnotificationsmodel.h b/libnotificationmanager/abstractnotificationsmodel.h
+index 7681e27c85069f0a6ccc5d415e5bc12e08496dd1..cabf0f8181700ebb1ee35bed495170d7f74b4899 100644
+--- a/libnotificationmanager/abstractnotificationsmodel.h
++++ b/libnotificationmanager/abstractnotificationsmodel.h
+@@ -56,6 +56,7 @@ public:
+ Q_SIGNALS:
+     void lastReadChanged();
+     void windowChanged(QWindow *window);
++    void showNotificationsRequested();
+ 
+ protected:
+     AbstractNotificationsModel();
+diff --git a/libnotificationmanager/abstractnotificationsmodel_p.h b/libnotificationmanager/abstractnotificationsmodel_p.h
+index fc8e1f0e4ca2003c4050251651468421faf46d72..2c4d92f04092e7b36f771b8f1f2f358be6ce331b 100644
+--- a/libnotificationmanager/abstractnotificationsmodel_p.h
++++ b/libnotificationmanager/abstractnotificationsmodel_p.h
+@@ -8,11 +8,15 @@
+ 
+ #include "notification.h"
+ #include "server.h"
++#include "settings.h"
+ 
+ #include <QDBusServiceWatcher>
+ #include <QDateTime>
++#include <QPointer>
+ #include <QTimer>
+ 
++class KNotification;
++
+ namespace NotificationManager
+ {
+ class Q_DECL_HIDDEN AbstractNotificationsModel::Private
+@@ -27,6 +31,8 @@ public:
+ 
+     void setupNotificationTimeout(const Notification &notification);
+ 
++    bool collapseBurst(const QString &application, const Notification &notification);
++
+     void removeRows(const QList<int> &rows);
+ 
+     AbstractNotificationsModel *q;
+@@ -49,6 +55,15 @@ public:
+ 
+     QDateTime lastRead;
+     QWindow *window = nullptr;
++
++    struct Burst {
++        QDateTime lastAdded;
++        int count = 0;
++        int collapsed = 0;
++        QPointer<KNotification> summary;
++    };
++    QHash<QString /*desktopEntry or applicationName*/, Burst> bursts;
++    Settings settings;
+ };
+ 
+ }
+diff --git a/libnotificationmanager/libnotificationmanager.notifyrc b/libnotificationmanager/libnotificationmanager.notifyrc
+index 59638b59b9d9e01366d58bc975acddeff96be0a4..c7d99c9425b2db750e19c0088c0131d34c6606a0 100644
+--- a/libnotificationmanager/libnotificationmanager.notifyrc
++++ b/libnotificationmanager/libnotificationmanager.notifyrc
+@@ -108,3 +108,7 @@ Name[zh_CN]=未读已抑制通知摘要
+ Name[zh_TW]=未讀而被阻擋的通知的摘要
+ Action=Popup
+ Urgency=Low
++
++[Event/burstSummary]
++Name=Summary for notifications sent in quick succession
++Action=Popup
+diff --git a/libnotificationmanager/notifications.cpp b/libnotificationmanager/notifications.cpp
+index 6bd0cef21b21d119037ffc756c50f931af940496..83cf04fbe792e1f5ef539224f79eb5b621b98531 100644
+--- a/libnotificationmanager/notifications.cpp
++++ b/libnotificationmanager/notifications.cpp
+@@ -139,10 +139,12 @@ void Notifications::Private::initSourceModels()
+                 updateCount();
+                 Q_EMIT q->lastReadChanged();
+             });
++            connect(notificationsModel.get(), &NotificationsModel::showNotificationsRequested, q, &Notifications::showNotificationsRequested);
+         }
+         if (!portalNotificationsModel) {
+             portalNotificationsModel = PortalNotificationsModel::create();
+             notificationsAndJobsModel->addSourceModel(portalNotificationsModel.get());
++            connect(portalNotificationsModel.get(), &PortalNotificationsModel::showNotificationsRequested, q, &Notifications::showNotificationsRequested);
+         }
+     } else {
+         if (notificationsModel) {
+@@ -1014,26 +1016,17 @@ void Notifications::showInhibitionSummary(Urgency urgency, const QStringList &bl
+     // Don't just update it so it pops up again.
+     hideInhibitionSummary();
+ 
+-    d->inhibitionSummaryNotification = new KNotification(u"inhibitionSummary"_s);
+-    d->inhibitionSummaryNotification->setTitle(i18ncp("@title", "Unread Notification", "Unread Notifications", inhibited));
+-    d->inhibitionSummaryNotification->setText(i18ncp("@info",
+-                                                     "%1 notification was received while Do Not Disturb was active.",
+-                                                     "%1 notifications were received while Do Not Disturb was active.",
+-                                                     inhibited));
+-    d->inhibitionSummaryNotification->setIconName(u"preferences-desktop-notification-bell"_s);
+-    d->inhibitionSummaryNotification->setFlags(KNotification::CloseOnTimeout);
+-    d->inhibitionSummaryNotification->setComponentName(u"libnotificationmanager"_s);
+-    d->inhibitionSummaryNotification->setHint(u"transient"_s, true);
+-
+-    const QString showNotificationsText = i18nc("@action:button Show the notifications popup", "Show Notifications");
+-
+-    const KNotificationAction *defaultShowNotificationsAction = d->inhibitionSummaryNotification->addDefaultAction(showNotificationsText);
+-    connect(defaultShowNotificationsAction, &KNotificationAction::activated, this, &Notifications::showNotificationsRequested);
+-
+-    const KNotificationAction *showNotificationsAction = d->inhibitionSummaryNotification->addAction(showNotificationsText);
+-    connect(showNotificationsAction, &KNotificationAction::activated, this, &Notifications::showNotificationsRequested);
+-
+-    d->inhibitionSummaryNotification->sendEvent();
++    d->inhibitionSummaryNotification = Utils::sendSummaryNotification(u"inhibitionSummary"_s,
++                                                                      i18ncp("@title", "Unread Notification", "Unread Notifications", inhibited),
++                                                                      i18ncp("@info",
++                                                                             "%1 notification was received while Do Not Disturb was active.",
++                                                                             "%1 notifications were received while Do Not Disturb was active.",
++                                                                             inhibited),
++                                                                      u"preferences-desktop-notification-bell"_s,
++                                                                      this,
++                                                                      [this] {
++                                                                          Q_EMIT showNotificationsRequested();
++                                                                      });
+ }
+ 
+ void Notifications::hideInhibitionSummary()
+diff --git a/libnotificationmanager/utils.cpp b/libnotificationmanager/utils.cpp
+index d67c03f6b6c8f4d7f2d162a7ca58d38f15716ea7..1ad4b56b484af3d80eeca4c5248e57114f142259 100644
+--- a/libnotificationmanager/utils.cpp
++++ b/libnotificationmanager/utils.cpp
+@@ -22,9 +22,12 @@
+ #include <QSettings>
+ #include <QTextStream>
+ 
++#include <KLocalizedString>
++#include <KNotification>
+ #include <KProcessList>
+ 
+ using namespace NotificationManager;
++using namespace Qt::StringLiterals;
+ 
+ QHash<int, QByteArray> Utils::roleNames()
+ {
+@@ -143,3 +146,30 @@ bool Utils::isDBusMaster()
+ {
+     return qApp->property("_plasma_dbus_master").toBool();
+ }
++
++KNotification *Utils::sendSummaryNotification(const QString &eventId,
++                                              const QString &title,
++                                              const QString &text,
++                                              const QString &iconName,
++                                              QObject *context,
++                                              std::function<void()> showNotifications)
++{
++    auto *notification = new KNotification(eventId);
++    notification->setTitle(title);
++    notification->setText(text);
++    notification->setIconName(iconName);
++    notification->setFlags(KNotification::CloseOnTimeout);
++    notification->setComponentName(u"libnotificationmanager"_s);
++    notification->setHint(u"transient"_s, true);
++
++    const QString showNotificationsText = i18nc("@action:button Show the notifications popup", "Show Notifications");
++
++    const KNotificationAction *defaultShowNotificationsAction = notification->addDefaultAction(showNotificationsText);
++    QObject::connect(defaultShowNotificationsAction, &KNotificationAction::activated, context, showNotifications);
++
++    const KNotificationAction *showNotificationsAction = notification->addAction(showNotificationsText);
++    QObject::connect(showNotificationsAction, &KNotificationAction::activated, context, showNotifications);
++
++    notification->sendEvent();
++    return notification;
++}
+diff --git a/libnotificationmanager/utils_p.h b/libnotificationmanager/utils_p.h
+index 95772a4667a185c808f8e75d037e267971cc59bf..70886be1d823fbe9a5eca689def61fba3357536e 100644
+--- a/libnotificationmanager/utils_p.h
++++ b/libnotificationmanager/utils_p.h
+@@ -9,7 +9,10 @@
+ #include <QModelIndex>
+ #include <QString>
+ 
++#include <functional>
++
+ class QAbstractItemModel;
++class KNotification;
+ 
+ namespace NotificationManager::Utils
+ {
+@@ -31,4 +34,15 @@ QModelIndex mapToModel(const QModelIndex &idx, const QAbstractItemModel *sourceM
+ 
+ bool isDBusMaster();
+ 
++/**
++ * Sends a transient notification summarizing notifications that didn't pop up
++ * @param showNotifications Called when the user wants to see them, with @p context as context object
++ */
++KNotification *sendSummaryNotification(const QString &eventId,
++                                       const QString &title,
++                                       const QString &text,
++                                       const QString &iconName,
++                                       QObject *context,
++                                       std::function<void()> showNotifications);
++
+ } // namespace NotificationManager::Utils
+

@@ -1,0 +1,622 @@
+From 29378d0a502efafc979f2e9f1eaf5c13e1614dca Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Tue, 22 Dec 2026 15:16:29 +0000
+Subject: [PATCH] Quick: Support transitions
+
+Unlike with widgets, each element knows when its state changes, so it runs
+its transitions itself. All items that use the style of an element get the
+properties of that moment, without matching any rules or another layout.
+
+An element that is not visible yet changes at once.
+---
+diff --git a/autotests/output/quick/CMakeLists.txt b/autotests/output/quick/CMakeLists.txt
+index ae2a13a5b0e1f71864ef80f8997ea870987ac8ea..e7a4275ee68293b8df2d2b5cd9dc045949b8e8c5 100644
+--- a/autotests/output/quick/CMakeLists.txt
++++ b/autotests/output/quick/CMakeLists.txt
+@@ -8,6 +8,13 @@ ecm_add_test(TestControls.cpp
+ target_include_directories(TestControls PRIVATE ${CMAKE_SOURCE_DIR}/src/output/qtquick/plugin)
+ add_dependencies(TestControls UnionQuickImplplugin UnionQuickStyleplugin)
+ 
++ecm_add_test(TestQuickTransition.cpp
++    ENVIRONMENT "UNION_DISABLE_STYLE_CACHE=1" "QML_IMPORT_PATH=${CMAKE_BINARY_DIR}/bin"
++    LINK_LIBRARIES Qt6::Test Qt6::Quick UnionQuickImpl
++)
++target_include_directories(TestQuickTransition PRIVATE ${CMAKE_SOURCE_DIR}/src/output/qtquick/plugin)
++add_dependencies(TestQuickTransition UnionQuickImplplugin)
++
+ ecm_add_test(TestQuickElement.cpp
+     ENVIRONMENT "UNION_DISABLE_STYLE_CACHE=1" "QML_IMPORT_PATH=${CMAKE_BINARY_DIR}/bin"
+     LINK_LIBRARIES Qt6::Test Qt6::Quick UnionQuickImpl
+diff --git a/autotests/output/quick/TestQuickTransition.cpp b/autotests/output/quick/TestQuickTransition.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..26c051ba6e62800cde4d58a9996cb931e3d99756
+--- /dev/null
++++ b/autotests/output/quick/TestQuickTransition.cpp
+@@ -0,0 +1,153 @@
++// SPDX-License-Identifier: LGPL-2.1-only OR LGPL-3.0-only OR LicenseRef-KDE-Accepted-LGPL
++// SPDX-FileCopyrightText: 2026 Niccolò Venerandi <niccolo@venerandi.com>
++
++#include <QQmlComponent>
++#include <QQmlEngine>
++#include <QQuickItem>
++#include <QQuickWindow>
++#include <QtTest>
++
++#include <Style.h>
++#include <StyleLoader.h>
++#include <StyleRegistry.h>
++
++#include "QuickElement.h"
++
++using namespace Qt::StringLiterals;
++using namespace Union;
++using namespace Union::Properties;
++
++class TestStyleLoader : public StyleLoader
++{
++public:
++    bool load(std::shared_ptr<Style> style) override
++    {
++        const SelectorList box{Selector::create<SelectorType::Type>(Identifier{u"box"_s})};
++        addRule(style.get(), box, 1.0, Color::rgba(0, 0, 0, 255));
++
++        auto hovered = box;
++        hovered.append(Selector::create<SelectorType::State>(Element::State::Hovered));
++        addRule(style.get(), hovered, 0.5, Color::rgba(255, 255, 255, 255));
++        return true;
++    }
++
++private:
++    static void addRule(Style *style, const SelectorList &selectors, qreal scale, const Color &color)
++    {
++        auto properties = std::make_unique<StylePropertyGroup>();
++        auto display = std::make_unique<DisplayPropertyGroup>();
++        display->setScale(scale);
++        display->setTransitions(TransitionList{
++            Transition{.duration = std::chrono::milliseconds{600}, .delay = {}, .easing = Transition::Linear},
++        });
++        properties->setDisplay(std::move(display));
++        auto background = std::make_unique<BackgroundPropertyGroup>();
++        background->setColor(color);
++        properties->setBackground(std::move(background));
++
++        auto rule = StyleRule::create();
++        rule->setSelectors(selectors);
++        rule->setProperties(std::move(properties));
++        style->insert(rule);
++    }
++};
++
++class TestQuickTransition : public QObject
++{
++    Q_OBJECT
++
++private Q_SLOTS:
++    void initTestCase()
++    {
++        qputenv("UNION_DISABLE_INPUT_PLUGINS", "1");
++        qputenv("UNION_STYLE_NAME", "test");
++
++        StyleRegistry::instance()->load();
++        const auto testStyle = Style::create(std::filesystem::path("test"), std::make_unique<TestStyleLoader>());
++        QVERIFY(testStyle->load());
++        StyleRegistry::instance()->addStyle(testStyle);
++    }
++
++    void testTransition()
++    {
++        QQmlEngine engine;
++        QQmlComponent component(&engine);
++        component.setData(R"(
++            import QtQuick
++            import org.kde.union.impl as Union
++
++            Item {
++                property bool active: true
++                property color styleColor: Union.Style.properties.background.color
++
++                width: 100
++                height: 100
++                scale: Union.Style.properties.display.scale
++
++                Union.Element.type: "box"
++                Union.Element.states.hovered: active
++            }
++        )"_ba,
++                          QUrl{});
++
++        std::unique_ptr<QObject> instance{component.create()};
++        QVERIFY2(instance, qPrintable(component.errorString()));
++        const auto item = qobject_cast<QQuickItem *>(instance.get());
++
++        QQuickWindow window;
++        window.resize(100, 100);
++        item->setParentItem(window.contentItem());
++        window.show();
++        QVERIFY(QTest::qWaitForWindowExposed(&window));
++
++        // The initial state is applied immediately.
++        QCOMPARE(item->scale(), 0.5);
++        QCOMPARE(item->property("styleColor").value<QColor>(), QColor{Qt::white});
++
++        item->setProperty("active", false);
++        QCOMPARE_LT(item->scale(), 0.6);
++        QTRY_VERIFY(item->scale() > 0.5);
++        QVERIFY(item->scale() < 1.0);
++        // Everything should use the same time.
++        const auto color = item->property("styleColor").value<QColor>();
++        QCOMPARE_LT(std::abs((1.0 - color.redF()) - (item->scale() - 0.5) * 2.0), 0.01);
++
++        QTRY_COMPARE(item->scale(), 1.0);
++        QCOMPARE(item->property("styleColor").value<QColor>(), QColor{Qt::black});
++
++        // Nothing should change gradually if it is not visible.
++        item->setVisible(false);
++        item->setProperty("active", true);
++        QCOMPARE(item->scale(), 0.5);
++        QCOMPARE(item->property("styleColor").value<QColor>(), QColor{Qt::white});
++    }
++
++    void testNoRules()
++    {
++        QQmlEngine engine;
++        QQmlComponent component(&engine);
++        component.setData(
++            "import QtQuick\n"
++            "import org.kde.union.impl as Union\n"
++            "Item {\n"
++            "    property string type: \"box\"\n"
++            "    property color styleColor: Union.Style.properties.background.color ?? \"red\"\n"
++            "    Union.Element.type: type\n"
++            "}\n",
++            QUrl{});
++
++        std::unique_ptr<QObject> instance{component.create()};
++        QVERIFY2(instance, qPrintable(component.errorString()));
++        QCOMPARE(instance->property("styleColor").value<QColor>(), QColor{Qt::black});
++
++        // Once no rule matches anymore, nothing should be left of those that did.
++        instance->setProperty("type", u"other"_s);
++        QCOMPARE(instance->property("styleColor").value<QColor>(), QColor{Qt::red});
++        instance->setProperty("type", u"box"_s);
++        QCOMPARE(instance->property("styleColor").value<QColor>(), QColor{Qt::black});
++    }
++};
++
++QTEST_MAIN(TestQuickTransition)
++
++#include "TestQuickTransition.moc"
+diff --git a/src/output/qtquick/plugin/Icon.cpp b/src/output/qtquick/plugin/Icon.cpp
+index c3ceae552c2990aed934204ee9369c186935ad9a..826e7a6c47be98a70e355a070c471d5539c77ca7 100644
+--- a/src/output/qtquick/plugin/Icon.cpp
++++ b/src/output/qtquick/plugin/Icon.cpp
+@@ -365,9 +365,7 @@ void Icon::onControlIconChanged()
+     auto source = sourceProperty.readOnGadget(data).toUrl();
+     auto color = colorProperty.readOnGadget(data).value<QColor>();
+ 
+-    if (m_style->query() && m_style->query()->properties()) {
+-        auto properties = m_style->query()->properties();
+-
++    if (const auto properties = m_style->styleProperties()) {
+         if (width <= 0) {
+             width = properties->safePropertyLookup(0.0, &StylePropertyGroup::layout, &LayoutPropertyGroup::width);
+         }
+@@ -409,7 +407,7 @@ struct overloaded : Ts... {
+ void Icon::updateTexture(QSGImageNode *node)
+ {
+     std::visit(overloaded{//
+-                          [&](std::nullopt_t) { },
++                          [&](std::nullopt_t) {},
+                           [&, this](const QIcon &icon) {
+                               auto renderWindow = QQuickRenderControl::renderWindowFor(window());
+                               if (!renderWindow) {
+diff --git a/src/output/qtquick/plugin/QuickElement.cpp b/src/output/qtquick/plugin/QuickElement.cpp
+index 03e3e40c6d7f35bfa736ebc10d84a415b0b5ba9b..5c3e2fa972769d67f92bbf1dff51259dd0fa4178 100644
+--- a/src/output/qtquick/plugin/QuickElement.cpp
++++ b/src/output/qtquick/plugin/QuickElement.cpp
+@@ -6,9 +6,11 @@
+ #include <QCoreApplication>
+ #include <QQmlEngine>
+ #include <QQuickItem>
++#include <QQuickWindow>
+ 
+ #include <Element.h>
+ #include <EventHelper.h>
++#include <FrameAnimation.h>
+ #include <Style.h>
+ #include <StyleRegistry.h>
+ 
+@@ -21,7 +23,8 @@ using namespace Union;
+ using namespace Union::Quick;
+ 
+ UNIONQUICKIMPL_EXPORT QEvent::Type QuickElementUpdatedEvent::s_type = QEvent::None;
+-static EventTypeRegistration<QuickElementUpdatedEvent> quickElementRegistration;
++UNIONQUICKIMPL_EXPORT QEvent::Type QuickElementTransitionEvent::s_type = QEvent::None;
++static EventTypeRegistration<QuickElementUpdatedEvent, QuickElementTransitionEvent> quickElementRegistration;
+ 
+ template<typename T, QList<T *> QuickElement::*member, void (QuickElement::*changeSignal)()>
+ struct ListFunctions {
+@@ -314,6 +317,8 @@ QuickElement::QuickElement(QObject *parent)
+     update();
+ }
+ 
++QuickElement::~QuickElement() = default;
++
+ QString QuickElement::styleId() const
+ {
+     return m_styleId;
+@@ -419,6 +424,15 @@ Union::ElementQuery *QuickElement::query() const
+     return m_query.get();
+ }
+ 
++Union::StylePropertyGroupPtr QuickElement::styleProperties() const
++{
++    if (!m_query || !m_query->hasMatches()) {
++        return nullptr;
++    }
++
++    return m_transition.isRunning() ? m_transition.properties() : m_query->properties();
++}
++
+ QuickElement *QuickElement::parentElement() const
+ {
+     // QQuickAttachedPropertyPropagator only knows the hierarchy of items, popups and windows. An object that isn't one of
+@@ -565,6 +579,9 @@ void QuickElement::setStyle(const std::shared_ptr<Union::Style> &newStyle)
+ 
+     m_style->installEventFilter(this);
+ 
++    // A different style should be applied immediately.
++    m_transitionsEnabled = false;
++
+     const auto children = attachedChildren();
+     for (const auto &child : children) {
+         qobject_cast<QuickElement *>(child)->updateStyleFromParent();
+@@ -636,6 +653,10 @@ void QuickElement::update()
+         qmlAttachedPropertiesObject<QuickStyle>(parent(), true);
+     }
+ 
++    // The previous properties need to exist until everything uses the new ones.
++    const auto previousProperties = m_transition.properties();
++    updateTransition();
++
+     // An element is updated whenever anything about its ancestors changes, but
+     // usually this makes no difference.
+     if (!previousQuery || previousQuery->properties() != m_query->properties()) {
+@@ -651,6 +672,55 @@ void QuickElement::update()
+     }
+ }
+ 
++void QuickElement::updateTransition()
++{
++    if (!m_query->hasMatches()) {
++        m_transition.setTarget(nullptr, FrameAnimation::now());
++        return;
++    }
++
++    // An element that nobody has seen yet should not appear in the state it had
++    // while it was being created.
++    auto isVisible = m_transitionsEnabled && m_style->usesTransitions();
++    if (isVisible) {
++        const auto item = qobject_cast<QQuickItem *>(parent());
++        isVisible = item ? isShown(item) : parent()->property("visible").toBool();
++    }
++
++    const auto multiplier = isVisible ? StyleRegistry::instance()->platform()->animationSpeedMultiplier() : 0.0;
++    m_transition.setTarget(m_query->properties(), FrameAnimation::now(), multiplier);
++
++    if (m_transition.isRunning()) {
++        if (!m_transitionAnimation) {
++            m_transitionAnimation = std::make_unique<FrameAnimation>(std::bind_front(&QuickElement::advanceTransition, this));
++        }
++        m_transitionAnimation->ensureRunning();
++    } else if (m_transitionAnimation) {
++        m_transitionAnimation->stop();
++    }
++
++    if (!m_transitionsEnabled && m_style->usesTransitions()) {
++        QMetaObject::invokeMethod(
++            this,
++            [this] {
++                m_transitionsEnabled = true;
++            },
++            Qt::QueuedConnection);
++    }
++}
++
++void QuickElement::advanceTransition()
++{
++    // The properties need to exist until everything uses the final ones.
++    const auto previousProperties = m_transition.properties();
++    if (!m_transition.advance(FrameAnimation::now())) {
++        m_transitionAnimation->stop();
++    }
++
++    QuickElementTransitionEvent event;
++    QCoreApplication::sendEvent(this, &event);
++}
++
+ void Quick::QuickElement::updateStyleFromParent()
+ {
+     if (auto element = parentElement(); m_styleId.isEmpty() && element) {
+@@ -668,4 +738,9 @@ QuickElementUpdatedEvent::QuickElementUpdatedEvent()
+ {
+ }
+ 
++QuickElementTransitionEvent::QuickElementTransitionEvent()
++    : QEvent(QuickElementTransitionEvent::s_type)
++{
++}
++
+ #include "moc_QuickElement.cpp"
+diff --git a/src/output/qtquick/plugin/QuickElement.h b/src/output/qtquick/plugin/QuickElement.h
+index 5deefbaed0fafb5c0cf75a6f70dfbea831880f8c..73b6056516aee7e5f51e945c357bc3825d4492a3 100644
+--- a/src/output/qtquick/plugin/QuickElement.h
++++ b/src/output/qtquick/plugin/QuickElement.h
+@@ -13,12 +13,15 @@
+ #include <Element.h>
+ #include <ElementQuery.h>
+ #include <Selector.h>
++#include <StyleTransition.h>
+ 
+ #include "AncestorWatcher.h"
+ #include "unionquickimpl_export.h"
+ 
+ namespace Union
+ {
++class FrameAnimation;
++
+ namespace Quick
+ {
+ 
+@@ -321,6 +324,7 @@ class UNIONQUICKIMPL_EXPORT QuickElement : public QQuickAttachedPropertyPropagat
+ 
+ public:
+     QuickElement(QObject *parent = nullptr);
++    ~QuickElement() override;
+ 
+     /*!
+      * \qmlattachedproperty Element Element::parentElement
+@@ -446,6 +450,14 @@ public:
+      */
+     Union::ElementQuery *query() const;
+ 
++    /**
++     * The properties this element should be rendered with.
++     *
++     * These are the properties of the query, unless there are transitions that
++     * are not finished yet. This is null if there are no rules that match.
++     */
++    Union::StylePropertyGroupPtr styleProperties() const;
++
+     /*!
+      * \qmlattachedsignal Element::updated
+      *
+@@ -480,6 +492,8 @@ private:
+     void update();
+     void updateStyleFromParent();
+     void watchAncestors();
++    void updateTransition();
++    void advanceTransition();
+ 
+     std::shared_ptr<Union::Element> m_element;
+     std::unique_ptr<StatesGroup> m_statesGroup;
+@@ -492,11 +506,27 @@ private:
+     QString m_styleId;
+     std::shared_ptr<Union::Style> m_style;
+ 
++    Union::StyleTransition m_transition;
++    std::unique_ptr<Union::FrameAnimation> m_transitionAnimation;
++    bool m_transitionsEnabled = false;
++
+     AncestorWatcher m_ancestorWatcher;
+ 
+     bool m_completed = false;
+ };
+ 
++/*
++ * Sent when a transition or other colors change the properties of an element.
++ * What rules match the element is still the same.
++ */
++class QuickElementTransitionEvent : public QEvent
++{
++public:
++    QuickElementTransitionEvent();
++
++    static QEvent::Type s_type;
++};
++
+ class QuickElementUpdatedEvent : public QEvent
+ {
+ public:
+diff --git a/src/output/qtquick/plugin/QuickStyle.cpp b/src/output/qtquick/plugin/QuickStyle.cpp
+index f20d0b5ad418919c8353b586985720c7bc1caf69..3b9f8c3c5161b07e18b1d2d15509da89e61d323c 100644
+--- a/src/output/qtquick/plugin/QuickStyle.cpp
++++ b/src/output/qtquick/plugin/QuickStyle.cpp
+@@ -48,6 +48,11 @@ Union::ElementQuery *QuickStyle::query() const
+     return nullptr;
+ }
+ 
++Union::StylePropertyGroupPtr QuickStyle::styleProperties() const
++{
++    return m_element ? m_element->styleProperties() : nullptr;
++}
++
+ QQmlEngine *QuickStyle::engine() const
+ {
+     return m_engine;
+@@ -107,6 +112,11 @@ bool QuickStyle::eventFilter(QObject *watched, QEvent *event)
+         return false;
+     }
+ 
++    if (watched == m_element && event->type() == QuickElementTransitionEvent::s_type) {
++        updateFromTransition();
++        return false;
++    }
++
+     return QObject::eventFilter(watched, event);
+ }
+ 
+@@ -142,15 +152,19 @@ void QuickStyle::update()
+         return;
+     }
+ 
+-    auto query = element->query();
+-    if (!query || !query->hasMatches()) {
++    if (!element->query()) {
++        // The element has not completed yet.
+         return;
+     }
+ 
++    // There are no properties if no style rule matches the element. This still
++    // needs to replace the properties of rules that matched previously.
++    auto newProperties = element->styleProperties();
++
+     // Keep a reference to the style property group around so it does not get
+     // deleted until we are done with it.
+-    m_stylePropertyGroup = query->properties();
+-    m_properties->update(m_stylePropertyGroup.get());
++    m_properties->update(newProperties.get());
++    m_stylePropertyGroup = std::move(newProperties);
+ 
+     QuickStyleUpdatedEvent event;
+     // Send to self to allow event filtering on this instance to react to changes.
+@@ -167,13 +181,35 @@ void QuickStyle::update()
+     }
+ }
+ 
++void QuickStyle::updateFromTransition()
++{
++    auto newProperties = styleProperties();
++    if (!newProperties) {
++        return;
++    }
++
++    if (newProperties != m_stylePropertyGroup) {
++        m_properties->update(newProperties.get());
++        m_stylePropertyGroup = std::move(newProperties);
++    } else {
++        // The values changed, but the group is the same.
++        m_properties->refreshColors();
++        Q_EMIT m_properties->display()->opacityChanged();
++        Q_EMIT m_properties->display()->scaleChanged();
++    }
++
++    QuickStyleColorsChangedEvent event{true};
++    QCoreApplication::sendEvent(this, &event);
++}
++
+ QuickStyleUpdatedEvent::QuickStyleUpdatedEvent()
+     : QEvent(s_type)
+ {
+ }
+ 
+-QuickStyleColorsChangedEvent::QuickStyleColorsChangedEvent()
++QuickStyleColorsChangedEvent::QuickStyleColorsChangedEvent(bool isTransition)
+     : QEvent(s_type)
++    , m_isTransition(isTransition)
+ {
+ }
+ 
+diff --git a/src/output/qtquick/plugin/QuickStyle.h b/src/output/qtquick/plugin/QuickStyle.h
+index ff3c8d5bbacfad4af7befe2f93d401557c684e6f..6809580ebba7392f8f1433d7f44b4e20c726d474 100644
+--- a/src/output/qtquick/plugin/QuickStyle.h
++++ b/src/output/qtquick/plugin/QuickStyle.h
+@@ -65,6 +65,14 @@ public:
+      */
+     Union::ElementQuery *query() const;
+ 
++    /*!
++     * The properties that should be used for rendering.
++     *
++     * Unlike the properties of the query, these include transitions. This is
++     * null if there are no matching rules.
++     */
++    Union::StylePropertyGroupPtr styleProperties() const;
++
+     /*!
+      * \qmlattachedsignal Style::updated
+      *
+@@ -93,6 +101,7 @@ protected:
+ private:
+     void setElement(QuickElement *newElement);
+     void update();
++    void updateFromTransition();
+     void watchAncestors();
+ 
+     std::unique_ptr<StylePropertyGroupQuick> m_properties;
+@@ -110,12 +119,28 @@ public:
+     static QEvent::Type s_type;
+ };
+ 
++/*
++ * Sent when colors, or anything else that does not influence the layout, have
++ * changed.
++ */
+ class QuickStyleColorsChangedEvent : public QEvent
+ {
+ public:
+-    QuickStyleColorsChangedEvent();
++    /*!
++     * \a isTransition is true if only the colors of this style changed, as a part
++     * of a transition. This happens for each frame of it.
++     */
++    explicit QuickStyleColorsChangedEvent(bool isTransition = false);
++
++    bool isTransition() const
++    {
++        return m_isTransition;
++    }
+ 
+     static QEvent::Type s_type;
++
++private:
++    const bool m_isTransition;
+ };
+ 
+ }
+diff --git a/src/output/qtquick/plugin/StyledRectangle.cpp b/src/output/qtquick/plugin/StyledRectangle.cpp
+index db0c0c6d9945716821a7854c3d8c99ffd7aaf896..2a2f97008aac28a401074b4bc2b0d0db021222cf 100644
+--- a/src/output/qtquick/plugin/StyledRectangle.cpp
++++ b/src/output/qtquick/plugin/StyledRectangle.cpp
+@@ -161,6 +161,7 @@ bool StyledRectangle::eventFilter(QObject *target, QEvent *event)
+     }
+ 
+     if (event->type() == QuickStyleColorsChangedEvent::s_type) {
++        updateDisplay();
+         updateContents();
+         return false;
+     }
+@@ -193,7 +194,7 @@ void StyledRectangle::updateDisplay()
+     // If this item is an element by itself, there is no control that applies its
+     // scale and opacity.
+     const auto isElement = m_style && qmlAttachedPropertiesObject<QuickElement>(this, false);
+-    const auto properties = isElement && m_style->query() ? m_style->query()->properties() : nullptr;
++    const auto properties = isElement ? m_style->styleProperties() : nullptr;
+     const auto display = properties ? properties->display() : nullptr;
+ 
+     const auto apply = [](std::optional<qreal> value, bool &applied, auto setValue) {
+@@ -231,12 +232,8 @@ QSGNode *StyledRectangle::updatePaintNode(QSGNode *node, QQuickItem::UpdatePaint
+         return nullptr;
+     }
+ 
+-    auto query = m_style->query();
+-    if (!query || !query->hasMatches()) {
+-        return nullptr;
+-    }
+-
+-    if (!query->properties()->hasAnyValue()) {
++    const auto properties = m_style->styleProperties();
++    if (!properties || !properties->hasAnyValue()) {
+         return nullptr;
+     }
+ 
+@@ -248,7 +245,7 @@ QSGNode *StyledRectangle::updatePaintNode(QSGNode *node, QQuickItem::UpdatePaint
+     // Ensure we *don't* delete the node at this point.
+     guard.dismiss();
+ 
+-    return updateShaderNode(node, query->properties());
++    return updateShaderNode(node, properties);
+ }
+ 
+ void StyledRectangle::updateImplicitSize()
+

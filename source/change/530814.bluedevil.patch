@@ -1,0 +1,322 @@
+From f9d9ffe24ebc86a29deec3bc033a436ef7d5cb7e Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Thu, 24 Dec 2026 11:43:33 +0000
+Subject: [PATCH] sendfile: Show failures of transfers that fail right away
+
+A file the receiver refuses fails within a fraction of a second, before
+the job tracker's 500 ms delay ends, so the failed job was dropped and
+nothing was shown. Report the job immediately so its error is shown.
+
+BUG: 530814
+---
+diff --git a/autotests/CMakeLists.txt b/autotests/CMakeLists.txt
+index b9b4506be251b6b67917e7cf05e29e19a1cc7a50..7bb90f88364e9c5fe390a3e1db7e9dda5513f950 100644
+--- a/autotests/CMakeLists.txt
++++ b/autotests/CMakeLists.txt
+@@ -33,3 +33,31 @@ ecm_add_test(devicemonitortest.cpp
+ )
+ target_compile_definitions(devicemonitortest PRIVATE KDED_PLUGIN_PATH="$<TARGET_FILE:kded_bluedevil>")
+ add_dependencies(devicemonitortest kded_bluedevil)
++
++set(sendfilesjobtest_SRCS
++    sendfilesjobtest.cpp
++    ../src/sendfile/sendfilesjob.cpp
++)
++ecm_qt_declare_logging_category(sendfilesjobtest_SRCS
++    HEADER bluedevil_sendfile.h
++    IDENTIFIER BLUEDEVIL_SENDFILE_LOG
++    CATEGORY_NAME org.kde.plasma.bluedevil.sendfile
++    DESCRIPTION "BlueDevil (send file)"
++)
++add_executable(sendfilesjobtest ${sendfilesjobtest_SRCS})
++target_include_directories(sendfilesjobtest PRIVATE ../src/sendfile)
++target_link_libraries(sendfilesjobtest
++    Qt::DBus
++    Qt::Test
++    Qt::Widgets
++    KF6::BluezQt
++    KF6::CoreAddons
++    KF6::I18n
++    KF6::KIOWidgets
++)
++# The test fakes org.kde.kuiserver: run it on a private session bus, never on the user's.
++find_program(DBUS_RUN_SESSION dbus-run-session)
++if(DBUS_RUN_SESSION)
++    add_test(NAME sendfilesjobtest COMMAND ${DBUS_RUN_SESSION} --dbus-daemon=dbus-daemon -- $<TARGET_FILE:sendfilesjobtest>)
++    set_tests_properties(sendfilesjobtest PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
++endif()
+diff --git a/autotests/sendfilesjobtest.cpp b/autotests/sendfilesjobtest.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..973f93692975a6543638ba3606b892f680450182
+--- /dev/null
++++ b/autotests/sendfilesjobtest.cpp
+@@ -0,0 +1,254 @@
++/*
++ * SPDX-FileCopyrightText: 2026 Bluedevil contributors
++ *
++ * SPDX-License-Identifier: LGPL-2.0-or-later
++ */
++
++// A SendFilesJob that fails right after it starts must still reach the Plasma job view server
++// (org.kde.JobViewServerV2) with its error: that is the only place the user is told about the failure.
++// The server is faked on a second connection, in its own thread, so it can answer blocking calls.
++
++#include "sendfilesjob.h"
++
++#include <QApplication>
++#include <QDBusAbstractAdaptor>
++#include <QDBusConnection>
++#include <QDBusObjectPath>
++#include <QMutex>
++#include <QProcess>
++#include <QSignalSpy>
++#include <QTest>
++#include <QThread>
++#include <QTimer>
++
++#include <KIO/JobTracker>
++#include <KJobTrackerInterface>
++
++#include <BluezQt/ObexTransfer>
++
++using namespace Qt::StringLiterals;
++
++struct Termination {
++    uint errorCode;
++    QString errorMessage;
++};
++
++class FakeJobServer : public QObject
++{
++    Q_OBJECT
++
++public:
++    QMutex mutex;
++    int requestViewCount = 0;
++    QList<Termination> terminations;
++};
++
++class KuiserverAdaptor : public QDBusAbstractAdaptor
++{
++    Q_OBJECT
++    Q_CLASSINFO("D-Bus Interface", "org.kde.kuiserver")
++
++public:
++    explicit KuiserverAdaptor(QObject *parent)
++        : QDBusAbstractAdaptor(parent)
++    {
++    }
++
++public Q_SLOTS:
++    bool requiresJobTracker()
++    {
++        return false;
++    }
++};
++
++class JobViewServerV2Adaptor : public QDBusAbstractAdaptor
++{
++    Q_OBJECT
++    Q_CLASSINFO("D-Bus Interface", "org.kde.JobViewServerV2")
++
++public:
++    JobViewServerV2Adaptor(FakeJobServer *server)
++        : QDBusAbstractAdaptor(server)
++        , m_server(server)
++    {
++    }
++
++public Q_SLOTS:
++    QDBusObjectPath requestView(const QString &desktopEntry, int capabilities, const QVariantMap &hints)
++    {
++        Q_UNUSED(desktopEntry)
++        Q_UNUSED(capabilities)
++        Q_UNUSED(hints)
++        QMutexLocker locker(&m_server->mutex);
++        ++m_server->requestViewCount;
++        return QDBusObjectPath(u"/JobViewServer/JobView_1"_s);
++    }
++
++private:
++    FakeJobServer *m_server;
++};
++
++class JobViewV3Adaptor : public QDBusAbstractAdaptor
++{
++    Q_OBJECT
++    Q_CLASSINFO("D-Bus Interface", "org.kde.JobViewV3")
++
++public:
++    JobViewV3Adaptor(QObject *view, FakeJobServer *server)
++        : QDBusAbstractAdaptor(view)
++        , m_server(server)
++    {
++    }
++
++public Q_SLOTS:
++    void update(const QVariantMap &properties)
++    {
++        Q_UNUSED(properties)
++    }
++
++    void terminate(uint errorCode, const QString &errorMessage, const QVariantMap &hints)
++    {
++        Q_UNUSED(hints)
++        QMutexLocker locker(&m_server->mutex);
++        m_server->terminations.append({errorCode, errorMessage});
++    }
++
++Q_SIGNALS:
++    void suspendRequested();
++    void resumeRequested();
++    void cancelRequested();
++
++private:
++    FakeJobServer *m_server;
++};
++
++static void failAfter100ms(SendFilesJob *job)
++{
++    QTimer::singleShot(100, job, [job] {
++        QMetaObject::invokeMethod(job, "statusChanged", Q_ARG(BluezQt::ObexTransfer::Status, BluezQt::ObexTransfer::Error));
++    });
++}
++
++// What the bluedevil-sendfile wizard does: the application quits as soon as the job is destroyed.
++static int runLikeTheWizard()
++{
++    auto *job = new SendFilesJob({u"/nonexistent/file.kdbx"_s}, BluezQt::DevicePtr(), QDBusObjectPath(u"/org/bluez/obex/client/session0"_s));
++    QObject::connect(job, &QObject::destroyed, qApp, &QCoreApplication::quit);
++    KIO::getJobTracker()->registerJob(job);
++    failAfter100ms(job);
++    return qApp->exec();
++}
++
++class SendFilesJobTest : public QObject
++{
++    Q_OBJECT
++
++private Q_SLOTS:
++    void initTestCase();
++    void init();
++    void cleanupTestCase();
++    void failedTransferIsReportedToTheJobViewServer();
++    void failedTransferIsReportedBeforeTheApplicationQuits();
++
++private:
++    QThread m_serverThread;
++    FakeJobServer *m_server = nullptr;
++};
++
++void SendFilesJobTest::initTestCase()
++{
++    QGuiApplication::setDesktopFileName(u"org.kde.bluedevilsendfile"_s);
++
++    m_server = new FakeJobServer;
++    m_server->moveToThread(&m_serverThread);
++    m_serverThread.start();
++
++    bool registered = false;
++    QMetaObject::invokeMethod(
++        m_server,
++        [this, &registered] {
++            QDBusConnection bus = QDBusConnection::connectToBus(QDBusConnection::SessionBus, u"fake-job-server"_s);
++            new KuiserverAdaptor(m_server);
++            new JobViewServerV2Adaptor(m_server);
++            auto *view = new QObject(m_server);
++            new JobViewV3Adaptor(view, m_server);
++            registered = bus.registerObject(u"/JobViewServer"_s, m_server) //
++                && bus.registerObject(u"/JobViewServer/JobView_1"_s, view) //
++                && bus.registerService(u"org.kde.kuiserver"_s) //
++                && bus.registerService(u"org.kde.JobViewServer"_s);
++        },
++        Qt::BlockingQueuedConnection);
++    QVERIFY2(registered, "Cannot register the fake job view server on the session bus (is another one running?)");
++}
++
++void SendFilesJobTest::init()
++{
++    QMutexLocker locker(&m_server->mutex);
++    m_server->requestViewCount = 0;
++    m_server->terminations.clear();
++}
++
++void SendFilesJobTest::cleanupTestCase()
++{
++    m_serverThread.quit();
++    m_serverThread.wait();
++    delete m_server;
++}
++
++void SendFilesJobTest::failedTransferIsReportedToTheJobViewServer()
++{
++    SendFilesJob job({u"/nonexistent/file.kdbx"_s}, BluezQt::DevicePtr(), QDBusObjectPath(u"/org/bluez/obex/client/session0"_s));
++    job.setAutoDelete(false); // the job lives on the stack
++    KIO::getJobTracker()->registerJob(&job);
++
++    // The receiver refuses the file within a fraction of a second (here after 100 ms), well before the job
++    // tracker would show anything on its own after its 500 ms delay.
++    failAfter100ms(&job);
++    QSignalSpy finished(&job, &KJob::result);
++    QVERIFY(finished.wait(5000));
++    QVERIFY(job.error() != 0);
++
++    // The terminate() call is asynchronous: give it time to reach the fake server.
++    QTRY_VERIFY_WITH_TIMEOUT(
++        [this] {
++            QMutexLocker locker(&m_server->mutex);
++            return !m_server->terminations.isEmpty();
++        }(),
++        3000);
++
++    QMutexLocker locker(&m_server->mutex);
++    QCOMPARE(m_server->requestViewCount, 1);
++    QCOMPARE(m_server->terminations.size(), 1);
++    QVERIFY(m_server->terminations.first().errorCode != 0);
++    QVERIFY(!m_server->terminations.first().errorMessage.isEmpty());
++}
++
++void SendFilesJobTest::failedTransferIsReportedBeforeTheApplicationQuits()
++{
++    QProcess wizard;
++    wizard.start(QCoreApplication::applicationFilePath(), {u"--like-the-wizard"_s});
++    QVERIFY(wizard.waitForFinished(10000));
++    QCOMPARE(wizard.exitStatus(), QProcess::NormalExit);
++
++    QTRY_VERIFY_WITH_TIMEOUT(
++        [this] {
++            QMutexLocker locker(&m_server->mutex);
++            return !m_server->terminations.isEmpty();
++        }(),
++        3000);
++    QMutexLocker locker(&m_server->mutex);
++    QVERIFY(m_server->terminations.first().errorCode != 0);
++}
++
++int main(int argc, char *argv[])
++{
++    QApplication app(argc, argv);
++    QGuiApplication::setDesktopFileName(u"org.kde.bluedevilsendfile"_s);
++    if (app.arguments().contains(u"--like-the-wizard"_s)) {
++        return runLikeTheWizard();
++    }
++    SendFilesJobTest test;
++    return QTest::qExec(&test, argc, argv);
++}
++
++#include "sendfilesjobtest.moc"
+diff --git a/src/sendfile/sendfilesjob.cpp b/src/sendfile/sendfilesjob.cpp
+index 0a98a1257c694d2c78dde8e47382369ed6f1dd11..787aceae5d3e8938612459fb3ba7ef538824b9e2 100644
+--- a/src/sendfile/sendfilesjob.cpp
++++ b/src/sendfile/sendfilesjob.cpp
+@@ -41,6 +41,9 @@ SendFilesJob::SendFilesJob(const QStringList &files, BluezQt::DevicePtr device,
+     }
+ 
+     setCapabilities(Killable);
++    // A transfer the receiver refuses fails within a fraction of a second. Without this, the job tracker waits
++    // 500 ms before showing a job and silently drops the ones that fail before, so the user never learns of it.
++    setProperty("immediateProgressReporting", true);
+ 
+     m_objectPush = new BluezQt::ObexObjectPush(session, this);
+ }
+

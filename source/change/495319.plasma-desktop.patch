@@ -1,0 +1,109 @@
+From 28a67c6e2b555b7ad05556606a7ca136d2b4cd26 Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Tue, 24 Nov 2026 18:27:53 +0000
+Subject: [PATCH] Positioner: place new files before partial downloads
+
+Browsers create a partial download file before or next to the final one,
+so its spot on the desktop turned into a gap once the download finished.
+New items now take the earliest spot held by a partial download instead.
+
+BUG: 495319
+---
+diff --git a/containments/desktop/plugins/folder/positioner.cpp b/containments/desktop/plugins/folder/positioner.cpp
+index eebdd518891df1aba8521f6cc855927795733cf8..1323402c9cdfd75b989dbe2cdc8498101869213e 100644
+--- a/containments/desktop/plugins/folder/positioner.cpp
++++ b/containments/desktop/plugins/folder/positioner.cpp
+@@ -888,8 +888,6 @@ void Positioner::sourceLayoutAboutToBeChanged(const QList<QPersistentModelIndex>
+ void Positioner::sourceRowsInserted(const QModelIndex &parent, int first, int last)
+ {
+     Q_UNUSED(parent)
+-    Q_UNUSED(first)
+-    Q_UNUSED(last)
+ 
+     if (!m_ignoreNextTransaction) {
+         if (m_beginInsertRowsCalled) {
+@@ -902,6 +900,16 @@ void Positioner::sourceRowsInserted(const QModelIndex &parent, int first, int la
+ 
+     flushPendingChanges(true);
+ 
++    if (m_enabled && !m_deferApplyPositions) {
++        for (int i = first; i <= last; ++i) {
++            const auto [newRow, oldRow] = placeBeforePartialDownloads(i);
++            if (newRow != -1) {
++                Q_EMIT dataChanged(index(newRow, 0), index(newRow, 0));
++                Q_EMIT dataChanged(index(oldRow, 0), index(oldRow, 0));
++            }
++        }
++    }
++
+     // Don't generate new positions data if we're waiting for listing to
+     // complete to apply initial positions.
+     if (!m_deferApplyPositions && screenInUse()) {
+@@ -1011,6 +1019,45 @@ int Positioner::lastRow() const
+     return 0;
+ }
+ 
++bool Positioner::isPartialDownload(int sourceRow) const
++{
++    static const QStringList suffixes{u".part"_s, u".crdownload"_s, u".partial"_s, u".download"_s, u".opdownload"_s, u".!qb"_s, u".!ut"_s};
++
++    const QString name = m_folderModel->data(m_folderModel->index(sourceRow, 0), FolderModel::UrlRole).toUrl().fileName();
++
++    return std::ranges::any_of(suffixes, [&name](const QString &suffix) {
++        return name.endsWith(suffix, Qt::CaseInsensitive);
++    });
++}
++
++QPair<int, int> Positioner::placeBeforePartialDownloads(int sourceRow)
++{
++    // Partial downloads disappear once finished, so a newly placed item takes
++    // the earliest of their spots instead of leaving a gap behind them.
++    const int row = m_sourceToProxy.value(sourceRow, -1);
++
++    if (row == -1 || isPartialDownload(sourceRow)) {
++        return {-1, -1};
++    }
++
++    int partialRow = -1;
++
++    for (auto it = m_proxyToSource.cbegin(); it != m_proxyToSource.cend(); ++it) {
++        if (it.key() < row && (partialRow == -1 || it.key() < partialRow) && isPartialDownload(it.value())) {
++            partialRow = it.key();
++        }
++    }
++
++    if (partialRow == -1) {
++        return {-1, -1};
++    }
++
++    updateMaps(row, m_proxyToSource.value(partialRow));
++    updateMaps(partialRow, sourceRow);
++
++    return {partialRow, row};
++}
++
+ int Positioner::firstFreeRow() const
+ {
+     if (!m_proxyToSource.isEmpty()) {
+@@ -1114,6 +1161,7 @@ void Positioner::convertFolderModelData()
+         }
+ 
+         updateMaps(index, it.value());
++        placeBeforePartialDownloads(it.value());
+     }
+ 
+     for (auto it = m_proxyToSource.cbegin(); it != m_proxyToSource.cend(); ++it) {
+diff --git a/containments/desktop/plugins/folder/positioner.h b/containments/desktop/plugins/folder/positioner.h
+index c8fbf11c3d16740021b347a69cfbea14a18e9625..1cfaaf38437bf61a3fb39ada33de5ea92ff57d0b 100644
+--- a/containments/desktop/plugins/folder/positioner.h
++++ b/containments/desktop/plugins/folder/positioner.h
+@@ -186,6 +186,8 @@ private:
+     int lastRow() const;
+     int firstFreeRow() const;
+     int firstUnblockedRow(int row) const;
++    bool isPartialDownload(int sourceRow) const;
++    QPair<int, int> placeBeforePartialDownloads(int sourceRow);
+     // Converts data from folderModel to proxy data
+     void convertFolderModelData();
+     // Turns proxyToSource data into positions QStringList
+

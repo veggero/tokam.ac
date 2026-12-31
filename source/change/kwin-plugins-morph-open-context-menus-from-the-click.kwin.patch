@@ -1,0 +1,224 @@
+From e2507bba145e3282e397922f66d92029c677b106 Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Thu, 24 Dec 2026 18:48:32 +0000
+Subject: [PATCH] plugins/morph: Open context menus from the click
+
+
+---
+diff --git a/src/kcms/animations/ui/main.qml b/src/kcms/animations/ui/main.qml
+index 907ce425287d6a707ae348f062b19907af4c4dcd..48d2f6a06ce297b0c79d4702b9606aa37a7e565c 100644
+--- a/src/kcms/animations/ui/main.qml
++++ b/src/kcms/animations/ui/main.qml
+@@ -61,6 +61,7 @@ KCM.SimpleKCM {
+                             let index = valueMapping.findIndex(item => item <= factor)
+                             return index >= 0 ? index : valueMapping.length - 1
+                         }
++                        Layout.fillWidth: true
+                         // vertically center align slider with help button
+                         Layout.topMargin: Math.max(0, (animationSpeedHelpButton.height - height) / 2)
+                         KCM.SettingStateBinding {
+diff --git a/src/plugins/morph/morph.cpp b/src/plugins/morph/morph.cpp
+index 2f0464bd9b2cd20672dddcd64a5387f1f5f9e21d..157df0d2f712b5ab66fb7dd5700c8a8c06732569 100644
+--- a/src/plugins/morph/morph.cpp
++++ b/src/plugins/morph/morph.cpp
+@@ -76,14 +76,21 @@ static RectF startBox(const RectF &frame, const RectF &item, bool isSideways)
+ static std::optional<MorphOrigin> popupOrigin(const EffectWindow *window)
+ {
+     const std::optional<WindowOrigin> origin = window->window()->origin();
+-    if (!origin) {
+-        return std::nullopt;
+-    }
+-    const RectF item = origin->shape.rect;
++    const std::optional<QPointF> position = window->window()->originPosition();
+     const RectF screen = window->screen()->geometryF();
+     const RectF frame = window->frameGeometry();
+-    const EffectWindow *parent = origin->window->effectWindow();
+-    const bool isSideways = parent->isDock() ? isVerticalPanel(parent) : item.left() <= screen.left() || item.right() >= screen.right();
++    RectF item;
++    bool isSideways = false;
++    if (position && (!origin || origin->shape.rect.contains(*position))) {
++        // A context menu is about the item, but it's opened where the click was
++        item = rectAround(*position, QSizeF(s_clickSize, s_clickSize));
++    } else if (origin) {
++        const EffectWindow *parent = origin->window->effectWindow();
++        item = origin->shape.rect;
++        isSideways = parent->isDock() ? isVerticalPanel(parent) : item.left() <= screen.left() || item.right() >= screen.right();
++    } else {
++        return std::nullopt;
++    }
+ 
+     RectF box = startBox(frame, item, isSideways);
+     box.moveTopLeft(QPointF(std::max(frame.x(), std::min(box.x(), frame.right() - box.width())),
+@@ -368,9 +375,10 @@ void MorphAnimation::apply(WindowPaintData &data) const
+     data += position - frame.topLeft();
+ 
+     const qreal strength = std::clamp(std::min(motion.horizontal.position(), motion.vertical.position()), 0.0, 1.0);
++    const BorderRadius radius = outlineOf(window).cornerRadius;
+     data.setOutline(WindowPaintOutline{
+         .box = box,
+-        .cornerRadius = outlineOf(window).cornerRadius.scaled(scale),
++        .cornerRadius = isStretched ? previousRadius.interpolated(radius, std::clamp(motion.crossFade.position(), 0.0, 1.0)) : radius.scaled(scale),
+         .shadowScale = scale,
+         .backgroundStrength = motion.opacity * strength * strength,
+     });
+@@ -561,11 +569,18 @@ void MorphEffect::windowHiddenChanged(EffectWindow *window)
+ 
+ void MorphEffect::windowAboutToResize(EffectWindow *window)
+ {
+-    if (find(window) || !window->isVisible() || !window->canBeAnimatedByToplevelOpenCloseEffect() || !canAnimate(window)) {
++    if (const MorphAnimation *animation = find(window)) {
++        // If the previous contents are still there they stay, but once they're gone the current ones are the next to go
++        if (!animation->isStretched || !animation->isShown || animation->motion.crossFade.position() < 0.9) {
++            return;
++        }
++        unredirect(window);
++    } else if (!window->isVisible() || !window->canBeAnimatedByToplevelOpenCloseEffect() || !canAnimate(window)) {
+         return;
+     }
+     redirect(window);
+     MorphAnimation *animation = ensureAnimation(window);
++    animation->previousRadius = outlineOf(window).cornerRadius;
+     animation->isStretched = true;
+     animation->motion.crossFade.setPosition(0);
+     effects->addRepaint(animation->dirtyArea());
+diff --git a/src/plugins/morph/morph.h b/src/plugins/morph/morph.h
+index 682d85577ab6903da5146b193182461bf0936f51..d5750072270ed7c2f3a462cd5f6aeb34cfb97bf3 100644
+--- a/src/plugins/morph/morph.h
++++ b/src/plugins/morph/morph.h
+@@ -100,6 +100,8 @@ public:
+     bool isShown = true;
+     /// Whether the contents have the size of the box. They're squeezed and cropped otherwise.
+     bool isStretched = false;
++    /// The corners that the previous contents have.
++    BorderRadius previousRadius;
+     /// Whether it slides over the edge of the screen, and isn't on the ones next to it.
+     bool isAtScreenEdge = false;
+ };
+diff --git a/src/scene/borderradius.cpp b/src/scene/borderradius.cpp
+index 0cf96f8275746b3e00a998c25ab81f416627c4c0..ba8a596ab5555acadc26b24490d7a073ab935efe 100644
+--- a/src/scene/borderradius.cpp
++++ b/src/scene/borderradius.cpp
+@@ -64,6 +64,14 @@ BorderRadius BorderRadius::scaled(qreal scale) const
+                         m_bottomLeft * scale);
+ }
+ 
++BorderRadius BorderRadius::interpolated(const BorderRadius &other, qreal progress) const
++{
++    return BorderRadius(std::lerp(m_topLeft, other.m_topLeft, progress),
++                        std::lerp(m_topRight, other.m_topRight, progress),
++                        std::lerp(m_bottomRight, other.m_bottomRight, progress),
++                        std::lerp(m_bottomLeft, other.m_bottomLeft, progress));
++}
++
+ BorderRadius BorderRadius::rounded() const
+ {
+     return BorderRadius(std::round(m_topLeft),
+diff --git a/src/scene/borderradius.h b/src/scene/borderradius.h
+index 4079d8d52bb6551c71625152f736179098372a11..0726cd163a0b52b0f2785b9b83a8553cf4ce3fe0 100644
+--- a/src/scene/borderradius.h
++++ b/src/scene/borderradius.h
+@@ -42,6 +42,10 @@ public:
+ 
+     BorderRadius scaled(qreal scale) const;
+     BorderRadius rounded() const;
++    /**
++     * Returns the radius on the way from this one to @a other, whose @a progress goes from 0 to 1.
++     */
++    BorderRadius interpolated(const BorderRadius &other, qreal progress) const;
+ 
+     QVector4D toVector() const;
+ 
+diff --git a/src/window.cpp b/src/window.cpp
+index ae36566f9e2030b70c7fe105822e410e4afa27ee..e8a7514d30b6ccd33b26ca159404f5413985a45c 100644
+--- a/src/window.cpp
++++ b/src/window.cpp
+@@ -2364,6 +2364,11 @@ void Window::setOrigin(Window *window, const SurfaceShape &shape)
+     Q_EMIT originChanged();
+ }
+ 
++std::optional<QPointF> Window::originPosition() const
++{
++    return std::nullopt;
++}
++
+ void Window::updatePanelConstraint()
+ {
+     Window *panel = isAppletPopup() && m_origin.window && m_origin.window->isDock() ? m_origin.window.get() : nullptr;
+diff --git a/src/window.h b/src/window.h
+index e8a121c7d0f2a4e6821bfae94f78dbc84644780c..7c47fbfc82b712d27c2995e3a5789af1ffa16df8 100644
+--- a/src/window.h
++++ b/src/window.h
+@@ -939,6 +939,12 @@ public:
+      */
+     void setOrigin(Window *window, const SurfaceShape &shape = {});
+ 
++    /*!
++     * Returns the position that the window was opened at if that's only a point, like that of the
++     * click for a context menu.
++     */
++    virtual std::optional<QPointF> originPosition() const;
++
+     /*!
+      * Keeps the popup of an applet below the panel that it was opened from, so that the shadow of
+      * the popup doesn't fall on the panel.
+diff --git a/src/xdgshellwindow.cpp b/src/xdgshellwindow.cpp
+index eccb3e2395ab75a6af0b5d7b1b177628f272c823..be6028699ba7d9dc99ed8cbcb3e5bbe4aaa78bce 100644
+--- a/src/xdgshellwindow.cpp
++++ b/src/xdgshellwindow.cpp
+@@ -1918,6 +1918,11 @@ void XdgPopupWindow::handleRepositionRequested(quint32 token)
+     }
+ }
+ 
++static bool isPoint(const RectF &anchor)
++{
++    return anchor.width() <= 1 && anchor.height() <= 1;
++}
++
+ void XdgPopupWindow::updateRelativePlacement()
+ {
+     const QPointF parentPosition = transientFor()->nextFramePosToClientPos(transientFor()->pos());
+@@ -1925,16 +1930,22 @@ void XdgPopupWindow::updateRelativePlacement()
+     const XdgPositioner positioner = m_shellSurface->positioner();
+ 
+     m_relativePlacement = positioner.placement(bounds);
++    m_originPosition = hasPopupGrab() && isPoint(positioner.anchorRect()) ? std::optional(parentPosition + positioner.anchorRect().center()) : std::nullopt;
+     updateOrigin();
+ }
+ 
++std::optional<QPointF> XdgPopupWindow::originPosition() const
++{
++    return m_originPosition;
++}
++
+ void XdgPopupWindow::setDefaultOrigin()
+ {
+     // The popup is next to its anchor, which is the item that it belongs to: a button, the header of a menu or
+     // a combo box. Tool tips have an anchor that the toolkit makes up, and a context menu has only a point.
+     const RectF anchor = m_shellSurface->positioner().anchorRect();
+     Window *parent = transientFor();
+-    if (!parent || !hasPopupGrab() || (anchor.width() <= 1 && anchor.height() <= 1)) {
++    if (!parent || !hasPopupGrab() || isPoint(anchor)) {
+         setOrigin(nullptr);
+         return;
+     }
+diff --git a/src/xdgshellwindow.h b/src/xdgshellwindow.h
+index 4fafd9ce3decbd4390bda49e1502eb4f4505d4d8..497a2ee7c3e96d8560fb875b2fc26ba99c224359 100644
+--- a/src/xdgshellwindow.h
++++ b/src/xdgshellwindow.h
+@@ -294,6 +294,7 @@ public:
+     bool isCloseable() const override;
+     void closeWindow() override;
+     bool acceptsFocus() const override;
++    std::optional<QPointF> originPosition() const override;
+ 
+ protected:
+     XdgSurfaceConfigure *sendRoleConfigure() override;
+@@ -314,6 +315,7 @@ private:
+ 
+     XdgPopupInterface *m_shellSurface;
+     RectF m_relativePlacement;
++    std::optional<QPointF> m_originPosition;
+     std::optional<quint32> m_repositionToken;
+     bool m_haveExplicitGrab = false;
+     bool m_isInitialized = false;
+

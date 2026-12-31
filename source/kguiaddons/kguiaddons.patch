@@ -1,0 +1,187 @@
+diff --git a/src/systemclipboard/waylandclipboard.cpp b/src/systemclipboard/waylandclipboard.cpp
+index cfdd2d5e7bb1c3583fc06f311b02333c79c2a977..c339301d0136a431e3349f9881d771c2915391b1 100644
+--- a/src/systemclipboard/waylandclipboard.cpp
++++ b/src/systemclipboard/waylandclipboard.cpp
+@@ -180,6 +180,7 @@ private:
+     static bool readData(int fd, QByteArray &data, const QString &mimeType);
+     QStringList m_receivedFormats;
+     mutable QHash<QString, QVariant> m_data;
++    mutable bool m_readFailed = false;
+ };
+ 
+ QVariant DataControlOffer::retrieveData(const QString &mimeType, QMetaType type) const
+@@ -190,6 +191,11 @@ QVariant DataControlOffer::retrieveData(const QString &mimeType, QMetaType type)
+     if (it != m_data.constEnd())
+         return *it;
+ 
++    // the source didn't send data before, don't block again on it
++    if (m_readFailed) {
++        return QVariant();
++    }
++
+     QString mime;
+     if (!m_receivedFormats.contains(mimeType)) {
+         if (mimeType == QStringLiteral("text/plain") && m_receivedFormats.contains(utf8Text())) {
+@@ -264,6 +270,7 @@ QVariant DataControlOffer::retrieveData(const QString &mimeType, QMetaType type)
+             m_data.insert(mimeType, data);
+             return data;
+         }
++        m_readFailed = true;
+         close(pipeFds[0]);
+     }
+ 
+diff --git a/src/systemclipboard/wlrwaylandclipboard.cpp b/src/systemclipboard/wlrwaylandclipboard.cpp
+index 423de2c174777d9a3cc4bd588cce45c330a58b86..429b611428fb88016c70000b7837d4bf9ca5d967 100644
+--- a/src/systemclipboard/wlrwaylandclipboard.cpp
++++ b/src/systemclipboard/wlrwaylandclipboard.cpp
+@@ -161,6 +161,7 @@ private:
+     static bool readData(int fd, QByteArray &data, const QString &mimeType);
+     QStringList m_receivedFormats;
+     mutable QHash<QString, QVariant> m_data;
++    mutable bool m_readFailed = false;
+ };
+ 
+ QVariant WlrDataControlOffer::retrieveData(const QString &mimeType, QMetaType type) const
+@@ -171,6 +172,11 @@ QVariant WlrDataControlOffer::retrieveData(const QString &mimeType, QMetaType ty
+     if (it != m_data.constEnd())
+         return *it;
+ 
++    // the source didn't send data before, don't block again on it
++    if (m_readFailed) {
++        return QVariant();
++    }
++
+     QString mime;
+     if (!m_receivedFormats.contains(mimeType)) {
+         if (mimeType == QStringLiteral("text/plain") && m_receivedFormats.contains(utf8Text())) {
+@@ -245,6 +251,7 @@ QVariant WlrDataControlOffer::retrieveData(const QString &mimeType, QMetaType ty
+             m_data.insert(mimeType, data);
+             return data;
+         }
++        m_readFailed = true;
+         close(pipeFds[0]);
+     }
+ 
+diff --git a/src/util/kcountryflagemojiiconengine.cpp b/src/util/kcountryflagemojiiconengine.cpp
+index c8cf0042b8ad404bbcebc9539aab6882b0519204..48da1da17b3e1e41bae86a5f1363298aac8a6476 100644
+--- a/src/util/kcountryflagemojiiconengine.cpp
++++ b/src/util/kcountryflagemojiiconengine.cpp
+@@ -140,13 +140,16 @@ QPixmap KCountryFlagEmojiIconEngine::pixmap(const QSize &size, QIcon::Mode mode,
+ 
+ QPixmap KCountryFlagEmojiIconEngine::scaledPixmap(const QSize &size, QIcon::Mode mode, QIcon::State state, qreal scale)
+ {
+-    QPixmap pixmap((QSizeF(size) * scale).toSize());
+-    pixmap.setDevicePixelRatio(scale);
++    // Paint at the physical size and only set the scale afterwards: Qt draws COLRv1 emoji fonts
++    // (e.g. Noto Color Emoji on Fedora) at their unscaled size when the painter is scaled
++    const QSize physicalSize = (QSizeF(size) * scale).toSize();
++    QPixmap pixmap(physicalSize);
+     pixmap.fill(Qt::transparent);
+     {
+         QPainter p(&pixmap);
+-        paint(&p, QRect(QPoint(0, 0), size), mode, state);
++        paint(&p, QRect(QPoint(0, 0), physicalSize), mode, state);
+     }
++    pixmap.setDevicePixelRatio(scale);
+     return pixmap;
+ }
+ 
+diff --git a/src/util/kiconutils.cpp b/src/util/kiconutils.cpp
+index 318da0cc2147f20612d0efec33345bd74b28132c..6b0a78c9d80a20a2efb8b4a709b71041a17c93a2 100644
+--- a/src/util/kiconutils.cpp
++++ b/src/util/kiconutils.cpp
+@@ -19,7 +19,7 @@ class KOverlayIconEngine : public QIconEngine
+ public:
+     KOverlayIconEngine(const QIcon &icon, const QIcon &overlay, Qt::Corner position);
+     KOverlayIconEngine(const QIcon &icon, const QHash<Qt::Corner, QIcon> &overlays);
+-    KOverlayIconEngine(const QIcon &icon, const QStringList &overlays, Qt::Corner startPosition);
++    KOverlayIconEngine(const QIcon &icon, const QStringList &overlays, Qt::Corner startPosition, const QSize &iconSize);
+     void paint(QPainter *painter, const QRect &rect, QIcon::Mode mode, QIcon::State state) override;
+     QIconEngine *clone() const override;
+ 
+@@ -34,6 +34,7 @@ public:
+ private:
+     QIcon m_base;
+     QHash<Qt::Corner, QIcon> m_overlays;
++    QSize m_iconSize;
+ };
+ 
+ KOverlayIconEngine::KOverlayIconEngine(const QIcon &icon, const QIcon &overlay, Qt::Corner position)
+@@ -50,9 +51,10 @@ KOverlayIconEngine::KOverlayIconEngine(const QIcon &icon, const QHash<Qt::Corner
+ {
+ }
+ 
+-KOverlayIconEngine::KOverlayIconEngine(const QIcon &icon, const QStringList &overlays, Qt::Corner startPosition)
++KOverlayIconEngine::KOverlayIconEngine(const QIcon &icon, const QStringList &overlays, Qt::Corner startPosition, const QSize &iconSize)
+     : QIconEngine()
+     , m_base(icon)
++    , m_iconSize(iconSize)
+ {
+     const std::array<Qt::Corner, 4> indexToCorner{
+         Qt::BottomRightCorner,
+@@ -151,7 +153,11 @@ void KOverlayIconEngine::paint(QPainter *painter, const QRect &rect, QIcon::Mode
+     const int top = iconRect.top();
+     const int width = iconRect.width();
+     const int height = iconRect.height();
+-    const int iconSize = qMin(width, height);
++    // Size the overlays for the requested icon size if there is one, so that they don't
++    // depend on the aspect ratio of the base icon (e.g. a preview). A base icon smaller than
++    // that size (e.g. a preview of a small image) keeps overlays sized for itself.
++    const int requestedSize = qMin(m_iconSize.width(), m_iconSize.height());
++    const int iconSize = m_iconSize.isValid() && qMax(width, height) >= requestedSize ? requestedSize : qMin(width, height);
+     // Determine the overlay icon size
+     int overlaySize;
+     if (iconSize < 32) {
+@@ -168,7 +174,7 @@ void KOverlayIconEngine::paint(QPainter *painter, const QRect &rect, QIcon::Mode
+         overlaySize = (int)(iconSize / 4);
+     }
+     // Never let the overlay be larger than the icon it is drawn on.
+-    overlaySize = qMin(overlaySize, iconSize);
++    overlaySize = qMin(overlaySize, qMin(width, height));
+ 
+     // Iterate over stored overlays
+     QHash<Qt::Corner, QIcon>::const_iterator i = m_overlays.constBegin();
+@@ -216,13 +222,18 @@ QIcon addOverlays(const QIcon &icon, const QHash<Qt::Corner, QIcon> &overlays)
+     return QIcon(new KOverlayIconEngine(icon, overlays));
+ }
+ 
+-QIcon addOverlays(const QIcon &icon, const QStringList &overlays, Qt::Corner startPosition)
++QIcon addOverlays(const QIcon &icon, const QStringList &overlays, Qt::Corner startPosition, const QSize &iconSize)
+ {
+     if (overlays.count() == 0) {
+         return icon;
+     }
+ 
+-    return QIcon(new KOverlayIconEngine(icon, overlays, startPosition));
++    return QIcon(new KOverlayIconEngine(icon, overlays, startPosition, iconSize));
++}
++
++QIcon addOverlays(const QIcon &icon, const QStringList &overlays, Qt::Corner startPosition)
++{
++    return addOverlays(icon, overlays, startPosition, QSize());
+ }
+ 
+ QIcon addOverlays(const QIcon &icon, const QStringList &overlays)
+diff --git a/src/util/kiconutils.h b/src/util/kiconutils.h
+index a7b616d28ff2a1a6f9aac10c0f85dc6af8ab4550..ec1def68e44ec778822d048b3ec6bde69b5c3511 100644
+--- a/src/util/kiconutils.h
++++ b/src/util/kiconutils.h
+@@ -77,6 +77,18 @@ KGUIADDONS_EXPORT QIcon addOverlays(const QIcon &icon, const QStringList &overla
+  */
+ KGUIADDONS_EXPORT QIcon addOverlays(const QIcon &icon, const QStringList &overlays, Qt::Corner startPosition);
+ 
++/*!
++ * \overload addOverlays(const QIcon &icon, const QStringList &overlays, Qt::Corner startPosition)
++ *
++ * The overlays are sized for an icon of \a iconSize instead of the size the icon is
++ * painted at, so that icons with different aspect ratios (e.g. previews) shown at the
++ * same icon size get overlays of the same size. An icon painted smaller than \a iconSize
++ * (e.g. the preview of a small image) keeps overlays sized for itself.
++ *
++ * \since 6.34
++ */
++KGUIADDONS_EXPORT QIcon addOverlays(const QIcon &icon, const QStringList &overlays, Qt::Corner startPosition, const QSize &iconSize);
++
+ /*!
+  * Adds up to four overlays on the icon constructed from \a iconName.
+  *

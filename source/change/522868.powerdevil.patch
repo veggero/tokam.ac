@@ -1,0 +1,190 @@
+From 8b036d8d99a0bb868572fba2c21c62d985526cda Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Wed, 30 Dec 2026 01:43:57 +0000
+Subject: [PATCH] applets/brightness: warn before the theme buttons replace a customized look
+
+The Light, Automatic and Dark buttons applied a global theme right away,
+silently replacing any color scheme, cursor or other setting the user had
+changed. Now they show a warning with Switch Anyway, scrolled into view.
+
+BUG: 522868
+---
+diff --git a/applets/brightness/DarkModeItem.qml b/applets/brightness/DarkModeItem.qml
+index 0cc2e82844df6bceea926a04a8c2372f8e8520c0..fa804dfecdc696d4d8290662c91fedcb39494661 100644
+--- a/applets/brightness/DarkModeItem.qml
++++ b/applets/brightness/DarkModeItem.qml
+@@ -26,6 +26,21 @@ PlasmaComponents3.ItemDelegate {
+     KeyNavigation.tab: modeControl
+     KeyNavigation.right: modeControl
+ 
++    property Kirigami.Action pendingAction: null
++    readonly property alias messageVisible: modifiedMessage.visible
++
++    function choose(action: Kirigami.Action, confirmed: bool) {
++        const replacesLook = action === automaticAction || DarkModeControl.darkMode !== (action === darkAction);
++        if (!confirmed && replacesLook && DarkModeControl.lookModified()) {
++            pendingAction = action;
++            modifiedMessage.visible = true;
++        } else if (action === automaticAction) {
++            DarkModeControl.automatic = true;
++        } else {
++            DarkModeControl.darkMode = action === darkAction;
++        }
++    }
++
+     contentItem: RowLayout {
+         spacing: Kirigami.Units.gridUnit
+ 
+@@ -76,28 +91,31 @@ PlasmaComponents3.ItemDelegate {
+ 
+                     actions: [
+                         Kirigami.Action {
++                            id: lightAction
+                             icon.name: "weather-clear-symbolic"
+                             text: i18nc("@action:button Use the light theme", "Light")
+                             displayHint: Kirigami.DisplayHint.IconOnly
+                             checkable: true
+-                            checked: !DarkModeControl.automatic && !DarkModeControl.darkMode
+-                            onTriggered: DarkModeControl.darkMode = false
++                            checked: root.pendingAction ? root.pendingAction === this : !DarkModeControl.automatic && !DarkModeControl.darkMode
++                            onTriggered: root.choose(this, false)
+                         },
+                         Kirigami.Action {
++                            id: automaticAction
+                             icon.name: "clock-symbolic"
+                             text: i18nc("@action:button Switch between light and dark theme depending on time of day", "Automatic")
+                             displayHint: Kirigami.DisplayHint.IconOnly
+                             checkable: true
+-                            checked: DarkModeControl.automatic
+-                            onTriggered: DarkModeControl.automatic = true
++                            checked: root.pendingAction ? root.pendingAction === this : DarkModeControl.automatic
++                            onTriggered: root.choose(this, false)
+                         },
+                         Kirigami.Action {
++                            id: darkAction
+                             icon.name: "weather-clear-night-symbolic"
+                             text: i18nc("@action:button Use the dark theme", "Dark")
+                             displayHint: Kirigami.DisplayHint.IconOnly
+                             checkable: true
+-                            checked: !DarkModeControl.automatic && DarkModeControl.darkMode
+-                            onTriggered: DarkModeControl.darkMode = true
++                            checked: root.pendingAction ? root.pendingAction === this : !DarkModeControl.automatic && DarkModeControl.darkMode
++                            onTriggered: root.choose(this, false)
+                         }
+                     ]
+                 }
+@@ -127,6 +145,22 @@ PlasmaComponents3.ItemDelegate {
+                     onClicked: KCMLauncher.openSystemSettings("kcm_landingpage")
+                 }
+             }
++
++            Kirigami.InlineMessage {
++                id: modifiedMessage
++                Layout.fillWidth: true
++                type: Kirigami.MessageType.Warning
++                text: i18nc("@info", "Your changes to the current theme's colors, icons, cursors or other settings will be replaced.")
++                showCloseButton: true
++                actions: Kirigami.Action {
++                    text: i18nc("@action:button", "Switch Anyway")
++                    onTriggered: {
++                        root.choose(root.pendingAction, true);
++                        modifiedMessage.visible = false;
++                    }
++                }
++                onVisibleChanged: if (!visible) root.pendingAction = null
++            }
+         }
+     }
+ }
+diff --git a/applets/brightness/PopupDialog.qml b/applets/brightness/PopupDialog.qml
+index 8764b9740df02d11a9147112d31be96a719a229b..aa696a3a86d18769a6f1cc019dae737032ea3d5e 100644
+--- a/applets/brightness/PopupDialog.qml
++++ b/applets/brightness/PopupDialog.qml
+@@ -37,11 +37,11 @@ PlasmaExtras.Representation {
+         focus: false
+ 
+         function positionViewAtItem(item) {
+-            if (!PlasmaComponents3.ScrollBar.vertical.visible) {
++            const flickable = scrollView.contentItem as Flickable
++            if (flickable.contentHeight <= flickable.height) {
+                 return;
+             }
+             const rect = brightnessList.mapFromItem(item, 0, 0, item.width, item.height);
+-            const flickable = scrollView.contentItem as Flickable
+             if (rect.y < flickable.contentY) {
+                 flickable.contentY = rect.y;
+             } else if (rect.y + rect.height > flickable.contentY + scrollView.height) {
+@@ -49,6 +49,15 @@ PlasmaExtras.Representation {
+             }
+         }
+ 
++        Connections {
++            target: scrollView.contentItem
++            function onContentHeightChanged() {
++                if (darkModeItem.messageVisible) {
++                    scrollView.positionViewAtItem(darkModeItem);
++                }
++            }
++        }
++
+         ColumnLayout {
+             id: brightnessList
+ 
+diff --git a/applets/brightness/plugin/darkmodecontrol.cpp b/applets/brightness/plugin/darkmodecontrol.cpp
+index 7dbf41dea8404404c56781e30a60dc38cf15ce24..094c9f3fc1f1102216f7cad53f7e357e953921a8 100644
+--- a/applets/brightness/plugin/darkmodecontrol.cpp
++++ b/applets/brightness/plugin/darkmodecontrol.cpp
+@@ -8,7 +8,9 @@
+ 
+ #include <QLoggingCategory>
+ #include <QProcess>
++#include <QStandardPaths>
+ 
++#include <KConfigGroup>
+ #include <KPackage/PackageLoader>
+ 
+ #include "brightness_kdeglobalssettings.h"
+@@ -83,6 +85,29 @@ void DarkModeControl::updateDarkMode()
+     }
+ }
+ 
++bool DarkModeControl::lookModified() const
++{
++    // Applying a global theme writes its values to kdedefaults and removes them from the user's config, so any
++    // of those keys the user's config still sets differently is a change that switching themes would replace.
++    const QString defaultsDir = QStandardPaths::writableLocation(QStandardPaths::GenericConfigLocation) + u"/kdedefaults/"_s;
++    for (const QString &fileName : {u"kdeglobals"_s, u"kwinrc"_s, u"plasmarc"_s, u"kcminputrc"_s, u"ksplashrc"_s}) {
++        const KConfig defaults(defaultsDir + fileName, KConfig::SimpleConfig);
++        const KConfig config(fileName, KConfig::SimpleConfig);
++        const QStringList groupNames = defaults.groupList();
++        for (const QString &groupName : groupNames) {
++            const KConfigGroup group = config.group(groupName);
++            const QMap<QString, QString> entries = defaults.group(groupName).entryMap();
++            for (auto it = entries.cbegin(); it != entries.cend(); ++it) {
++                if (group.hasKey(it.key()) && group.readEntry(it.key()) != it.value()) {
++                    return true;
++                }
++            }
++        }
++    }
++
++    return false;
++}
++
+ QString DarkModeControl::currentTheme() const
+ {
+     return m_currentTheme;
+diff --git a/applets/brightness/plugin/darkmodecontrol.h b/applets/brightness/plugin/darkmodecontrol.h
+index a3089560496915467730c5fbf0a37ab9f26db9ae..9aa414df9559f4b97d80b21912d6b3fbf58fad2b 100644
+--- a/applets/brightness/plugin/darkmodecontrol.h
++++ b/applets/brightness/plugin/darkmodecontrol.h
+@@ -36,6 +36,8 @@ public:
+     void setAutomatic(bool enable);
+     Q_SIGNAL void automaticChanged();
+ 
++    Q_INVOKABLE bool lookModified() const;
++
+     QString currentTheme() const;
+     Q_SIGNAL void currentThemeChanged();
+ 
+

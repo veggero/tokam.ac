@@ -1,0 +1,125 @@
+From a7710cfc3dca8c812a8ad3cf9434c91935cda449 Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Mon, 30 Nov 2026 18:12:27 +0000
+Subject: [PATCH] libkworkspace: only offer Switch User when there are other users
+
+Switch User was always offered, even on systems with a single account
+where there is nobody to switch to. The logind backend now asks
+AccountsService whether there are multiple users and follows changes.
+
+BUG: 522747
+---
+diff --git a/libkworkspace/sessionmanagement.cpp b/libkworkspace/sessionmanagement.cpp
+index 4d8ab09b0dcd48ac77262266e0058237afda263d..3f107f7b837e0a7037dd267595d71d686d4d3fa2 100644
+--- a/libkworkspace/sessionmanagement.cpp
++++ b/libkworkspace/sessionmanagement.cpp
+@@ -79,6 +79,7 @@ SessionManagement::SessionManagement(QObject *parent)
+     connect(backend, &SessionBackend::canSuspendThenHibernateChanged, this, &SessionManagement::canSuspendThenHibernateChanged);
+     connect(backend, &SessionBackend::shutdownInhibitorsChanged, this, &SessionManagement::shutdownInhibitorsChanged);
+     connect(backend, &SessionBackend::canTurnOffScreenChanged, this, &SessionManagement::canTurnOffScreenChanged);
++    connect(backend, &SessionBackend::canSwitchUserChanged, this, &SessionManagement::canSwitchUserChanged);
+     connect(backend, &SessionBackend::aboutToSuspend, this, &SessionManagement::aboutToSuspend);
+     connect(backend, &SessionBackend::resumingFromSuspend, this, &SessionManagement::resumingFromSuspend);
+ 
+diff --git a/libkworkspace/sessionmanagementbackend.cpp b/libkworkspace/sessionmanagementbackend.cpp
+index df488825c9f7867b947264636955a27f4e8dc335..f398217ce7013e0c7b030070f39415e7edcbb8f7 100644
+--- a/libkworkspace/sessionmanagementbackend.cpp
++++ b/libkworkspace/sessionmanagementbackend.cpp
+@@ -357,6 +357,26 @@ LogindSessionBackend::LogindSessionBackend()
+             markReadyIfLoaded();
+         }
+     });
++
++    const QString accountsService = QStringLiteral("org.freedesktop.Accounts");
++    const QString accountsPath = QStringLiteral("/org/freedesktop/Accounts");
++    QDBusConnection::systemBus().connect(accountsService,
++                                         accountsPath,
++                                         QStringLiteral("org.freedesktop.DBus.Properties"),
++                                         QStringLiteral("PropertiesChanged"),
++                                         this,
++                                         SLOT(accountsPropertiesChanged(QString, QVariantMap, QStringList)));
++    QDBusMessage message =
++        QDBusMessage::createMethodCall(accountsService, accountsPath, QStringLiteral("org.freedesktop.DBus.Properties"), QStringLiteral("Get"));
++    message << accountsService << QStringLiteral("HasMultipleUsers");
++    auto watcher = new QDBusPendingCallWatcher(QDBusConnection::systemBus().asyncCall(message), this);
++    connect(watcher, &QDBusPendingCallWatcher::finished, this, [this](QDBusPendingCallWatcher *watcher) {
++        watcher->deleteLater();
++        QDBusPendingReply<QDBusVariant> reply = *watcher;
++        if (!reply.isError()) {
++            setHasMultipleUsers(reply.value().variant().toBool());
++        }
++    });
+ }
+ 
+ void LogindSessionBackend::markReadyIfLoaded()
+@@ -489,6 +509,22 @@ QList<ShutdownInhibitor> LogindSessionBackend::shutdownInhibitors() const
+     return m_shutdownInhibitors;
+ }
+ 
++void LogindSessionBackend::accountsPropertiesChanged(const QString &interface, const QVariantMap &changed, const QStringList &invalidated)
++{
++    Q_UNUSED(invalidated)
++    if (interface == QLatin1String("org.freedesktop.Accounts") && changed.contains(QStringLiteral("HasMultipleUsers"))) {
++        setHasMultipleUsers(changed.value(QStringLiteral("HasMultipleUsers")).toBool());
++    }
++}
++
++void LogindSessionBackend::setHasMultipleUsers(bool hasMultipleUsers)
++{
++    if (m_hasMultipleUsers != hasMultipleUsers) {
++        m_hasMultipleUsers = hasMultipleUsers;
++        Q_EMIT canSwitchUserChanged();
++    }
++}
++
+ SessionManagement::State LogindSessionBackend::state() const
+ {
+     return m_state;
+@@ -613,7 +649,7 @@ bool LogindSessionBackend::canSuspendThenHibernate() const
+ 
+ bool LogindSessionBackend::canSwitchUser() const
+ {
+-    return true;
++    return m_hasMultipleUsers;
+ }
+ 
+ #include "moc_sessionmanagementbackend.cpp"
+diff --git a/libkworkspace/sessionmanagementbackend.h b/libkworkspace/sessionmanagementbackend.h
+index c0dcb4e934dfb5c2ccca3276c4a393b47b9e7d0c..f0fe3194974fa2aa1f65a74befd377d77cbdc12e 100644
+--- a/libkworkspace/sessionmanagementbackend.h
++++ b/libkworkspace/sessionmanagementbackend.h
+@@ -90,6 +90,7 @@ Q_SIGNALS:
+     void canSuspendThenHibernateChanged();
+     void shutdownInhibitorsChanged();
+     void canTurnOffScreenChanged();
++    void canSwitchUserChanged();
+ 
+     void aboutToSuspend();
+     void resumingFromSuspend();
+@@ -136,14 +137,15 @@ public:
+ 
+ private Q_SLOTS:
+     void onLogin1PropertiesChanged(const QString &interface, const QVariantMap &changed, const QStringList &invalidated);
++    void accountsPropertiesChanged(const QString &interface, const QVariantMap &changed, const QStringList &invalidated);
+ 
+ private:
+     void updateShutdownInhibitors();
+     void notifyIfSleepBlocked(QDBusPendingCall call, const QString &title);
+     void markReadyIfLoaded();
+     void queryBlockLocksApplyToOwner(QObject *context, const std::function<void(bool)> &callback);
++    void setHasMultipleUsers(bool hasMultipleUsers);
+ 
+-private:
+     OrgFreedesktopLogin1ManagerInterface *m_login1;
+     QList<ShutdownInhibitor> m_shutdownInhibitors;
+     quint64 m_shutdownInhibitorsGeneration = 0;
+@@ -155,6 +157,8 @@ private:
+     bool m_canHybridSuspend = false;
+     bool m_canHibernate = false;
+     bool m_canSuspendThenHibernate = false;
++    // Without AccountsService we can't tell, so keep offering to switch user
++    bool m_hasMultipleUsers = true;
+     uint m_pendingJobs = 0;
+     bool m_shutdownInhibitorsLoaded = false;
+ };
+

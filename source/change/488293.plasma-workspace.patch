@@ -1,0 +1,403 @@
+From 3224c4ceffe80e58e2c23482b80e6d9ad9c4a878 Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Tue, 24 Nov 2026 19:05:29 +0000
+Subject: [PATCH] klipper: allow naming starred items so they can be found by search
+
+Starred items are often kept for things like account numbers whose
+contents are hard to remember, so searching for them did not help. They
+can now be given a name, which is shown above the text and is searched.
+
+BUG: 488293
+---
+diff --git a/klipper/declarative/CMakeLists.txt b/klipper/declarative/CMakeLists.txt
+index e7abf3cf520d69d4de554b2ccd7e0c5128e9ca68..56074141e95ab5cd966ee1d12f2929ba2291fe1f 100644
+--- a/klipper/declarative/CMakeLists.txt
++++ b/klipper/declarative/CMakeLists.txt
+@@ -44,6 +44,7 @@ ecm_target_qml_sources(klipperplugin VERSION 0.1 SOURCES
+     qml/SharePage.qml
+     qml/DelegateToolButtons.qml
+     qml/EditPage.qml
++    qml/NamePage.qml
+     qml/HoverBlocker.qml
+ )
+ 
+diff --git a/klipper/declarative/declarativehistorymodel.cpp b/klipper/declarative/declarativehistorymodel.cpp
+index 39f5f1ce972e9ab2bb3f40dd34db3e338be3a13a..8e5dd0c6e8906247cbfa97f6224410defc8d62a3 100644
+--- a/klipper/declarative/declarativehistorymodel.cpp
++++ b/klipper/declarative/declarativehistorymodel.cpp
+@@ -129,6 +129,13 @@ void DeclarativeHistoryModel::setText(const QString &uuid, const QString &text)
+     }
+ }
+ 
++void DeclarativeHistoryModel::setName(const QString &uuid, const QString &name)
++{
++    if (const qsizetype row = m_model->indexOf(uuid); row >= 0) {
++        m_model->setData(m_model->index(row), name, HistoryModel::NameRole);
++    }
++}
++
+ void DeclarativeHistoryModel::remove(const QString &uuid)
+ {
+     m_model->remove(uuid);
+diff --git a/klipper/declarative/declarativehistorymodel.h b/klipper/declarative/declarativehistorymodel.h
+index a885040cae7a41e92f1665f2b14ed56457520596..b23ac05a7347951d9f6d013dff05f3d1cef62cc1 100644
+--- a/klipper/declarative/declarativehistorymodel.h
++++ b/klipper/declarative/declarativehistorymodel.h
+@@ -13,7 +13,8 @@
+ 
+ #include <memory>
+ 
+-class HistoryModel;
++#include "historymodel.h"
++
+ class QTemporaryDir;
+ 
+ /**
+@@ -35,6 +36,11 @@ class DeclarativeHistoryModel : public QSortFilterProxyModel
+     Q_PROPERTY(int typeFilter READ typeFilter WRITE setTypeFilter NOTIFY typeFilterChanged)
+ 
+ public:
++    enum Role {
++        NameRole = HistoryModel::NameRole,
++    };
++    Q_ENUM(Role)
++
+     explicit DeclarativeHistoryModel(QObject *parent = nullptr);
+     ~DeclarativeHistoryModel() override;
+ 
+@@ -53,6 +59,7 @@ public:
+     Q_INVOKABLE void moveToTop(const QString &uuid);
+     Q_INVOKABLE void pasteIntoActiveWindow(const QString &uuid);
+     Q_INVOKABLE void setText(const QString &uuid, const QString &text);
++    Q_INVOKABLE void setName(const QString &uuid, const QString &name);
+ 
+     Q_INVOKABLE void remove(const QString &uuid);
+     Q_INVOKABLE void clearHistory();
+diff --git a/klipper/declarative/qml/ClipboardItemDelegate.qml b/klipper/declarative/qml/ClipboardItemDelegate.qml
+index 668a3651568290987e2ae9c9ccb226bf5c7653f4..e9663a70084109e82856c252ce05022a1ac3e570 100644
+--- a/klipper/declarative/qml/ClipboardItemDelegate.qml
++++ b/klipper/declarative/qml/ClipboardItemDelegate.qml
+@@ -58,6 +58,7 @@ PlasmaComponents.ItemDelegate {
+     signal itemSelected()
+     signal remove()
+     signal edit()
++    signal setName()
+     signal barcode()
+     signal share()
+     signal triggerAction()
+@@ -81,6 +82,7 @@ PlasmaComponents.ItemDelegate {
+     onItemSelected: (menuItem.ListView.view.parent as ClipboardMenu).itemSelected(uuid)
+     onRemove: (menuItem.ListView.view.parent as ClipboardMenu).remove(uuid)
+     onEdit: (menuItem.ListView.view.parent as ClipboardMenu).edit(model)
++    onSetName: (menuItem.ListView.view.parent as ClipboardMenu).setName(model)
+     onBarcode: (menuItem.ListView.view.parent as ClipboardMenu).barcode(model.display)
+     onShare: (menuItem.ListView.view.parent as ClipboardMenu).share(uuid)
+     onTriggerAction: (menuItem.ListView.view.parent as ClipboardMenu).triggerAction(uuid)
+@@ -162,6 +164,7 @@ PlasmaComponents.ItemDelegate {
+         maskSource: labelMaskSource
+         // Images are kept clear of the buttons instead
+         visible: !!source && toolButtonsLoader.active && !menuItem.textStartsAtButtons && menuItem.type !== menuItem.imageItemType
++        opacity: menuItem.gradientThreshold > 0 ? 1 : 0
+ 
+         TapHandler {
+             enabled: !(toolButtonsLoader.item as DelegateToolButtons)?.hovered // https://bugreports.qt.io/browse/QTBUG-108821
+diff --git a/klipper/declarative/qml/ClipboardMenu.qml b/klipper/declarative/qml/ClipboardMenu.qml
+index 36116d5fd5473d19f1d56f0759a9c463b6d9141a..540dfa472f618db8e336c0ee74dbfa09da913a31 100644
+--- a/klipper/declarative/qml/ClipboardMenu.qml
++++ b/klipper/declarative/qml/ClipboardMenu.qml
+@@ -27,6 +27,7 @@ PlasmaComponents3.ScrollView {
+     signal itemSelected(var uuid)
+     signal remove(var uuid)
+     signal edit(var modelData)
++    signal setName(var modelData)
+     signal barcode(string text)
+     signal share(var uuid)
+     signal triggerAction(var uuid)
+@@ -40,7 +41,7 @@ PlasmaComponents3.ScrollView {
+     required property string barcodeType
+ 
+     readonly property int pageUpPageDownSkipCount: menuListView.visibleArea.heightRatio * menuListView.count
+-    readonly property bool editing: T.StackView.view.currentItem instanceof EditPage
++    readonly property bool editing: T.StackView.view.currentItem instanceof EditPage || T.StackView.view.currentItem instanceof NamePage
+ 
+     property alias view: menuListView
+     property alias hoverBlock: hoverBlock
+@@ -70,6 +71,15 @@ PlasmaComponents3.ScrollView {
+             text: modelData.display,
+         });
+     }
++    onSetName: modelData => {
++        hoverBlock.reset();
++        clipboardMenu.T.StackView.view.push(Qt.resolvedUrl("NamePage.qml"), {
++            dialogItem: clipboardMenu.dialogItem,
++            historyModel: clipboardMenu.model,
++            uuid: modelData.uuid,
++            name: modelData.name ?? "",
++        });
++    }
+     onBarcode: text => {
+         hoverBlock.reset();
+         clipboardMenu.T.StackView.view.push(Qt.resolvedUrl("BarcodePage.qml"), {
+@@ -538,9 +548,14 @@ PlasmaComponents3.ScrollView {
+ 
+         model: KItemModels.KSortFilterProxyModel {
+             sourceModel: clipboardMenu.model
+-            filterRoleName: "display"
+             filterString: filter.text
+             filterCaseSensitivity: Qt.CaseInsensitive
++            filterRowCallback: (sourceRow, sourceParent) => {
++                const index = sourceModel.index(sourceRow, 0, sourceParent);
++                const needle = filterString.toLowerCase();
++                return (sourceModel.data(index, Qt.DisplayRole) ?? "").toLowerCase().includes(needle)
++                    || (sourceModel.data(index, Private.HistoryModel.NameRole) ?? "").toLowerCase().includes(needle);
++            }
+             onFilterStringChanged: {
+                 menuListView.currentIndex = 0;
+                 menuListView.positionViewAtBeginning();
+diff --git a/klipper/declarative/qml/DelegateToolButtons.qml b/klipper/declarative/qml/DelegateToolButtons.qml
+index 2607757d90ee609df1694746b89cca2ddcd36114..bb045b5e70b44626ab2abababfb56b279a4a9614 100644
+--- a/klipper/declarative/qml/DelegateToolButtons.qml
++++ b/klipper/declarative/qml/DelegateToolButtons.qml
+@@ -22,6 +22,7 @@ GridLayout {
+         ShowQRCode,
+         Share,
+         Edit,
++        SetName,
+         Remove
+     }
+ 
+@@ -55,6 +56,12 @@ GridLayout {
+             text: i18nd("klipper", "Edit contents"),
+             visible: menuItem.type === toolButtonsLayout.textItemType
+         },
++        {
++            role: DelegateToolButtons.ButtonRole.SetName,
++            icon: "tag",
++            text: i18nd("klipper", "Set name"),
++            visible: menuItem.type === toolButtonsLayout.textItemType && ((menuItem.model?.starred ?? false) || !!menuItem.model?.name)
++        },
+         {
+             role: DelegateToolButtons.ButtonRole.Remove,
+             icon: "edit-delete",
+@@ -109,6 +116,9 @@ GridLayout {
+         case DelegateToolButtons.ButtonRole.Edit:
+             menuItem.edit();
+             break;
++        case DelegateToolButtons.ButtonRole.SetName:
++            menuItem.setName();
++            break;
+         case DelegateToolButtons.ButtonRole.Remove:
+             menuItem.remove();
+             break;
+diff --git a/klipper/declarative/qml/NamePage.qml b/klipper/declarative/qml/NamePage.qml
+new file mode 100644
+index 0000000000000000000000000000000000000000..4937612297f836d65454cdd6810d62285c6b69d9
+--- /dev/null
++++ b/klipper/declarative/qml/NamePage.qml
+@@ -0,0 +1,79 @@
++/*
++    SPDX-FileCopyrightText: 2026 Niccolò Venerandi <niccolo@venerandi.com>
++
++    SPDX-License-Identifier: GPL-2.0-or-later
++*/
++
++pragma ComponentBehavior: Bound
++
++import QtQuick
++import QtQuick.Templates as T // For StackView
++import QtQuick.Layouts
++import org.kde.plasma.components as PlasmaComponents3
++import org.kde.plasma.extras as PlasmaExtras
++import org.kde.kirigami as Kirigami
++import org.kde.plasma.private.clipboard as Private
++
++ColumnLayout {
++    id: namePage
++    spacing: 0
++
++    required property PlasmaExtras.Representation dialogItem
++    required property Private.HistoryModel historyModel
++    required property string uuid
++    required property string name
++
++    property Item header: null
++
++    Keys.onEscapePressed: T.StackView.view.popCurrentItem()
++
++    function saveAndExit() {
++        historyModel.setName(uuid, nameField.text);
++        T.StackView.view.popCurrentItem();
++    }
++
++    T.StackView.onStatusChanged: {
++        if (namePage.T.StackView.status === T.StackView.Active) {
++            nameField.forceActiveFocus(Qt.ActiveWindowFocusReason);
++            nameField.selectAll();
++        }
++    }
++
++    PlasmaComponents3.TextField {
++        id: nameField
++        Layout.fillWidth: true
++        Layout.margins: Kirigami.Units.smallSpacing * 2
++        text: namePage.name
++        placeholderText: i18ndc("klipper", "@info:placeholder", "Name to find this item when searching")
++
++        Accessible.name: i18ndc("klipper", "@label:textbox", "Name")
++        KeyNavigation.up: namePage.dialogItem.KeyNavigation.up
++        KeyNavigation.down: saveButton
++        Keys.onEnterPressed: event => Keys.returnPressed(event)
++        Keys.onReturnPressed: namePage.saveAndExit()
++    }
++
++    Item {
++        Layout.fillHeight: true
++    }
++
++    RowLayout {
++        Layout.alignment: Qt.AlignRight
++        Layout.margins: Kirigami.Units.smallSpacing * 2
++        PlasmaComponents3.Button {
++            id: saveButton
++            text: i18ndc("klipper", "@action:button", "Save")
++            icon.name: "document-save"
++            KeyNavigation.up: nameField
++            KeyNavigation.right: cancelButton
++            onClicked: namePage.saveAndExit()
++        }
++        PlasmaComponents3.Button {
++            id: cancelButton
++            text: i18ndc("klipper", "@action:button", "Cancel")
++            icon.name: "dialog-cancel"
++            KeyNavigation.up: nameField
++            onClicked: namePage.T.StackView.view.popCurrentItem()
++        }
++    }
++}
+diff --git a/klipper/declarative/qml/TextItemDelegate.qml b/klipper/declarative/qml/TextItemDelegate.qml
+index db7237c05d8d96340e41f1f51173e794ba75269f..9f7cc82b4b750027318d13d75a6986a567506087 100644
+--- a/klipper/declarative/qml/TextItemDelegate.qml
++++ b/klipper/declarative/qml/TextItemDelegate.qml
+@@ -48,6 +48,11 @@ ClipboardItemDelegate {
+             // finally turn line breaks into HTML br tags
+             text = text.replace(/\r\n|\r|\n/g, "<br>")
+ 
++            if (menuItem.model.name) {
++                const name = menuItem.model.name.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
++                text = "<b>" + name + "</b><br>" + text
++            }
++
+             return text
+         }
+         elide: Text.ElideRight
+diff --git a/klipper/historymodel.cpp b/klipper/historymodel.cpp
+index 024ae213d6c201a6870a7a9bc2d958022aaed0fa..877935fd56ffa1c133b36981565d1dfc4b5fd6cc 100644
+--- a/klipper/historymodel.cpp
++++ b/klipper/historymodel.cpp
+@@ -541,6 +541,8 @@ QVariant HistoryModel::data(const QModelIndex &index, int role) const
+         // TODO: Consider adding QHash<QString, bool> cache for starred status to avoid
+         // frequent database queries if performance becomes an issue with large histories
+         return isItemStarred(item->uuid());
++    case NameRole:
++        return itemName(item->uuid());
+     case HasActionRole:
+         return m_urlGrabber && m_urlGrabber->hasMatchingActions(item);
+     case InClipboardRole:
+@@ -574,6 +576,9 @@ bool HistoryModel::setData(const QModelIndex &index, const QVariant &value, int
+             if (isItemStarred(item->uuid())) {
+                 setData(this->index(existingRow), true, StarredRole);
+             }
++            if (itemName(newUuid).isEmpty()) {
++                setData(this->index(existingRow), itemName(item->uuid()), NameRole);
++            }
+             if (!removeRow(index.row())) {
+                 return false;
+             }
+@@ -636,6 +641,22 @@ bool HistoryModel::setData(const QModelIndex &index, const QVariant &value, int
+         // Currently users have no indication if the star operation was unsuccessful
+         break;
+     }
++    case NameRole: {
++        const QString name = value.toString().simplified();
++        if (name == itemName(item->uuid())) {
++            return false;
++        }
++
++        QSqlQuery query(m_db);
++        query.prepare(u"UPDATE main SET name = ? WHERE uuid = ?"_s);
++        query.addBindValue(name.isEmpty() ? QVariant() : QVariant(name));
++        query.addBindValue(item->uuid());
++        if (query.exec()) {
++            Q_EMIT dataChanged(index, index, {NameRole});
++            return true;
++        }
++        break;
++    }
+     }
+ 
+     return false;
+@@ -915,11 +936,15 @@ bool HistoryModel::loadHistory()
+     query.exec(u"PRAGMA journal_mode=WAL"_s);
+     // The main table only stores text data
+     query.exec(
+-        u"CREATE TABLE IF NOT EXISTS main (uuid char(40) PRIMARY KEY, added_time REAL NOT NULL CHECK (added_time > 0), last_used_time REAL CHECK (last_used_time > 0), mimetypes TEXT NOT NULL, text NTEXT, starred BOOLEAN)"_s);
++        u"CREATE TABLE IF NOT EXISTS main (uuid char(40) PRIMARY KEY, added_time REAL NOT NULL CHECK (added_time > 0), last_used_time REAL CHECK (last_used_time > 0), mimetypes TEXT NOT NULL, text NTEXT, starred BOOLEAN, name TEXT)"_s);
+     // The activity of an item, when each activity has its own history
+     if (!query.exec(u"SELECT activity FROM main LIMIT 0"_s)) {
+         query.exec(u"ALTER TABLE main ADD COLUMN activity TEXT"_s);
+     }
++    // Databases created before items could be named lack the name column
++    if (!query.exec(u"SELECT name FROM main LIMIT 0"_s)) {
++        query.exec(u"ALTER TABLE main ADD COLUMN name TEXT"_s);
++    }
+     // The aux table stores data index
+     query.exec(u"CREATE TABLE IF NOT EXISTS aux (uuid char(40) NOT NULL, mimetype TEXT NOT NULL, data_uuid char(40) NOT NULL, PRIMARY KEY (uuid, mimetype))"_s);
+     // Save the latest version number
+@@ -1137,6 +1162,7 @@ QHash<int, QByteArray> HistoryModel::roleNames() const
+     hash.insert(HasActionRole, QByteArrayLiteral("hasAction"));
+     hash.insert(InClipboardRole, QByteArrayLiteral("inClipboard"));
+     hash.insert(InSelectionRole, QByteArrayLiteral("inSelection"));
++    hash.insert(NameRole, QByteArrayLiteral("name"));
+     return hash;
+ }
+ 
+@@ -1234,6 +1260,17 @@ bool HistoryModel::isItemStarred(const QString &uuid) const
+     return false;
+ }
+ 
++QString HistoryModel::itemName(const QString &uuid) const
++{
++    QSqlQuery query(m_db);
++    query.prepare(u"SELECT name FROM main WHERE uuid = ?"_s);
++    query.addBindValue(uuid);
++    if (query.exec() && query.isSelect() && query.next()) {
++        return query.value(0).toString();
++    }
++    return {};
++}
++
+ bool HistoryModel::clipboardHasPassword() const
+ {
+     return m_clipboardHasPassword;
+diff --git a/klipper/historymodel.h b/klipper/historymodel.h
+index d4077252700f378ea683aa90107164f7afda7055..b59768fccb95b3f02ede31c74cd4bfad3587ba0a 100644
+--- a/klipper/historymodel.h
++++ b/klipper/historymodel.h
+@@ -48,6 +48,7 @@ public:
+         HasActionRole,
+         InClipboardRole,
+         InSelectionRole,
++        NameRole,
+     };
+     Q_ENUM(RoleType)
+ 
+@@ -180,6 +181,8 @@ private:
+      */
+     bool isItemStarred(const QString &uuid) const;
+ 
++    QString itemName(const QString &uuid) const;
++
+     void setHasPassword(QClipboard::Mode mode, bool hasPassword);
+ 
+     enum class Holding {
+

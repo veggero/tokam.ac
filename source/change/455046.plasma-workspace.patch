@@ -1,0 +1,240 @@
+From 76504f3962ce968afa17e7e465ce5ae2f75e3731 Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Tue, 24 Nov 2026 22:50:46 +0000
+Subject: [PATCH] applets/mediacontroller: add a preferred player option
+
+The widget always followed the player chosen automatically, so people
+with one main player had to pick it by hand again every time it started.
+Add a preferred player setting that the widget switches to when it runs.
+
+BUG: 455046
+---
+diff --git a/applets/mediacontroller/ConfigGeneral.qml b/applets/mediacontroller/ConfigGeneral.qml
+index 14a9e6322445d5ee285ebd30342cc4e3ba55efb6..24dbc5c41f960513c676437a4ce7947b9b7d7043 100644
+--- a/applets/mediacontroller/ConfigGeneral.qml
++++ b/applets/mediacontroller/ConfigGeneral.qml
+@@ -6,13 +6,52 @@
+ 
+ import QtQuick
+ import QtQuick.Controls as QQC2
++import QtQuick.Layouts
+ 
+ import org.kde.kirigami as Kirigami
+ import org.kde.kcmutils as KCM
++import org.kde.plasma.private.mpris as Mpris
+ 
+ KCM.SimpleKCM {
++    id: page
++
+     property alias cfg_scrollToSeek: seekRadioButton.checked
+     property alias cfg_showControlsInPanel: showControlsInPanelCheckBox.checked
++    property string cfg_preferredPlayer
++    property string cfg_preferredPlayerName
++
++    // Players that are running now, plus the saved one if it isn't
++    readonly property var players: {
++        const list = [{ id: "", name: i18nc("@item:inlistbox no preferred player", "None") }];
++        for (let i = 0; i < runningPlayers.count; ++i) {
++            const player = runningPlayers.objectAt(i);
++            if (!player || player.isMultiplexer) {
++                continue;
++            }
++            const id = player.desktopEntry || player.identity;
++            if (!list.some(p => p.id === id)) {
++                list.push({ id: id, name: player.identity });
++            }
++        }
++        if (page.cfg_preferredPlayer && !list.some(p => p.id === page.cfg_preferredPlayer)) {
++            list.push({ id: page.cfg_preferredPlayer, name: page.cfg_preferredPlayerName || page.cfg_preferredPlayer });
++        }
++        return list;
++    }
++
++    Mpris.Mpris2Model {
++        id: mpris2Model
++    }
++
++    Instantiator {
++        id: runningPlayers
++        model: mpris2Model
++        delegate: QtObject {
++            required property string desktopEntry
++            required property string identity
++            required property bool isMultiplexer
++        }
++    }
+ 
+     Kirigami.FormLayout {
+         QQC2.RadioButton {
+@@ -31,5 +70,24 @@ KCM.SimpleKCM {
+             id: showControlsInPanelCheckBox
+             text: i18nc("@option:check", "Show playback controls when on a panel")
+         }
++
++        QQC2.ComboBox {
++            Kirigami.FormData.label: i18nc("@label:listbox", "Preferred player:")
++            model: page.players
++            textRole: "name"
++            valueRole: "id"
++            currentIndex: page.players.findIndex(p => p.id === page.cfg_preferredPlayer)
++            onActivated: index => {
++                page.cfg_preferredPlayer = page.players[index].id;
++                page.cfg_preferredPlayerName = page.players[index].id ? page.players[index].name : "";
++            }
++        }
++        QQC2.Label {
++            Layout.fillWidth: true
++            text: i18nc("@info", "When this player is running, the widget always controls it.")
++            textFormat: Text.PlainText
++            wrapMode: Text.Wrap
++            font: Kirigami.Theme.smallFont
++        }
+     }
+ }
+diff --git a/applets/mediacontroller/main.qml b/applets/mediacontroller/main.qml
+index a55f196c0b0be24f3b6f976a4ffdfea6b9bdc5a8..aee09055f9021fb2518efc0ae8c4ad7dbbf09015 100644
+--- a/applets/mediacontroller/main.qml
++++ b/applets/mediacontroller/main.qml
+@@ -242,5 +242,6 @@ PlasmoidItem {
+ 
+     Mpris.Mpris2Model {
+         id: mpris2Model
++        preferredPlayer: Plasmoid.configuration.preferredPlayer
+     }
+ }
+diff --git a/applets/mediacontroller/main.xml b/applets/mediacontroller/main.xml
+index be50b1b97d89342c4eebf830488b2b7a048ad6d1..1256fd05922f3ec03c2f243ca1440baa61eb8c3e 100644
+--- a/applets/mediacontroller/main.xml
++++ b/applets/mediacontroller/main.xml
+@@ -13,6 +13,12 @@
+       <label>Whether to show previous, play/pause and next buttons when the widget is on a panel.</label>
+       <default>false</default>
+     </entry>
++    <entry name="preferredPlayer" type="String">
++      <default></default>
++    </entry>
++    <entry name="preferredPlayerName" type="String">
++      <default></default>
++    </entry>
+   </group>
+ 
+ </kcfg>
+diff --git a/libkmpris/mpris2model.cpp b/libkmpris/mpris2model.cpp
+index 98ee626bc6d4f9c9fe0b75712c7d82d91c69d5e3..4e864dc9b0f89d7335f7935dd7eeddd66fa5b29c 100644
+--- a/libkmpris/mpris2model.cpp
++++ b/libkmpris/mpris2model.cpp
+@@ -66,6 +66,47 @@ PlayerContainer *Mpris2Model::currentPlayer() const
+     return m_currentPlayer;
+ }
+ 
++QString Mpris2Model::preferredPlayer() const
++{
++    return m_preferredPlayer;
++}
++
++void Mpris2Model::setPreferredPlayer(const QString &preferredPlayer)
++{
++    if (m_preferredPlayer == preferredPlayer) {
++        return;
++    }
++
++    m_preferredPlayer = preferredPlayer;
++    Q_EMIT preferredPlayerChanged();
++    selectPreferredPlayer();
++}
++
++bool Mpris2Model::isPreferredPlayer(const QModelIndex &idx) const
++{
++    if (m_preferredPlayer.isEmpty() || idx.data(Mpris2SourceModel::IsMultiplexerRole).toBool()) {
++        return false;
++    }
++    return idx.data(Mpris2SourceModel::DesktopEntryRole).toString() == m_preferredPlayer
++        || idx.data(Mpris2SourceModel::IdentityRole).toString() == m_preferredPlayer;
++}
++
++void Mpris2Model::selectPreferredPlayer()
++{
++    for (int i = 0, size = rowCount(); i < size; ++i) {
++        const QModelIndex idx = index(i, 0);
++        if (isPreferredPlayer(idx)) {
++            if (m_currentIndex != static_cast<unsigned>(i)) {
++                m_currentIndex = i;
++                m_currentPlayer = idx.data(Mpris2SourceModel::ContainerRole).value<PlayerContainer *>();
++                Q_EMIT currentPlayerChanged();
++                Q_EMIT currentIndexChanged();
++            }
++            return;
++        }
++    }
++}
++
+ PlayerContainer *Mpris2Model::playerForLauncherUrl(const QUrl &launcherUrl, unsigned pid) const
+ {
+     if (launcherUrl.isEmpty()) {
+@@ -114,7 +155,7 @@ PlayerContainer *Mpris2Model::playerForLauncherUrl(const QUrl &launcherUrl, unsi
+     }
+ }
+ 
+-void Mpris2Model::onRowsInserted(const QModelIndex &, int first, int)
++void Mpris2Model::onRowsInserted(const QModelIndex &, int first, int last)
+ {
+     if (!m_currentPlayer) {
+         m_currentIndex = first;
+@@ -122,6 +163,14 @@ void Mpris2Model::onRowsInserted(const QModelIndex &, int first, int)
+         Q_EMIT currentPlayerChanged();
+         Q_EMIT currentIndexChanged();
+     }
++    // Also check when the multiplexer is inserted, as it shifts the other rows
++    for (int i = first; i <= last; ++i) {
++        const QModelIndex idx = index(i, 0);
++        if (isPreferredPlayer(idx) || idx.data(Mpris2SourceModel::IsMultiplexerRole).toBool()) {
++            selectPreferredPlayer();
++            break;
++        }
++    }
+ }
+ 
+ void Mpris2Model::onRowsAboutToBeRemoved(const QModelIndex &, int first, int)
+diff --git a/libkmpris/mpris2model.h b/libkmpris/mpris2model.h
+index d010da7166f166da4febc9cc0292a96cfed29c72..b2a68abab90090f6bd48d539fcf7c95c6044c56f 100644
+--- a/libkmpris/mpris2model.h
++++ b/libkmpris/mpris2model.h
+@@ -30,6 +30,8 @@ class KMPRIS_EXPORT Mpris2Model : public QConcatenateTablesProxyModel
+     // which means the current index is updated automatically.
+     Q_PROPERTY(unsigned currentIndex READ currentIndex WRITE setCurrentIndex NOTIFY currentIndexChanged)
+     Q_PROPERTY(PlayerContainer *currentPlayer READ currentPlayer NOTIFY currentPlayerChanged)
++    // The desktop entry or identity of a player that is selected whenever it is available
++    Q_PROPERTY(QString preferredPlayer READ preferredPlayer WRITE setPreferredPlayer NOTIFY preferredPlayerChanged)
+ 
+ public:
+     explicit Mpris2Model(QObject *parent = nullptr);
+@@ -40,12 +42,15 @@ public:
+     unsigned currentIndex() const;
+     void setCurrentIndex(unsigned index);
+     PlayerContainer *currentPlayer() const;
++    QString preferredPlayer() const;
++    void setPreferredPlayer(const QString &preferredPlayer);
+ 
+     Q_INVOKABLE PlayerContainer *playerForLauncherUrl(const QUrl &launcherUrl, unsigned pid) const;
+ 
+ Q_SIGNALS:
+     void currentIndexChanged();
+     void currentPlayerChanged();
++    void preferredPlayerChanged();
+ 
+ private Q_SLOTS:
+     void onRowsInserted(const QModelIndex &parent, int first, int last);
+@@ -54,8 +59,12 @@ private Q_SLOTS:
+     void onDataChanged(const QModelIndex &topLeft, const QModelIndex &bottomRight, const QList<int> &roles);
+ 
+ private:
++    bool isPreferredPlayer(const QModelIndex &idx) const;
++    void selectPreferredPlayer();
++
+     std::shared_ptr<MultiplexerModel> m_multiplexerModel;
+     std::shared_ptr<Mpris2FilterProxyModel> m_mprisModel;
+     PlayerContainer *m_currentPlayer = nullptr;
+     unsigned m_currentIndex = 0;
++    QString m_preferredPlayer;
+ };
+

@@ -1,0 +1,427 @@
+From b633c45f8686a470f1fe51f814a11c579c48a9dd Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Thu, 24 Dec 2026 11:07:24 +0000
+Subject: [PATCH] osd: Ask to keep a layout that turns a screen off
+
+Picking a layout that turns a screen off in the OSD or the applet left
+no way back if the remaining screen showed nothing. The OSD now asks to
+keep such a change and reverts it after 15 seconds, like the KCM does.
+
+BUG: 485285
+---
+diff --git a/osd/CMakeLists.txt b/osd/CMakeLists.txt
+index cb6b692d3ab28985e60880b97fbad1153bffedea..cc62cb5fa979dd88261d462488620a47e8ad8c2d 100644
+--- a/osd/CMakeLists.txt
++++ b/osd/CMakeLists.txt
+@@ -1,6 +1,6 @@
+ add_executable(kscreen_osd_service main.cpp osdmanager.cpp osd.cpp osd.h)
+ 
+-ecm_add_qml_module(kscreen_osd_service URI "org.kde.kscreen.osd" QML_FILES qml/OsdSelector.qml)
++ecm_add_qml_module(kscreen_osd_service URI "org.kde.kscreen.osd" QML_FILES qml/OsdSelector.qml qml/OsdConfirmation.qml)
+ 
+ qt_add_dbus_adaptor(DBUS_SRC org.kde.kscreen.osdService.xml osdmanager.h KScreen::OsdManager)
+ target_sources(kscreen_osd_service PRIVATE ${DBUS_SRC})
+diff --git a/osd/org.kde.kscreen.osdService.xml b/osd/org.kde.kscreen.osdService.xml
+index 329f610ce0604c8fe98d5f9bb1eaf3a8935aa594..815abcd79f78a1edbe09ca8830039b1c45d72090 100644
+--- a/osd/org.kde.kscreen.osdService.xml
++++ b/osd/org.kde.kscreen.osdService.xml
+@@ -5,5 +5,8 @@
+     </method>
+     <method name="showActionSelector">
+     </method>
++    <method name="applyAction">
++      <arg name="action" type="i" direction="in"/>
++    </method>
+   </interface>
+ </node>
+diff --git a/osd/osdmanager.cpp b/osd/osdmanager.cpp
+index 312b3e17135ffb1aec99116645c2075dc10539f1..d8ad7bb30e2387891e2ccd375c60c5edaa2c20e9 100644
+--- a/osd/osdmanager.cpp
++++ b/osd/osdmanager.cpp
+@@ -15,10 +15,16 @@
+ #include <KScreen/Output>
+ #include <KScreen/SetConfigOperation>
+ 
++#include <LayerShellQt/Window>
++
++#include <Plasma/Plasma>
++
+ #include <QDBusConnection>
+ #include <QDBusMessage>
+ 
+ #include <QQmlEngine>
++#include <QQuickItem>
++#include <QQuickView>
+ 
+ namespace KScreen
+ {
+@@ -40,6 +46,13 @@ OsdManager::OsdManager(QObject *parent)
+ 
+ void OsdManager::hideOsd()
+ {
++    if (m_revertConfig) {
++        // A change still waits for confirmation, quitting now would keep it
++        for (auto osd : std::as_const(m_osds)) {
++            osd->hideOsd();
++        }
++        return;
++    }
+     // Let QML engine finish execution of signal handlers, if any.
+     QTimer::singleShot(0, this, &OsdManager::quit);
+ }
+@@ -48,6 +61,7 @@ void OsdManager::quit()
+ {
+     qDeleteAll(m_osds);
+     m_osds.clear();
++    m_confirmation.reset();
+     qApp->quit();
+ }
+ 
+@@ -102,19 +116,118 @@ void OsdManager::showActionSelector()
+             osd = new KScreen::Osd(osdOutput, this);
+             m_osds.insert(osdOutput->name(), osd);
+             connect(osd, &Osd::osdActionSelected, this, [this, cfg = op->config()](OsdAction::Action action) {
+-                auto job = OsdAction::applyAction(cfg, action);
+-                if (!job) {
+-                    hideOsd();
+-                    return;
+-                }
+-                connect(job, &KScreen::SetConfigOperation::finished, this, &OsdManager::hideOsd);
++                applyActionToConfig(cfg, action);
+             });
+         }
+ 
+         osd->showActionSelector(op->config());
+-        m_cleanupTimer->start();
++        if (!m_revertConfig) {
++            m_cleanupTimer->start();
++        }
+     });
+ }
++
++void OsdManager::applyAction(int action)
++{
++    connect(new KScreen::GetConfigOperation(), &KScreen::GetConfigOperation::finished, this, [this, action](const KScreen::ConfigOperation *op) {
++        if (op->hasError()) {
++            qWarning() << op->errorString();
++            hideOsd();
++            return;
++        }
++        applyActionToConfig(op->config(), static_cast<OsdAction::Action>(action));
++    });
++}
++
++void OsdManager::applyActionToConfig(const KScreen::ConfigPtr &config, OsdAction::Action action)
++{
++    auto job = OsdAction::applyAction(config, action);
++    if (!job) {
++        hideOsd();
++        return;
++    }
++    // When a change is made before the previous one was confirmed, compare with and go back to the last confirmed one
++    const KScreen::ConfigPtr previousConfig = m_revertConfig ? m_revertConfig : config;
++    const KScreen::ConfigPtr newConfig = job->config();
++    // Only a screen that gets turned off can leave the user without a picture
++    const auto outputs = previousConfig->connectedOutputs();
++    const bool turnsScreenOff = std::any_of(outputs.cbegin(), outputs.cend(), [&newConfig](const KScreen::OutputPtr &output) {
++        const KScreen::OutputPtr newOutput = newConfig->output(output->id());
++        return output->isEnabled() && newOutput && !newOutput->isEnabled();
++    });
++    m_revertConfig = turnsScreenOff ? previousConfig : KScreen::ConfigPtr();
++    m_cleanupTimer->stop();
++    connect(job, &KScreen::SetConfigOperation::finished, this, [this, turnsScreenOff](KScreen::ConfigOperation *op) {
++        if (op->hasError()) {
++            qWarning() << op->errorString();
++            m_revertConfig.reset();
++            hideOsd();
++            return;
++        }
++        if (turnsScreenOff) {
++            showConfirmation();
++        } else {
++            keepConfig();
++        }
++    });
++}
++
++void OsdManager::showConfirmation()
++{
++    if (!m_confirmation) {
++        m_confirmationEngine = std::make_unique<QQmlEngine>();
++        Plasma::setupPlasmaStyle(m_confirmationEngine.get());
++        m_confirmation = std::make_unique<QQuickView>(m_confirmationEngine.get(), nullptr);
++        m_confirmation->loadFromModule("org.kde.kscreen.osd", "OsdConfirmation");
++        m_confirmation->setColor(Qt::transparent);
++        m_confirmation->setFlag(Qt::FramelessWindowHint);
++
++        if (m_confirmation->status() != QQuickView::Ready) {
++            qWarning() << "Failed to load OSD confirmation QML file";
++            m_confirmation.reset();
++            keepConfig();
++            return;
++        }
++
++        auto rootObject = m_confirmation->rootObject();
++        connect(rootObject, SIGNAL(keep()), this, SLOT(keepConfig()));
++        connect(rootObject, SIGNAL(revert()), this, SLOT(revertConfig()));
++
++        // The outputs just changed, let the compositor pick one that is in use
++        auto layerWindow = LayerShellQt::Window::get(m_confirmation.get());
++        layerWindow->setScope(QStringLiteral("on-screen-display"));
++        layerWindow->setLayer(LayerShellQt::Window::LayerOverlay);
++        layerWindow->setAnchors({});
++        layerWindow->setKeyboardInteractivity(LayerShellQt::Window::KeyboardInteractivityOnDemand);
++        layerWindow->setWantsToBeOnActiveScreen(true);
++    }
++
++    QMetaObject::invokeMethod(m_confirmation->rootObject(), "start");
++    m_confirmation->setVisible(true);
++}
++
++void OsdManager::keepConfig()
++{
++    m_revertConfig.reset();
++    if (m_confirmation) {
++        m_confirmation->setVisible(false);
++    }
++    hideOsd();
++}
++
++void OsdManager::revertConfig()
++{
++    if (m_confirmation) {
++        m_confirmation->setVisible(false);
++    }
++    if (!m_revertConfig) {
++        hideOsd();
++        return;
++    }
++    auto job = new KScreen::SetConfigOperation(m_revertConfig);
++    m_revertConfig.reset();
++    connect(job, &KScreen::SetConfigOperation::finished, this, &OsdManager::hideOsd);
++}
+ }
+ 
+ #include "moc_osdmanager.cpp"
+diff --git a/osd/osdmanager.h b/osd/osdmanager.h
+index 29c06e2bd6bce1495670be6fb9683f20181312f1..3eda061c4730368f38c2e4449b14efb1e1dcce9a 100644
+--- a/osd/osdmanager.h
++++ b/osd/osdmanager.h
+@@ -12,8 +12,15 @@
+ #include <QTimer>
+ #include <qqmlregistration.h>
+ 
++#include <KScreen/Types>
++
++#include <memory>
++
+ #include "common/osdaction.h"
+ 
++class QQmlEngine;
++class QQuickView;
++
+ namespace KScreen
+ {
+ class ConfigOperation;
+@@ -38,11 +45,22 @@ public:
+ public Q_SLOTS:
+     void hideOsd();
+     void showActionSelector();
++    void applyAction(int action);
++
++private Q_SLOTS:
++    void keepConfig();
++    void revertConfig();
+ 
+ private:
++    void applyActionToConfig(const KScreen::ConfigPtr &config, OsdAction::Action action);
++    void showConfirmation();
+     void quit();
+     QMap<QString, KScreen::Osd *> m_osds;
+     QTimer *m_cleanupTimer;
++    // The configuration to go back to while a change waits for confirmation
++    KScreen::ConfigPtr m_revertConfig;
++    std::unique_ptr<QQmlEngine> m_confirmationEngine;
++    std::unique_ptr<QQuickView> m_confirmation;
+ };
+ 
+ } // ns
+diff --git a/osd/qml/OsdConfirmation.qml b/osd/qml/OsdConfirmation.qml
+new file mode 100644
+index 0000000000000000000000000000000000000000..c348ad38ce48d51d8cc45c679bdcfabded01e7e9
+--- /dev/null
++++ b/osd/qml/OsdConfirmation.qml
+@@ -0,0 +1,132 @@
++/*
++    SPDX-FileCopyrightText: 2026 Niccolò Venerandi <niccolo@venerandi.com>
++
++    SPDX-License-Identifier: GPL-2.0-or-later
++*/
++pragma ComponentBehavior: Bound
++
++import QtQuick
++import QtQuick.Controls
++import QtQuick.Layouts
++
++import org.kde.ksvg as KSvg
++import org.kde.kirigami as Kirigami
++import org.kde.plasma.components as PlasmaComponents
++
++Control {
++    id: root
++
++    property int revertCountdown: 15
++
++    signal keep()
++    signal revert()
++
++    function start() {
++        revertCountdown = 15;
++        revertTimer.restart();
++    }
++
++    // Focus Revert once the window is active, so that it shows the focus frame
++    Window.onActiveChanged: {
++        if (Window.active) {
++            revertButton.forceActiveFocus(Qt.TabFocusReason);
++        }
++    }
++
++    leftPadding: shadow.margins.left + backgroundItem.margins.left + Kirigami.Units.largeSpacing
++    rightPadding: shadow.margins.right + backgroundItem.margins.right + Kirigami.Units.largeSpacing
++    topPadding: shadow.margins.top + backgroundItem.margins.top + Kirigami.Units.largeSpacing
++    bottomPadding: shadow.margins.bottom + backgroundItem.margins.bottom + Kirigami.Units.largeSpacing
++
++    Timer {
++        id: revertTimer
++        interval: 1000
++        repeat: true
++        onTriggered: {
++            root.revertCountdown -= 1;
++            if (root.revertCountdown < 1) {
++                stop();
++                root.revert();
++            }
++        }
++    }
++
++    contentItem: ColumnLayout {
++        spacing: Kirigami.Units.largeSpacing
++
++        Keys.onPressed: event => {
++            switch (event.key) {
++            case Qt.Key_Return:
++            case Qt.Key_Enter:
++                event.accepted = true;
++                if (keepButton.activeFocus) {
++                    keepButton.clicked();
++                } else {
++                    revertButton.clicked();
++                }
++                break;
++            case Qt.Key_Escape:
++                event.accepted = true;
++                revertButton.clicked();
++                break;
++            }
++        }
++
++        Kirigami.Heading {
++            Layout.fillWidth: true
++            text: i18n("Keep display configuration?")
++            horizontalAlignment: Text.AlignHCenter
++            wrapMode: Text.WordWrap
++        }
++
++        PlasmaComponents.Label {
++            Layout.fillWidth: true
++            text: i18np("Will revert to previous configuration in %1 second.",
++                        "Will revert to previous configuration in %1 seconds.",
++                        root.revertCountdown)
++            horizontalAlignment: Text.AlignHCenter
++            wrapMode: Text.WordWrap
++        }
++
++        RowLayout {
++            Layout.alignment: Qt.AlignHCenter
++            spacing: Kirigami.Units.smallSpacing
++
++            PlasmaComponents.Button {
++                id: keepButton
++                icon.name: "dialog-ok"
++                text: i18n("&Keep")
++                onClicked: {
++                    revertTimer.stop();
++                    root.keep();
++                }
++            }
++
++            PlasmaComponents.Button {
++                id: revertButton
++                icon.name: "edit-undo"
++                text: i18n("&Revert")
++                onClicked: {
++                    revertTimer.stop();
++                    root.revert();
++                }
++            }
++        }
++    }
++
++    background: KSvg.FrameSvgItem {
++        id: shadow
++        imagePath: "dialogs/background"
++        prefix: "shadow"
++
++        KSvg.FrameSvgItem {
++            id: backgroundItem
++            anchors.leftMargin: shadow.margins.left
++            anchors.rightMargin: shadow.margins.right
++            anchors.topMargin: shadow.margins.top
++            anchors.bottomMargin: shadow.margins.bottom
++            anchors.fill: parent
++            imagePath: "solid/dialogs/background"
++        }
++    }
++}
+diff --git a/plasmoid/CMakeLists.txt b/plasmoid/CMakeLists.txt
+index cedf2af7119422eb219fc2f2e63f14236a09bccf..6acffc9509aa2c801d8cc0ad22f4dcb1e9947f8d 100644
+--- a/plasmoid/CMakeLists.txt
++++ b/plasmoid/CMakeLists.txt
+@@ -13,6 +13,7 @@ plasma_add_applet(org.kde.kscreen
+ 
+ target_link_libraries(org.kde.kscreen PRIVATE
+                       Qt::Qml
++                      Qt::DBus
+                       KF6::I18n
+                       KF6::ConfigCore
+                       Plasma::Plasma
+diff --git a/plasmoid/kscreenapplet.cpp b/plasmoid/kscreenapplet.cpp
+index 00d1bffd81c72898644d69af4d7a629128b5407a..f6c8aa5f8b72ab1959419d65d5fee4a2049e4eb2 100644
+--- a/plasmoid/kscreenapplet.cpp
++++ b/plasmoid/kscreenapplet.cpp
+@@ -7,6 +7,8 @@
+ 
+ #include "kscreenapplet.h"
+ 
++#include <QDBusConnection>
++#include <QDBusMessage>
+ #include <QMetaEnum>
+ #include <QQmlEngine> // for qmlRegisterType
+ 
+@@ -62,7 +64,13 @@ KScreen::OsdAction::Action KScreenApplet::currentLayoutPreset() const
+ 
+ void KScreenApplet::applyLayoutPreset(KScreen::OsdAction::Action action)
+ {
+-    KScreen::OsdAction::applyAction(m_screenConfiguration, action);
++    // The OSD service applies it and asks to keep it if it turns a screen off
++    QDBusMessage message = QDBusMessage::createMethodCall(QStringLiteral("org.kde.kscreen.osdService"),
++                                                          QStringLiteral("/org/kde/kscreen/osdService"),
++                                                          QStringLiteral("org.kde.kscreen.osdService"),
++                                                          QStringLiteral("applyAction"));
++    message << static_cast<int>(action);
++    QDBusConnection::sessionBus().send(message);
+ }
+ 
+ bool KScreenApplet::isTabletModeForced() const
+

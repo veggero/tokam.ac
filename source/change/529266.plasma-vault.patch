@@ -1,0 +1,75 @@
+From 86a4e3da23078a32f73f9127a1b3ee0501572dac Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Wed, 09 Dec 2026 17:03:58 +0000
+Subject: [PATCH] kded: resolve symlinks in vault paths that don't exist yet
+
+A new vault's path was saved unresolved while its folder didn't exist,
+so a symlinked home gave it a second entry that made deleting it fail.
+Resolve the closest existing parent instead and merge old duplicates.
+
+BUG: 529266
+---
+diff --git a/kded/engine/types.cpp b/kded/engine/types.cpp
+index c8596bd702227b356428b616c78421ce9835bd87..e64a36ea1593f34ac78e3c7ca96a853ca00e9592 100644
+--- a/kded/engine/types.cpp
++++ b/kded/engine/types.cpp
+@@ -17,8 +17,19 @@ static QString normalizePath(const QString &path)
+ 
+     auto result = fileInfo.canonicalFilePath();
+ 
+-    if (result.isEmpty()) {
+-        result = path;
++    if (result.isEmpty() && !path.isEmpty()) {
++        // The path does not exist (yet), so resolve its closest existing
++        // parent, otherwise symlinks like /home -> /var/home stay unresolved
++        QString existing = QDir::cleanPath(fileInfo.absoluteFilePath());
++        QStringList missing;
++        while (existing.length() > 1 && !QFileInfo::exists(existing)) {
++            const int slash = existing.lastIndexOf(QLatin1Char('/'));
++            missing.prepend(existing.mid(slash + 1));
++            existing = slash > 0 ? existing.left(slash) : QStringLiteral("/");
++        }
++
++        const auto canonicalParent = QFileInfo(existing).canonicalFilePath();
++        result = canonicalParent.isEmpty() ? path : QDir(canonicalParent).filePath(missing.join(QLatin1Char('/')));
+     }
+ 
+     if (result.endsWith('/')) {
+diff --git a/kded/engine/vault.cpp b/kded/engine/vault.cpp
+index 024e87238d32e5a4c8eee2d62db2908d655d3d9d..c95351139be8efa3ff0eec895a3d248d4dac998a 100644
+--- a/kded/engine/vault.cpp
++++ b/kded/engine/vault.cpp
+@@ -183,11 +183,16 @@ public:
+ 
+             if (oldStatus == VaultInfo::Dismantling) {
+                 // This means that the vault should be forgotten
++                // Also forget the entries that were saved under another path
++                // to the same device, for example through a symlink
+                 KConfigGroup generalConfig(config, "EncryptedDevices");
+-                generalConfig.deleteEntry(device.data());
+-
+-                KConfigGroup vaultConfig(config, device.data());
+-                vaultConfig.deleteGroup();
++                const auto keys = generalConfig.keyList();
++                for (const auto &key : keys) {
++                    if (Device(key) == device) {
++                        generalConfig.deleteEntry(key);
++                        KConfigGroup(config, key).deleteGroup();
++                    }
++                }
+ 
+                 Q_EMIT q->statusChanged(data->status = VaultInfo::Dismantled);
+ 
+@@ -730,7 +735,10 @@ QList<Device> Vault::availableDevices()
+             config->sync();
+         }
+ 
+-        results << Device(path);
++        const Device device(path);
++        if (!results.contains(device)) {
++            results << device;
++        }
+     }
+     return results;
+ }
+

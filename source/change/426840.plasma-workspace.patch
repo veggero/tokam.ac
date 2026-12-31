@@ -1,0 +1,426 @@
+From c26f4158fd38f429a2391d6275c220a235bcb252 Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Thu, 26 Nov 2026 18:10:09 +0000
+Subject: [PATCH] shell: Let panels hide themselves over fullscreen windows
+
+Panels could only be hidden by auto-hide and dodge mode. Add Occlusion
+and PanelView.wantsToBeHidden so they can hide over fullscreen windows,
+and make the Dashboard a layer surface so it still covers the panels.
+
+BUG: 426840
+---
+diff --git a/applets/kicker/CMakeLists.txt b/applets/kicker/CMakeLists.txt
+index f7d024e809e913cdb26804b51c1d4250e439bdc0..e2e132dd5bd132e3f680cb47edd5a371f4774731 100644
+--- a/applets/kicker/CMakeLists.txt
++++ b/applets/kicker/CMakeLists.txt
+@@ -89,6 +89,7 @@ target_link_libraries(kickerplugin PRIVATE
+                       KF6::Runner
+                       KF6::Service
+                       KF6::WindowSystem
++                      LayerShellQt::Interface
+                       Wayland::Client
+                       PW::KWorkspace
+                       PW::LibTaskManager)
+diff --git a/applets/kicker/dashboardwindow.cpp b/applets/kicker/dashboardwindow.cpp
+index ee8fe9a1716b73e6296641b4f3457b61b2fdce9d..eb1cc02681d30999a5e562fde471ec3b1cd21a07 100644
+--- a/applets/kicker/dashboardwindow.cpp
++++ b/applets/kicker/dashboardwindow.cpp
+@@ -14,7 +14,7 @@
+ #include <KWindowSystem>
+ #include <KX11Extras>
+ 
+-#include <PlasmaQuick/PlasmaShellWaylandIntegration>
++#include <LayerShellQt/Window>
+ 
+ DashboardWindow::DashboardWindow(QQuickItem *parent)
+     : QQuickWindow(parent ? parent->window() : nullptr)
+@@ -28,8 +28,13 @@ DashboardWindow::DashboardWindow(QQuickItem *parent)
+ 
+     connect(&m_theme, &Plasma::Theme::themeChanged, this, &DashboardWindow::updateTheme);
+ 
+-    // this takes care of SkipSwitcher and SkipTaskbar
+-    PlasmaShellWaylandIntegration::get(this);
++    if (KWindowSystem::isPlatformWayland()) {
++        auto layerWindow = LayerShellQt::Window::get(this);
++        layerWindow->setScope(QStringLiteral("dashboard"));
++        layerWindow->setLayer(LayerShellQt::Window::LayerTop);
++        layerWindow->setExclusiveZone(-1);
++        layerWindow->setKeyboardInteractivity(LayerShellQt::Window::KeyboardInteractivityExclusive);
++    }
+ }
+ 
+ DashboardWindow::~DashboardWindow() = default;
+diff --git a/components/CMakeLists.txt b/components/CMakeLists.txt
+index 3bc21ecaae83178673af88696b588e229ac1c9e1..974fdceb998f309886be0ad382a8ebb146ec9aa2 100644
+--- a/components/CMakeLists.txt
++++ b/components/CMakeLists.txt
+@@ -14,3 +14,4 @@ add_subdirectory(batterycontrol)
+ add_subdirectory(workspace)
+ add_subdirectory(timezoneselector)
+ add_subdirectory(inhibition)
++add_subdirectory(occlusion)
+diff --git a/components/occlusion/CMakeLists.txt b/components/occlusion/CMakeLists.txt
+new file mode 100644
+index 0000000000000000000000000000000000000000..d49ae7afd46c2a77fb338f05f3dc9822bae932cc
+--- /dev/null
++++ b/components/occlusion/CMakeLists.txt
+@@ -0,0 +1,21 @@
++# SPDX-FileCopyrightText: 2025 Vlad Zahorodnii <vlad.zahorodnii@kde.org>
++# SPDX-License-Identifier: BSD-3-Clause
++
++ecm_add_qml_module(occlusionplugin
++    URI "org.kde.plasma.workspace.occlusion"
++    VERSION 1.0
++    GENERATE_PLUGIN_SOURCE
++)
++
++target_sources(occlusionplugin PRIVATE
++    occlusion.cpp
++)
++
++target_link_libraries(occlusionplugin PRIVATE
++    Qt::Core
++    Qt::Gui
++    Qt::Qml
++    PW::LibTaskManager
++)
++
++ecm_finalize_qml_module(occlusionplugin)
+diff --git a/components/occlusion/occlusion.cpp b/components/occlusion/occlusion.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..e3314632030f28202f8b94fe3a89f709d1cd4910
+--- /dev/null
++++ b/components/occlusion/occlusion.cpp
+@@ -0,0 +1,128 @@
++/*
++    SPDX-FileCopyrightText: 2025 Vlad Zahorodnii <vlad.zahorodnii@kde.org>
++
++    SPDX-License-Identifier: LGPL-2.0-or-later
++*/
++
++#include "occlusion.h"
++#include "abstracttasksmodel.h"
++#include "activityinfo.h"
++
++Occlusion::Occlusion(QObject *parent)
++    : QObject(parent)
++    , m_tasksModel(new TaskManager::TasksModel(this))
++    , m_screenTasksModel(new TaskManager::TasksModel(this))
++{
++    auto activityInfo = new TaskManager::ActivityInfo(this);
++    for (TaskManager::TasksModel *model : {m_tasksModel, m_screenTasksModel}) {
++        model->setFilterByCurrentVirtualDesktop(true);
++        model->setFilterByActivity(true);
++        model->setFilterHidden(true);
++        model->setFilterMinimized(true);
++        model->setGroupMode(TaskManager::TasksModel::GroupDisabled);
++        model->setActivity(activityInfo->currentActivity());
++        connect(activityInfo, &TaskManager::ActivityInfo::currentActivityChanged, model, [activityInfo, model]() {
++            model->setActivity(activityInfo->currentActivity());
++        });
++
++        connect(model, &TaskManager::TasksModel::modelReset, this, &Occlusion::update);
++        connect(model, &TaskManager::TasksModel::rowsInserted, this, &Occlusion::update);
++        connect(model, &TaskManager::TasksModel::rowsRemoved, this, &Occlusion::update);
++    }
++
++    m_tasksModel->setFilterByScreen(false);
++    m_tasksModel->setFilterByRegion(RegionFilterMode::Intersect);
++
++    m_screenTasksModel->setFilterByScreen(true);
++    connect(m_screenTasksModel, &TaskManager::TasksModel::dataChanged, this, [this](const QModelIndex &, const QModelIndex &, const QList<int> &roles) {
++        if (roles.isEmpty() || roles.contains(TaskManager::AbstractTasksModel::IsFullScreen) || roles.contains(TaskManager::AbstractTasksModel::StackingOrder)
++            || roles.contains(TaskManager::AbstractTasksModel::IsKeepAbove) || roles.contains(TaskManager::AbstractTasksModel::IsActive)
++            || roles.contains(TaskManager::AbstractTasksModel::Geometry)) {
++            update();
++        }
++    });
++}
++
++bool Occlusion::coveringAny() const
++{
++    return m_coveringAny;
++}
++
++bool Occlusion::coveringFullScreen() const
++{
++    return m_coveringFullScreen;
++}
++
++QRect Occlusion::area() const
++{
++    return m_tasksModel->regionGeometry();
++}
++
++void Occlusion::setArea(const QRect &area)
++{
++    if (m_tasksModel->regionGeometry() == area) {
++        return;
++    }
++
++    m_tasksModel->setRegionGeometry(area);
++    update();
++    Q_EMIT areaChanged();
++}
++
++QRect Occlusion::screenGeometry() const
++{
++    return m_screenTasksModel->screenGeometry();
++}
++
++void Occlusion::setScreenGeometry(const QRect &geometry)
++{
++    if (m_screenTasksModel->screenGeometry() == geometry) {
++        return;
++    }
++
++    m_screenTasksModel->setScreenGeometry(geometry);
++    update();
++    Q_EMIT screenGeometryChanged();
++}
++
++void Occlusion::update()
++{
++    const int count = m_tasksModel->rowCount();
++    setCoveringAny(count);
++
++    QModelIndex topmost;
++    int topmostStackingOrder = -1;
++    for (int i = 0; i < m_screenTasksModel->rowCount(); ++i) {
++        const QModelIndex index = m_screenTasksModel->index(i, 0);
++        // Windows that are kept above others only count while they are in use
++        if (index.data(TaskManager::AbstractTasksModel::IsKeepAbove).toBool() && !index.data(TaskManager::AbstractTasksModel::IsFullScreen).toBool()
++            && !index.data(TaskManager::AbstractTasksModel::IsActive).toBool()) {
++            continue;
++        }
++        const int stackingOrder = index.data(TaskManager::AbstractTasksModel::StackingOrder).toInt();
++        if (!topmost.isValid() || stackingOrder > topmostStackingOrder) {
++            topmost = index;
++            topmostStackingOrder = stackingOrder;
++        }
++    }
++    setCoveringFullScreen(topmost.isValid() && topmost.data(TaskManager::AbstractTasksModel::IsFullScreen).toBool()
++                          && topmost.data(TaskManager::AbstractTasksModel::Geometry).toRect().intersects(area()));
++}
++
++void Occlusion::setCoveringAny(bool covering)
++{
++    if (m_coveringAny != covering) {
++        m_coveringAny = covering;
++        Q_EMIT coveringAnyChanged();
++    }
++}
++
++void Occlusion::setCoveringFullScreen(bool covering)
++{
++    if (m_coveringFullScreen != covering) {
++        m_coveringFullScreen = covering;
++        Q_EMIT coveringFullScreenChanged();
++    }
++}
++
++#include "moc_occlusion.cpp"
+diff --git a/components/occlusion/occlusion.h b/components/occlusion/occlusion.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..d05dbcf4cd283f3b64a666a57f9b9a3b88de1a2e
+--- /dev/null
++++ b/components/occlusion/occlusion.h
+@@ -0,0 +1,54 @@
++/*
++    SPDX-FileCopyrightText: 2025 Vlad Zahorodnii <vlad.zahorodnii@kde.org>
++
++    SPDX-License-Identifier: LGPL-2.0-or-later
++*/
++
++#pragma once
++
++#include "tasksmodel.h"
++
++#include <QObject>
++#include <QRect>
++#include <qqmlregistration.h>
++
++class Occlusion : public QObject
++{
++    Q_OBJECT
++    QML_ELEMENT
++
++    Q_PROPERTY(bool coveringAny READ coveringAny NOTIFY coveringAnyChanged)
++    Q_PROPERTY(bool coveringFullScreen READ coveringFullScreen NOTIFY coveringFullScreenChanged)
++    Q_PROPERTY(QRect area READ area WRITE setArea NOTIFY areaChanged)
++    Q_PROPERTY(QRect screenGeometry READ screenGeometry WRITE setScreenGeometry NOTIFY screenGeometryChanged)
++
++public:
++    explicit Occlusion(QObject *parent = nullptr);
++
++    bool coveringAny() const;
++    bool coveringFullScreen() const;
++
++    QRect area() const;
++    void setArea(const QRect &area);
++
++    QRect screenGeometry() const;
++    void setScreenGeometry(const QRect &geometry);
++
++Q_SIGNALS:
++    void coveringAnyChanged();
++    void coveringFullScreenChanged();
++    void areaChanged();
++    void screenGeometryChanged();
++
++private:
++    void update();
++
++    void setCoveringAny(bool covering);
++    void setCoveringFullScreen(bool covering);
++
++    TaskManager::TasksModel *m_tasksModel = nullptr;
++    TaskManager::TasksModel *m_screenTasksModel = nullptr;
++
++    bool m_coveringAny = false;
++    bool m_coveringFullScreen = false;
++};
+diff --git a/shell/panelview.cpp b/shell/panelview.cpp
+index 856f31004c925b22b905c2281a2ec06a783df029..c182c406763cafd2eb3dad5155659bdec9f2f9ec 100644
+--- a/shell/panelview.cpp
++++ b/shell/panelview.cpp
+@@ -122,7 +122,6 @@ PanelView::PanelView(ShellCorona *corona, QScreen *targetScreen, QWindow *parent
+     setSource(m_corona->kPackage().fileUrl("views", QStringLiteral("Panel.qml")));
+     updatePadding();
+     updateFloating();
+-    updateTouchingWindow();
+ }
+ 
+ PanelView::~PanelView()
+@@ -978,18 +977,13 @@ void PanelView::restoreAutoHide()
+ 
+ void PanelView::setAutoHideEnabled(bool enabled)
+ {
+-    if (m_visibilityMode == VisibilityMode::AutoHide || (m_visibilityMode == VisibilityMode::DodgeWindows && m_touchingWindow)) {
+-        if (!m_autoHideScreenEdge) {
+-            m_autoHideScreenEdge = AutoHideScreenEdge::create(this);
+-        }
+-        if (enabled) {
+-            m_autoHideScreenEdge->activate();
+-        } else {
+-            m_autoHideScreenEdge->deactivate();
+-        }
++    if (!m_autoHideScreenEdge) {
++        m_autoHideScreenEdge = AutoHideScreenEdge::create(this);
++    }
++    if (enabled) {
++        m_autoHideScreenEdge->activate();
+     } else {
+-        delete m_autoHideScreenEdge;
+-        m_autoHideScreenEdge = nullptr;
++        m_autoHideScreenEdge->deactivate();
+     }
+ }
+ 
+@@ -1534,7 +1528,6 @@ void PanelView::handleQmlStatusChange(QQmlComponent::Status status)
+         updatePadding();
+         const int paddingSignal = rootObject->metaObject()->indexOfSignal("bottomPaddingChanged()");
+         const int floatingSignal = rootObject->metaObject()->indexOfSignal("floatingnessTargetChanged()");
+-        const int touchingWindowSignal = rootObject->metaObject()->indexOfSignal("touchingWindowChanged()");
+ 
+         if (paddingSignal >= 0) {
+             connect(rootObject, SIGNAL(bottomPaddingChanged()), this, SLOT(updatePadding()));
+@@ -1574,10 +1567,6 @@ void PanelView::handleQmlStatusChange(QQmlComponent::Status status)
+             connect(rootObject, SIGNAL(panelMaskChanged()), this, SLOT(updateMask()));
+             updateMask();
+         }
+-        if (touchingWindowSignal >= 0) {
+-            connect(rootObject, SIGNAL(touchingWindowChanged()), this, SLOT(updateTouchingWindow()));
+-        }
+-        updateTouchingWindow();
+     }
+ }
+ 
+@@ -1630,13 +1619,18 @@ void PanelView::showTemporarily()
+     t->start();
+ }
+ 
+-void PanelView::updateTouchingWindow()
++bool PanelView::wantsToBeHidden() const
+ {
+-    if (!rootObject()) {
+-        return;
++    return m_wantsToBeHidden;
++}
++
++void PanelView::setWantsToBeHidden(bool wants)
++{
++    if (m_wantsToBeHidden != wants) {
++        m_wantsToBeHidden = wants;
++        restoreAutoHide();
++        Q_EMIT wantsToBeHiddenChanged();
+     }
+-    m_touchingWindow = rootObject()->property("touchingWindow").toBool();
+-    restoreAutoHide();
+ }
+ 
+ void PanelView::screenDestroyed(QObject *)
+@@ -1651,7 +1645,7 @@ void PanelView::screenDestroyed(QObject *)
+ 
+ bool PanelView::edgeActivated() const
+ {
+-    return m_visibilityMode == PanelView::AutoHide || m_visibilityMode == PanelView::DodgeWindows;
++    return m_visibilityMode == PanelView::AutoHide || m_wantsToBeHidden;
+ }
+ 
+ void PanelView::updateEnabledBorders()
+diff --git a/shell/panelview.h b/shell/panelview.h
+index eb276bf7f613362628527e3518cce75e6da719ab..aba4835445d6ba0d12cc178ffeea80a245e9643a 100644
+--- a/shell/panelview.h
++++ b/shell/panelview.h
+@@ -141,6 +141,14 @@ class PanelView : public PlasmaQuick::ContainmentView
+      */
+     Q_PROPERTY(bool floatingApplets READ floatingApplets WRITE setFloatingApplets NOTIFY floatingAppletsChanged)
+ 
++    /**
++     * This property indicates whether the panel wants to be hidden. If it is @c true, the panel
++     * will be hidden, otherwise it will be shown. While the panel is hidden, it can be revealed by
++     * moving the pointer to the associated screen edge.
++     *
++     * @since 6.9
++     */
++    Q_PROPERTY(bool wantsToBeHidden READ wantsToBeHidden WRITE setWantsToBeHidden NOTIFY wantsToBeHiddenChanged)
+ 
+ public:
+     enum VisibilityMode {
+@@ -252,6 +260,9 @@ public:
+     bool isUserConfiguring() const;
+     void restore();
+ 
++    bool wantsToBeHidden() const;
++    void setWantsToBeHidden(bool hidden);
++
+ protected:
+     QSize preferredSize() const;
+ 
+@@ -285,6 +296,7 @@ Q_SIGNALS:
+     void lengthModeChanged();
+     void adaptiveOpacityEnabledChanged();
+     void userConfiguringChanged();
++    void wantsToBeHiddenChanged();
+ 
+ protected Q_SLOTS:
+     /**
+@@ -307,7 +319,6 @@ private Q_SLOTS:
+     void updateFloating();
+     void updateFloatingAnimationDuration();
+     void updateShadows();
+-    void updateTouchingWindow();
+ 
+ private:
+     bool defaultFloating() const;
+@@ -349,7 +360,7 @@ private:
+     bool m_containsMouse = false;
+     bool m_containsDrag = false;
+     bool m_fakeEventPending = false;
+-    bool m_touchingWindow = false;
++    bool m_wantsToBeHidden = false;
+     Qt::Alignment m_alignment;
+     QPointer<PlasmaQuick::ConfigView> m_appletConfigView;
+     QPointer<PlasmaQuick::PopupPlasmaWindow> m_panelConfigView;
+

@@ -1,0 +1,318 @@
+From 8d45994b82af0578b9e6f38df791c339a2ae9c81 Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Tue, 22 Dec 2026 17:34:26 +0000
+Subject: [PATCH] ComboBox, SearchField: Don't close a popup window that gets the focus
+
+On Wayland, a popup that grabs the input also gets the keyboard focus.
+The controls took that for the focus moving somewhere else and closed
+their popup right after it was opened, so it couldn't be used at all as
+a window.
+
+Keep the popup open if the focus is in its own window. It still closes
+if any other window gets the focus.
+
+Since the popups of these controls don't have focus themselves,
+QQuickPopupWindow also ignored all keys then. Forward them to the item
+that has focus in the parent window, which gets them directly on other
+platforms.
+---
+diff --git a/src/quicktemplates/qquickcombobox.cpp b/src/quicktemplates/qquickcombobox.cpp
+index f1528ce0ca69ac93422af4749094de70574bdcd5..8013ee4bd42fa7794509c75ba3457f057d5f8845 100644
+--- a/src/quicktemplates/qquickcombobox.cpp
++++ b/src/quicktemplates/qquickcombobox.cpp
+@@ -2123,10 +2123,8 @@ bool QQuickComboBox::eventFilter(QObject *object, QEvent *event)
+         break;
+     }
+     case QEvent::FocusOut: {
+-        const bool hasActiveFocus = d->popup && d->popup->hasActiveFocus();
+-        const bool usingPopupWindows =
+-                d->popup ? QQuickPopupPrivate::get(d->popup)->usePopupWindow() : false;
+-        if (qGuiApp->focusObject() != this && !(hasActiveFocus && !usingPopupWindows)) {
++        const bool popupHasFocus = d->popup && QQuickPopupPrivate::get(d->popup)->containsFocus();
++        if (qGuiApp->focusObject() != this && !popupHasFocus) {
+             // Only close the popup if focus was transferred somewhere else
+             // than to the popup or the popup button (which normally means that
+             // the user clicked on the popup button to open it, not close it).
+@@ -2170,9 +2168,8 @@ void QQuickComboBox::focusOutEvent(QFocusEvent *event)
+     Q_D(QQuickComboBox);
+     QQuickControl::focusOutEvent(event);
+ 
+-    const bool hasActiveFocus = d->popup && d->popup->hasActiveFocus();
+-    const bool usingPopupWindows = d->popup && QQuickPopupPrivate::get(d->popup)->usePopupWindow();
+-    if (qGuiApp->focusObject() != d->contentItem && !(hasActiveFocus && !usingPopupWindows)) {
++    const bool popupHasFocus = d->popup && QQuickPopupPrivate::get(d->popup)->containsFocus();
++    if (qGuiApp->focusObject() != d->contentItem && !popupHasFocus) {
+         // Only close the popup if focus was transferred
+         // somewhere else than to the popup or the inner line edit (which is
+         // normally done from QQuickComboBox::focusInEvent).
+diff --git a/src/quicktemplates/qquickpopup.cpp b/src/quicktemplates/qquickpopup.cpp
+index f67b70d76e7246f1ead873f6f64074bb901a3cc3..e4bf443b82519132b722d5f7e76d75e1d3b9cccd 100644
+--- a/src/quicktemplates/qquickpopup.cpp
++++ b/src/quicktemplates/qquickpopup.cpp
+@@ -1226,6 +1226,21 @@ bool QQuickPopupPrivate::usePopupWindow() const
+     return resolvedPopupType() == QQuickPopup::PopupType::Window;
+ }
+ 
++/*!
++    \internal
++
++    Returns whether the application's focus is inside the popup. That is different from
++    QQuickPopup::hasActiveFocus(), since the items of a popup window also have active focus
++    when another window has the focus.
++*/
++bool QQuickPopupPrivate::containsFocus() const
++{
++    Q_Q(const QQuickPopup);
++    if (usePopupWindow())
++        return popupWindow && QGuiApplication::focusWindow() == popupWindow;
++    return q->hasActiveFocus();
++}
++
+ void QQuickPopupPrivate::adjustPopupItemParentAndWindow()
+ {
+     Q_Q(QQuickPopup);
+diff --git a/src/quicktemplates/qquickpopup_p_p.h b/src/quicktemplates/qquickpopup_p_p.h
+index 776875740737991bc76326637e72ef29a11393d2..5d7a499144babda472079fad4360b3678a016957 100644
+--- a/src/quicktemplates/qquickpopup_p_p.h
++++ b/src/quicktemplates/qquickpopup_p_p.h
+@@ -104,6 +104,7 @@ public:
+     void reposition();
+ 
+     bool usePopupWindow() const;
++    bool containsFocus() const;
+     void adjustPopupItemParentAndWindow();
+     void createOverlay();
+     QQuickItem *createDimmer(QQmlComponent *component, QQuickPopup *popup, QQuickItem *parent) const;
+diff --git a/src/quicktemplates/qquickpopupwindow.cpp b/src/quicktemplates/qquickpopupwindow.cpp
+index 1a6610625d826cf00ba974dc6a1ad7c3e9afccf6..6538fdf8d84e61184b298a2908836ef6835a158c 100644
+--- a/src/quicktemplates/qquickpopupwindow.cpp
++++ b/src/quicktemplates/qquickpopupwindow.cpp
+@@ -458,12 +458,40 @@ bool QQuickPopupWindow::event(QEvent *e)
+ #endif
+             )
+ #endif
+-        ) return false;
++        ) return forwardKeyEvent(static_cast<QKeyEvent *>(e));
+     }
+ 
+     return QQuickWindowQmlImpl::event(e);
+ }
+ 
++/*!
++    \internal
++
++    On Wayland, a popup that grabs the input always gets the keyboard focus. If the popup doesn't
++    want it, the keys still belong to the item that has focus in the parent window, for example
++    the text field of a ComboBox or SearchField. Other platforms send the events to the parent
++    window, which then handles them itself.
++*/
++bool QQuickPopupWindow::forwardKeyEvent(QKeyEvent *event)
++{
++    auto *parentWindow = qobject_cast<QQuickWindow *>(transientParent());
++    if (!parentWindow || QGuiApplication::focusWindow() != this)
++        return false;
++
++    // The parent window has no active focus item, since it doesn't have the focus itself.
++    QQuickItem *item = parentWindow->contentItem();
++    while (QQuickItem *focusItem = item->scopedFocusItem())
++        item = focusItem;
++
++    for (; item; item = item->parentItem()) {
++        event->accept();
++        QCoreApplication::sendEvent(item, event);
++        if (event->isAccepted())
++            return true;
++    }
++    return false;
++}
++
+ void QQuickPopupWindow::windowChanged(QWindow *window)
+ {
+     Q_D(QQuickPopupWindow);
+diff --git a/src/quicktemplates/qquickpopupwindow_p_p.h b/src/quicktemplates/qquickpopupwindow_p_p.h
+index e60d40826d08fb29dbb10370895938f3288e0975..5ad71bf8044e19809426710f898bae79e5a0e96c 100644
+--- a/src/quicktemplates/qquickpopupwindow_p_p.h
++++ b/src/quicktemplates/qquickpopupwindow_p_p.h
+@@ -47,6 +47,7 @@ protected:
+     bool event(QEvent *e) override;
+ 
+ private:
++    bool forwardKeyEvent(QKeyEvent *event);
+     void windowChanged(QWindow *window);
+     std::optional<QPoint> global2Local(const QPoint &pos) const;
+     void parentWindowXChanged(int newX);
+diff --git a/src/quicktemplates/qquicksearchfield.cpp b/src/quicktemplates/qquicksearchfield.cpp
+index db8bb3ad2d394cf283a7a37e5ab5a777e5d8735b..5a45e3813b22d2b888c40aa1c5eaa96debfeaca3 100644
+--- a/src/quicktemplates/qquicksearchfield.cpp
++++ b/src/quicktemplates/qquicksearchfield.cpp
+@@ -1340,10 +1340,8 @@ bool QQuickSearchField::eventFilter(QObject *object, QEvent *event)
+         break;
+     }
+     case QEvent::FocusOut: {
+-        const bool hasActiveFocus = d->popup && d->popup->hasActiveFocus();
+-        const bool usingPopupWindows =
+-                d->popup ? QQuickPopupPrivate::get(d->popup)->usePopupWindow() : false;
+-        if (qGuiApp->focusObject() != this && !(hasActiveFocus && !usingPopupWindows))
++        const bool popupHasFocus = d->popup && QQuickPopupPrivate::get(d->popup)->containsFocus();
++        if (qGuiApp->focusObject() != this && !popupHasFocus)
+             d->hidePopup(false);
+         break;
+     }
+@@ -1381,10 +1379,9 @@ void QQuickSearchField::focusOutEvent(QFocusEvent *event)
+     Q_D(QQuickSearchField);
+     QQuickControl::focusOutEvent(event);
+ 
+-    const bool hasActiveFocus = d->popup && d->popup->hasActiveFocus();
+-    const bool usingPopupWindows = d->popup && QQuickPopupPrivate::get(d->popup)->usePopupWindow();
++    const bool popupHasFocus = d->popup && QQuickPopupPrivate::get(d->popup)->containsFocus();
+ 
+-    if (qGuiApp->focusObject() != d->contentItem && !(hasActiveFocus && !usingPopupWindows))
++    if (qGuiApp->focusObject() != d->contentItem && !popupHasFocus)
+         d->hidePopup(false);
+ }
+ 
+diff --git a/tests/auto/quickcontrols/qquickpopup/data/popupWindowOfFocusedControl.qml b/tests/auto/quickcontrols/qquickpopup/data/popupWindowOfFocusedControl.qml
+new file mode 100644
+index 0000000000000000000000000000000000000000..515b343854d21e203581549b06fd42da2c512f63
+--- /dev/null
++++ b/tests/auto/quickcontrols/qquickpopup/data/popupWindowOfFocusedControl.qml
+@@ -0,0 +1,35 @@
++// Copyright (C) 2026 The Qt Company Ltd.
++// SPDX-License-Identifier: LicenseRef-Qt-Commercial OR GPL-3.0-only
++
++import QtQuick
++import QtQuick.Controls
++
++ApplicationWindow {
++    width: 400
++    height: 400
++
++    property alias comboBox: comboBox
++    property alias editableComboBox: editableComboBox
++    property alias searchField: searchField
++
++    Column {
++        ComboBox {
++            id: comboBox
++            model: ["one", "two", "three"]
++            popup.popupType: Popup.Window
++        }
++
++        ComboBox {
++            id: editableComboBox
++            editable: true
++            model: ["one", "two", "three"]
++            popup.popupType: Popup.Window
++        }
++
++        SearchField {
++            id: searchField
++            suggestionModel: ["one", "two", "three"]
++            popup.popupType: Popup.Window
++        }
++    }
++}
+diff --git a/tests/auto/quickcontrols/qquickpopup/tst_qquickpopup.cpp b/tests/auto/quickcontrols/qquickpopup/tst_qquickpopup.cpp
+index bb0eac9b762fe35cc3901f86e1400626cbf19b09..9ca461b6a15d455730349b91151b413ba49c2441 100644
+--- a/tests/auto/quickcontrols/qquickpopup/tst_qquickpopup.cpp
++++ b/tests/auto/quickcontrols/qquickpopup/tst_qquickpopup.cpp
+@@ -182,6 +182,8 @@ private slots:
+     void popupWindowWithoutSize_data();
+     void popupWindowWithoutSize();
+     void popupWindowInitialSizeOfView();
++    void popupWindowOfFocusedControl_data();
++    void popupWindowOfFocusedControl();
+     void popupWindowRepositionOnImplicitSizeChange();
+     void popupWindowDragInsidePopup();
+     void popupWindowDragHandlerDoesNotJump();
+@@ -4247,6 +4249,89 @@ void tst_QQuickPopup::popupWindowInitialSizeOfView()
+     }
+ }
+ 
++void tst_QQuickPopup::popupWindowOfFocusedControl_data()
++{
++    QTest::addColumn<QByteArray>("controlName");
++    QTest::addColumn<bool>("hasTextInput");
++    QTest::newRow("ComboBox") << QByteArray("comboBox") << false;
++    QTest::newRow("editable ComboBox") << QByteArray("editableComboBox") << true;
++    QTest::newRow("SearchField") << QByteArray("searchField") << true;
++}
++
++// On Wayland, a popup that grabs the input gets the keyboard focus. That shouldn't close the
++// popup of a control, and the keys still have to reach the control.
++void tst_QQuickPopup::popupWindowOfFocusedControl()
++{
++    QFETCH(QByteArray, controlName);
++    QFETCH(bool, hasTextInput);
++
++    if (!arePopupWindowsSupported())
++        QSKIP("The platform doesn't support popup windows. Skipping test.");
++
++    QQuickControlsApplicationHelper helper(this, "popupWindowOfFocusedControl.qml");
++    QVERIFY2(helper.ready, helper.failureMessage());
++    QQuickWindow *window = helper.window;
++    window->show();
++    window->requestActivate();
++    QVERIFY(QTest::qWaitForWindowActive(window));
++
++    const auto setFocusWindow = [](QWindow *focusWindow) {
++        QWindowSystemInterface::handleFocusWindowChanged<QWindowSystemInterface::SynchronousDelivery>(
++                focusWindow);
++        return QGuiApplication::focusWindow() == focusWindow;
++    };
++
++    auto *control = window->property(controlName).value<QQuickItem *>();
++    QVERIFY(control);
++    auto *popup = control->property("popup").value<QQuickPopup *>();
++    QVERIFY(popup);
++    auto *focusItem = hasTextInput ? control->property("contentItem").value<QQuickItem *>()
++                                   : control;
++    focusItem->forceActiveFocus();
++    QVERIFY(focusItem->hasActiveFocus());
++
++    popup->open();
++    QTRY_VERIFY(popup->isOpened());
++    auto *popupWindow = QQuickPopupPrivate::get(popup)->popupWindow;
++    QVERIFY(popupWindow);
++    // Grabbing the input can cause focus events for the window on other platforms, so
++    // set the focus again for every key.
++    const auto clickKey = [&](Qt::Key key) {
++        const bool hasFocus = setFocusWindow(popupWindow);
++        QTest::keyClick(popupWindow, key);
++        return hasFocus;
++    };
++    QVERIFY(setFocusWindow(popupWindow));
++    QVERIFY(popup->isVisible());
++
++    if (controlName == "searchField") {
++        QVERIFY(clickKey(Qt::Key_X));
++        QCOMPARE(focusItem->property("text").toString(), "x");
++        QVERIFY(popup->isVisible());
++    } else {
++        QVERIFY(clickKey(Qt::Key_Down));
++        QCOMPARE(control->property("highlightedIndex").toInt(), 1);
++        QVERIFY(popup->isVisible());
++        QVERIFY(clickKey(Qt::Key_Return));
++        QCOMPARE(control->property("currentIndex").toInt(), 1);
++        QTRY_VERIFY(!popup->isVisible());
++    }
++
++    popup->close();
++    QTRY_VERIFY(!popup->isVisible());
++    QVERIFY(setFocusWindow(window));
++    QVERIFY(focusItem->hasActiveFocus());
++
++    // The popup does close if any other window gets the focus
++    popup->open();
++    QTRY_VERIFY(popup->isOpened());
++    QQuickWindow otherWindow;
++    otherWindow.show();
++    QVERIFY(QTest::qWaitForWindowExposed(&otherWindow));
++    QVERIFY(setFocusWindow(&otherWindow));
++    QTRY_VERIFY(!popup->isVisible());
++}
++
+ // QTBUG-142700: Verify that when a popup window's implicit size changes
+ // (e.g. ToolTip text gets longer), the popup window is repositioned to
+ // reflect the new size. Previously, reposition() was not called after
+

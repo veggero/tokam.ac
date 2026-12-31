@@ -1,0 +1,209 @@
+From a5c7bfcd8db25d9a89f3976b480e697efc866369 Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Thu, 24 Dec 2026 19:05:43 +0000
+Subject: [PATCH] device: add a displayName naming the connected monitor or receiver
+
+Card ports never got their properties, so the monitor name that HDMI and
+DisplayPort report was out of reach. Fill them in, and add displayName:
+the active port's device.product.name unless renamed, else description.
+
+BUG: 448216
+---
+diff --git a/src/card.cpp b/src/card.cpp
+index 070c343e21e5b7507dddb56dd24024f10d0a795f..6d1e712a5a799348828aceec9123caac52d63ea3 100644
+--- a/src/card.cpp
++++ b/src/card.cpp
+@@ -9,9 +9,11 @@
+ #include "debug.h"
+ 
+ #include "context.h"
++#include "device_p.h"
+ #include "indexedpulseobject_p.h"
+ #include "port_p.h"
+ #include "profile_p.h"
++#include "pulseobject_p.h"
+ 
+ #include <utility>
+ 
+@@ -115,7 +117,8 @@ void CardPrivate::update(const pa_card_info *info)
+             port = new CardPort(q);
+             m_ports << port;
+         }
+-        port->d->setInfo(*it);
++        port->Port::d->setInfo(*it);
++        port->PulseObject::d->updateProperties(*it);
+     }
+ 
+     QList<CardPort *> toDiscard;
+@@ -130,6 +133,16 @@ void CardPrivate::update(const pa_card_info *info)
+     }
+ 
+     Q_EMIT q->portsChanged();
++
++    // The name of a connected monitor comes from the card's ports
++    const auto sinks = q->sinks();
++    for (Sink *sink : sinks) {
++        sink->Device::d->updateDisplayName(q);
++    }
++    const auto sources = q->sources();
++    for (Source *source : sources) {
++        source->Device::d->updateDisplayName(q);
++    }
+ }
+ 
+ QList<Profile *> Card::profiles() const
+diff --git a/src/device.cpp b/src/device.cpp
+index 3021b81b437dc1ad625ad79c6bd3747f7bae7230..23d5a7b3efd9e10df9f22626a58cb7f59df1457b 100644
+--- a/src/device.cpp
++++ b/src/device.cpp
+@@ -7,6 +7,12 @@
+ #include "device.h"
+ #include "device_p.h"
+ 
++#include "card.h"
++#include "cardport.h"
++#include "context.h"
++
++using namespace Qt::StringLiterals;
++
+ namespace PulseAudioQt
+ {
+ Device::State Device::state() const
+@@ -19,6 +25,11 @@ QString Device::description() const
+     return d->m_description;
+ }
+ 
++QString Device::displayName() const
++{
++    return d->m_displayName;
++}
++
+ QString Device::formFactor() const
+ {
+     return d->m_formFactor;
+@@ -81,6 +92,43 @@ Device::State DevicePrivate::stateFromPaState(int value) const
+     }
+ }
+ 
++void DevicePrivate::updateDisplayName()
++{
++    const auto cards = Context::instance()->cards();
++    for (const Card *card : cards) {
++        if (card->index() == m_cardIndex) {
++            updateDisplayName(card);
++            return;
++        }
++    }
++    updateDisplayName(nullptr);
++}
++
++void DevicePrivate::updateDisplayName(const Card *card)
++{
++    QString displayName;
++
++    // Renaming a device sets its nick to the new name too; the user's name wins
++    if (card && m_activePortIndex < quint32(m_ports.size()) && m_pulseProperties.value(u"node.nick"_s).toString() != m_description) {
++        const QString portName = m_ports.at(m_activePortIndex)->name();
++        const auto cardPorts = card->ports();
++        for (const CardPort *port : cardPorts) {
++            if (port->name() == portName) {
++                displayName = port->properties().value(u"device.product.name"_s).toString();
++            }
++        }
++    }
++
++    if (displayName.isEmpty()) {
++        displayName = m_description;
++    }
++
++    if (m_displayName != displayName) {
++        m_displayName = displayName;
++        Q_EMIT q->displayNameChanged();
++    }
++}
++
+ Device::~Device()
+ {
+ }
+diff --git a/src/device.h b/src/device.h
+index 6082d6b790597ef16341a4d34274cd324a814b24..04b39b6bb8ccabbf52fe63546edb4029998fc9b6 100644
+--- a/src/device.h
++++ b/src/device.h
+@@ -25,6 +25,7 @@ class PULSEAUDIOQT_EXPORT Device : public VolumeObject
+     Q_OBJECT
+     Q_PROPERTY(State state READ state NOTIFY stateChanged)
+     Q_PROPERTY(QString description READ description NOTIFY descriptionChanged)
++    Q_PROPERTY(QString displayName READ displayName NOTIFY displayNameChanged)
+     Q_PROPERTY(QString formFactor READ formFactor NOTIFY formFactorChanged)
+     Q_PROPERTY(quint32 cardIndex READ cardIndex NOTIFY cardIndexChanged)
+     Q_PROPERTY(QList<Port *> ports READ ports NOTIFY portsChanged)
+@@ -60,6 +61,13 @@ public:
+      */
+     QString description() const;
+ 
++    /**
++     * The name to show for this device: the name of the monitor or receiver connected to its active port
++     * (e.g. over HDMI), if it reports one and the device wasn't renamed, else the description.
++     * @since 1.10
++     */
++    QString displayName() const;
++
+     /**
+      * The device's form factor.
+      * One of "internal", "speaker", "handset", "tv", "webcam", "microphone", "headset", "headphone", "hands-free", "car", "hifi", "computer", "portable".
+@@ -123,6 +131,7 @@ public:
+ Q_SIGNALS:
+     void stateChanged();
+     void descriptionChanged();
++    void displayNameChanged();
+     void formFactorChanged();
+     void cardIndexChanged();
+     void portsChanged();
+@@ -139,6 +148,7 @@ protected:
+     std::unique_ptr<class DevicePrivate> d;
+ 
+ private:
++    friend class CardPrivate;
+     friend class SinkPrivate;
+     friend class SourcePrivate;
+ };
+diff --git a/src/device_p.h b/src/device_p.h
+index 8a98ac819c20825c18f83cd473d42d3913e6e1fd..3fbe6fdaa7975449e526e015ebd668d2d9e7eed3 100644
+--- a/src/device_p.h
++++ b/src/device_p.h
+@@ -18,6 +18,8 @@
+ 
+ namespace PulseAudioQt
+ {
++class Card;
++
+ class DevicePrivate
+ {
+ public:
+@@ -26,6 +28,7 @@ public:
+     Device *q;
+ 
+     QString m_description;
++    QString m_displayName;
+     QString m_formFactor;
+     quint32 m_cardIndex = -1;
+     QList<Port *> m_ports;
+@@ -36,6 +39,8 @@ public:
+     bool m_virtualDevice = false;
+ 
+     Device::State stateFromPaState(int value) const;
++    void updateDisplayName();
++    void updateDisplayName(const Card *card);
+ 
+     template<typename PAInfo>
+     void updatePulseProperties(const PAInfo *info)
+@@ -135,6 +140,8 @@ public:
+         Q_EMIT q->portsChanged();
+         Q_EMIT q->activePortIndexChanged();
+ 
++        updateDisplayName();
++
+         Device::State infoState = stateFromPaState(info->state);
+         if (infoState != m_state) {
+             m_state = infoState;
+

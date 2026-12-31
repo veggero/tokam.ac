@@ -1,0 +1,105 @@
+diff --git a/src/resultmodel.cpp b/src/resultmodel.cpp
+index 422baa6e61b5f5045e5b1df928ef864bae3848dd..ddd8fbc76eb1c36161ba22a7249ba6337044a5ea 100644
+--- a/src/resultmodel.cpp
++++ b/src/resultmodel.cpp
+@@ -9,11 +9,12 @@
+ 
+ // Qt
+ #include <QCoreApplication>
++#include <QDBusPendingCallWatcher>
+ #include <QDateTime>
+ #include <QDebug>
+ #include <QFile>
+-#include <QTimer>
+ #include <QPointer>
++#include <QTimer>
+ 
+ // STL
+ #include <functional>
+@@ -30,6 +31,7 @@
+ #include "resultset.h"
+ #include "resultwatcher.h"
+ #include <common/database/Database.h>
++#include <common/dbus/common.h>
+ #include <utils/member_matcher.h>
+ #include <utils/qsqlquery_iterator.h>
+ #include <utils/slide.h>
+@@ -606,10 +608,39 @@ public:
+         q->endRemoveRows();
+ 
+         if (query.selection() != Terms::LinkedResources) {
+-            fetch(cache.size(), 1);
++            // While resources we asked to forget are still being removed,
++            // refill once at the end instead of querying for each of them
++            if (s_pendingForgets > 0) {
++                ++pendingRefill;
++            } else {
++                fetch(cache.size(), 1);
++            }
+         }
+     }
+ 
++    static void forgetResource(const QString &activity, const QString &agent, const QString &resource)
++    {
++        QDBusMessage message = QDBusMessage::createMethodCall(KAMD_DBUS_SERVICE,
++                                                              KAMD_DBUS_OBJECT_PATH("Resources/Scoring"),
++                                                              KAMD_DBUS_OBJECT("ResourcesScoring"),
++                                                              QStringLiteral("DeleteStatsForResource"));
++        message.setArguments({activity, agent, resource});
++
++        ++s_pendingForgets;
++        auto watcher = new QDBusPendingCallWatcher(QDBusConnection::sessionBus().asyncCall(message), QCoreApplication::instance());
++        QObject::connect(watcher, &QDBusPendingCallWatcher::finished, watcher, [watcher] {
++            watcher->deleteLater();
++            if (--s_pendingForgets > 0) {
++                return;
++            }
++            for (const auto &d : std::as_const(s_privates)) {
++                if (d->pendingRefill > 0) {
++                    d->fetch(d->cache.size(), std::exchange(d->pendingRefill, 0));
++                }
++            }
++        });
++    }
++
+     inline void repositionResult(const Cache::FindCacheResult &result, const Cache::FindCacheResult &destination)
+     {
+         // We already have the resource in the cache
+@@ -835,6 +866,7 @@ public:
+     Query query;
+     ResultWatcher watcher;
+     bool hasMore;
++    int pendingRefill = 0;
+ 
+     KActivities::Consumer activities;
+     Common::Database::Ptr database;
+@@ -904,9 +936,11 @@ public:
+ private:
+     ResultModel *const q;
+     static QList<ResultModelPrivate *> s_privates;
++    static int s_pendingForgets;
+ };
+ 
+ QList<ResultModelPrivate *> ResultModelPrivate::s_privates;
++int ResultModelPrivate::s_pendingForgets = 0;
+ 
+ ResultModel::ResultModel(Query query, QObject *parent)
+     : QAbstractListModel(parent)
+@@ -998,7 +1032,7 @@ void ResultModel::forgetResources(const QList<QString> &resources)
+         const auto lstAgents = d->query.agents();
+         for (const QString &agent : lstAgents) {
+             for (const QString &resource : resources) {
+-                Stats::forgetResource(activity, agent == CURRENT_AGENT_TAG ? QCoreApplication::applicationName() : agent, resource);
++                ResultModelPrivate::forgetResource(activity, agent == CURRENT_AGENT_TAG ? QCoreApplication::applicationName() : agent, resource);
+             }
+         }
+     }
+@@ -1018,7 +1052,7 @@ void ResultModel::forgetResource(int row)
+     for (const QString &activity : lstActivities) {
+         const auto lstAgents = d->query.agents();
+         for (const QString &agent : lstAgents) {
+-            Stats::forgetResource(activity, agent == CURRENT_AGENT_TAG ? QCoreApplication::applicationName() : agent, d->cache[row].resource());
++            ResultModelPrivate::forgetResource(activity, agent == CURRENT_AGENT_TAG ? QCoreApplication::applicationName() : agent, d->cache[row].resource());
+         }
+     }
+ }

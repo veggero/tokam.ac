@@ -1,0 +1,165 @@
+From 330d91a89e161b190242bf589dd1a580ec6e4ebe Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Wed, 30 Dec 2026 21:50:09 +0000
+Subject: [PATCH] mail: Open mailto: links
+
+Declare support for mailto: links, so that Merkuro Mail can be chosen as the
+default email client, and open the composer with the recipients, subject and
+body of the link.
+---
+diff --git a/src/mail/main.cpp b/src/mail/main.cpp
+index 886bd1cde528b4effaab3329368d2c0b5529971d..519eadf7acfb603cdad5babde692d9fa80e16014 100644
+--- a/src/mail/main.cpp
++++ b/src/mail/main.cpp
+@@ -20,9 +20,12 @@
+ #include <QQmlContext>
+ #include <QQuickStyle>
+ #include <QQuickWindow>
++#include <QUrlQuery>
+ 
+ #include <KIconTheme>
+ 
++#include <algorithm>
++
+ using namespace Qt::Literals::StringLiterals;
+ static void raiseWindow(QWindow *window)
+ {
+@@ -55,6 +58,53 @@ static void showMessage(QQmlApplicationEngine &engine, qint64 itemId)
+     }
+ }
+ 
++static QUrl requestedMailto(const QStringList &arguments)
++{
++    const auto it = std::ranges::find_if(arguments, [](const QString &argument) {
++        return argument.startsWith("mailto:"_L1, Qt::CaseInsensitive);
++    });
++    return it == arguments.cend() ? QUrl() : QUrl(*it);
++}
++
++static void composeMail(QQmlApplicationEngine &engine, const QUrl &mailto)
++{
++    QStringList to{mailto.path(QUrl::FullyDecoded)};
++    QStringList cc;
++    QStringList bcc;
++    QString subject;
++    QString body;
++    const auto fields = QUrlQuery(mailto).queryItems(QUrl::FullyDecoded);
++    for (const auto &[name, value] : fields) {
++        const auto field = name.toLower();
++        if (field == "to"_L1) {
++            to << value;
++        } else if (field == "cc"_L1) {
++            cc << value;
++        } else if (field == "bcc"_L1) {
++            bcc << value;
++        } else if (field == "subject"_L1) {
++            subject = value;
++        } else if (field == "body"_L1) {
++            body = value;
++        }
++    }
++    to.removeAll(QString());
++
++    for (auto *object : engine.rootObjects()) {
++        if (auto *window = qobject_cast<QQuickWindow *>(object)) {
++            raiseWindow(window);
++            QMetaObject::invokeMethod(window,
++                                      "composeMail",
++                                      Q_ARG(QString, to.join(u", "_s)),
++                                      Q_ARG(QString, cc.join(u", "_s)),
++                                      Q_ARG(QString, bcc.join(u", "_s)),
++                                      Q_ARG(QString, subject),
++                                      Q_ARG(QString, body));
++            return;
++        }
++    }
++}
++
+ int main(int argc, char *argv[])
+ {
+     QGuiApplication::setAttribute(Qt::AA_ShareOpenGLContexts);
+@@ -95,7 +145,8 @@ int main(int argc, char *argv[])
+     engine.addImageProvider(u"contact"_s, new ContactImageProvider);
+ 
+     KLocalization::setupLocalizedContext(&engine);
+-    if (!args.isEmpty()) {
++    const auto mailto = requestedMailto(args);
++    if (!args.isEmpty() && mailto.isEmpty()) {
+         engine.loadFromModule("org.kde.merkuro.mail", "OpenMbox");
+         const auto rootObjects = engine.rootObjects();
+         if (rootObjects.isEmpty()) {
+@@ -114,12 +165,19 @@ int main(int argc, char *argv[])
+         engine.loadFromModule("org.kde.merkuro.mail", "Main");
+ 
+         showMessage(engine, requestedMessageId(app.arguments()));
++        if (!mailto.isEmpty()) {
++            composeMail(engine, mailto);
++        }
+ 
+         QObject::connect(&service, &KDBusService::activateRequested, &engine, [&engine](const QStringList &arguments, const QString & /*workingDirectory*/) {
+             if (requestedMessageId(arguments) > 0) {
+                 showMessage(engine, requestedMessageId(arguments));
+                 return;
+             }
++            if (const auto mailto = requestedMailto(arguments); !mailto.isEmpty()) {
++                composeMail(engine, mailto);
++                return;
++            }
+             const auto rootObjects = engine.rootObjects();
+             for (auto obj : rootObjects) {
+                 auto view = qobject_cast<QQuickWindow *>(obj);
+diff --git a/src/mail/org.kde.merkuro.mail.desktop b/src/mail/org.kde.merkuro.mail.desktop
+index e3ab990dea1dff4615d7520fa17eb8ea848e6b8b..952855cd70dc540354c16e9126d6a838b9410eef 100755
+--- a/src/mail/org.kde.merkuro.mail.desktop
++++ b/src/mail/org.kde.merkuro.mail.desktop
+@@ -119,6 +119,7 @@ Comment[zh_CN]=使用 Merkuro Mail 管理你的电子邮件
+ Comment[zh_TW]=用 Merkuro 郵件管理您的電子郵件
+ Type=Application
+ Exec=merkuro-mail %U
++MimeType=x-scheme-handler/mailto;
+ Categories=Qt;KDE;Office;Email;
+ Keywords=email;mail;mail client;
+ Keywords[ar]=بريد إلكتروني;بريد;عميل بريد;برنامج بريد;
+diff --git a/src/mail/qml/MailComposer.qml b/src/mail/qml/MailComposer.qml
+index 4d73f37f77a501c6ed15da1f73c01a0aa77cd80a..6bab337f75c4b27c914a1abe6cfbab9354264699 100644
+--- a/src/mail/qml/MailComposer.qml
++++ b/src/mail/qml/MailComposer.qml
+@@ -37,6 +37,7 @@ Kirigami.ScrollablePage {
+ 
+     property string initialTo: ""
+     property string initialCc: ""
++    property string initialBcc: ""
+     property string initialSubject: ""
+     property string initialBody: ""
+     property string insertedSignature: ""
+@@ -150,7 +151,7 @@ Kirigami.ScrollablePage {
+                 }
+             }
+         } else {
+-            mailClient.headerModel.setRecipients([mailComposition.initialTo], [mailComposition.initialCc], [], []);
++            mailClient.headerModel.setRecipients([mailComposition.initialTo], [mailComposition.initialCc], [mailComposition.initialBcc], []);
+             mailComposition.updateSignature();
+         }
+         mailClient.captureInitialDraft(identity.currentValue ?? 0, subjectText.text, mailContent.text);
+diff --git a/src/mail/qml/app/Main.qml b/src/mail/qml/app/Main.qml
+index d9f7a4e2e8de29baf28d9cd3ca718e0e671c0f5b..f344dbb516e63c35b2b2d95a7a5d912ab1f9fef8 100644
+--- a/src/mail/qml/app/Main.qml
++++ b/src/mail/qml/app/Main.qml
+@@ -21,6 +21,16 @@ BaseApplication {
+         });
+     }
+ 
++    function composeMail(to: string, cc: string, bcc: string, subject: string, body: string): void {
++        root.pageStack.pushDialogLayer(Qt.createComponent("org.kde.merkuro.mail", "MailComposer"), {
++            initialTo: to,
++            initialCc: cc,
++            initialBcc: bcc,
++            initialSubject: subject,
++            initialBody: body,
++        });
++    }
++
+     Component {
+         id: conversationViewerComponent
+         ConversationViewer {}
+

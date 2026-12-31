@@ -1,0 +1,83 @@
+From 12ac0fc90b5a84f45bba77186e4844d55799edab Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Thu, 24 Dec 2026 20:08:12 +0000
+Subject: [PATCH] backends/kwayland: drop the output devices when the compositor goes away
+
+After KWin restarted, the old compositor's outputs never got a removed
+event, so they stayed in the config next to the new ones and an
+unplugged monitor still counted as connected. Now they are dropped.
+
+BUG: 485204
+---
+diff --git a/backends/kwayland/waylandconfig.cpp b/backends/kwayland/waylandconfig.cpp
+index 4cb0002720663cb037995f185227d35392589705..9a5f8ac68d637f78ee055c974ce7a717be660dd5 100644
+--- a/backends/kwayland/waylandconfig.cpp
++++ b/backends/kwayland/waylandconfig.cpp
+@@ -38,7 +38,6 @@ WaylandConfig::WaylandConfig(QObject *parent)
+     , m_tabletModeAvailable(false)
+     , m_tabletModeEngaged(false)
+ {
+-    connect(m_outputManagement.get(), &WaylandOutputManagement::activeChanged, this, &WaylandConfig::handleActiveChanged);
+     connect(m_outputRegistry.get(), &WaylandOutputDeviceRegistry::outputAdded, this, &WaylandConfig::addOutput);
+     connect(m_outputRegistry.get(), &WaylandOutputDeviceRegistry::outputRemoved, this, &WaylandConfig::removeOutput);
+ 
+@@ -100,21 +99,6 @@ void WaylandConfig::unblockSignals()
+     m_blockSignals = false;
+ }
+ 
+-void WaylandConfig::handleActiveChanged()
+-{
+-    if (m_outputManagement->isActive()) {
+-        return;
+-    }
+-
+-    // the compositor went away, clean up all the resources
+-    m_initializingOutputs.clear();
+-    m_screen->setOutputs({});
+-
+-    if (!m_blockSignals) {
+-        Q_EMIT configChanged();
+-    }
+-}
+-
+ void WaylandConfig::addOutput(WaylandOutputDevice *output)
+ {
+     qCDebug(KSCREEN_WAYLAND) << "adding output" << output;
+diff --git a/backends/kwayland/waylandconfig.h b/backends/kwayland/waylandconfig.h
+index fd6cff787eebbe01e960d8cf79a8e05f3a234517..a4ef4e4755500df886b3cd81c0c1b900b7124ea9 100644
+--- a/backends/kwayland/waylandconfig.h
++++ b/backends/kwayland/waylandconfig.h
+@@ -41,8 +41,6 @@ Q_SIGNALS:
+     void configFailed(const QString &reason);
+ 
+ private:
+-    void handleActiveChanged();
+-
+     void initKWinTabletMode();
+ 
+     void addOutput(WaylandOutputDevice *output);
+diff --git a/backends/kwayland/waylandoutputdevice.cpp b/backends/kwayland/waylandoutputdevice.cpp
+index 6a660bbfacbc3e5c33712ad4cf716b140c7ea054..319c3b5d52fd7db6b62e38c4b7356abeca346f8a 100644
+--- a/backends/kwayland/waylandoutputdevice.cpp
++++ b/backends/kwayland/waylandoutputdevice.cpp
+@@ -25,6 +25,19 @@ using namespace KScreen;
+ WaylandOutputDeviceRegistry::WaylandOutputDeviceRegistry()
+     : QWaylandClientExtensionTemplate<WaylandOutputDeviceRegistry>(27)
+ {
++    connect(this, &WaylandOutputDeviceRegistry::activeChanged, this, [this]() {
++        if (isActive()) {
++            return;
++        }
++
++        // The compositor went away and took the output devices with it, they will never
++        // send the removed event. Drop them so they don't linger next to the new ones
++        // announced after reconnecting.
++        const auto outputDevices = std::move(m_outputDevices);
++        for (const auto &outputDevice : outputDevices) {
++            Q_EMIT outputRemoved(outputDevice.get());
++        }
++    });
+     initialize();
+ }
+ 
+

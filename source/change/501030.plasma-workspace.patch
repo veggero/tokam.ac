@@ -1,0 +1,268 @@
+From baab7258bf3337332a83ace65727cf091140a233 Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Fri, 25 Dec 2026 18:19:11 +0000
+Subject: [PATCH] klipper: keep history off disk when it is not saved across sessions
+
+With "Save history across desktop sessions" off, every copied text still
+went into the on-disk database, its WAL and the data folder. Use an
+in-memory database and a data folder in the runtime directory instead.
+
+BUG: 501030
+---
+diff --git a/klipper/autotests/historymodeltest.cpp b/klipper/autotests/historymodeltest.cpp
+index cd90b3c12960bde928a87602868cb0c1bf9921d1..c7c9bb669655b9fa2f7f4a3e445ddc793aa1455b 100644
+--- a/klipper/autotests/historymodeltest.cpp
++++ b/klipper/autotests/historymodeltest.cpp
+@@ -17,6 +17,7 @@
+ #include <QMimeData>
+ #include <QSignalSpy>
+ #include <QStandardPaths>
++#include <QTemporaryDir>
+ #include <QTest>
+ 
+ #include <KConfigGroup>
+@@ -71,6 +72,7 @@ class HistoryModelTest : public QObject
+     Q_OBJECT
+ private:
+     static void writeSetting(const QString &key, bool value);
++    QTemporaryDir m_runtimeDir;
+ 
+ private Q_SLOTS:
+     void initTestCase();
+@@ -108,6 +110,7 @@ void HistoryModelTest::writeSetting(const QString &key, bool value)
+ void HistoryModelTest::initTestCase()
+ {
+     QStandardPaths::setTestModeEnabled(true);
++    qputenv("XDG_RUNTIME_DIR", QFile::encodeName(m_runtimeDir.path()));
+ }
+ 
+ void HistoryModelTest::testSetMaxSize()
+@@ -316,19 +319,22 @@ void HistoryModelTest::testKeepClipboardContents()
+     {
+         std::shared_ptr<HistoryModel> history = HistoryModel::self();
+         QCOMPARE(history->rowCount(), 0);
+-        dataDir.refresh();
+-        QVERIFY(dataDir.exists());
+-        QCOMPARE(dataDir.entryList(QDir::NoDotAndDotDot).size(), 0);
++        QDir runtimeDataDir(QStandardPaths::writableLocation(QStandardPaths::RuntimeLocation) + u"/klipper/data");
++        QVERIFY(runtimeDataDir.exists());
++        QCOMPARE(runtimeDataDir.entryList(QDir::NoDotAndDotDot).size(), 0);
+ 
+         QVERIFY(history->insert(QStringLiteral("foobar")));
+         QCOMPARE(history->rowCount(), 1);
+         QCOMPARE(history->pendingJobs(), 1);
+         QTRY_COMPARE(history->pendingJobs(), 0);
++        runtimeDataDir.refresh();
++        qDebug() << runtimeDataDir.entryList();
++        QCOMPARE(runtimeDataDir.entryList().size(), 3); // QList(".", "..", "8843d7f92416211de9ebb963ff4ce28125932878")
+         dataDir.refresh();
+-        qDebug() << dataDir.entryList();
+-        QCOMPARE(dataDir.entryList().size(), 3); // QList(".", "..", "8843d7f92416211de9ebb963ff4ce28125932878")
++        QVERIFY(!dataDir.exists());
+ 
+         setKeepClipboardContents(true);
++        QCOMPARE(history->rowCount(), 1);
+     }
+ 
+     qDebug() << "Stage 4";
+diff --git a/klipper/historymodel.cpp b/klipper/historymodel.cpp
+index 52c82b14bf0cf9a54cff26ee016607d2580446f6..473e0e56b3f804920718cbd72dffb47a87bfe99f 100644
+--- a/klipper/historymodel.cpp
++++ b/klipper/historymodel.cpp
+@@ -9,6 +9,7 @@
+ 
+ #include <algorithm>
+ #include <chrono>
++#include <filesystem>
+ #include <zlib.h>
+ 
+ #include <QAction>
+@@ -179,6 +180,29 @@ QString computeUuid(const QString &text)
+     data.setText(text);
+     return Utils::computeUuid(&data);
+ }
++
++// don't use "appdata", klipper is also a kicker applet
++QString diskDatabaseName()
++{
++    if (qEnvironmentVariableIsSet("KLIPPER_DATABASE")) {
++        return qEnvironmentVariable("KLIPPER_DATABASE");
++    }
++    return QStandardPaths::writableLocation(QStandardPaths::GenericDataLocation) + u"/klipper/history3.sqlite";
++}
++
++QString diskDatabaseFolder()
++{
++    return QFileInfo(diskDatabaseName()).absoluteDir().absolutePath();
++}
++
++void removeDiskHistory()
++{
++    const QString databaseName = diskDatabaseName();
++    for (const QString &suffix : {u""_s, u"-wal"_s, u"-shm"_s}) {
++        QFile::remove(databaseName + suffix);
++    }
++    QDir(diskDatabaseFolder() + u"/data").removeRecursively();
++}
+ }
+ 
+ std::shared_ptr<HistoryModel> HistoryModel::self()
+@@ -278,7 +302,6 @@ HistoryModel::~HistoryModel()
+ {
+     if (!m_bKeepContents) {
+         m_db.close();
+-        QFile(m_db.databaseName()).remove();
+         QDir(m_dbFolder + u"/data").removeRecursively();
+     }
+ }
+@@ -924,25 +947,25 @@ bool HistoryModel::insert(const QString &text)
+ bool HistoryModel::loadHistory()
+ {
+     constexpr const char *failedLoadWarning = "Failed to load history resource. Clipboard history cannot be read.";
+-    // don't use "appdata", klipper is also a kicker applet
+-    if (qEnvironmentVariableIsSet("KLIPPER_DATABASE")) {
+-        m_dbFolder = QFileInfo(qEnvironmentVariable("KLIPPER_DATABASE")).absoluteDir().absolutePath();
+-    } else {
+-        m_dbFolder = QStandardPaths::writableLocation(QStandardPaths::GenericDataLocation) + u"/klipper";
+-    }
++    // When the history is not kept across sessions, nothing must be written to disk
++    const QString databaseName = m_bKeepContents ? diskDatabaseName() : u":memory:"_s;
++    m_dbFolder = m_bKeepContents ? diskDatabaseFolder() : QStandardPaths::writableLocation(QStandardPaths::RuntimeLocation) + u"/klipper";
++    m_clip->setDatabaseFolder(m_dbFolder);
+     QDir dataDir(m_dbFolder + u"/data");
+     dataDir.mkpath(dataDir.absolutePath());
+ 
+     // Try to reuse the previous connection
+-    m_db = QSqlDatabase::database(u"klipper"_s);
++    m_db = QSqlDatabase::database(u"klipper"_s, false);
+     if (!m_db.isValid()) [[likely]] {
+         m_db = QSqlDatabase::addDatabase(u"QSQLITE"_s, u"klipper"_s);
+         m_db.setHostName(u"localhost"_s);
+-        if (qEnvironmentVariableIsSet("KLIPPER_DATABASE")) {
+-            m_db.setDatabaseName(qEnvironmentVariable("KLIPPER_DATABASE"));
+-        } else {
+-            m_db.setDatabaseName(m_dbFolder + u"/history3.sqlite");
+-        }
++    }
++    if (m_db.databaseName() != databaseName) {
++        m_db.close();
++        m_db.setDatabaseName(databaseName);
++    }
++    if (!m_bKeepContents) {
++        removeDiskHistory();
+     }
+     if (!m_db.isOpen() && !m_db.open()) {
+         qCWarning(KLIPPER_LOG) << failedLoadWarning << m_db.lastError().text();
+@@ -1035,6 +1058,7 @@ void HistoryModel::loadSettings()
+     m_bNoNullClipboard = KlipperSettings::preventEmptyClipboard();
+     m_bSaveSelection = KlipperSettings::saveSelection();
+     m_bSaveKeyboardSelection = KlipperSettings::saveKeyboardSelection();
++    const bool keepContentsChanged = m_db.isOpen() && m_bKeepContents != KlipperSettings::keepClipboardContents();
+     m_bKeepContents = KlipperSettings::keepClipboardContents();
+     m_bSynchronize = KlipperSettings::syncClipboards();
+     m_bActionOnSelection = KlipperSettings::actionOnSelection();
+@@ -1074,6 +1098,25 @@ void HistoryModel::loadSettings()
+     if (!m_bKeepContents) {
+         clear();
+     }
++
++    if (keepContentsChanged) {
++        if (m_bKeepContents) {
++            // Move the history of this session from memory to disk
++            removeDiskHistory();
++            QDir().mkpath(diskDatabaseFolder());
++            QSqlQuery query(m_db);
++            query.prepare(u"VACUUM INTO ?"_s);
++            query.addBindValue(diskDatabaseName());
++            query.exec();
++            std::error_code error;
++            std::filesystem::copy(QFile::encodeName(m_dbFolder + u"/data").toStdString(),
++                                  QFile::encodeName(diskDatabaseFolder() + u"/data").toStdString(),
++                                  std::filesystem::copy_options::recursive,
++                                  error);
++            QDir(m_dbFolder + u"/data").removeRecursively();
++        }
++        loadHistory();
++    }
+ }
+ 
+ bool HistoryModel::tracksBothBuffers() const
+diff --git a/klipper/systemclipboard.cpp b/klipper/systemclipboard.cpp
+index c1e55b7d8a5cf871d4a436207223e5c390aaec07..d450c6b7d20f97b674e7a36cb215e7c6af4caf53 100644
+--- a/klipper/systemclipboard.cpp
++++ b/klipper/systemclipboard.cpp
+@@ -51,7 +51,7 @@ class DatabaseRecordToMimeDataJob : public KCompositeJob
+     Q_OBJECT
+ 
+ public:
+-    explicit DatabaseRecordToMimeDataJob(QObject *parent, const std::shared_ptr<const HistoryItem> &data);
++    explicit DatabaseRecordToMimeDataJob(QObject *parent, const std::shared_ptr<const HistoryItem> &data, const QString &databaseFolder);
+     ~DatabaseRecordToMimeDataJob() override;
+ 
+     void start() override;
+@@ -61,12 +61,14 @@ private:
+     void slotResult(KJob *job) override;
+ 
+     QString m_uuid;
++    QString m_databaseFolder;
+     QMap<qsizetype /*index*/, std::pair<QString /*type*/, QByteArray /*data*/>> m_mimeDataStore;
+ };
+ 
+-DatabaseRecordToMimeDataJob::DatabaseRecordToMimeDataJob(QObject *parent, const std::shared_ptr<const HistoryItem> &data)
++DatabaseRecordToMimeDataJob::DatabaseRecordToMimeDataJob(QObject *parent, const std::shared_ptr<const HistoryItem> &data, const QString &databaseFolder)
+     : KCompositeJob(parent)
+     , m_uuid(data->uuid())
++    , m_databaseFolder(databaseFolder)
+ {
+ }
+ 
+@@ -91,7 +93,7 @@ void DatabaseRecordToMimeDataJob::start()
+         if (mimeType.isEmpty() || dataUuid.isEmpty()) {
+             continue;
+         }
+-        const QString dataPath = QStandardPaths::writableLocation(QStandardPaths::GenericDataLocation) + u"/klipper/data/" + m_uuid + u'/' + dataUuid;
++        const QString dataPath = m_databaseFolder + u"/data/" + m_uuid + u'/' + dataUuid;
+         auto job = KIO::open(QUrl::fromLocalFile(dataPath), QIODevice::ReadOnly);
+         connect(job, &KIO::FileJob::open, this, [this, job, mimeType, rowId] {
+             connect(job, &KIO::FileJob::data, this, [this, job, mimeType, rowId](KJob *, const QByteArray &data) {
+@@ -241,6 +243,11 @@ void SystemClipboard::clear(SelectionMode mode)
+     setUuid(mode, QString());
+ }
+ 
++void SystemClipboard::setDatabaseFolder(const QString &folder)
++{
++    m_databaseFolder = folder;
++}
++
+ void SystemClipboard::setMimeData(const HistoryItemConstPtr &data, SelectionMode mode, ClipboardUpdateReason updateReason)
+ {
+     Q_ASSERT((mode & 1) == 0); // Warn if trying to pass a boolean as a mode.
+@@ -248,7 +255,7 @@ void SystemClipboard::setMimeData(const HistoryItemConstPtr &data, SelectionMode
+         return;
+     }
+ 
+-    auto job = new DatabaseRecordToMimeDataJob(this, data);
++    auto job = new DatabaseRecordToMimeDataJob(this, data, m_databaseFolder);
+     connect(job, &KJob::finished, this, [this, job, mode, updateReason, uuid = data->uuid()] {
+         setMimeDataInternal(mode & Selection ? job->mimeData() : nullptr, mode & Clipboard ? job->mimeData() : nullptr, uuid, updateReason);
+     });
+diff --git a/klipper/systemclipboard.h b/klipper/systemclipboard.h
+index cb6b598aa657ae2c6d19ecb12bec4bfef3da4dfa..21d3b651ebbca6a2dc31cf367af42af6b01eee75 100644
+--- a/klipper/systemclipboard.h
++++ b/klipper/systemclipboard.h
+@@ -100,6 +100,8 @@ public:
+      */
+     QString uuid(QClipboard::Mode mode);
+ 
++    void setDatabaseFolder(const QString &folder);
++
+ Q_SIGNALS:
+     // Only emitted when data is valid
+     void newClipData(QClipboard::Mode mode, const QMimeData *data);
+@@ -137,4 +139,5 @@ private:
+     int m_pendingJobs = 0;
+     std::optional<QString> m_selectionUuid;
+     std::optional<QString> m_clipboardUuid;
++    QString m_databaseFolder;
+ };
+

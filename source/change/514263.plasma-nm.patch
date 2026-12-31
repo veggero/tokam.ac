@@ -1,0 +1,719 @@
+From 6330b7eb1919acd022ec310f1cfc40d1d65939ad Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Sat, 21 Nov 2026 20:32:28 +0000
+Subject: [PATCH] openconnect: allow user certificates from smart cards and tokens
+
+Both OpenConnect editors dropped PKCS#11 certificate URIs on saving and
+could only pick certificate files. Keep pkcs11: URIs as they are and add
+a button that lists the certificates on tokens, searched in a thread.
+
+BUG: 514263
+---
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 862bd5c27d302995ac5e59bdfeca7eec2e44b972..11feab95c66f26225fa772bd397f6dbb852029d1 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -34,6 +34,7 @@ include(FeatureSummary)
+ include(GenerateExportHeader)
+ 
+ find_package(Qt6 ${QT_MIN_VERSION} CONFIG REQUIRED COMPONENTS
++    Concurrent
+     Core
+     DBus
+     Gui
+@@ -45,6 +46,7 @@ find_package(Qt6 ${QT_MIN_VERSION} CONFIG REQUIRED COMPONENTS
+ find_package(Qt6Keychain 0.16.0 CONFIG REQUIRED)
+ 
+ find_package(PkgConfig REQUIRED)
++pkg_check_modules(P11KIT IMPORTED_TARGET p11-kit-1)
+ 
+ if(BUILD_OPENCONNECT)
+     pkg_check_modules(OPENCONNECT IMPORTED_TARGET openconnect>=3.99)
+diff --git a/libs/editor/CMakeLists.txt b/libs/editor/CMakeLists.txt
+index e3002fe8ab9cc991b6f2181aaa6e69a360b457bb..e92152986c6b3479478d051cd5424a2231463cdc 100644
+--- a/libs/editor/CMakeLists.txt
++++ b/libs/editor/CMakeLists.txt
+@@ -100,6 +100,8 @@ set(plasmanm_editor_SRCS
+     mobileproviders.h
+     interfacenamevalidator.cpp
+     interfacenamevalidator.h
++    tokencertificates.cpp
++    tokencertificates.h
+ )
+ 
+ ki18n_wrap_ui(plasmanm_editor_SRCS
+@@ -161,12 +163,18 @@ PRIVATE
+     KF6::KIOWidgets
+     KF6::Notifications
+     KF6::Solid
++    Qt::Concurrent
+     Qt::DBus
+     Qt::Network
+     OpenSSL::Crypto
+     Qt6Keychain::Qt6Keychain
+ )
+ 
++if(TARGET PkgConfig::P11KIT)
++    target_compile_definitions(plasmanm_editor PRIVATE HAVE_P11KIT)
++    target_link_libraries(plasmanm_editor PRIVATE PkgConfig::P11KIT)
++endif()
++
+ target_compile_definitions(plasmanm_editor PRIVATE BROADBANDPROVIDER_DATABASE=\"${BROADBANDPROVIDER_DATABASE}\")
+ 
+ install(TARGETS plasmanm_editor ${KDE_INSTALL_TARGETS_DEFAULT_ARGS})
+diff --git a/libs/editor/tokencertificates.cpp b/libs/editor/tokencertificates.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..69abdd2f80447286847c7aee7d5dfdc50f6c4fef
+--- /dev/null
++++ b/libs/editor/tokencertificates.cpp
+@@ -0,0 +1,133 @@
++/*
++    SPDX-FileCopyrightText: 2026 Niccolò Venerandi <niccolo@venerandi.com>
++
++    SPDX-License-Identifier: LGPL-2.1-only OR LGPL-3.0-only OR LicenseRef-KDE-Accepted-LGPL
++*/
++
++#include "tokencertificates.h"
++
++#include <KLocalizedString>
++
++#include <QtConcurrentRun>
++
++#ifdef HAVE_P11KIT
++#include <p11-kit/p11-kit.h>
++#include <p11-kit/uri.h>
++#endif
++
++#ifdef HAVE_P11KIT
++static QByteArray objectAttribute(CK_FUNCTION_LIST *module, CK_SESSION_HANDLE session, CK_OBJECT_HANDLE object, CK_ATTRIBUTE_TYPE type)
++{
++    CK_ATTRIBUTE attribute = {type, nullptr, 0};
++    if (module->C_GetAttributeValue(session, object, &attribute, 1) != CKR_OK || attribute.ulValueLen == CK_UNAVAILABLE_INFORMATION) {
++        return {};
++    }
++    QByteArray value(attribute.ulValueLen, '\0');
++    attribute.pValue = value.data();
++    if (module->C_GetAttributeValue(session, object, &attribute, 1) != CKR_OK) {
++        return {};
++    }
++    return value;
++}
++
++static QList<TokenCertificates::Certificate> tokenCertificates()
++{
++    QList<TokenCertificates::Certificate> certificates;
++
++    CK_FUNCTION_LIST **modules = p11_kit_modules_load_and_initialize(0);
++    if (!modules) {
++        return certificates;
++    }
++
++    for (CK_FUNCTION_LIST **it = modules; *it; ++it) {
++        CK_FUNCTION_LIST *module = *it;
++        // Trust modules only hold the system's certificate authorities
++        if (p11_kit_module_get_flags(module) & P11_KIT_MODULE_TRUSTED) {
++            continue;
++        }
++
++        CK_ULONG slotCount = 0;
++        if (module->C_GetSlotList(CK_TRUE, nullptr, &slotCount) != CKR_OK || !slotCount) {
++            continue;
++        }
++        QList<CK_SLOT_ID> slotIds(slotCount);
++        if (module->C_GetSlotList(CK_TRUE, slotIds.data(), &slotCount) != CKR_OK) {
++            continue;
++        }
++
++        for (CK_ULONG i = 0; i < slotCount; ++i) {
++            CK_TOKEN_INFO tokenInfo;
++            CK_SESSION_HANDLE session;
++            if (module->C_GetTokenInfo(slotIds[i], &tokenInfo) != CKR_OK
++                || module->C_OpenSession(slotIds[i], CKF_SERIAL_SESSION, nullptr, nullptr, &session) != CKR_OK) {
++                continue;
++            }
++            const QString tokenLabel = QString::fromUtf8(reinterpret_cast<const char *>(tokenInfo.label), sizeof(tokenInfo.label)).trimmed();
++
++            CK_OBJECT_CLASS certificateClass = CKO_CERTIFICATE;
++            CK_ATTRIBUTE classAttribute = {CKA_CLASS, &certificateClass, sizeof(certificateClass)};
++            if (module->C_FindObjectsInit(session, &classAttribute, 1) == CKR_OK) {
++                CK_OBJECT_HANDLE object;
++                CK_ULONG count;
++                while (module->C_FindObjects(session, &object, 1, &count) == CKR_OK && count == 1) {
++                    QByteArray label = objectAttribute(module, session, object, CKA_LABEL);
++                    QByteArray id = objectAttribute(module, session, object, CKA_ID);
++
++                    P11KitUri *uri = p11_kit_uri_new();
++                    *p11_kit_uri_get_token_info(uri) = tokenInfo;
++                    p11_kit_uri_set_attribute(uri, &classAttribute);
++                    if (!label.isEmpty()) {
++                        CK_ATTRIBUTE labelAttribute = {CKA_LABEL, label.data(), static_cast<CK_ULONG>(label.size())};
++                        p11_kit_uri_set_attribute(uri, &labelAttribute);
++                    }
++                    if (!id.isEmpty()) {
++                        CK_ATTRIBUTE idAttribute = {CKA_ID, id.data(), static_cast<CK_ULONG>(id.size())};
++                        p11_kit_uri_set_attribute(uri, &idAttribute);
++                    }
++
++                    char *uriString = nullptr;
++                    if (p11_kit_uri_format(uri, P11_KIT_URI_FOR_OBJECT_ON_TOKEN, &uriString) == P11_KIT_URI_OK) {
++                        certificates.append({QString::fromUtf8(label), tokenLabel, QString::fromUtf8(uriString)});
++                        free(uriString);
++                    }
++                    p11_kit_uri_free(uri);
++                }
++                module->C_FindObjectsFinal(session);
++            }
++            module->C_CloseSession(session);
++        }
++    }
++
++    p11_kit_modules_finalize_and_release(modules);
++    return certificates;
++}
++#endif
++
++bool TokenCertificates::isSupported()
++{
++#ifdef HAVE_P11KIT
++    return true;
++#else
++    return false;
++#endif
++}
++
++bool TokenCertificates::isUri(const QString &location)
++{
++    return location.startsWith(QLatin1String("pkcs11:"));
++}
++
++QFuture<QList<TokenCertificates::Certificate>> TokenCertificates::find()
++{
++#ifdef HAVE_P11KIT
++    return QtConcurrent::run(tokenCertificates);
++#else
++    return QtFuture::makeReadyValueFuture(QList<Certificate>());
++#endif
++}
++
++QString TokenCertificates::displayName(const Certificate &certificate)
++{
++    const QString name = certificate.label.isEmpty() ? i18n("Unnamed certificate") : certificate.label;
++    return i18nc("@item certificate name (smart card or token name)", "%1 (%2)", name, certificate.tokenLabel);
++}
+diff --git a/libs/editor/tokencertificates.h b/libs/editor/tokencertificates.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..f2bd8fb5282e34f99fd21b0c7bcbcd268bb5502d
+--- /dev/null
++++ b/libs/editor/tokencertificates.h
+@@ -0,0 +1,38 @@
++/*
++    SPDX-FileCopyrightText: 2026 Niccolò Venerandi <niccolo@venerandi.com>
++
++    SPDX-License-Identifier: LGPL-2.1-only OR LGPL-3.0-only OR LicenseRef-KDE-Accepted-LGPL
++*/
++
++#ifndef PLASMA_NM_TOKEN_CERTIFICATES_H
++#define PLASMA_NM_TOKEN_CERTIFICATES_H
++
++#include "plasmanm_editor_export.h"
++
++#include <QFuture>
++#include <QList>
++#include <QString>
++
++class PLASMANM_EDITOR_EXPORT TokenCertificates
++{
++public:
++    struct Certificate {
++        QString label;
++        QString tokenLabel;
++        QString uri;
++    };
++
++    // Whether certificates on smart cards and security tokens can be listed
++    static bool isSupported();
++
++    // Whether a certificate or key location is a PKCS#11 URI rather than a file
++    static bool isUri(const QString &location);
++
++    // Lists the certificates on smart cards and security tokens in a worker thread,
++    // since loading the PKCS#11 modules can take a long time
++    static QFuture<QList<Certificate>> find();
++
++    static QString displayName(const Certificate &certificate);
++};
++
++#endif // PLASMA_NM_TOKEN_CERTIFICATES_H
+diff --git a/libs/editorqml/CMakeLists.txt b/libs/editorqml/CMakeLists.txt
+index 3597582d66623b2806d2e53ad40ff88bf337931a..9ad0b386c11e685f001e4baa8d8c5ab3c787d717 100644
+--- a/libs/editorqml/CMakeLists.txt
++++ b/libs/editorqml/CMakeLists.txt
+@@ -208,6 +208,7 @@ set(QML_SRCS
+   # openconnect vpn
+   qml/vpn/openconnect/Openconnect.qml
+   qml/vpn/openconnect/OpenconnectToken.qml
++  qml/vpn/openconnect/OpenconnectTokenCertificate.qml
+   qml/vpn/openconnect/OpenconnectWebAuth.qml
+ 
+   # openvpn vpn
+@@ -272,6 +273,7 @@ target_link_libraries(plasmanm_editorqml
+           OpenSSL::Crypto
+           Qt6Keychain::Qt6Keychain
+           KF6::I18n
++          plasmanm_editor
+           plasmanm_internal
+ )
+  
+diff --git a/libs/editorqml/qml/vpn/openconnect/Openconnect.qml b/libs/editorqml/qml/vpn/openconnect/Openconnect.qml
+index 1e02efddbb21316e7b27581eda7e2b84430fdc02..12f1a8b2664e6cbb8c680c2f3ff4a08a76401936 100644
+--- a/libs/editorqml/qml/vpn/openconnect/Openconnect.qml
++++ b/libs/editorqml/qml/vpn/openconnect/Openconnect.qml
+@@ -205,6 +205,17 @@ ColumnLayout {
+                 icon.name: "document-open"
+                 onClicked: userCertDialog.open()
+             }
++
++            QQC2.Button {
++                visible: root.setting.tokenCertificatesSupported
++                icon.name: "view-certificate"
++
++                QQC2.ToolTip.text: i18n("Select a certificate from a smart card or security token")
++                QQC2.ToolTip.visible: hovered
++                QQC2.ToolTip.delay: Kirigami.Units.toolTipDelay
++
++                onClicked: tokenCertificateDialog.open()
++            }
+         }
+ 
+         RowLayout {
+@@ -268,6 +279,12 @@ ColumnLayout {
+         setting: root.setting
+     }
+ 
++    OpenconnectTokenCertificate {
++        id: tokenCertificateDialog
++
++        setting: root.setting
++    }
++
+     FileDialog {
+         id: caCertDialog
+ 
+diff --git a/libs/editorqml/qml/vpn/openconnect/OpenconnectTokenCertificate.qml b/libs/editorqml/qml/vpn/openconnect/OpenconnectTokenCertificate.qml
+new file mode 100644
+index 0000000000000000000000000000000000000000..3cb0e572fa8b0b9e9c2ed20cb1dcfdb719f3431c
+--- /dev/null
++++ b/libs/editorqml/qml/vpn/openconnect/OpenconnectTokenCertificate.qml
+@@ -0,0 +1,98 @@
++/*
++    SPDX-FileCopyrightText: 2026 Niccolò Venerandi <niccolo@venerandi.com>
++
++    SPDX-License-Identifier: LGPL-2.1-only OR LGPL-3.0-only OR LicenseRef-KDE-Accepted-LGPL
++*/
++
++import QtQuick
++import QtQuick.Controls as QQC2
++import QtQuick.Layouts
++import org.kde.kirigami as Kirigami
++
++Kirigami.Dialog {
++    id: dialog
++
++    required property var setting
++
++    property var certificates: []
++
++    parent: QQC2.Overlay.overlay
++
++    title: i18nc("@title:window", "Select Certificate")
++
++    standardButtons: Kirigami.Dialog.Ok | Kirigami.Dialog.Cancel
++
++    preferredWidth: Kirigami.Units.gridUnit * 28
++
++    Component.onCompleted: {
++        const okButton = dialog.standardButton(Kirigami.Dialog.Ok);
++        if (okButton) {
++            okButton.enabled = Qt.binding(() => certificateList.currentIndex >= 0);
++        }
++    }
++
++    onOpened: {
++        dialog.certificates = [];
++        dialog.setting.findTokenCertificates();
++    }
++
++    onAccepted: {
++        if (certificateList.currentIndex < 0) {
++            return;
++        }
++
++        // OpenConnect finds the private key next to the certificate on the token
++        dialog.setting.userCert = dialog.certificates[certificateList.currentIndex].uri;
++        dialog.setting.userKey = "";
++    }
++
++    Connections {
++        target: dialog.setting
++
++        function onTokenCertificatesFound(certificates) {
++            dialog.certificates = certificates;
++            certificateList.currentIndex = certificates.length > 0 ? 0 : -1;
++        }
++    }
++
++    ListView {
++        id: certificateList
++
++        implicitHeight: Kirigami.Units.gridUnit * 10
++
++        clip: true
++        currentIndex: -1
++        model: dialog.certificates
++
++        delegate: QQC2.ItemDelegate {
++            required property int index
++            required property var modelData
++
++            width: ListView.view.width
++
++            text: modelData.name
++            highlighted: ListView.isCurrentItem
++
++            onClicked: certificateList.currentIndex = index
++            onDoubleClicked: {
++                certificateList.currentIndex = index;
++                dialog.accept();
++            }
++        }
++
++        QQC2.BusyIndicator {
++            anchors.centerIn: parent
++
++            visible: dialog.setting.findingTokenCertificates
++            running: visible
++        }
++
++        Kirigami.PlaceholderMessage {
++            anchors.centerIn: parent
++            width: parent.width - Kirigami.Units.gridUnit * 4
++
++            visible: !dialog.setting.findingTokenCertificates && certificateList.count === 0
++            text: i18n("No certificates were found on smart cards or security tokens.")
++        }
++    }
++}
+diff --git a/libs/editorqml/settings/vpn/openconnect/openconnectsetting.cpp b/libs/editorqml/settings/vpn/openconnect/openconnectsetting.cpp
+index 20e757c06f4e43ff638eb9e26e188635eb8fc234..f5ab8dc26a5b513a864f59b088ebbad94bd07438 100644
+--- a/libs/editorqml/settings/vpn/openconnect/openconnectsetting.cpp
++++ b/libs/editorqml/settings/vpn/openconnect/openconnectsetting.cpp
+@@ -7,6 +7,7 @@
+ #include "openconnectsetting.h"
+ 
+ #include "nm-openconnect-service.h"
++#include "tokencertificates.h"
+ 
+ #include <QUrl>
+ 
+@@ -104,12 +105,20 @@ QString flagsFromOption(OpenconnectSetting::PasswordOption option)
+ 
+ QString pathToUrl(const QString &path)
+ {
+-    return path.isEmpty() ? QString() : QUrl::fromLocalFile(path).toString();
++    if (path.isEmpty() || TokenCertificates::isUri(path)) {
++        return path;
++    }
++    return QUrl::fromLocalFile(path).toString();
+ }
+ 
+ QString urlToPath(const QString &url)
+ {
+-    return url.isEmpty() ? QString() : QUrl(url).toLocalFile();
++    // Typed paths and PKCS#11 URIs are kept as they are
++    const QUrl fileUrl(url);
++    if (fileUrl.isRelative() || TokenCertificates::isUri(url)) {
++        return url;
++    }
++    return fileUrl.toLocalFile();
+ }
+ }
+ 
+@@ -492,6 +501,39 @@ void OpenconnectSetting::setPreventInvalidCert(bool prevent)
+     Q_EMIT validChanged();
+ }
+ 
++bool OpenconnectSetting::tokenCertificatesSupported() const
++{
++    return TokenCertificates::isSupported();
++}
++
++bool OpenconnectSetting::findingTokenCertificates() const
++{
++    return m_findingTokenCertificates;
++}
++
++void OpenconnectSetting::findTokenCertificates()
++{
++    if (m_findingTokenCertificates) {
++        return;
++    }
++    m_findingTokenCertificates = true;
++    Q_EMIT findingTokenCertificatesChanged();
++
++    TokenCertificates::find().then(this, [this](const QList<TokenCertificates::Certificate> &certificates) {
++        QVariantList result;
++        for (const TokenCertificates::Certificate &certificate : certificates) {
++            result.append(QVariantMap{
++                {QStringLiteral("name"), TokenCertificates::displayName(certificate)},
++                {QStringLiteral("uri"), certificate.uri},
++            });
++        }
++
++        m_findingTokenCertificates = false;
++        Q_EMIT findingTokenCertificatesChanged();
++        Q_EMIT tokenCertificatesFound(result);
++    });
++}
++
+ OpenconnectSetting::TokenMode OpenconnectSetting::tokenMode() const
+ {
+     return m_tokenMode;
+diff --git a/libs/editorqml/settings/vpn/openconnect/openconnectsetting.h b/libs/editorqml/settings/vpn/openconnect/openconnectsetting.h
+index 31c14dd19b555cdbfdb2820afc5e51a955c9eaf2..4fa94084724a3e743ed9602e0c5cb816a46650d9 100644
+--- a/libs/editorqml/settings/vpn/openconnect/openconnectsetting.h
++++ b/libs/editorqml/settings/vpn/openconnect/openconnectsetting.h
+@@ -39,6 +39,10 @@ class PLASMANM_EDITORQML_EXPORT OpenconnectSetting : public VpnSettingBase
+     Q_PROPERTY(bool useFsid READ useFsid WRITE setUseFsid NOTIFY useFsidChanged)
+     Q_PROPERTY(bool preventInvalidCert READ preventInvalidCert WRITE setPreventInvalidCert NOTIFY preventInvalidCertChanged)
+ 
++    // Certificates on smart cards and security tokens
++    Q_PROPERTY(bool tokenCertificatesSupported READ tokenCertificatesSupported CONSTANT)
++    Q_PROPERTY(bool findingTokenCertificates READ findingTokenCertificates NOTIFY findingTokenCertificatesChanged)
++
+     // Software token, from the separate dialog the button opens
+     Q_PROPERTY(TokenMode tokenMode READ tokenMode WRITE setTokenMode NOTIFY tokenModeChanged)
+     Q_PROPERTY(QString tokenSecret READ tokenSecret WRITE setTokenSecret NOTIFY tokenSecretChanged)
+@@ -141,6 +145,10 @@ public:
+     bool preventInvalidCert() const;
+     void setPreventInvalidCert(bool prevent);
+ 
++    bool tokenCertificatesSupported() const;
++    bool findingTokenCertificates() const;
++    Q_INVOKABLE void findTokenCertificates();
++
+     TokenMode tokenMode() const;
+     void setTokenMode(TokenMode mode);
+ 
+@@ -168,6 +176,9 @@ Q_SIGNALS:
+     void useFsidChanged();
+     void preventInvalidCertChanged();
+ 
++    void findingTokenCertificatesChanged();
++    void tokenCertificatesFound(const QVariantList &certificates);
++
+     void tokenModeChanged();
+     void tokenSecretChanged();
+     void tokenSecretOptionChanged();
+@@ -191,6 +202,7 @@ private:
+     QString m_userKey;
+     bool m_useFsid = false;
+     bool m_preventInvalidCert = false;
++    bool m_findingTokenCertificates = false;
+ 
+     NMStringMap m_originalData;
+ 
+diff --git a/vpn/openconnect/openconnectprop.ui b/vpn/openconnect/openconnectprop.ui
+index 1a7118120f4f188d183c4928eb844df82511d2d3..6e5e40e1fcfc59fcc935965512b2b0f956409167 100644
+--- a/vpn/openconnect/openconnectprop.ui
++++ b/vpn/openconnect/openconnectprop.ui
+@@ -292,13 +292,27 @@
+        </widget>
+       </item>
+       <item row="2" column="1">
+-       <widget class="KUrlRequester" name="leUserCert">
+-        <property name="nameFilters">
+-         <StringList>
+-          <string notr="true">*.pem *.crt *.key</string>
+-         </StringList>
+-        </property>
+-       </widget>
++       <layout class="QHBoxLayout" name="userCertLayout">
++        <item>
++         <widget class="KUrlRequester" name="leUserCert">
++          <property name="nameFilters">
++           <StringList>
++            <string notr="true">*.pem *.crt *.key</string>
++           </StringList>
++          </property>
++         </widget>
++        </item>
++        <item>
++         <widget class="QToolButton" name="buUserCertToken">
++          <property name="toolTip">
++           <string>Select a certificate from a smart card or security token</string>
++          </property>
++          <property name="icon">
++           <iconset theme="view-certificate"/>
++          </property>
++         </widget>
++        </item>
++       </layout>
+       </item>
+       <item row="3" column="0">
+        <widget class="QLabel" name="label_6">
+diff --git a/vpn/openconnect/openconnectwidget.cpp b/vpn/openconnect/openconnectwidget.cpp
+index 1b2c750d69b13749d5f3d86fce5520ae3f3689cc..5a50613c7886c3d952cfb8d6a493a2c59a6b3625 100644
+--- a/vpn/openconnect/openconnectwidget.cpp
++++ b/vpn/openconnect/openconnectwidget.cpp
+@@ -14,9 +14,15 @@
+ #include "ui_openconnecttoken.h"
+ 
+ #include "nm-openconnect-service.h"
++#include "tokencertificates.h"
++
+ #include <QDialogButtonBox>
++#include <QInputDialog>
+ #include <QString>
+ 
++#include <KLocalizedString>
++#include <KMessageBox>
++
+ #include <openconnect.h>
+ 
+ #if !OPENCONNECT_CHECK_VER(2, 1)
+@@ -34,6 +40,25 @@ struct Token {
+     QString tokenSecret;
+ };
+ 
++static void setCertificateLocation(KUrlRequester *requester, const QString &location)
++{
++    // PKCS#11 URIs are not local files, show them as they are
++    if (TokenCertificates::isUri(location)) {
++        requester->setText(location);
++    } else {
++        requester->setUrl(QUrl::fromLocalFile(location));
++    }
++}
++
++static void insertCertificateLocation(NMStringMap &data, const char *key, const KUrlRequester *requester)
++{
++    if (TokenCertificates::isUri(requester->text())) {
++        data.insert(QLatin1String(key), requester->text());
++    } else if (requester->url().isValid()) {
++        data.insert(QLatin1String(key), requester->url().toLocalFile());
++    }
++}
++
+ class OpenconnectSettingWidgetPrivate
+ {
+ public:
+@@ -64,6 +89,8 @@ OpenconnectSettingWidget::OpenconnectSettingWidget(const NetworkManager::VpnSett
+     connect(d->ui.leGateway, &QLineEdit::textChanged, this, &OpenconnectSettingWidget::slotWidgetChanged);
+ 
+     connect(d->ui.buTokens, &QPushButton::clicked, this, &OpenconnectSettingWidget::showTokens);
++    connect(d->ui.buUserCertToken, &QToolButton::clicked, this, &OpenconnectSettingWidget::selectTokenCertificate);
++    d->ui.buUserCertToken->setVisible(TokenCertificates::isSupported());
+ 
+     d->tokenDlg = new QDialog(this);
+     d->tokenUi.setupUi(d->tokenDlg);
+@@ -88,6 +115,7 @@ OpenconnectSettingWidget::OpenconnectSettingWidget(const NetworkManager::VpnSett
+     // Remove these from setting check:
+     // Just popping up the tokenDlg changes nothing
+     disconnect(d->ui.buTokens, &QPushButton::clicked, this, &SettingWidget::settingChanged);
++    disconnect(d->ui.buUserCertToken, &QToolButton::clicked, this, &SettingWidget::settingChanged);
+     // User cancels means nothing should change here
+     disconnect(d->tokenUi.buttonBox->button(QDialogButtonBox::Cancel), &QPushButton::clicked, this, &SettingWidget::settingChanged);
+ 
+@@ -235,10 +263,10 @@ void OpenconnectSettingWidget::loadConfig(const NetworkManager::Setting::Ptr &se
+     d->ui.chkAllowTrojan->setChecked(dataMap[NM_OPENCONNECT_KEY_CSD_ENABLE] == "yes");
+     d->ui.leCsdWrapperScript->setUrl(QUrl::fromLocalFile(dataMap[NM_OPENCONNECT_KEY_CSD_WRAPPER]));
+     d->ui.chkDisableUdp->setChecked(dataMap[NM_OPENCONNECT_KEY_DISABLE_UDP] == "yes");
+-    d->ui.leMcaCert->setUrl(QUrl::fromLocalFile(dataMap[NM_OPENCONNECT_KEY_MCACERT]));
+-    d->ui.leMcaPrivateKey->setUrl(QUrl::fromLocalFile(dataMap[NM_OPENCONNECT_KEY_MCAKEY]));
+-    d->ui.leUserCert->setUrl(QUrl::fromLocalFile(dataMap[NM_OPENCONNECT_KEY_USERCERT]));
+-    d->ui.leUserPrivateKey->setUrl(QUrl::fromLocalFile(dataMap[NM_OPENCONNECT_KEY_PRIVKEY]));
++    setCertificateLocation(d->ui.leMcaCert, dataMap[NM_OPENCONNECT_KEY_MCACERT]);
++    setCertificateLocation(d->ui.leMcaPrivateKey, dataMap[NM_OPENCONNECT_KEY_MCAKEY]);
++    setCertificateLocation(d->ui.leUserCert, dataMap[NM_OPENCONNECT_KEY_USERCERT]);
++    setCertificateLocation(d->ui.leUserPrivateKey, dataMap[NM_OPENCONNECT_KEY_PRIVKEY]);
+     d->ui.chkUseFsid->setChecked(dataMap[NM_OPENCONNECT_KEY_PEM_PASSPHRASE_FSID] == "yes");
+     d->ui.preventInvalidCert->setChecked(dataMap[NM_OPENCONNECT_KEY_PREVENT_INVALID_CERT] == "yes");
+ 
+@@ -359,18 +387,10 @@ QVariantMap OpenconnectSettingWidget::setting() const
+         data.insert(QLatin1String(NM_OPENCONNECT_KEY_CSD_WRAPPER), d->ui.leCsdWrapperScript->url().toLocalFile());
+     }
+     data.insert(QLatin1String(NM_OPENCONNECT_KEY_DISABLE_UDP), d->ui.chkDisableUdp->isChecked() ? "yes" : "no");
+-    if (d->ui.leMcaCert->url().isValid()) {
+-        data.insert(QLatin1String(NM_OPENCONNECT_KEY_MCACERT), d->ui.leMcaCert->url().toLocalFile());
+-    }
+-    if (d->ui.leMcaPrivateKey->url().isValid()) {
+-        data.insert(QLatin1String(NM_OPENCONNECT_KEY_MCAKEY), d->ui.leMcaPrivateKey->url().toLocalFile());
+-    }
+-    if (d->ui.leUserCert->url().isValid()) {
+-        data.insert(QLatin1String(NM_OPENCONNECT_KEY_USERCERT), d->ui.leUserCert->url().toLocalFile());
+-    }
+-    if (d->ui.leUserPrivateKey->url().isValid()) {
+-        data.insert(QLatin1String(NM_OPENCONNECT_KEY_PRIVKEY), d->ui.leUserPrivateKey->url().toLocalFile());
+-    }
++    insertCertificateLocation(data, NM_OPENCONNECT_KEY_MCACERT, d->ui.leMcaCert);
++    insertCertificateLocation(data, NM_OPENCONNECT_KEY_MCAKEY, d->ui.leMcaPrivateKey);
++    insertCertificateLocation(data, NM_OPENCONNECT_KEY_USERCERT, d->ui.leUserCert);
++    insertCertificateLocation(data, NM_OPENCONNECT_KEY_PRIVKEY, d->ui.leUserPrivateKey);
+     data.insert(QLatin1String(NM_OPENCONNECT_KEY_PEM_PASSPHRASE_FSID), d->ui.chkUseFsid->isChecked() ? "yes" : "no");
+     data.insert(QLatin1String(NM_OPENCONNECT_KEY_PREVENT_INVALID_CERT), d->ui.preventInvalidCert->isChecked() ? "yes" : "no");
+ 
+@@ -427,6 +447,41 @@ void OpenconnectSettingWidget::showTokens()
+     d->tokenDlg->show();
+ }
+ 
++void OpenconnectSettingWidget::selectTokenCertificate()
++{
++    Q_D(OpenconnectSettingWidget);
++
++    d->ui.buUserCertToken->setEnabled(false);
++    setCursor(Qt::BusyCursor);
++
++    TokenCertificates::find().then(this, [this](const QList<TokenCertificates::Certificate> &certificates) {
++        Q_D(OpenconnectSettingWidget);
++
++        d->ui.buUserCertToken->setEnabled(true);
++        unsetCursor();
++
++        if (certificates.isEmpty()) {
++            KMessageBox::information(this, i18n("No certificates were found on smart cards or security tokens."));
++            return;
++        }
++
++        QStringList names;
++        for (const TokenCertificates::Certificate &certificate : certificates) {
++            names.append(TokenCertificates::displayName(certificate));
++        }
++
++        bool ok = false;
++        const QString name = QInputDialog::getItem(this, i18nc("@title:window", "Select Certificate"), i18n("Certificate:"), names, 0, false, &ok);
++        if (!ok) {
++            return;
++        }
++
++        // OpenConnect finds the private key next to the certificate on the token
++        d->ui.leUserCert->setText(certificates.at(names.indexOf(name)).uri);
++        d->ui.leUserPrivateKey->clear();
++    });
++}
++
+ bool OpenconnectSettingWidget::isValid() const
+ {
+     Q_D(const OpenconnectSettingWidget);
+diff --git a/vpn/openconnect/openconnectwidget.h b/vpn/openconnect/openconnectwidget.h
+index a23f05e1639f78e08016688f570309fa33d880b2..6d88d0d09a79194637107728f488107278600aa7 100644
+--- a/vpn/openconnect/openconnectwidget.h
++++ b/vpn/openconnect/openconnectwidget.h
+@@ -33,6 +33,7 @@ private Q_SLOTS:
+     void handleTokenSecret(int index);
+     void saveTokens();
+     void restoreTokens();
++    void selectTokenCertificate();
+ 
+ private:
+     OpenconnectSettingWidgetPrivate *const d_ptr;
+

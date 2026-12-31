@@ -1,0 +1,191 @@
+From f64f801afa1c6612daa416618f448e4f4db8c180 Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Wed, 30 Dec 2026 00:07:30 +0000
+Subject: [PATCH] Follow the font of the application
+
+Relative font sizes and weights are resolved while a style is loaded, and
+elements without a font of their own never heard of a new one, so both kept
+the old font until the application was restarted. Load the styles again if
+the font changes, and let all elements take it.
+---
+diff --git a/autotests/output/quick/TestQuickElement.cpp b/autotests/output/quick/TestQuickElement.cpp
+index 99bd52c71aac3ccdafb888d58d1815a177d81145..68bc9078f580e5d034824d4841a215cc70892747 100644
+--- a/autotests/output/quick/TestQuickElement.cpp
++++ b/autotests/output/quick/TestQuickElement.cpp
+@@ -265,6 +265,34 @@ private Q_SLOTS:
+         QCOMPARE(elementSpy.count(), 0);
+         QCOMPARE(styleSpy.count(), 0);
+     }
++
++    // What the style doesn't set about the font is that of the application, which can change.
++    void testApplicationFont()
++    {
++        QQmlEngine engine;
++        QQmlComponent component(&engine);
++        component.setData(R"(
++            import QtQuick
++            import org.kde.union.impl as Union
++
++            Text {
++                Union.Element.type: "box"
++                font: Union.Style.properties.text.font.qFont
++            }
++        )"_ba,
++                          QUrl{});
++        const std::unique_ptr<QObject> text{component.create()};
++        QVERIFY2(text, qPrintable(component.errorString()));
++
++        const auto originalFont = QGuiApplication::font();
++        auto font = originalFont;
++        font.setPointSizeF(font.pointSizeF() + 4.0);
++        QCOMPARE(text->property("font").value<QFont>().pointSizeF(), originalFont.pointSizeF());
++        QGuiApplication::setFont(font);
++        QCOMPARE(text->property("font").value<QFont>().pointSizeF(), font.pointSizeF());
++        QGuiApplication::setFont(originalFont);
++        QCOMPARE(text->property("font").value<QFont>().pointSizeF(), originalFont.pointSizeF());
++    }
+ };
+ 
+ QTEST_MAIN(TestQuickElement)
+diff --git a/src/Style.cpp b/src/Style.cpp
+index b5d7da1101a129bbebfd44d577d22068edb0d3e5..10797bf23a8185c3e48a5b9b8e8c407decb8fd78 100644
+--- a/src/Style.cpp
++++ b/src/Style.cpp
+@@ -5,7 +5,9 @@
+ 
+ #include <EventHelper.h>
+ #include <QCoreApplication>
++#include <QFont>
+ #include <QGlobalStatic>
++#include <QGuiApplication>
+ #include <QMetaObject>
+ #include <QMutex>
+ #include <QPluginLoader>
+@@ -18,6 +20,7 @@
+ #include "Color.h"
+ #include "InputPlugin.h"
+ #include "StyleLoader.h"
++#include "StyleRegistry.h"
+ #include "Style_p.h"
+ 
+ #include "union_logging.h"
+@@ -30,17 +33,17 @@ using namespace Qt::StringLiterals;
+ UNION_EXPORT QEvent::Type StyleChangedEvent::s_type = QEvent::None;
+ static EventTypeRegistration<StyleChangedEvent> styleChangedEventRegistration;
+ 
+-// Tells color providers and styles that the colors of the application changed. This
++// Tells color providers and styles that the colors or font of the application changed. This
+ // is in one place because the elements of all styles get their colors from the same
+ // providers, which need to have the new ones before the first element asks for them.
+-class PaletteObserver : public QObject
++class ApplicationObserver : public QObject
+ {
+ public:
+-    static PaletteObserver *instance()
++    static ApplicationObserver *instance()
+     {
+-        static QPointer<PaletteObserver> observer;
++        static QPointer<ApplicationObserver> observer;
+         if (!observer) {
+-            observer = new PaletteObserver;
++            observer = new ApplicationObserver;
+         }
+         return observer;
+     }
+@@ -70,11 +73,16 @@ public:
+                 }
+             }
+         }
++        if (watched == qApp && event->type() == QEvent::ApplicationFontChange && m_font != QGuiApplication::font()) {
++            m_font = QGuiApplication::font();
++            StyleRegistry::instance()->reloadStyles();
++        }
+         return QObject::eventFilter(watched, event);
+     }
+ 
+ private:
+-    PaletteObserver()
++    ApplicationObserver()
++        : m_font(QGuiApplication::font())
+     {
+         // The application's events can only be filtered from its thread.
+         moveToApplicationThread(this);
+@@ -89,6 +97,7 @@ private:
+ 
+     QMutex m_mutex;
+     QList<QPointer<Style>> m_styles;
++    QFont m_font;
+ };
+ 
+ void StylePrivate::updateRuleIndex()
+@@ -137,7 +146,7 @@ Style::Style(std::unique_ptr<StylePrivate> &&d)
+     , d(std::move(d))
+ {
+     moveToApplicationThread(this);
+-    PaletteObserver::instance()->add(this);
++    ApplicationObserver::instance()->add(this);
+ }
+ 
+ Style::~Style() = default;
+diff --git a/src/StyleRegistry.cpp b/src/StyleRegistry.cpp
+index d65d1bbfd49ed846bdb48e4a46fbf9439416a3b0..bb08f6f0082db5aab2e6f53bcb1c862fc50818c1 100644
+--- a/src/StyleRegistry.cpp
++++ b/src/StyleRegistry.cpp
+@@ -11,6 +11,7 @@
+ 
+ #include "ApplicationThread.h"
+ #include "PackageHandler.h"
++#include "PlatformPlugin.h"
+ #include "PluginRegistry.h"
+ #include "Style.h"
+ #include "StyleCache_p.h"
+@@ -232,6 +233,17 @@ void StyleRegistry::reloadStyle(const QString &styleId)
+     QCoreApplication::sendEvent(current.get(), &event);
+ }
+ 
++void StyleRegistry::reloadStyles()
++{
++    const auto styles = d->styles.values();
++    for (const auto &style : styles) {
++        reloadStyle(style->id());
++    }
++
++    DefaultStyleChangedEvent event;
++    QCoreApplication::sendEvent(platform().get(), &event);
++}
++
+ void Union::StyleRegistry::addStyle(const std::shared_ptr<Style> &style)
+ {
+     if (d->styles.contains(style->path())) {
+diff --git a/src/StyleRegistry.h b/src/StyleRegistry.h
+index 537f314b28c68e00c83c879b143130332a3fdbbb..974bc9a71b73282e7c7c0aef5f898c4d92217517 100644
+--- a/src/StyleRegistry.h
++++ b/src/StyleRegistry.h
+@@ -77,6 +77,13 @@ public:
+      */
+     void reloadStyle(const QString &styleId);
+ 
++    /*!
++     * Load all styles again because the font of the application changed.
++     *
++     * Relative sizes and weights of fonts are resolved with it while loading.
++     */
++    void reloadStyles();
++
+     /*!
+      * Programatically add a style to the registry.
+      *
+diff --git a/src/output/qtquick/plugin/QuickStyle.cpp b/src/output/qtquick/plugin/QuickStyle.cpp
+index 943e8b13465993f1c7ce26eee6751fa46ee6a930..865893dcb5f7da8d6b62b9ebc041c26faf44421d 100644
+--- a/src/output/qtquick/plugin/QuickStyle.cpp
++++ b/src/output/qtquick/plugin/QuickStyle.cpp
+@@ -142,6 +142,8 @@ bool QuickStyle::eventFilter(QObject *watched, QEvent *event)
+ {
+     if (event->type() == StyleChangedEvent::s_type) {
+         m_properties->refreshColors();
++        // What the style doesn't set is that of the application, which can be another one now.
++        Q_EMIT m_properties->text()->font()->updated();
+ 
+         QuickStyleColorsChangedEvent event;
+         // Send to self to allow event filtering on this instance to react to changes.
+

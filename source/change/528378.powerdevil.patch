@@ -1,0 +1,329 @@
+From 0156a482cce14a998e6dcdb0265d02c764bed32e Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Thu, 24 Dec 2026 15:22:10 +0000
+Subject: [PATCH] controllers: set backlights of different panels separately
+
+The helper wrote one value to every backlight, so laptops with two
+built-in screens dimmed both panels together. Backlights of different
+connectors are now set one by one, matched to their panel by EDID.
+
+BUG: 528378
+---
+diff --git a/daemon/controllers/backlightbrightness.cpp b/daemon/controllers/backlightbrightness.cpp
+index b2a544b868fb9b6c14864ce44c2bf5b87bb55246..26842d5c9bbf4e10a19e42903419c0c186b05d62 100644
+--- a/daemon/controllers/backlightbrightness.cpp
++++ b/daemon/controllers/backlightbrightness.cpp
+@@ -38,10 +38,11 @@ BacklightDetector::BacklightDetector(QObject *parent)
+ 
+ void BacklightDetector::detect()
+ {
+-    if (m_display) {
+-        disconnect(m_display.get(), nullptr, nullptr, nullptr);
++    for (const auto &display : m_displays) {
++        disconnect(display.get(), nullptr, nullptr, nullptr);
+     }
+-    std::shared_ptr<BacklightBrightness> deleteOld(m_display.release());
++    auto deleteOld = std::make_shared<std::vector<std::unique_ptr<BacklightBrightness>>>(std::move(m_displays));
++    m_displays.clear();
+ 
+     KAuth::Action brightnessAction(u"org.kde.powerdevil.backlighthelper.brightness"_s);
+     brightnessAction.setHelperId(HELPER_ID);
+@@ -72,9 +73,9 @@ void BacklightDetector::detect()
+             // the sysfs calls always fail, leading to detectionFinished(false) emission.
+             // Skip that command and carry on with the information that we do have.
+             if (maxBrightness > 0) {
+-                m_display.reset(new BacklightBrightness(cachedBrightness, maxBrightness, QString()));
++                m_displays.emplace_back(new BacklightBrightness(this, cachedBrightness, maxBrightness, QString()));
+             }
+-            Q_EMIT detectionFinished(m_display != nullptr);
++            Q_EMIT detectionFinished(!m_displays.empty());
+ #else
+             KAuth::Action syspathAction(u"org.kde.powerdevil.backlighthelper.syspath"_s);
+             syspathAction.setHelperId(HELPER_ID);
+@@ -86,12 +87,23 @@ void BacklightDetector::detect()
+                     Q_EMIT detectionFinished(false);
+                     return;
+                 }
+-                if (maxBrightness > 0) {
++                const QVariantList separateDisplays = syspathJob->data()[u"displays"_s].toList();
++                if (maxBrightness > 0 && separateDisplays.isEmpty()) {
+                     QString syspath = syspathJob->data()[u"syspath"_s].toString();
+                     syspath = QFileInfo(syspath).symLinkTarget();
+-                    m_display.reset(new BacklightBrightness(cachedBrightness, maxBrightness, syspath));
++                    m_displays.emplace_back(new BacklightBrightness(this, cachedBrightness, maxBrightness, syspath));
+                 }
+-                Q_EMIT detectionFinished(m_display != nullptr);
++                for (const QVariant &display : separateDisplays) {
++                    const QVariantMap data = display.toMap();
++                    const QString helperSyspath = data[u"syspath"_s].toString();
++                    m_displays.emplace_back(new BacklightBrightness(this,
++                                                                    data[u"brightness"_s].toInt(),
++                                                                    data[u"brightnessmax"_s].toInt(),
++                                                                    QFileInfo(helperSyspath).symLinkTarget(),
++                                                                    helperSyspath,
++                                                                    data[u"edid"_s].toByteArray()));
++                }
++                Q_EMIT detectionFinished(!m_displays.empty());
+             });
+             syspathJob->start();
+ #endif
+@@ -103,12 +115,37 @@ void BacklightDetector::detect()
+ 
+ QList<DisplayBrightness *> BacklightDetector::displays() const
+ {
+-    return m_display ? QList<DisplayBrightness *>(1, m_display.get()) : QList<DisplayBrightness *>();
++    QList<DisplayBrightness *> displays;
++    for (const auto &display : m_displays) {
++        displays.append(display.get());
++    }
++    return displays;
+ }
+ 
+-BacklightBrightness::BacklightBrightness(int observedBrightness, int maxBrightness, QString syspath, QObject *parent)
++void BacklightDetector::applyPendingBrightness()
++{
++    for (const auto &display : m_displays) {
++        if (m_kauthJobDisplay) {
++            return;
++        }
++        if (display->m_requestedBrightness != display->m_executedBrightness) {
++            display->setBrightness(display->m_requestedBrightness);
++        }
++    }
++}
++
++BacklightBrightness::BacklightBrightness(BacklightDetector *detector,
++                                         int observedBrightness,
++                                         int maxBrightness,
++                                         QString syspath,
++                                         QString helperSyspath,
++                                         QByteArray edid,
++                                         QObject *parent)
+     : DisplayBrightness(parent)
++    , m_detector(detector)
+     , m_syspath(syspath)
++    , m_helperSyspath(helperSyspath)
++    , m_edid(edid)
+     , m_observedBrightness(observedBrightness)
+     , m_requestedBrightness(observedBrightness)
+     , m_executedBrightness(observedBrightness)
+@@ -181,8 +218,8 @@ void BacklightBrightness::onDeviceChanged(const UdevQt::Device &device)
+ 
+ QString BacklightBrightness::id() const
+ {
+-    // BacklightDetector only ever owns one BacklightBrightness object, so this is necessarily unique
+-    return u"display"_s;
++    // BacklightDetector only owns several BacklightBrightness objects if the helper sets them separately
++    return m_helperSyspath.isEmpty() ? u"display"_s : u"display:"_s + QFileInfo(m_helperSyspath).fileName();
+ }
+ 
+ QString BacklightBrightness::label() const
+@@ -221,14 +258,15 @@ void BacklightBrightness::setBrightness(int newBrightness)
+     }
+     m_requestedBrightness = newBrightness;
+ 
+-    if (m_isWaitingForKAuthJob) {
+-        // There's already a KAuth setbrightness job running. Don't start a second one until
+-        // this one has replied. (Note that when the setbrightness job returns, the animation
+-        // has been started but will probably still run asynchronously for a while.)
++    if (m_detector->m_kauthJobDisplay) {
++        // There's already a KAuth setbrightness job running, for this or another display (the helper
++        // runs one action at a time). Don't start a second one until this one has replied.
++        // (Note that when the setbrightness job returns, the animation has been started but will
++        // probably still run asynchronously for a while.)
+         // Remember m_requestedBrightness for later and handle it in the result handler lambda.
+         return;
+     }
+-    m_isWaitingForKAuthJob = true;
++    m_detector->m_kauthJobDisplay = this;
+ 
+     const int oldExecutedBrightness = m_executedBrightness;
+     m_executedBrightness = newBrightness;
+@@ -245,23 +283,23 @@ void BacklightBrightness::setBrightness(int newBrightness)
+     KAuth::Action action(u"org.kde.powerdevil.backlighthelper.setbrightness"_s);
+     action.setHelperId(HELPER_ID);
+     action.addArgument(u"brightness"_s, newBrightness);
++    if (!m_helperSyspath.isEmpty()) {
++        action.addArgument(u"syspath"_s, m_helperSyspath);
++    }
+     auto *job = action.execute();
+ 
+     connect(job, &KAuth::ExecuteJob::result, this, [this, job] {
+-        Q_ASSERT(m_isWaitingForKAuthJob);
+-        m_isWaitingForKAuthJob = false;
++        Q_ASSERT(m_detector->m_kauthJobDisplay == this);
++        m_detector->m_kauthJobDisplay = nullptr;
+ 
+         if (job->error()) {
+             qCWarning(POWERDEVIL) << "[BacklightBrightness]: Failed to set screen brightness" << job->error() << job->errorText();
+             Q_EMIT externalBrightnessChangeObserved(this, m_observedBrightness);
+-            return;
+         }
+ 
+-        if (m_requestedBrightness != m_executedBrightness) {
+-            // We had another setBrightness() request come in in the meantime:
+-            // apply it now that m_isWaitingForKAuthJob is not blocking the call
+-            setBrightness(m_requestedBrightness);
+-        }
++        // Apply setBrightness() requests that came in in the meantime, for this or another display,
++        // now that m_kauthJobDisplay is not blocking the call
++        m_detector->applyPendingBrightness();
+     });
+     job->start();
+ }
+@@ -271,4 +309,9 @@ bool BacklightBrightness::isInternal() const
+     return true;
+ }
+ 
++std::optional<QByteArray> BacklightBrightness::edidData() const
++{
++    return m_edid.isEmpty() ? std::nullopt : std::make_optional(m_edid);
++}
++
+ #include "moc_backlightbrightness.cpp"
+diff --git a/daemon/controllers/backlightbrightness.h b/daemon/controllers/backlightbrightness.h
+index 852fd2890d67a368a1cf3e5b8411a6ccee191689..5bbcb3051711accce86204dfbf64f2f85d63bf84 100644
+--- a/daemon/controllers/backlightbrightness.h
++++ b/daemon/controllers/backlightbrightness.h
+@@ -8,9 +8,11 @@
+ #pragma once
+ 
+ #include <QObject>
++#include <QPointer>
+ #include <QString>
+ 
+ #include <memory> // std::unique_ptr
++#include <vector>
+ 
+ #include "displaybrightness.h"
+ 
+@@ -32,7 +34,11 @@ public:
+     QList<DisplayBrightness *> displays() const override;
+ 
+ private:
+-    std::unique_ptr<BacklightBrightness> m_display;
++    friend class BacklightBrightness;
++    void applyPendingBrightness();
++
++    std::vector<std::unique_ptr<BacklightBrightness>> m_displays;
++    QPointer<BacklightBrightness> m_kauthJobDisplay; // display whose setbrightness job is running
+ };
+ 
+ class BacklightBrightness : public DisplayBrightness
+@@ -47,18 +53,28 @@ public:
+     int brightness() const override;
+     void setBrightness(int brightness) override;
+     bool isInternal() const override;
++    std::optional<QByteArray> edidData() const override;
+ 
+ private Q_SLOTS:
+     void onDeviceChanged(const UdevQt::Device &device);
+ 
+ private:
+     friend class BacklightDetector;
+-    explicit BacklightBrightness(int cachedBrightness, int maxBrightness, QString syspath, QObject *parent = nullptr);
++    explicit BacklightBrightness(BacklightDetector *detector,
++                                 int cachedBrightness,
++                                 int maxBrightness,
++                                 QString syspath,
++                                 QString helperSyspath = QString(),
++                                 QByteArray edid = QByteArray(),
++                                 QObject *parent = nullptr);
+ 
+     bool isSupported() const;
+ 
+ private:
++    BacklightDetector *m_detector;
+     QString m_syspath; // device path within sysfs
++    QString m_helperSyspath; // device path passed to the helper, if it sets this device separately
++    QByteArray m_edid;
+ 
+     int m_observedBrightness;
+     int m_requestedBrightness;
+@@ -69,6 +85,4 @@ private:
+     // by the brightness animation
+     int m_expectedMinBrightness = -1;
+     int m_expectedMaxBrightness = -1;
+-
+-    bool m_isWaitingForKAuthJob = false;
+ };
+diff --git a/daemon/controllers/backlighthelper_linux.cpp b/daemon/controllers/backlighthelper_linux.cpp
+index 3f9d5b652d024ea9d5d73f6e7d276a92b6bd01b0..a1e1a5e154c8d771d486a92e123fa19fe05d9f5b 100644
+--- a/daemon/controllers/backlighthelper_linux.cpp
++++ b/daemon/controllers/backlighthelper_linux.cpp
+@@ -11,6 +11,7 @@
+ 
+ #include <QDebug>
+ #include <QDir>
++#include <QFileInfo>
+ 
+ #include <KLocalizedString>
+ 
+@@ -277,7 +278,16 @@ ActionReply BacklightHelper::setbrightness(const QVariantMap &args)
+     }
+ 
+     const int brightness = args.value(QStringLiteral("brightness")).toInt();
+-    writeBrightness(brightness);
++    const QString syspath = args.value(QStringLiteral("syspath")).toString();
++    if (syspath.isEmpty()) {
++        writeBrightness(brightness);
++    } else if (std::ranges::any_of(m_devices, [&syspath](const auto &device) {
++                   return device.first == syspath;
++               })) {
++        writeToDevice(syspath, brightness);
++    } else {
++        return ActionReply::HelperErrorReply();
++    }
+ 
+     return ActionReply::SuccessReply();
+ }
+@@ -310,10 +320,36 @@ ActionReply BacklightHelper::syspath(const QVariantMap &args)
+     }
+ 
+     reply.addData(QStringLiteral("syspath"), m_devices.constFirst().first);
++    if (const QVariantList displays = separateDisplays(); !displays.isEmpty()) {
++        reply.addData(QStringLiteral("displays"), displays);
++    }
+ 
+     return reply;
+ }
+ 
++QVariantList BacklightHelper::separateDisplays() const
++{
++    // Backlight devices of different DRM connectors light different panels, e.g. on laptops with two
++    // built-in screens. Report them one by one with their panel's EDID, so they can be set separately.
++    QVariantList displays;
++    QStringList connectors;
++    for (const auto &[device, maxBrightness] : m_devices) {
++        const QString connector = QFileInfo(device + u"/device").canonicalFilePath();
++        QFile edid(connector + u"/edid");
++        if (connector.isEmpty() || connectors.contains(connector) || !edid.open(QIODevice::ReadOnly)) {
++            return {};
++        }
++        connectors.append(connector);
++        displays.append(QVariantMap{
++            {u"syspath"_s, device},
++            {u"brightness"_s, readFromDevice(device, u"brightness"_s)},
++            {u"brightnessmax"_s, maxBrightness},
++            {u"edid"_s, edid.readAll()},
++        });
++    }
++    return displays.size() > 1 ? displays : QVariantList();
++}
++
+ ActionReply BacklightHelper::brightnessmax(const QVariantMap &args)
+ {
+     Q_UNUSED(args);
+diff --git a/daemon/controllers/backlighthelper_linux.h b/daemon/controllers/backlighthelper_linux.h
+index e9c5223b82d9268d5a4ffece54a842fd1758be21..fff5d8a54591c4cb1a446d91813877de3d946f18 100644
+--- a/daemon/controllers/backlighthelper_linux.h
++++ b/daemon/controllers/backlighthelper_linux.h
+@@ -44,6 +44,7 @@ private:
+      */
+     void initUsingBacklightType();
+     QStringList getBacklightTypeDevices() const;
++    QVariantList separateDisplays() const;
+ 
+     bool m_isSupported = false;
+     QString m_sysctlDevice;
+

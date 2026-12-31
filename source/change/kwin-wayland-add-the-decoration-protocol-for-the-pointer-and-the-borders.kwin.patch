@@ -1,0 +1,675 @@
+From f2974c1b9fcaaf67ea5b14d531dc957137d11c9b Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Tue, 22 Dec 2026 22:04:20 +0000
+Subject: [PATCH] wayland: Add the decoration protocol, for the pointer and the borders
+
+
+---
+diff --git a/autotests/integration/CMakeLists.txt b/autotests/integration/CMakeLists.txt
+index e92e1a378020231c99106eee5f628bd846d16e73..31e69c850272d9b9f9abd3c48195528fefa3299e 100644
+--- a/autotests/integration/CMakeLists.txt
++++ b/autotests/integration/CMakeLists.txt
+@@ -48,6 +48,7 @@ qt6_generate_wayland_protocol_client_sources(KWinIntegrationTestFramework
+         ${PLASMA_WAYLAND_PROTOCOLS_DIR}/kde-output-management-v2.xml
+         ${PLASMA_WAYLAND_PROTOCOLS_DIR}/kde-screen-edge-v1.xml
+         ${PLASMA_WAYLAND_PROTOCOLS_DIR}/keystate.xml
++        ${PLASMA_WAYLAND_PROTOCOLS_DIR}/org-kde-plasma-decoration-v1.xml
+         ${PLASMA_WAYLAND_PROTOCOLS_DIR}/org-kde-plasma-surface-effects-v1.xml
+         ${PLASMA_WAYLAND_PROTOCOLS_DIR}/slide.xml
+         ${PLASMA_WAYLAND_PROTOCOLS_DIR}/zkde-screencast-unstable-v1.xml
+diff --git a/autotests/integration/decoration_input_test.cpp b/autotests/integration/decoration_input_test.cpp
+index d61e909c260dd09fe09d0cd4adecaced07c27156..9e82ab1efb1cdf38caf535bc8e232ba2039e4791 100644
+--- a/autotests/integration/decoration_input_test.cpp
++++ b/autotests/integration/decoration_input_test.cpp
+@@ -75,6 +75,8 @@ private Q_SLOTS:
+     void testBackgroundFilterAndVeil();
+     void testPreviousShadow();
+     void testPointerPosition();
++    void testClientPointerPosition();
++    void testClientBorders();
+ 
+ private:
+     std::tuple<Window *, std::unique_ptr<KWayland::Client::Surface>, std::unique_ptr<Test::XdgToplevel>, std::unique_ptr<Test::XdgToplevelDecorationV1>> showWindow();
+@@ -151,7 +153,7 @@ void DecorationInputTest::initTestCase()
+ 
+ void DecorationInputTest::init()
+ {
+-    QVERIFY(Test::setupWaylandConnection(Test::AdditionalWaylandInterface::Seat | Test::AdditionalWaylandInterface::XdgDecorationV1 | Test::AdditionalWaylandInterface::SurfaceEffectsV1));
++    QVERIFY(Test::setupWaylandConnection(Test::AdditionalWaylandInterface::Seat | Test::AdditionalWaylandInterface::XdgDecorationV1 | Test::AdditionalWaylandInterface::DecorationV1 | Test::AdditionalWaylandInterface::SurfaceEffectsV1));
+     QVERIFY(Test::waitForWaylandPointer());
+ 
+     workspace()->setActiveOutput(QPoint(640, 512));
+@@ -975,6 +977,83 @@ void DecorationInputTest::testPointerPosition()
+     QVERIFY(!decoratedWindow->pointerPosition());
+ }
+ 
++void DecorationInputTest::testClientPointerPosition()
++{
++    // this test verifies that clients know the position of the pointer while it's on the decoration
++    const auto [window, surface, shellSurface, decoration] = showWindow();
++    QVERIFY(window);
++    window->move(QPoint(20, 100));
++    const QPointF contents = window->clientGeometry().topLeft();
++
++    const auto clientDecoration = Test::createDecorationV1(surface.get());
++    QSignalSpy motionSpy(clientDecoration.get(), &Test::DecorationV1::pointerMotion);
++    QSignalSpy leftSpy(clientDecoration.get(), &Test::DecorationV1::pointerLeft);
++
++    quint32 timestamp = 1;
++    MOTION(QPoint(10, 10));
++    MOTION(QPoint(120, 105));
++    QVERIFY(motionSpy.wait());
++    QCOMPARE(motionSpy.count(), 1);
++    QCOMPARE(motionSpy.last().first().toPointF(), QPointF(120, 105) - contents);
++    QCOMPARE(leftSpy.count(), 0);
++
++    // an object that is created while the pointer is on the decoration
++    const auto otherDecoration = Test::createDecorationV1(surface.get());
++    QSignalSpy otherMotionSpy(otherDecoration.get(), &Test::DecorationV1::pointerMotion);
++    QVERIFY(otherMotionSpy.wait());
++    QCOMPARE(otherMotionSpy.last().first().toPointF(), QPointF(120, 105) - contents);
++
++    // the contents of the window
++    MOTION(window->clientGeometry().center());
++    QVERIFY(leftSpy.wait());
++    MOTION(window->clientGeometry().center() + QPointF(5, 5));
++    QCOMPARE(motionSpy.count(), 1);
++    QCOMPARE(leftSpy.count(), 1);
++
++    // outside of the window
++    MOTION(QPoint(120, 106));
++    QVERIFY(motionSpy.wait());
++    QCOMPARE(motionSpy.last().first().toPointF(), QPointF(120, 106) - contents);
++    MOTION(QPoint(10, 10));
++    QVERIFY(leftSpy.wait());
++    QCOMPARE(leftSpy.count(), 2);
++}
++
++void DecorationInputTest::testClientBorders()
++{
++    // this test verifies that clients know the size of the decoration around their windows
++    const auto [window, surface, shellSurface, decoration] = showWindow();
++    QVERIFY(window);
++
++    const auto clientDecoration = Test::createDecorationV1(surface.get());
++    QSignalSpy bordersSpy(clientDecoration.get(), &Test::DecorationV1::bordersChanged);
++    QVERIFY(bordersSpy.wait());
++    const QMarginsF borders = bordersSpy.last().first().value<QMarginsF>();
++    QCOMPARE_GT(borders.top(), 0);
++    QCOMPARE(borders, window->decoration()->borders());
++
++    // the window rule or the shortcut for it, there is no difference for the client in xdg-decoration
++    QMarginsF bordersWhenConfigured = borders;
++    QSignalSpy configureSpy(shellSurface->xdgSurface(), &Test::XdgSurface::configureRequested);
++    connect(shellSurface->xdgSurface(), &Test::XdgSurface::configureRequested, this, [&bordersSpy, &bordersWhenConfigured]() {
++        bordersWhenConfigured = bordersSpy.last().first().value<QMarginsF>();
++    });
++    window->setNoBorder(true);
++    QVERIFY(configureSpy.wait());
++    QCOMPARE(bordersSpy.count(), 2);
++    QCOMPARE(bordersWhenConfigured, QMarginsF());
++
++    window->setNoBorder(false);
++    QVERIFY(configureSpy.wait());
++    QCOMPARE(bordersSpy.count(), 3);
++    QCOMPARE(bordersWhenConfigured, borders);
++
++    // nothing changes for other reasons to configure the window
++    window->setActive(false);
++    QVERIFY(configureSpy.wait());
++    QCOMPARE(bordersSpy.count(), 3);
++}
++
+ }
+ 
+ WAYLANDTEST_MAIN(KWin::DecorationInputTest)
+diff --git a/autotests/integration/kwin_wayland_test.h b/autotests/integration/kwin_wayland_test.h
+index 76a8beeab4ff0992b9e04acaeee47ee9baba2719..2d948831d0ccd28204b89cecc89fcc5aafd16711 100644
+--- a/autotests/integration/kwin_wayland_test.h
++++ b/autotests/integration/kwin_wayland_test.h
+@@ -41,6 +41,7 @@
+ #include "qwayland-kde-output-management-v2.h"
+ #include "qwayland-kde-screen-edge-v1.h"
+ #include "qwayland-keystate.h"
++#include "qwayland-org-kde-plasma-decoration-v1.h"
+ #include "qwayland-org-kde-plasma-surface-effects-v1.h"
+ #include "qwayland-pointer-constraints-unstable-v1.h"
+ #include "qwayland-pointer-warp-v1.h"
+@@ -841,6 +842,32 @@ public:
+     ~BackgroundEffectSurfaceV1() override;
+ };
+ 
++class DecorationManagerV1 : public QtWayland::org_kde_plasma_decoration_manager_v1
++{
++public:
++    explicit DecorationManagerV1(::wl_registry *registry, uint32_t id, int version);
++    ~DecorationManagerV1() override;
++};
++
++class DecorationV1 : public QObject, public QtWayland::org_kde_plasma_decoration_v1
++{
++    Q_OBJECT
++
++public:
++    explicit DecorationV1(DecorationManagerV1 *manager, KWayland::Client::Surface *surface);
++    ~DecorationV1() override;
++
++Q_SIGNALS:
++    void bordersChanged(const QMarginsF &borders);
++    void pointerMotion(const QPointF &position);
++    void pointerLeft();
++
++protected:
++    void org_kde_plasma_decoration_v1_borders(wl_fixed_t left, wl_fixed_t top, wl_fixed_t right, wl_fixed_t bottom) override;
++    void org_kde_plasma_decoration_v1_pointer_motion(wl_fixed_t x, wl_fixed_t y) override;
++    void org_kde_plasma_decoration_v1_pointer_leave() override;
++};
++
+ enum class AdditionalWaylandInterface : uint64_t {
+     Seat = 1 << 0,
+     DataDeviceManager = 1 << 1,
+@@ -882,6 +909,7 @@ enum class AdditionalWaylandInterface : uint64_t {
+     XdgToplevelTagV1 = 1ull << 37,
+     SurfaceEffectsV1 = 1ull << 38,
+     BackgroundEffectV1 = 1ull << 39,
++    DecorationV1 = 1ull << 40,
+ };
+ Q_DECLARE_FLAGS(AdditionalWaylandInterfaces, AdditionalWaylandInterface)
+ 
+@@ -1356,6 +1384,7 @@ struct Connection
+     ScreenEdgeManagerV1 *screenEdgeManagerV1 = nullptr;
+     std::unique_ptr<SurfaceEffectsManagerV1> surfaceEffectsManager;
+     std::unique_ptr<BackgroundEffectManagerV1> backgroundEffectManager;
++    std::unique_ptr<DecorationManagerV1> decorationManager;
+     CursorShapeManagerV1 *cursorShapeManagerV1 = nullptr;
+     FakeInput *fakeInput = nullptr;
+     SecurityContextManagerV1 *securityContextManagerV1 = nullptr;
+@@ -1527,6 +1556,7 @@ std::unique_ptr<IdleInhibitorV1> createIdleInhibitorV1(KWayland::Client::Surface
+ std::unique_ptr<AutoHideScreenEdgeV1> createAutoHideScreenEdgeV1(KWayland::Client::Surface *surface, uint32_t border);
+ std::unique_ptr<SurfaceEffectsV1> createSurfaceEffectsV1(KWayland::Client::Surface *surface);
+ std::unique_ptr<BackgroundEffectSurfaceV1> createBackgroundEffectSurfaceV1(KWayland::Client::Surface *surface);
++std::unique_ptr<DecorationV1> createDecorationV1(KWayland::Client::Surface *surface);
+ std::unique_ptr<CursorShapeDeviceV1> createCursorShapeDeviceV1(WlPointer *pointer);
+ std::unique_ptr<XdgDialogV1> createXdgDialogV1(XdgToplevel *toplevel);
+ std::unique_ptr<XdgSessionV1> createXdgSessionV1(XdgSessionManagerV1::reason reason, const QString &sessionId = QString());
+diff --git a/autotests/integration/test_helpers.cpp b/autotests/integration/test_helpers.cpp
+index 70efc5e3eabbce776661611ec71d0fa7b756325a..632a53e5f8cbb9f15a1522262c93b1bc3b554d42 100644
+--- a/autotests/integration/test_helpers.cpp
++++ b/autotests/integration/test_helpers.cpp
+@@ -326,6 +326,41 @@ BackgroundEffectSurfaceV1::~BackgroundEffectSurfaceV1()
+     destroy();
+ }
+ 
++DecorationManagerV1::DecorationManagerV1(::wl_registry *registry, uint32_t id, int version)
++    : QtWayland::org_kde_plasma_decoration_manager_v1(registry, id, version)
++{
++}
++
++DecorationManagerV1::~DecorationManagerV1()
++{
++    destroy();
++}
++
++DecorationV1::DecorationV1(DecorationManagerV1 *manager, KWayland::Client::Surface *surface)
++    : QtWayland::org_kde_plasma_decoration_v1(manager->get_decoration(*surface))
++{
++}
++
++DecorationV1::~DecorationV1()
++{
++    destroy();
++}
++
++void DecorationV1::org_kde_plasma_decoration_v1_borders(wl_fixed_t left, wl_fixed_t top, wl_fixed_t right, wl_fixed_t bottom)
++{
++    Q_EMIT bordersChanged(QMarginsF(wl_fixed_to_double(left), wl_fixed_to_double(top), wl_fixed_to_double(right), wl_fixed_to_double(bottom)));
++}
++
++void DecorationV1::org_kde_plasma_decoration_v1_pointer_motion(wl_fixed_t x, wl_fixed_t y)
++{
++    Q_EMIT pointerMotion(QPointF(wl_fixed_to_double(x), wl_fixed_to_double(y)));
++}
++
++void DecorationV1::org_kde_plasma_decoration_v1_pointer_leave()
++{
++    Q_EMIT pointerLeft();
++}
++
+ CursorShapeManagerV1::~CursorShapeManagerV1()
+ {
+     destroy();
+@@ -598,6 +633,12 @@ std::unique_ptr<Connection> Connection::setup(int socket, AdditionalWaylandInter
+                 return;
+             }
+         }
++        if (flags & AdditionalWaylandInterface::DecorationV1) {
++            if (interface == org_kde_plasma_decoration_manager_v1_interface.name) {
++                c->decorationManager = std::make_unique<DecorationManagerV1>(*c->registry, name, version);
++                return;
++            }
++        }
+         if (flags & AdditionalWaylandInterface::CursorShapeV1) {
+             if (interface == wp_cursor_shape_manager_v1_interface.name) {
+                 c->cursorShapeManagerV1 = new CursorShapeManagerV1();
+@@ -829,6 +870,7 @@ Connection::~Connection()
+     xdgWmDialogV1 = nullptr;
+     surfaceEffectsManager.reset();
+     backgroundEffectManager.reset();
++    decorationManager.reset();
+     colorManager.reset();
+     fifoManager.reset();
+     presentationTime.reset();
+@@ -1492,6 +1534,16 @@ std::unique_ptr<BackgroundEffectSurfaceV1> createBackgroundEffectSurfaceV1(KWayl
+     return std::make_unique<BackgroundEffectSurfaceV1>(manager, surface);
+ }
+ 
++std::unique_ptr<DecorationV1> createDecorationV1(KWayland::Client::Surface *surface)
++{
++    DecorationManagerV1 *manager = s_waylandConnection->decorationManager.get();
++    if (!manager) {
++        qWarning() << "Could not create an org_kde_plasma_decoration_v1 because org_kde_plasma_decoration_manager_v1 global is not bound";
++        return nullptr;
++    }
++    return std::make_unique<DecorationV1>(manager, surface);
++}
++
+ std::unique_ptr<CursorShapeDeviceV1> createCursorShapeDeviceV1(WlPointer *pointer)
+ {
+     CursorShapeManagerV1 *manager = s_waylandConnection->cursorShapeManagerV1;
+diff --git a/src/decorations/decoratedwindow.cpp b/src/decorations/decoratedwindow.cpp
+index 13394b5370b89c421d4091802b82f5e1ee76ec91..4026769a0b83acd8b19e635d9521abfe5d645b57 100644
+--- a/src/decorations/decoratedwindow.cpp
++++ b/src/decorations/decoratedwindow.cpp
+@@ -13,6 +13,7 @@
+ #include "input.h"
+ #include "pointer_input.h"
+ #include "tiles/tile.h"
++#include "wayland/surface.h"
+ #include "window.h"
+ #include "workspace.h"
+ 
+@@ -118,6 +119,9 @@ DecoratedWindowImpl::~DecoratedWindowImpl()
+     if (m_toolTipShowing) {
+         requestHideToolTip();
+     }
++    if (m_pointerSurface) {
++        m_pointerSurface->setDecorationPointerPosition(std::nullopt);
++    }
+ }
+ 
+ bool DecoratedWindowImpl::isShadeable() const
+@@ -373,6 +377,13 @@ void DecoratedWindowImpl::updatePointerPosition()
+         m_pointerPosition = position;
+         Q_EMIT decoratedWindow()->pointerPositionChanged();
+     }
++
++    m_pointerSurface = m_window->surface();
++    if (m_pointerSurface) {
++        const QPointF global = input()->pointer()->pos();
++        const bool onDecoration = position && !m_window->clientGeometry().contains(global);
++        m_pointerSurface->setDecorationPointerPosition(onDecoration ? std::make_optional(m_window->mapToLocal(global)) : std::nullopt);
++    }
+ }
+ 
+ qreal DecoratedWindowImpl::scale() const
+diff --git a/src/decorations/decoratedwindow.h b/src/decorations/decoratedwindow.h
+index 853070ea2422d033b93385fcf92470638043d652..aafe6cf55801f28e9c4f9a1618e11325faeb9f35 100644
+--- a/src/decorations/decoratedwindow.h
++++ b/src/decorations/decoratedwindow.h
+@@ -23,6 +23,7 @@
+ namespace KWin
+ {
+ 
++class SurfaceInterface;
+ class Window;
+ 
+ namespace Decoration
+@@ -111,6 +112,7 @@ private:
+     QSizeF m_clientSize;
+     std::optional<QPointF> m_pointerPosition;
+     QMetaObject::Connection m_hoverConnection;
++    QPointer<SurfaceInterface> m_pointerSurface;
+ 
+     QString m_toolTipText;
+     RectF m_toolTipRect;
+diff --git a/src/wayland/CMakeLists.txt b/src/wayland/CMakeLists.txt
+index 5b91ca18aa757ce479e0ec4512da93db8187082e..941584ac546a7f6de4bdbc81449ee3aa149e04c3 100644
+--- a/src/wayland/CMakeLists.txt
++++ b/src/wayland/CMakeLists.txt
+@@ -23,6 +23,7 @@ ecm_add_qtwayland_server_protocol_kde(WaylandProtocols_xml
+         ${PLASMA_WAYLAND_PROTOCOLS_DIR}/kde-output-order-v1.xml
+         ${PLASMA_WAYLAND_PROTOCOLS_DIR}/kde-screen-edge-v1.xml
+         ${PLASMA_WAYLAND_PROTOCOLS_DIR}/keystate.xml
++        ${PLASMA_WAYLAND_PROTOCOLS_DIR}/org-kde-plasma-decoration-v1.xml
+         ${PLASMA_WAYLAND_PROTOCOLS_DIR}/org-kde-plasma-surface-effects-v1.xml
+         ${PLASMA_WAYLAND_PROTOCOLS_DIR}/org-kde-plasma-virtual-desktop.xml
+         ${PLASMA_WAYLAND_PROTOCOLS_DIR}/plasma-shell.xml
+@@ -104,6 +105,7 @@ target_sources(kwin PRIVATE
+     datadevicemanager.cpp
+     dataoffer.cpp
+     datasource.cpp
++    decoration_v1.cpp
+     display.cpp
+     dpms.cpp
+     drmlease_v1.cpp
+@@ -197,6 +199,7 @@ install(FILES
+     datadevicemanager.h
+     dataoffer.h
+     datasource.h
++    decoration_v1.h
+     display.h
+     dpms.h
+     drmlease_v1.h
+diff --git a/src/wayland/decoration_v1.cpp b/src/wayland/decoration_v1.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..b3372b630f38379d272fe8916ea922103fa80a97
+--- /dev/null
++++ b/src/wayland/decoration_v1.cpp
+@@ -0,0 +1,97 @@
++/*
++    SPDX-FileCopyrightText: 2026 Niccolò Venerandi <niccolo@venerandi.com>
++
++    SPDX-License-Identifier: GPL-2.0-or-later
++*/
++
++#include "decoration_v1.h"
++#include "decoration_v1_p.h"
++#include "display.h"
++#include "surface.h"
++#include "surface_p.h"
++
++namespace KWin
++{
++
++static constexpr uint32_t s_version = 1;
++
++class DecorationManagerV1Private : public QtWaylandServer::org_kde_plasma_decoration_manager_v1
++{
++public:
++    explicit DecorationManagerV1Private(Display *display);
++
++protected:
++    void org_kde_plasma_decoration_manager_v1_destroy(Resource *resource) override;
++    void org_kde_plasma_decoration_manager_v1_get_decoration(Resource *resource, uint32_t id, wl_resource *surface) override;
++};
++
++DecorationManagerV1Private::DecorationManagerV1Private(Display *display)
++    : QtWaylandServer::org_kde_plasma_decoration_manager_v1(*display, s_version)
++{
++}
++
++void DecorationManagerV1Private::org_kde_plasma_decoration_manager_v1_destroy(Resource *resource)
++{
++    wl_resource_destroy(resource->handle);
++}
++
++void DecorationManagerV1Private::org_kde_plasma_decoration_manager_v1_get_decoration(Resource *resource, uint32_t id, wl_resource *surface_resource)
++{
++    new DecorationV1(SurfaceInterface::get(surface_resource), resource->client(), id, resource->version());
++}
++
++DecorationV1::DecorationV1(SurfaceInterface *surface, wl_client *client, uint32_t id, uint32_t version)
++    : QtWaylandServer::org_kde_plasma_decoration_v1(client, id, version)
++    , m_surface(surface)
++{
++    SurfaceInterfacePrivate *surfacePrivate = SurfaceInterfacePrivate::get(surface);
++    surfacePrivate->decorationsV1.append(this);
++    setBorders(surfacePrivate->decorationBorders);
++    setPointerPosition(surfacePrivate->decorationPointerPosition);
++}
++
++DecorationV1::~DecorationV1()
++{
++    if (m_surface) {
++        SurfaceInterfacePrivate::get(m_surface)->decorationsV1.removeOne(this);
++    }
++}
++
++void DecorationV1::setBorders(const QMarginsF &borders)
++{
++    const QMarginsF scaled = borders * m_surface->compositorToClientScale();
++    send_borders(wl_fixed_from_double(scaled.left()), wl_fixed_from_double(scaled.top()), wl_fixed_from_double(scaled.right()), wl_fixed_from_double(scaled.bottom()));
++}
++
++void DecorationV1::setPointerPosition(const std::optional<QPointF> &position)
++{
++    if (position) {
++        const QPointF scaled = *position * m_surface->compositorToClientScale();
++        send_pointer_motion(wl_fixed_from_double(scaled.x()), wl_fixed_from_double(scaled.y()));
++    } else if (m_pointerEntered) {
++        send_pointer_leave();
++    }
++    m_pointerEntered = position.has_value();
++}
++
++void DecorationV1::org_kde_plasma_decoration_v1_destroy_resource(Resource *resource)
++{
++    delete this;
++}
++
++void DecorationV1::org_kde_plasma_decoration_v1_destroy(Resource *resource)
++{
++    wl_resource_destroy(resource->handle);
++}
++
++DecorationManagerV1::DecorationManagerV1(Display *display, QObject *parent)
++    : QObject(parent)
++    , d(std::make_unique<DecorationManagerV1Private>(display))
++{
++}
++
++DecorationManagerV1::~DecorationManagerV1() = default;
++
++} // namespace KWin
++
++#include "moc_decoration_v1.cpp"
+diff --git a/src/wayland/decoration_v1.h b/src/wayland/decoration_v1.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..a5c6f8f4d2596694470bbcac6e548c9698d687c3
+--- /dev/null
++++ b/src/wayland/decoration_v1.h
+@@ -0,0 +1,39 @@
++/*
++    SPDX-FileCopyrightText: 2026 Niccolò Venerandi <niccolo@venerandi.com>
++
++    SPDX-License-Identifier: GPL-2.0-or-later
++*/
++
++#pragma once
++
++#include "kwin_export.h"
++
++#include <QObject>
++
++#include <memory>
++
++namespace KWin
++{
++
++class DecorationManagerV1Private;
++class Display;
++
++/**
++ * The DecorationManagerV1 tells clients about the server-side decorations of their windows.
++ *
++ * @see SurfaceInterface::setDecorationBorders()
++ * @see SurfaceInterface::setDecorationPointerPosition()
++ */
++class KWIN_EXPORT DecorationManagerV1 : public QObject
++{
++    Q_OBJECT
++
++public:
++    explicit DecorationManagerV1(Display *display, QObject *parent);
++    ~DecorationManagerV1() override;
++
++private:
++    std::unique_ptr<DecorationManagerV1Private> d;
++};
++
++} // namespace KWin
+diff --git a/src/wayland/decoration_v1_p.h b/src/wayland/decoration_v1_p.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..27883a2fc3c8d0138e98a1976f87ae4eca47ba7c
+--- /dev/null
++++ b/src/wayland/decoration_v1_p.h
+@@ -0,0 +1,40 @@
++/*
++    SPDX-FileCopyrightText: 2026 Niccolò Venerandi <niccolo@venerandi.com>
++
++    SPDX-License-Identifier: GPL-2.0-or-later
++*/
++
++#pragma once
++
++#include "qwayland-server-org-kde-plasma-decoration-v1.h"
++
++#include <QMarginsF>
++#include <QPointF>
++#include <QPointer>
++
++#include <optional>
++
++namespace KWin
++{
++
++class SurfaceInterface;
++
++class DecorationV1 : public QtWaylandServer::org_kde_plasma_decoration_v1
++{
++public:
++    explicit DecorationV1(SurfaceInterface *surface, wl_client *client, uint32_t id, uint32_t version);
++    ~DecorationV1() override;
++
++    void setBorders(const QMarginsF &borders);
++    void setPointerPosition(const std::optional<QPointF> &position);
++
++protected:
++    void org_kde_plasma_decoration_v1_destroy_resource(Resource *resource) override;
++    void org_kde_plasma_decoration_v1_destroy(Resource *resource) override;
++
++private:
++    QPointer<SurfaceInterface> m_surface;
++    bool m_pointerEntered = false;
++};
++
++} // namespace KWin
+diff --git a/src/wayland/surface.cpp b/src/wayland/surface.cpp
+index 151b5c064b4953e82efd58410ea821fffa4de82a..ea44c0660b96d7825fb379c3cae61ab8f3f8bf2a 100644
+--- a/src/wayland/surface.cpp
++++ b/src/wayland/surface.cpp
+@@ -10,6 +10,7 @@
+ #include "colorrepresentation_v1.h"
+ #include "compositor.h"
+ #include "core/syncobjtimeline.h"
++#include "decoration_v1_p.h"
+ #include "display.h"
+ #include "fractionalscale_v1_p.h"
+ #include "fractionalscale_v2.h"
+@@ -997,6 +998,28 @@ std::optional<OriginPicture> SurfaceInterface::originPicture(const SurfaceInterf
+     return std::nullopt;
+ }
+ 
++void SurfaceInterface::setDecorationBorders(const QMarginsF &borders)
++{
++    if (d->decorationBorders == borders) {
++        return;
++    }
++    d->decorationBorders = borders;
++    for (DecorationV1 *decoration : std::as_const(d->decorationsV1)) {
++        decoration->setBorders(borders);
++    }
++}
++
++void SurfaceInterface::setDecorationPointerPosition(const std::optional<QPointF> &position)
++{
++    if (d->decorationPointerPosition == position) {
++        return;
++    }
++    d->decorationPointerPosition = position;
++    for (DecorationV1 *decoration : std::as_const(d->decorationsV1)) {
++        decoration->setPointerPosition(position);
++    }
++}
++
+ SlideInterface *SurfaceInterface::slideOnShowHide() const
+ {
+     return d->current->slide;
+diff --git a/src/wayland/surface.h b/src/wayland/surface.h
+index 22a17c253a98afacef6e6408df477b4600d9eb45..7242e7522405bf798baaef24112a4bc3278b9e0f 100644
+--- a/src/wayland/surface.h
++++ b/src/wayland/surface.h
+@@ -210,6 +210,18 @@ public:
+      */
+     std::optional<OriginPicture> originPicture(const SurfaceInterface *openedSurface) const;
+ 
++    /**
++     * Tells the client how large the server-side decoration around the surface is. It should be
++     * called before the role of the surface gets the configure event that it belongs to.
++     */
++    void setDecorationBorders(const QMarginsF &borders);
++
++    /**
++     * Tells the client where the pointer is on the server-side decoration of the surface, in
++     * surface-local coordinates. If the pointer isn't on the decoration, @a position is not set.
++     */
++    void setDecorationPointerPosition(const std::optional<QPointF> &position);
++
+     /**
+      * @returns The Slide for this Surface.
+      */
+diff --git a/src/wayland/surface_p.h b/src/wayland/surface_p.h
+index c09469d471ba38053f542ad9e978a461601d2248..b28487d20af6f1e26ea7a8c7f957071c3786464a 100644
+--- a/src/wayland/surface_p.h
++++ b/src/wayland/surface_p.h
+@@ -39,6 +39,7 @@ class FifoBarrier;
+ class ColorRepresentationSurfaceV1;
+ class ExtBackgroundEffectSurfaceV1;
+ class SurfaceEffectsV1;
++class DecorationV1;
+ class SyncObjReleasePoint;
+ class CommitTimingSurfaceV1;
+ 
+@@ -224,6 +225,9 @@ public:
+     ExtBackgroundEffectSurfaceV1 *extBackgroundeffect = nullptr;
+     CommitTimingSurfaceV1 *commitTiming = nullptr;
+     SurfaceEffectsV1 *surfaceEffectsV1 = nullptr;
++    QList<DecorationV1 *> decorationsV1;
++    QMarginsF decorationBorders;
++    std::optional<QPointF> decorationPointerPosition;
+ 
+     QTimer fallbackTimer;
+     std::chrono::nanoseconds fifoRefreshRate = std::chrono::nanoseconds(1'000'000'000) / 20;
+diff --git a/src/wayland_server.cpp b/src/wayland_server.cpp
+index d9caf6b1e9b7bb71d57a14822e53cc6d57bea339..30142ac0a417ff12ff24b757c17ebced8274436e 100644
+--- a/src/wayland_server.cpp
++++ b/src/wayland_server.cpp
+@@ -38,6 +38,7 @@
+ #include "wayland/cursorshape_v1.h"
+ #include "wayland/datacontroldevicemanager_v1.h"
+ #include "wayland/datadevicemanager.h"
++#include "wayland/decoration_v1.h"
+ #include "wayland/display.h"
+ #include "wayland/dpms.h"
+ #include "wayland/drmlease_v1.h"
+@@ -497,6 +498,7 @@ bool WaylandServer::init()
+     m_colorRepresentation = new ColorRepresentationManagerV1(m_display, m_display);
+     m_pointerWarp = new PointerWarpV1(m_display, m_display);
+     m_backgroundEffect = new ExtBackgroundEffectManagerV1(m_display, m_display);
++    new DecorationManagerV1(m_display, m_display);
+     new SurfaceEffectsManagerV1(m_display, m_display);
+     if (environmentVariableBoolValue("KWIN_WAYLAND_SUPPORT_COMMIT_TIMING_V1").value_or(true)) {
+         m_commitTiming = new CommitTimingManagerV1(m_display, m_display);
+diff --git a/src/xdgshellwindow.cpp b/src/xdgshellwindow.cpp
+index b64f3173276e5da044c97286b3e0af0d606b0099..931cbb7c8b94c0fca5be820ac92050e766916d34 100644
+--- a/src/xdgshellwindow.cpp
++++ b/src/xdgshellwindow.cpp
+@@ -589,6 +589,7 @@ XdgSurfaceConfigure *XdgToplevelWindow::sendRoleConfigure()
+         framePadding.setWidth(borders.left() + borders.right());
+         framePadding.setHeight(borders.top() + borders.bottom());
+     }
++    surface()->setDecorationBorders(m_nextDecoration ? m_nextDecorationState->borders() : QMarginsF());
+ 
+     QSizeF nextClientSize = snapToPixels(moveResizeGeometry().size(), nextTargetScale());
+     if (!nextClientSize.isEmpty()) {
+

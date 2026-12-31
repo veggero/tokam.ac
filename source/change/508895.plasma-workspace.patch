@@ -1,0 +1,393 @@
+From 91ce2e227770fcbb9f838b9638365faec4cd8167 Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Tue, 24 Nov 2026 16:02:13 +0000
+Subject: [PATCH] applets/kicker: expose each app's launch shortcut to the models
+
+Launchers had no way to show the global shortcut that starts an app. Add
+a launchShortcut role to the apps, favorites, recent and search models,
+read from a cache that kglobalaccel fills and updates asynchronously.
+
+BUG: 508895
+---
+diff --git a/applets/kicker/CMakeLists.txt b/applets/kicker/CMakeLists.txt
+index e2e132dd5bd132e3f680cb47edd5a371f4774731..dba547c907416b2707b03ad3dbffc05115ca642b 100644
+--- a/applets/kicker/CMakeLists.txt
++++ b/applets/kicker/CMakeLists.txt
+@@ -15,6 +15,7 @@ set(kickerplugin_SRCS
+     kastatsfavoritesmodel.cpp
+     launchertheme.h
+     fileentry.cpp
++    launchshortcuts.cpp
+     forwardingmodel.cpp
+     placeholdermodel.cpp
+     funnelmodel.cpp
+@@ -77,6 +78,7 @@ target_link_libraries(kickerplugin PRIVATE
+                       Plasma::ActivitiesStats
+                       KF6::ConfigCore
+                       KF6::CoreAddons
++                      KF6::GlobalAccel
+                       KF6::I18n
+                       KF6::IconThemes
+                       KF6::ItemModels
+diff --git a/applets/kicker/abstractentry.cpp b/applets/kicker/abstractentry.cpp
+index ab08453014cbff7d1f426f88b54c6bc73460db61..91c85af2b5fb1a729bb0a607a46a2d7092f3297f 100644
+--- a/applets/kicker/abstractentry.cpp
++++ b/applets/kicker/abstractentry.cpp
+@@ -70,6 +70,11 @@ bool AbstractEntry::isNewlyInstalled() const
+     return false;
+ }
+ 
++QString AbstractEntry::launchShortcut() const
++{
++    return {};
++}
++
+ bool AbstractEntry::hasChildren() const
+ {
+     return false;
+diff --git a/applets/kicker/abstractentry.h b/applets/kicker/abstractentry.h
+index 1c3a1bb02b50d8d7753d5a7d11eca9db001ac52c..47fc1c60075eb2dac038405e355d5b169ea3b9ec 100644
+--- a/applets/kicker/abstractentry.h
++++ b/applets/kicker/abstractentry.h
+@@ -61,6 +61,8 @@ public:
+     virtual QDate firstSeen() const;
+     virtual bool isNewlyInstalled() const;
+ 
++    virtual QString launchShortcut() const;
++
+     virtual bool hasChildren() const;
+     virtual AbstractModel *childModel() const;
+ 
+diff --git a/applets/kicker/abstractmodel.cpp b/applets/kicker/abstractmodel.cpp
+index d632cee3fb08dda562f7342f2126663fe4cd08bb..7e38fdf5e01e7e27227e49a39d2538674a253fca 100644
+--- a/applets/kicker/abstractmodel.cpp
++++ b/applets/kicker/abstractmodel.cpp
+@@ -6,11 +6,18 @@
+ 
+ #include "abstractmodel.h"
+ #include "actionlist.h"
++#include "launchshortcuts.h"
+ 
+ AbstractModel::AbstractModel(QObject *parent)
+     : QAbstractListModel(parent)
+ {
+     Kicker::initAppstream();
++
++    connect(LaunchShortcuts::self(), &LaunchShortcuts::shortcutChanged, this, [this] {
++        if (rowCount() > 0) {
++            Q_EMIT dataChanged(index(0, 0), index(rowCount() - 1, 0), {Kicker::LaunchShortcutRole});
++        }
++    });
+ }
+ 
+ AbstractModel::~AbstractModel() = default;
+@@ -36,6 +43,7 @@ QHash<int, QByteArray> AbstractModel::staticRoleNames()
+     roles.insert(Kicker::CompactNameWrappedRole, "compactNameWrapped");
+     roles.insert(Kicker::IsNewlyInstalledRole, "isNewlyInstalled");
+     roles.insert(Kicker::MenuPathRole, "menuPath");
++    roles.insert(Kicker::LaunchShortcutRole, "launchShortcut");
+ 
+     return roles;
+ }
+diff --git a/applets/kicker/actionlist.cpp b/applets/kicker/actionlist.cpp
+index 5ecf2853771b8893661e4dc10f48a93bb3a4878a..4e8282f1e77fd79f9513827fd106daba3fcbfab9 100644
+--- a/applets/kicker/actionlist.cpp
++++ b/applets/kicker/actionlist.cpp
+@@ -6,6 +6,7 @@
+ */
+ 
+ #include "actionlist.h"
++#include "launchshortcuts.h"
+ #include "processrunner.h"
+ 
+ #include <config-appstream.h>
+@@ -208,6 +209,15 @@ QString storageIdFromService(KService::Ptr service)
+     return storageId;
+ }
+ 
++QString launchShortcut(const KService::Ptr &service)
++{
++    if (!service) {
++        return {};
++    }
++
++    return LaunchShortcuts::self()->shortcut(service->storageId());
++}
++
+ QVariantList jumpListActions(KService::Ptr service)
+ {
+     QVariantList list;
+diff --git a/applets/kicker/actionlist.h b/applets/kicker/actionlist.h
+index 2150e12e64aedf76a1c68ed91fe6d176ed10a01e..3b6055bfeaed591f9e1d969e3692fc6f44bff231 100644
+--- a/applets/kicker/actionlist.h
++++ b/applets/kicker/actionlist.h
+@@ -34,6 +34,7 @@ enum {
+     CompactNameWrappedRole,
+     IsNewlyInstalledRole,
+     MenuPathRole,
++    LaunchShortcutRole,
+ };
+ 
+ KSharedConfig::Ptr stateConfig();
+@@ -50,6 +51,8 @@ bool handleFileItemAction(const KFileItem &fileItem, const QString &actionId, co
+ QVariantList createAddLauncherActionList(QObject *appletInterface, const KService::Ptr &service);
+ bool handleAddLauncherAction(const QString &actionId, QObject *appletInterface, const KService::Ptr &service);
+ 
++QString launchShortcut(const KService::Ptr &service);
++
+ QVariantList jumpListActions(KService::Ptr service);
+ QVariantList systemSettingsActions();
+ 
+diff --git a/applets/kicker/appentry.cpp b/applets/kicker/appentry.cpp
+index d0a6d5a6cd486172da3373343e9649ecdd350a18..1ef46567d112c2684a22f9b7596187fd324457f7 100644
+--- a/applets/kicker/appentry.cpp
++++ b/applets/kicker/appentry.cpp
+@@ -348,6 +348,15 @@ bool AppEntry::isNewlyInstalled() const
+     return m_firstSeen.isValid() && m_firstSeen.daysTo(QDate::currentDate()) < s_newlyInstalledDays;
+ }
+ 
++QString AppEntry::launchShortcut() const
++{
++    if (m_serviceAction) {
++        return {};
++    }
++
++    return Kicker::launchShortcut(m_service);
++}
++
+ bool AppEntry::hasActions() const
+ {
+     return true;
+diff --git a/applets/kicker/appentry.h b/applets/kicker/appentry.h
+index f12166907046d4a7559a9f5c981b2ae370c8aaaf..455536a5cd07bb0f452147ba3ea3b876640f8814 100644
+--- a/applets/kicker/appentry.h
++++ b/applets/kicker/appentry.h
+@@ -55,6 +55,8 @@ public:
+ 
+     bool isNewlyInstalled() const override;
+ 
++    QString launchShortcut() const override;
++
+     bool hasActions() const override;
+     QVariantList actions() const override;
+ 
+diff --git a/applets/kicker/appsmodel.cpp b/applets/kicker/appsmodel.cpp
+index acd148acd288248171e46a0b712d750c80ca1e78..fe5906b86b80495409dfb2c00c6079c32d1a6323 100644
+--- a/applets/kicker/appsmodel.cpp
++++ b/applets/kicker/appsmodel.cpp
+@@ -190,6 +190,8 @@ QVariant AppsModel::data(const QModelIndex &index, int role) const
+         return entry->group();
+     } else if (role == Kicker::IsNewlyInstalledRole) {
+         return entry->isNewlyInstalled();
++    } else if (role == Kicker::LaunchShortcutRole) {
++        return entry->launchShortcut();
+     }
+ 
+     return {};
+diff --git a/applets/kicker/autotests/CMakeLists.txt b/applets/kicker/autotests/CMakeLists.txt
+index 624213d17c73d6d19b4c18078dd9fa758ea75ff1..572c88931631d1f543b6886f6bb0d02dccab21d7 100644
+--- a/applets/kicker/autotests/CMakeLists.txt
++++ b/applets/kicker/autotests/CMakeLists.txt
+@@ -4,10 +4,11 @@ ecm_add_test(
+     ../runnermatchesmodel.cpp
+     ../abstractmodel.cpp
+     ../actionlist.cpp
++    ../launchshortcuts.cpp
+     ../containmentinterface.cpp
+     ../processrunner.cpp
+     TEST_NAME testrunnermodel
+-    LINK_LIBRARIES Qt::Test Qt::Quick KF6::ConfigCore KF6::Runner KF6::Service KF6::I18n KF6::KIOGui KF6::KIOWidgets KF6::JobWidgets Plasma::Plasma Plasma::PlasmaQuick Plasma::Activities Plasma::ActivitiesStats PW::LibTaskManager
++    LINK_LIBRARIES Qt::Test Qt::Quick KF6::ConfigCore KF6::GlobalAccel KF6::Runner KF6::Service KF6::I18n KF6::KIOGui KF6::KIOWidgets KF6::JobWidgets Plasma::Plasma Plasma::PlasmaQuick Plasma::Activities Plasma::ActivitiesStats PW::LibTaskManager
+ )
+ 
+ if (${HAVE_APPSTREAMQT})
+diff --git a/applets/kicker/kastatsfavoritesmodel.cpp b/applets/kicker/kastatsfavoritesmodel.cpp
+index 0faa28270a1dffbdfbb9b54ed723ae94a7543dc7..1020793e6f6aacddff8f85aae409025c4c785aee 100644
+--- a/applets/kicker/kastatsfavoritesmodel.cpp
++++ b/applets/kicker/kastatsfavoritesmodel.cpp
+@@ -424,6 +424,7 @@ public:
+              : role == Kicker::UrlRole ? entry->url()
+              : role == Kicker::HasActionListRole ? entry->hasActions()
+              : role == Kicker::ActionListRole ? entry->actions()
++             : role == Kicker::LaunchShortcutRole ? entry->launchShortcut()
+              : QVariant();
+         // clang-format on
+     }
+diff --git a/applets/kicker/launchshortcuts.cpp b/applets/kicker/launchshortcuts.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..cd5fe84aef3147b1bf7600380409d34b26d02909
+--- /dev/null
++++ b/applets/kicker/launchshortcuts.cpp
+@@ -0,0 +1,83 @@
++/*
++    SPDX-FileCopyrightText: 2026 Niccolò Venerandi <niccolo@venerandi.com>
++
++    SPDX-License-Identifier: GPL-2.0-or-later
++*/
++
++#include "launchshortcuts.h"
++
++#include <QCoreApplication>
++#include <QDBusConnection>
++#include <QDBusMessage>
++#include <QDBusMetaType>
++#include <QDBusPendingCallWatcher>
++#include <QDBusPendingReply>
++
++#include <KGlobalShortcutInfo>
++
++using namespace Qt::StringLiterals;
++
++LaunchShortcuts *LaunchShortcuts::self()
++{
++    static auto instance = new LaunchShortcuts(QCoreApplication::instance());
++    return instance;
++}
++
++LaunchShortcuts::LaunchShortcuts(QObject *parent)
++    : QObject(parent)
++{
++    qDBusRegisterMetaType<QKeySequence>();
++    qDBusRegisterMetaType<QList<QKeySequence>>();
++    QDBusConnection::sessionBus().connect(u"org.kde.kglobalaccel"_s,
++                                          u"/kglobalaccel"_s,
++                                          u"org.kde.KGlobalAccel"_s,
++                                          u"yourShortcutsChanged"_s,
++                                          this,
++                                          SLOT(onShortcutsChanged(QStringList, QList<QKeySequence>)));
++}
++
++QString LaunchShortcuts::shortcut(const QString &storageId)
++{
++    if (const auto it = m_shortcuts.constFind(storageId); it != m_shortcuts.cend()) {
++        return *it;
++    }
++
++    m_shortcuts.insert(storageId, QString());
++
++    QDBusMessage message = QDBusMessage::createMethodCall(u"org.kde.kglobalaccel"_s, u"/kglobalaccel"_s, u"org.kde.KGlobalAccel"_s, u"shortcutKeys"_s);
++    message << QStringList{storageId, u"_launch"_s, QString(), QString()};
++    auto watcher = new QDBusPendingCallWatcher(QDBusConnection::sessionBus().asyncCall(message), this);
++    connect(watcher, &QDBusPendingCallWatcher::finished, this, [this, storageId](QDBusPendingCallWatcher *watcher) {
++        watcher->deleteLater();
++        const QDBusPendingReply<QList<QKeySequence>> reply = *watcher;
++        if (!reply.isError()) {
++            setShortcut(storageId, reply.value());
++        }
++    });
++
++    return {};
++}
++
++void LaunchShortcuts::onShortcutsChanged(const QStringList &actionId, const QList<QKeySequence> &keys)
++{
++    if (actionId.size() >= 2 && actionId.at(1) == u"_launch" && m_shortcuts.contains(actionId.at(0))) {
++        setShortcut(actionId.at(0), keys);
++    }
++}
++
++void LaunchShortcuts::setShortcut(const QString &storageId, const QList<QKeySequence> &keys)
++{
++    // Prefer a shortcut with modifiers over a lone media key like Tools
++    auto it = std::find_if(keys.cbegin(), keys.cend(), [](const QKeySequence &key) {
++        return !key.isEmpty() && key[0].keyboardModifiers() != Qt::NoModifier;
++    });
++    if (it == keys.cend()) {
++        it = keys.cbegin();
++    }
++    const QString text = it == keys.cend() ? QString() : it->toString(QKeySequence::NativeText);
++    if (std::exchange(m_shortcuts[storageId], text) != text) {
++        Q_EMIT shortcutChanged(storageId);
++    }
++}
++
++#include "moc_launchshortcuts.cpp"
+diff --git a/applets/kicker/launchshortcuts.h b/applets/kicker/launchshortcuts.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..27dfc0417cc2df3bd3d64f62afb66289cd9b0ddd
+--- /dev/null
++++ b/applets/kicker/launchshortcuts.h
+@@ -0,0 +1,33 @@
++/*
++    SPDX-FileCopyrightText: 2026 Niccolò Venerandi <niccolo@venerandi.com>
++
++    SPDX-License-Identifier: GPL-2.0-or-later
++*/
++
++#pragma once
++
++#include <QHash>
++#include <QKeySequence>
++#include <QObject>
++
++class LaunchShortcuts : public QObject
++{
++    Q_OBJECT
++
++public:
++    static LaunchShortcuts *self();
++
++    QString shortcut(const QString &storageId);
++
++Q_SIGNALS:
++    void shortcutChanged(const QString &storageId);
++
++private Q_SLOTS:
++    void onShortcutsChanged(const QStringList &actionId, const QList<QKeySequence> &keys);
++
++private:
++    explicit LaunchShortcuts(QObject *parent);
++    void setShortcut(const QString &storageId, const QList<QKeySequence> &keys);
++
++    QHash<QString, QString> m_shortcuts;
++};
+diff --git a/applets/kicker/recentusagemodel.cpp b/applets/kicker/recentusagemodel.cpp
+index 3ffc338f26c3dfe2824dfddfa4a92290e0184283..97c27b947660e4b10b103c5f7cbcaae2af2f9a44 100644
+--- a/applets/kicker/recentusagemodel.cpp
++++ b/applets/kicker/recentusagemodel.cpp
+@@ -242,6 +242,8 @@ QVariant RecentUsageModel::appData(const QString &resource, int role) const
+         return false;
+     } else if (role == Kicker::IsNewlyInstalledRole) {
+         return false;
++    } else if (role == Kicker::LaunchShortcutRole) {
++        return Kicker::launchShortcut(service);
+     } else if (role == Kicker::HasActionListRole) {
+         return true;
+     } else if (role == Kicker::DisabledRole) {
+diff --git a/applets/kicker/runnermatchesmodel.cpp b/applets/kicker/runnermatchesmodel.cpp
+index c409a9a82e76c789e24d987d813b6854b01c2ad2..5eb8ebfacb103155924a7eceb4078c5671b9fd07 100644
+--- a/applets/kicker/runnermatchesmodel.cpp
++++ b/applets/kicker/runnermatchesmodel.cpp
+@@ -7,6 +7,7 @@
+ 
+ #include "runnermatchesmodel.h"
+ #include "actionlist.h"
++#include "launchshortcuts.h"
+ #include "runnermodel.h"
+ 
+ #include <QAction>
+@@ -44,6 +45,11 @@ RunnerMatchesModel::RunnerMatchesModel(const QString &runnerId, const std::optio
+     connect(this, &RunnerMatchesModel::rowsRemoved, this, &RunnerMatchesModel::countChanged);
+     connect(this, &RunnerMatchesModel::modelReset, this, &RunnerMatchesModel::countChanged);
+     connect(runnerManager(), &KRunner::RunnerManager::queryingChanged, this, &RunnerMatchesModel::queryingChanged);
++    connect(LaunchShortcuts::self(), &LaunchShortcuts::shortcutChanged, this, [this] {
++        if (rowCount() > 0) {
++            Q_EMIT dataChanged(index(0, 0), index(rowCount() - 1, 0), {Kicker::LaunchShortcutRole});
++        }
++    });
+ 
+     if (name.has_value()) {
+         m_name = name.value();
+@@ -142,6 +148,11 @@ QVariant RunnerMatchesModel::data(const QModelIndex &index, int role) const
+             return {};
+         }
+         return menuPath(dataUrl.path());
++    } else if (role == Kicker::LaunchShortcutRole) {
++        const QUrl url = match.data().toUrl();
++        if (match.runner()->id() == QLatin1String("krunner_services") && url.scheme() == QLatin1String("applications") && !url.hasQuery()) {
++            return Kicker::launchShortcut(KService::serviceByStorageId(url.path()));
++        }
+     } else if (role == Kicker::ActionListRole) {
+         QVariantList actionList;
+         const auto actions = match.actions();
+

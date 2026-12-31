@@ -1,0 +1,153 @@
+From 03a3d1a9c946ed3bcfecc4f8ad807df3f9b399e6 Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Thu, 26 Nov 2026 17:47:02 +0000
+Subject: [PATCH] notifications: add option to not show popups for application jobs
+
+File operations always popped up when they started and finished, and the
+only way to stop that was hiding them from the applet too. A new "Show
+popups" setting starts jobs hidden in history, raising them only on error.
+
+BUG: 425355
+---
+diff --git a/kcms/notifications/ui/main.qml b/kcms/notifications/ui/main.qml
+index 315cbb32901d4a9737aebce5af920ea6679c21f7..bf14441ed023633e7cb0516d6c304f665661874e 100644
+--- a/kcms/notifications/ui/main.qml
++++ b/kcms/notifications/ui/main.qml
+@@ -395,8 +395,24 @@ KCM.SimpleKCM {
+             }
+             Kirigami.FormEntry {
+                 contentItem: QtControls.CheckBox {
++                    id: applicationJobPopupsCheck
+                     leftPadding: mirrored ? 0 : applicationJobsEnabledCheck.indicator.width + applicationJobsEnabledCheck.spacing
+                     rightPadding: mirrored ? applicationJobsEnabledCheck.indicator.width + applicationJobsEnabledCheck.spacing : 0
++                    text: i18nc("Show a popup when an application job starts or finishes; failed jobs always show one", "Show popups")
++                    checked: kcm.jobSettings.popups
++                    onClicked: kcm.jobSettings.popups = checked
++
++                    KCM.SettingStateBinding {
++                        configObject: kcm.jobSettings
++                        settingName: "Popups"
++                        extraEnabledConditions: applicationJobsEnabledCheck.checked
++                    }
++                }
++            }
++            Kirigami.FormEntry {
++                contentItem: QtControls.CheckBox {
++                    leftPadding: mirrored ? 0 : applicationJobPopupsCheck.leftPadding + applicationJobPopupsCheck.indicator.width + applicationJobPopupsCheck.spacing
++                    rightPadding: mirrored ? applicationJobPopupsCheck.rightPadding + applicationJobPopupsCheck.indicator.width + applicationJobPopupsCheck.spacing : 0
+                     text: i18nc("@option:check Keep application job popup open for entire duration of job", "Keep popup open during progress")
+                     checked: kcm.jobSettings.permanentPopups
+                     onClicked: kcm.jobSettings.permanentPopups = checked
+@@ -404,7 +420,7 @@ KCM.SimpleKCM {
+                     KCM.SettingStateBinding {
+                         configObject: kcm.jobSettings
+                         settingName: "PermanentPopups"
+-                        extraEnabledConditions: applicationJobsEnabledCheck.checked
++                        extraEnabledConditions: applicationJobsEnabledCheck.checked && applicationJobPopupsCheck.checked
+                     }
+                 }
+             }
+diff --git a/libnotificationmanager/job_p.cpp b/libnotificationmanager/job_p.cpp
+index d61cc3095e245515b937a89db503cf4112dbf2aa..90c37a64f90f69dd27b8e26e2000c0501e0e2094 100644
+--- a/libnotificationmanager/job_p.cpp
++++ b/libnotificationmanager/job_p.cpp
+@@ -391,8 +391,6 @@ void JobPrivate::finish()
+     Job *job = static_cast<Job *>(parent());
+     // update timestamp
+     job->resetUpdated();
+-    // when it was hidden in history, bring it up again
+-    job->setDismissed(false);
+ }
+ 
+ // JobViewV2
+diff --git a/libnotificationmanager/jobsmodel_p.cpp b/libnotificationmanager/jobsmodel_p.cpp
+index 44bc9696aa7b937a0af0bdb678a9e063d27cae34..e843b13e34829f6d8b3fae497672506da6234678 100644
+--- a/libnotificationmanager/jobsmodel_p.cpp
++++ b/libnotificationmanager/jobsmodel_p.cpp
+@@ -284,6 +284,9 @@ QDBusObjectPath JobsModelPrivate::requestView(const QString &desktopEntry, int c
+         }
+     }
+ 
++    // Without job popups, the job starts out hidden in history
++    job->setDismissed(!m_settings->jobPopups());
++
+     job->setSuspendable(capabilities & KJob::Suspendable);
+     job->setKillable(capabilities & KJob::Killable);
+ 
+@@ -346,6 +349,10 @@ QDBusObjectPath JobsModelPrivate::requestView(const QString &desktopEntry, int c
+         scheduleUpdate(job, Notifications::DismissableRole);
+ 
+         if (job->state() == Notifications::JobStateStopped) {
++            // When it was hidden in history, bring it up again, unless job popups are disabled and it succeeded
++            if (m_settings->jobPopups() || job->error()) {
++                job->setDismissed(false);
++            }
+             unwatchJob(job);
+             updateApplicationPercentage(job->desktopEntry());
+             emitJobUrlsChanged();
+diff --git a/libnotificationmanager/kcfg/jobsettings.kcfg b/libnotificationmanager/kcfg/jobsettings.kcfg
+index af8bcd299f06dfaa3b3dbed392a7c7d9e89fb706..1363b743afd184f3f0be9871c758c0ce5f2fb2d5 100644
+--- a/libnotificationmanager/kcfg/jobsettings.kcfg
++++ b/libnotificationmanager/kcfg/jobsettings.kcfg
+@@ -9,6 +9,9 @@
+         <entry name="InNotifications" type="Bool">
+             <default>true</default>
+         </entry>
++        <entry name="Popups" type="Bool">
++            <default>true</default>
++        </entry>
+         <entry name="PermanentPopups" type="Bool">
+             <default>true</default>
+         </entry>
+diff --git a/libnotificationmanager/settings.cpp b/libnotificationmanager/settings.cpp
+index 1bbed064e6323d423f616b46bb9cb2dd06d2c5d1..c3fedd7037d1edee38dacb7ace3b61664c106796 100644
+--- a/libnotificationmanager/settings.cpp
++++ b/libnotificationmanager/settings.cpp
+@@ -480,6 +480,20 @@ void Settings::setJobsInNotifications(bool enable)
+     d->setDirty(true);
+ }
+ 
++bool Settings::jobPopups() const
++{
++    return d->jobSettings.popups();
++}
++
++void Settings::setJobPopups(bool enable)
++{
++    if (jobPopups() == enable) {
++        return;
++    }
++    d->jobSettings.setPopups(enable);
++    d->setDirty(true);
++}
++
+ bool Settings::permanentJobPopups() const
+ {
+     return d->jobSettings.permanentPopups();
+diff --git a/libnotificationmanager/settings.h b/libnotificationmanager/settings.h
+index 826f73a38a8ff02e507130216b1dba21c860bf3b..04100009abaa2033c4e1e8d45fbd2f085065f1f9 100644
+--- a/libnotificationmanager/settings.h
++++ b/libnotificationmanager/settings.h
+@@ -71,6 +71,11 @@ class NOTIFICATIONMANAGER_EXPORT Settings : public QObject
+      * Whether to show application jobs as notifications
+      */
+     Q_PROPERTY(bool jobsInNotifications READ jobsInNotifications WRITE setJobsInNotifications /*RESET resetJobsPopup*/ NOTIFY settingsChanged)
++    /**
++     * Whether to show a popup when an application job starts or finishes successfully.
++     * Failed jobs always show a popup.
++     */
++    Q_PROPERTY(bool jobPopups READ jobPopups WRITE setJobPopups NOTIFY settingsChanged)
+     /**
+      * Whether application jobs stay visible for the whole duration of the job
+      */
+@@ -324,6 +329,9 @@ public:
+     bool jobsInNotifications() const;
+     void setJobsInNotifications(bool enable);
+ 
++    bool jobPopups() const;
++    void setJobPopups(bool enable);
++
+     bool permanentJobPopups() const;
+     void setPermanentJobPopups(bool enable);
+ 
+

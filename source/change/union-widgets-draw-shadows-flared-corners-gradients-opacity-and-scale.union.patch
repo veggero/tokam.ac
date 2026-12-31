@@ -1,0 +1,4758 @@
+From 587d1c61fd7f1f93f43f771e0ff5556a48b317d3 Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Tue, 22 Dec 2026 12:21:01 +0000
+Subject: [PATCH] Widgets: Draw shadows, flared corners, gradients, opacity and scale
+
+UnionPainter is now a BoxPainter, which draws all of what a box can have.
+Opacity and scale were ignored; elements implement paint(), which is
+called with a painter that has both applied.
+
+Shadows were an effect that blurred the entire widget with its text again
+for each frame. Now, UnionGraphicsEffect only draws what is outside of the
+widget. The space for that is known from the style, before anything is
+painted.
+
+Items in views, menus and tab bars painted their own shadows below
+everything that came after them, and only in the part of the widget that
+was painted. Selecting something else could leave parts behind.
+ShadowTracker draws the shadows of all items before the first one, and
+repaints what is around an item if its shadow changes.
+
+This also changes Breeze: shadows of windows are sharp with a scale factor
+and leave no ring below the edge of the window, the frame of a menu is
+drawn once, a menu bar has one background instead of one for each item,
+and the focus outlines of check boxes, radio buttons, sliders and items of
+views are visible.
+---
+diff --git a/autotests/CMakeLists.txt b/autotests/CMakeLists.txt
+index 409da1c80e3b98d06b5f24e4a47dc0f18843513a..501cb82e98b492e3d6310b5bfde1d83437c27c55 100644
+--- a/autotests/CMakeLists.txt
++++ b/autotests/CMakeLists.txt
+@@ -71,3 +71,7 @@ endif()
+ if (TARGET UnionPainting)
+     add_subdirectory(output/painting)
+ endif()
++
++if (BUILD_OUTPUT_QTWIDGETS)
++    add_subdirectory(output/widgets)
++endif()
+diff --git a/autotests/output/widgets/CMakeLists.txt b/autotests/output/widgets/CMakeLists.txt
+new file mode 100644
+index 0000000000000000000000000000000000000000..ccf1bb47b5379271f749cdb34e92dc80f86a5896
+--- /dev/null
++++ b/autotests/output/widgets/CMakeLists.txt
+@@ -0,0 +1,16 @@
++# SPDX-License-Identifier: BSD-2-Clause
++# SPDX-FileCopyrightText: 2026 Niccolò Venerandi <niccolo@venerandi.com>
++
++if (BUILD_INPUT_CSS)
++    ecm_add_test(TestWidgets.cpp
++        ENVIRONMENT "UNION_DISABLE_STYLE_CACHE=1"
++        LINK_LIBRARIES Qt6::Test Qt6::Widgets Union::Union union-input-css-loader
++    )
++    target_include_directories(TestWidgets PRIVATE ${PROJECT_SOURCE_DIR}/autotests/output)
++    # The style is a plugin, so it can not be linked.
++    target_compile_definitions(TestWidgets PRIVATE
++        CSS_DEFAULTS_PATH="${PROJECT_SOURCE_DIR}/src/input/css/defaults"
++        UNION_WIDGETS_STYLE_PLUGIN="$<TARGET_FILE:UnionWidgetsStyle>"
++    )
++    add_dependencies(TestWidgets UnionWidgetsStyle)
++endif()
+diff --git a/autotests/output/widgets/TestWidgets.cpp b/autotests/output/widgets/TestWidgets.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..e25f834b51d063b074c985499a184c68e0e612a6
+--- /dev/null
++++ b/autotests/output/widgets/TestWidgets.cpp
+@@ -0,0 +1,297 @@
++// SPDX-License-Identifier: LGPL-2.1-only OR LGPL-3.0-only OR LicenseRef-KDE-Accepted-LGPL
++// SPDX-FileCopyrightText: 2026 Niccolò Venerandi <niccolo@venerandi.com>
++
++#include <memory>
++
++#include <QCheckBox>
++#include <QCommonStyle>
++#include <QCompleter>
++#include <QGraphicsOpacityEffect>
++#include <QLineEdit>
++#include <QListWidget>
++#include <QMainWindow>
++#include <QMenuBar>
++#include <QPluginLoader>
++#include <QPushButton>
++#include <QScreen>
++#include <QSpinBox>
++#include <QStylePlugin>
++#include <QTabBar>
++#include <QTest>
++#include <QWindow>
++
++#include <WindowBackdrop.h>
++
++#include "TestStyle.h"
++
++using namespace Qt::StringLiterals;
++using namespace Union;
++
++class PaintCounter : public QObject
++{
++public:
++    int count(QObject *object) const
++    {
++        return m_counts.value(object);
++    }
++
++    bool eventFilter(QObject *watched, QEvent *event) override
++    {
++        if (event->type() == QEvent::Paint) {
++            ++m_counts[watched];
++        }
++        return QObject::eventFilter(watched, event);
++    }
++
++private:
++    QHash<QObject *, int> m_counts;
++};
++
++class TestWidgets : public QObject
++{
++    Q_OBJECT
++
++private Q_SLOTS:
++    void initTestCase()
++    {
++        // The rules in it say which test they are for.
++        QVERIFY(useStyle(QFINDTESTDATA("TestWidgetsData/test")));
++
++        QPluginLoader loader{QStringLiteral(UNION_WIDGETS_STYLE_PLUGIN)};
++        const auto plugin = qobject_cast<QStylePlugin *>(loader.instance());
++        QVERIFY2(plugin, qPrintable(loader.errorString()));
++        const auto style = plugin->create(u"Union"_s);
++        QVERIFY(style);
++        QApplication::setStyle(style);
++    }
++
++    void testTabCloseButton()
++    {
++        QTabBar tabBar;
++        tabBar.setPalette(Qt::white);
++        tabBar.setTabsClosable(true);
++        tabBar.addTab(u"Tab"_s);
++        tabBar.addTab(u"Tab"_s);
++        tabBar.show();
++        QVERIFY(QTest::qWaitForWindowExposed(&tabBar));
++
++        // It is red and half transparent.
++        const auto button = tabBar.tabButton(1, QTabBar::RightSide);
++        QVERIFY(button);
++        const auto image = tabBar.grab().toImage();
++        const auto color = image.pixelColor(button->geometry().center() * image.devicePixelRatio());
++        QCOMPARE(color.red(), 255);
++        QCOMPARE_GE(color.green(), 126);
++        QCOMPARE_LE(color.green(), 129);
++    }
++
++    void testCompletionPopup()
++    {
++        QLineEdit lineEdit;
++        const auto completer = new QCompleter{{u"Some text"_s, u"Some other text"_s}, &lineEdit};
++        lineEdit.setCompleter(completer);
++        lineEdit.show();
++        QVERIFY(QTest::qWaitForWindowExposed(&lineEdit));
++        completer->setCompletionPrefix(u"Some"_s);
++        completer->complete();
++        const auto popup = completer->popup();
++        QVERIFY(QTest::qWaitForWindowExposed(popup));
++
++        QVERIFY(popup->testAttribute(Qt::WA_TranslucentBackground));
++        // The items are inside of the border and the padding.
++        QCOMPARE(popup->viewport()->geometry(), popup->rect().adjusted(3, 3, -3, -3));
++        popup->hide();
++    }
++
++    // The shadow of an item is outside of the item, so what is around it needs
++    // to be painted when that shadow changes.
++    void testItemShadow()
++    {
++        QListWidget list;
++        list.setFrameShape(QFrame::NoFrame);
++        list.setVerticalScrollMode(QAbstractItemView::ScrollPerPixel);
++        for (int i = 0; i < 10; ++i) {
++            list.addItem(new QListWidgetItem);
++        }
++        list.resize(200, 400);
++        list.show();
++        QVERIFY(QTest::qWaitForWindowExposed(&list));
++
++        const auto color = [&list](const QPoint &position) {
++            return list.screen()->grabWindow(list.winId(), position.x(), position.y(), 1, 1).toImage().pixelColor(0, 0);
++        };
++        const auto below = [&list](int row) {
++            return QPoint{50, list.visualItemRect(list.item(row)).bottom() + 5};
++        };
++        const auto above = [&list](int row) {
++            return QPoint{50, list.visualItemRect(list.item(row)).top() - 5};
++        };
++
++        QTRY_COMPARE(color(below(1)), QColor{Qt::white});
++
++        list.setCurrentRow(1);
++        QTRY_COMPARE(color(below(1)), QColor{Qt::red});
++        QCOMPARE(color(above(1)), QColor{Qt::red});
++        QCOMPARE(color(above(1) + QPoint{0, 10}), QColor{Qt::blue});
++
++        // Scrolling should move the shadow along with its item.
++        const auto old = above(1);
++        list.verticalScrollBar()->setValue(30);
++        QTRY_COMPARE(color(above(1)), QColor{Qt::red});
++        QCOMPARE(color(below(1)), QColor{Qt::red});
++        QCOMPARE(color(old), QColor{Qt::blue});
++        list.verticalScrollBar()->setValue(0);
++        QTRY_COMPARE(color(old), QColor{Qt::red});
++        QCOMPARE(color(below(1) - QPoint{0, 30}), QColor{Qt::blue});
++
++        // There should be nothing left if another item is selected.
++        list.setCurrentRow(3);
++        QTRY_COMPARE(color(above(3)), QColor{Qt::red});
++        QTRY_COMPARE(color(above(1)), QColor{Qt::white});
++        QCOMPARE(color(below(1)), QColor{Qt::white});
++        QCOMPARE(color(above(1) + QPoint{0, 10}), QColor{Qt::white});
++
++        // Even if that happens while the item is not visible.
++        list.setCurrentRow(0);
++        QTRY_COMPARE(color(below(0)), QColor{Qt::red});
++        list.verticalScrollBar()->setValue(125);
++        QTRY_COMPARE(color({50, 2}), QColor{Qt::red});
++        list.verticalScrollBar()->setValue(500);
++        list.setCurrentRow(5);
++        QTRY_COMPARE(color(above(5)), QColor{Qt::red});
++        list.verticalScrollBar()->setValue(125);
++        QTRY_COMPARE(color({50, 2}), QColor{Qt::white});
++    }
++
++    void testCheckBoxShadow()
++    {
++        QWidget window;
++        window.setPalette(Qt::white);
++        window.resize(200, 200);
++        auto checkBox = new QCheckBox{&window};
++        window.show();
++        checkBox->setGeometry(50, 50, 16, 16);
++        QVERIFY(QTest::qWaitForWindowExposed(&window));
++
++        const auto color = [&window](const QPoint &position) {
++            return window.screen()->grabWindow(window.winId(), position.x(), position.y(), 1, 1).toImage().pixelColor(0, 0);
++        };
++        QTRY_COMPARE(color({45, 58}), QColor{Qt::red});
++        QCOMPARE(color({58, 70}), QColor{Qt::red});
++        QCOMPARE(color({35, 58}), QColor{Qt::white});
++
++        // The outline of a part is on top of its shadow and also outside of the widget.
++        checkBox->setEnabled(false);
++        QTRY_COMPARE(color({48, 58}), QColor{Qt::green});
++        QCOMPARE(color({58, 67}), QColor{Qt::green});
++        QCOMPARE(color({47, 58}), QColor{Qt::red});
++        checkBox->setEnabled(true);
++        QTRY_COMPARE(color({48, 58}), QColor{Qt::red});
++
++        // Another style does not need the space around it.
++        QVERIFY(checkBox->graphicsEffect());
++        QCommonStyle otherStyle;
++        checkBox->setStyle(&otherStyle);
++        QVERIFY(!checkBox->graphicsEffect());
++    }
++
++    // An application can have an effect of its own around a widget that has one.
++    void testOutlineInEffect()
++    {
++        QWidget window;
++        window.setPalette(Qt::white);
++        window.resize(200, 200);
++        const auto container = new QWidget{&window};
++        container->resize(200, 200);
++        const auto effect = new QGraphicsOpacityEffect;
++        effect->setOpacity(1.0);
++        container->setGraphicsEffect(effect);
++        const auto button = new QPushButton{container};
++        button->setGeometry(50, 50, 100, 100);
++        window.show();
++        QVERIFY(QTest::qWaitForWindowExposed(&window));
++
++        const auto color = [&window](const QPoint &position) {
++            return window.screen()->grabWindow(window.winId(), position.x(), position.y(), 1, 1).toImage().pixelColor(0, 0);
++        };
++        button->setEnabled(false);
++        QTRY_VERIFY(button->graphicsEffect());
++        PaintCounter counter;
++        button->installEventFilter(&counter);
++        button->update();
++        QTRY_COMPARE_GT(counter.count(button), 0);
++        QTRY_COMPARE(color({100, 100}), QColor{Qt::black});
++        QCOMPARE(color({40, 100}), QColor{Qt::white});
++    }
++
++    // Everything with a side is on the other one, where it is also painted.
++    void testRightToLeft()
++    {
++        QSpinBox spinBox;
++        spinBox.setLayoutDirection(Qt::RightToLeft);
++        spinBox.setEnabled(false);
++        spinBox.resize(200, 50);
++        spinBox.show();
++        QVERIFY(QTest::qWaitForWindowExposed(&spinBox));
++
++        QStyleOptionSpinBox option;
++        option.initFrom(&spinBox);
++        const auto up = spinBox.style()->subControlRect(QStyle::CC_SpinBox, &option, QStyle::SC_SpinBoxUp, &spinBox);
++        QCOMPARE_LT(up.right(), 100);
++        QCOMPARE(spinBox.grab().toImage().pixelColor(up.topLeft() + QPoint{1, 1}), QColor(Qt::green));
++    }
++
++    void testLines_data()
++    {
++        QTest::addColumn<QFrame::Shape>("shape");
++        QTest::addColumn<int>("size");
++        QTest::addColumn<int>("line");
++
++        // The style says how thick horizontal lines are, but nothing about
++        // vertical ones
++        QTest::addRow("horizontal") << QFrame::HLine << 24 << 2;
++        QTest::addRow("horizontal, without space") << QFrame::HLine << 2 << 2;
++        QTest::addRow("vertical") << QFrame::VLine << 23 << 3;
++    }
++
++    void testLines()
++    {
++        QFETCH(QFrame::Shape, shape);
++        QFETCH(int, size);
++        QFETCH(int, line);
++
++        QFrame frame;
++        frame.setFrameShape(shape);
++        frame.setLineWidth(3);
++        frame.resize(size, size);
++        frame.ensurePolished();
++
++        QImage image(frame.size(), QImage::Format_ARGB32_Premultiplied);
++        image.fill(Qt::transparent);
++        frame.render(&image, {}, {}, {});
++
++        const auto start = (size - line) / 2;
++        for (int i = 0; i < size; i++) {
++            const auto color = shape == QFrame::HLine ? image.pixelColor(size / 2, i) : image.pixelColor(i, size / 2);
++            QCOMPARE(color, i >= start && i < start + line ? QColor(Qt::blue) : QColor(Qt::transparent));
++        }
++    }
++
++    void testNativeWindowHeader()
++    {
++        // This also makes the menu bar native, which is then on top of anything
++        QMainWindow window;
++        window.menuBar()->addMenu(u"Menu"_s);
++        // It now has its own surface, on top of that of the window.
++        window.menuBar()->winId();
++        window.resize(400, 300);
++        window.show();
++        QVERIFY(QTest::qWaitForWindowExposed(&window));
++
++        QVERIFY(WindowBackdrop::forWindow(window.windowHandle())->region().isEmpty());
++    }
++};
++
++QTEST_MAIN(TestWidgets)
++
++#include "TestWidgets.moc"
+diff --git a/autotests/output/widgets/TestWidgetsData/test/contents/css/style.css b/autotests/output/widgets/TestWidgetsData/test/contents/css/style.css
+new file mode 100644
+index 0000000000000000000000000000000000000000..4d951b8ac64bf54a9c7aa1ef8cecfd66e7c97936
+--- /dev/null
++++ b/autotests/output/widgets/TestWidgetsData/test/contents/css/style.css
+@@ -0,0 +1,277 @@
++/*
++ * SPDX-License-Identifier: BSD-2-Clause
++ * SPDX-FileCopyrightText: 2026 Niccolò Venerandi <niccolo@venerandi.com>
++ */
++
++/* testWindowHeader, testWindowStrip, testNativeWindowHeader */
++
++windowheader {
++    background-color: #ffffff80;
++    backdrop-filter: compositor;
++}
++
++windowstrip {
++    background-color: #0000ff;
++}
++
++windowbody {
++    border-top: 1px solid #ff0000;
++    border-left: 1px solid #ff0000;
++}
++
++/* testPixelMetrics */
++
++layout {
++    spacing: 3px;
++
++    &.window {
++        padding-left: 17px;
++    }
++
++    &.page {
++        padding-left: 19px;
++    }
++}
++
++/* testViews */
++
++tableview {
++    padding: 0px 21px;
++}
++
++listview[flow="left-to-right"] {
++    padding: 0px 23px;
++}
++
++/* testItemHeight, testItemMnemonics, testItemText, testItemShadow, testItemTransition, testItemLayout */
++
++itemviewitem {
++    height: 123px;
++    padding-left: 11px;
++    padding-right: 13px;
++    spacing: 5px;
++
++    &:highlighted {
++        background-color: #0000ff;
++        box-shadow: 0px 0px 0px 10px #ff0000;
++    }
++
++    &:highlighted:disabled {
++        transition: background 800ms linear;
++    }
++}
++
++/* testGraphicsItem, testGraphicsItemTransition */
++
++itemviewitem.graphicsitem {
++    &::part(text) {
++        padding: 0px 6px;
++        background-color: #00ff00;
++        color: rgb(1, 2, 3);
++    }
++
++    &::part(subtitle) {
++        color: rgb(4, 5, 6);
++    }
++}
++
++/* testRow, testRowOfCells */
++
++itemviewrow.alternating-colors {
++    background-color: #0000ff;
++}
++
++/* testListSectionHeader */
++
++listsectionheader {
++    height: 42px;
++    background-color: #0000ff;
++
++    /* Parts without any properties are not laid out. */
++    &::part(text) {
++        layout-alignment-horizontal: fill;
++        layout-alignment-vertical: fill;
++    }
++}
++
++/* testButtonOutline, testButtonTransition */
++
++button {
++    background-color: #000000;
++
++    &:checked {
++        background-color: #ffffff;
++        transition: background 800ms linear;
++    }
++
++    &:disabled {
++        outline: 2px solid #ff0000;
++    }
++}
++
++/* testFieldOutline */
++
++textfield,
++spinbox,
++combobox {
++    &:disabled {
++        outline: 2px solid #ff0000;
++    }
++}
++
++/* testCheckBoxShadow, testButtonOutline */
++
++checkbox::part(indicator) {
++    width: 16px;
++    height: 16px;
++    box-shadow: 0px 0px 0px 10px #ff0000;
++}
++
++checkbox:disabled::part(indicator) {
++    outline: 2px solid #00ff00;
++}
++
++/* testToolButtonSize, testToolButtonMenu, testPointerGradient, testPointerMove, testPointerCovered, testDecorationPointer */
++
++toolbutton {
++    spacing: 9px;
++    background-color: #0000ff;
++
++    &::part(indicator) {
++        layout-alignment: item end fill 0;
++        width: 10px;
++        height: 10px;
++        padding: 0px 6px 0px 4px;
++        icon-source: url("../images/red.svg");
++    }
++}
++
++/* testToolBarMargins, testToolBarSeparator */
++
++toolbar {
++    padding: 7px;
++    spacing: 3px;
++
++    &::part(separator) {
++        width: 1px;
++        height: 2px;
++        inset: 3px 4px;
++        background-color: #ff0000;
++    }
++}
++
++/* testDockSeparator */
++
++splitter {
++    width: 3px;
++    background-color: #ff0000;
++}
++
++/* testCurrentTab, testMultiTabBar */
++
++tabbar {
++    spacing: 6px;
++}
++
++tabbutton:checked {
++    background-color: #00ff00;
++    inset-top: -3px;
++    border-bottom-left-radius: 8px;
++    border-bottom-right-radius: 8px;
++    corner-shape: round round flare flare;
++    outline-left: 1px solid #ff0000;
++    outline-right: 1px solid #ff0000;
++    outline-top: 1px solid #ff0000;
++
++    &::part(text) {
++        font-size: 40px;
++    }
++}
++
++/* testTabCloseButton */
++
++tabbutton::part(close) {
++    width: 16px;
++    height: 16px;
++    background-color: #ff0000;
++    opacity: 0.5;
++}
++
++/* testMenuBar */
++
++menubar {
++    spacing: 4px;
++}
++
++/* testMenu */
++
++menu {
++    padding: 10px 0px;
++    background-color: #ff000080;
++}
++
++/* testCompletionPopup */
++
++popup.searchfield {
++    padding: 2px;
++    border: 1px solid #ff0000;
++}
++
++/* testScrollBarColors */
++
++scrollbar {
++    background-color: light-dark(#ff0000, #0000ff);
++}
++
++/* testArrow */
++
++arrow[direction="right"] {
++    width: 8px;
++    height: 8px;
++    icon-source: url("../images/red.svg");
++}
++
++/* testHiddenFrame */
++
++frame[shape="panel"] {
++    border-left: 3px solid #ff0000;
++}
++
++/* testLines */
++
++frame[shape="horizontal-line"],
++frame[shape="vertical-line"] {
++    background-color: #0000ff;
++}
++
++frame[shape="horizontal-line"] {
++    height: 2px;
++}
++
++/* testLocationBar */
++
++locationbar {
++    margin: 0px 5px;
++    background-color: #0000ff;
++
++    arrow[direction="right"] {
++        width: 4px;
++        height: 4px;
++        icon-source: url("../images/red.svg");
++    }
++}
++
++/* testWidgetContents */
++
++terminal {
++    margin: 4px;
++    padding: 3px;
++    border-top-left-radius: 6px;
++}
++
++/* testDeclaredProperty */
++
++tooltip.inline {
++    padding: 0px 3px 0px 9px;
++    color: rgb(7, 8, 9);
++}
+diff --git a/autotests/output/widgets/TestWidgetsData/test/contents/images/red.svg b/autotests/output/widgets/TestWidgetsData/test/contents/images/red.svg
+new file mode 100644
+index 0000000000000000000000000000000000000000..401c3788a0bfd726a7323597b5978963eb0bfd61
+--- /dev/null
++++ b/autotests/output/widgets/TestWidgetsData/test/contents/images/red.svg
+@@ -0,0 +1,7 @@
++<svg xmlns="http://www.w3.org/2000/svg" width="40" height="40" viewBox="0 0 40 40">
++<!--
++SPDX-License-Identifier: CC0-1.0
++SPDX-FileCopyrightText: 2026 Niccolò Venerandi <niccolo@venerandi.com>
++-->
++<path d="M0 0h40v40H0z" fill="#ff0000"/>
++</svg>
+diff --git a/src/output/qtwidgets/BoxShadowRenderer.cpp b/src/output/qtwidgets/BoxShadowRenderer.cpp
+deleted file mode 100644
+index 3ca7bbb225769950f2ed7525bd5a82a8985808ae..0000000000000000000000000000000000000000
+--- a/src/output/qtwidgets/BoxShadowRenderer.cpp
++++ /dev/null
+@@ -1,345 +0,0 @@
+-/*
+- * SPDX-FileCopyrightText: 2018 Vlad Zahorodnii <vlad.zahorodnii@kde.org>
+- *
+- * The box blur implementation is based on AlphaBoxBlur from Firefox.
+- *
+- * SPDX-License-Identifier: LGPL-2.1-only OR LGPL-3.0-only OR LicenseRef-KDE-Accepted-LGPL
+- *
+- * This program is distributed in the hope that it will be useful,
+- * but WITHOUT ANY WARRANTY; without even the implied warranty of
+- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+- * GNU General Public License for more details.
+- *
+- * You should have received a copy of the GNU General Public License
+- * along with this program; if not, write to the Free Software
+- * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301  USA
+- */
+-
+-// This implementation has been copied over from Breeze.
+-
+-#include "BoxShadowRenderer.h"
+-
+-#include <QPainter>
+-#include <QtMath>
+-
+-#include "UnionPainter.h"
+-
+-using namespace Union::Widgets;
+-
+-static inline int calculateBlurRadius(qreal stdDev)
+-{
+-    // See https://www.w3.org/TR/SVG11/filters.html#feGaussianBlurElement
+-    const qreal gaussianScaleFactor = (3.0 * qSqrt(2.0 * M_PI) / 4.0) * 1.5;
+-    return qMax(2, qFloor(stdDev * gaussianScaleFactor + 0.5));
+-}
+-
+-static inline qreal calculateBlurStdDev(int radius)
+-{
+-    // See https://www.w3.org/TR/css-backgrounds-3/#shadow-blur
+-    return radius * 0.5;
+-}
+-
+-static inline QSize calculateBlurExtent(int radius)
+-{
+-    const int blurRadius = calculateBlurRadius(calculateBlurStdDev(radius));
+-    return QSize(blurRadius, blurRadius);
+-}
+-
+-struct BoxLobes {
+-    int left; ///< how many pixels sample to the left
+-    int right; ///< how many pixels sample to the right
+-};
+-
+-/**
+- * Compute box filter parameters.
+- *
+- * @param radius The blur radius.
+- * @returns Parameters for three box filters.
+- **/
+-static QVector<BoxLobes> computeLobes(int radius)
+-{
+-    const int blurRadius = calculateBlurRadius(calculateBlurStdDev(radius));
+-    const int z = blurRadius / 3;
+-
+-    int major;
+-    int minor;
+-    int final;
+-
+-    switch (blurRadius % 3) {
+-    case 0:
+-        major = z;
+-        minor = z;
+-        final = z;
+-        break;
+-
+-    case 1:
+-        major = z + 1;
+-        minor = z;
+-        final = z;
+-        break;
+-
+-    case 2:
+-        major = z + 1;
+-        minor = z;
+-        final = z + 1;
+-        break;
+-
+-    default:
+-        Q_UNREACHABLE();
+-    }
+-
+-    Q_ASSERT(major + minor + final == blurRadius);
+-
+-    return {{major, minor}, {minor, major}, {final, final}};
+-}
+-
+-/**
+- * Process a row with a box filter.
+- *
+- * @param src The start of the row.
+- * @param dst The destination.
+- * @param width The width of the row, in pixels.
+- * @param horizontalStride The number of bytes from one alpha value to the
+- *    next alpha value.
+- * @param verticalStride The number of bytes from one row to the next row.
+- * @param lobes Params of the box filter.
+- * @param transposeInput Whether the input is transposed.
+- * @param transposeOutput Whether the output should be transposed.
+- **/
+-static inline void boxBlurRowAlpha(const uint8_t *src,
+-                                   uint8_t *dst,
+-                                   int width,
+-                                   int horizontalStride,
+-                                   int verticalStride,
+-                                   BoxLobes lobes,
+-                                   bool transposeInput,
+-                                   bool transposeOutput)
+-{
+-    const int inputStep = transposeInput ? verticalStride : horizontalStride;
+-    const int outputStep = transposeOutput ? verticalStride : horizontalStride;
+-
+-    const int boxSize = lobes.left + 1 + lobes.right;
+-    const int reciprocal = (1 << 24) / boxSize;
+-
+-    uint32_t alphaSum = (boxSize + 1) / 2;
+-
+-    const uint8_t *left = src;
+-    const uint8_t *right = src;
+-    uint8_t *out = dst;
+-
+-    const uint8_t firstValue = src[0];
+-    const uint8_t lastValue = src[(width - 1) * inputStep];
+-
+-    alphaSum += firstValue * lobes.left;
+-
+-    const uint8_t *initEnd = src + (boxSize - lobes.left) * inputStep;
+-    while (right < initEnd) {
+-        alphaSum += *right;
+-        right += inputStep;
+-    }
+-
+-    const uint8_t *leftEnd = src + boxSize * inputStep;
+-    while (right < leftEnd) {
+-        *out = (alphaSum * reciprocal) >> 24;
+-        alphaSum += *right - firstValue;
+-        right += inputStep;
+-        out += outputStep;
+-    }
+-
+-    const uint8_t *centerEnd = src + width * inputStep;
+-    while (right < centerEnd) {
+-        *out = (alphaSum * reciprocal) >> 24;
+-        alphaSum += *right - *left;
+-        left += inputStep;
+-        right += inputStep;
+-        out += outputStep;
+-    }
+-
+-    const uint8_t *rightEnd = dst + width * outputStep;
+-    while (out < rightEnd) {
+-        *out = (alphaSum * reciprocal) >> 24;
+-        alphaSum += lastValue - *left;
+-        left += inputStep;
+-        out += outputStep;
+-    }
+-}
+-
+-/**
+- * Blur the alpha channel of a given image.
+- *
+- * @param image The input image.
+- * @param radius The blur radius.
+- * @param rect Specifies what part of the image to blur. If nothing is provided, then
+- *    the whole alpha channel of the input image will be blurred.
+- **/
+-static inline void boxBlurAlpha(QImage &image, int radius, QRect rect = {})
+-{
+-    if (radius < 2) {
+-        return;
+-    }
+-
+-    const QVector<BoxLobes> lobes = computeLobes(radius);
+-
+-    const QRect blurRect = rect.isNull() ? image.rect() : rect;
+-
+-    const int alphaOffset = QSysInfo::ByteOrder == QSysInfo::BigEndian ? 0 : 3;
+-    const int width = blurRect.width();
+-    const int height = blurRect.height();
+-    const int rowStride = image.bytesPerLine();
+-    const int pixelStride = image.depth() >> 3;
+-
+-    const int bufferStride = qMax(width, height) * pixelStride;
+-    QScopedPointer<uint8_t, QScopedPointerArrayDeleter<uint8_t>> buf(new uint8_t[2 * bufferStride]);
+-    uint8_t *buf1 = buf.data();
+-    uint8_t *buf2 = buf1 + bufferStride;
+-
+-    // Blur the image in horizontal direction.
+-    for (int i = 0; i < height; ++i) {
+-        uint8_t *row = image.scanLine(blurRect.y() + i) + blurRect.x() * pixelStride + alphaOffset;
+-        boxBlurRowAlpha(row, buf1, width, pixelStride, rowStride, lobes[0], false, false);
+-        boxBlurRowAlpha(buf1, buf2, width, pixelStride, rowStride, lobes[1], false, false);
+-        boxBlurRowAlpha(buf2, row, width, pixelStride, rowStride, lobes[2], false, false);
+-    }
+-
+-    // Blur the image in vertical direction.
+-    for (int i = 0; i < width; ++i) {
+-        uint8_t *column = image.scanLine(blurRect.y()) + (blurRect.x() + i) * pixelStride + alphaOffset;
+-        boxBlurRowAlpha(column, buf1, height, pixelStride, rowStride, lobes[0], true, false);
+-        boxBlurRowAlpha(buf1, buf2, height, pixelStride, rowStride, lobes[1], false, false);
+-        boxBlurRowAlpha(buf2, column, height, pixelStride, rowStride, lobes[2], false, true);
+-    }
+-}
+-
+-static inline void mirrorTopLeftQuadrant(QImage &image)
+-{
+-    const int width = image.width();
+-    const int height = image.height();
+-
+-    const int centerX = qCeil(width * 0.5);
+-    const int centerY = qCeil(height * 0.5);
+-
+-    const int alphaOffset = QSysInfo::ByteOrder == QSysInfo::BigEndian ? 0 : 3;
+-    const int stride = image.depth() >> 3;
+-
+-    for (int y = 0; y < centerY; ++y) {
+-        uint8_t *in = image.scanLine(y) + alphaOffset;
+-        uint8_t *out = in + (width - 1) * stride;
+-
+-        for (int x = 0; x < centerX; ++x, in += stride, out -= stride) {
+-            *out = *in;
+-        }
+-    }
+-
+-    for (int y = 0; y < centerY; ++y) {
+-        const uint8_t *in = image.scanLine(y) + alphaOffset;
+-        uint8_t *out = image.scanLine(width - y - 1) + alphaOffset;
+-
+-        for (int x = 0; x < width; ++x, in += stride, out += stride) {
+-            *out = *in;
+-        }
+-    }
+-}
+-
+-static void renderShadow(QPainter *painter, const QRectF &rect, const BoxShadowRenderer::Shadow &shadow)
+-{
+-    QRectF boxRect(QPoint(0, 0), rect.size());
+-    // Reserve space for spread
+-    const qreal totalSpread = shadow.spread + BoxShadowRenderer::SHADOW_ADJUSTMENT;
+-    const QMarginsF spreadMargins = QMarginsF(totalSpread, totalSpread, totalSpread, totalSpread);
+-    boxRect = boxRect.marginsAdded(spreadMargins);
+-
+-    const qreal dpr = painter->device()->devicePixelRatioF();
+-    const QSize inflation = calculateBlurExtent(shadow.blur);
+-    const QSize pixelSize = ((boxRect.size() + 2 * inflation) * dpr).toSize();
+-    const QSizeF size = QSizeF(pixelSize) / dpr;
+-
+-    QImage shadowImage(pixelSize, QImage::Format_ARGB32_Premultiplied);
+-    shadowImage.setDevicePixelRatio(dpr);
+-    shadowImage.fill(Qt::transparent);
+-
+-    boxRect.moveCenter(QRectF(QPoint(0, 0), size).center());
+-
+-    QPainter shadowPainter;
+-    shadowPainter.begin(&shadowImage);
+-    shadowPainter.setRenderHint(QPainter::Antialiasing);
+-    shadowPainter.setPen(Qt::NoPen);
+-    shadowPainter.setBrush(Qt::black);
+-
+-    auto path = UnionPainter::unevenRadiiRectPath(boxRect, shadow.cornerRadius);
+-    shadowPainter.drawPath(path);
+-
+-    shadowPainter.end();
+-
+-    // Because the shadow texture is symmetrical, that's enough to blur
+-    // only the top-left quadrant and then mirror it.
+-    const QMarginsF blurMargins = QMarginsF(shadow.blur, shadow.blur, shadow.blur, shadow.blur);
+-    QRect blurRect(0, 0, std::ceil(shadowImage.width() * 0.5), std::ceil(shadowImage.height() * 0.5));
+-    blurRect.marginsAdded(blurMargins.toMargins());
+-    // Start the blurring from the blurMargins, not spread
+-    boxBlurAlpha(shadowImage, shadow.blur, blurRect);
+-    mirrorTopLeftQuadrant(shadowImage);
+-
+-    // Give the shadow a tint of the desired color.
+-    shadowPainter.begin(&shadowImage);
+-    shadowPainter.setCompositionMode(QPainter::CompositionMode_SourceIn);
+-    shadowPainter.fillRect(shadowImage.rect(), shadow.color);
+-    shadowPainter.end();
+-
+-    // Actually, present the shadow.
+-    QRectF shadowRect = shadowImage.rect();
+-    shadowRect.setSize(shadowRect.size() / dpr);
+-    shadowRect.moveCenter(rect.center() + shadow.offset);
+-    painter->drawImage(shadowRect, shadowImage);
+-}
+-
+-void BoxShadowRenderer::setBoxSize(QSizeF size)
+-{
+-    m_boxSize = size;
+-}
+-
+-void BoxShadowRenderer::addShadow(const BoxShadowRenderer::Shadow &shadow)
+-{
+-    m_shadows.append(shadow);
+-}
+-
+-QImage BoxShadowRenderer::render() const
+-{
+-    if (m_shadows.isEmpty()) {
+-        return {};
+-    }
+-
+-    QSizeF canvasSize;
+-    for (const BoxShadowRenderer::Shadow &shadow : std::as_const(m_shadows)) {
+-        canvasSize = canvasSize.expandedTo(calculateMinimumShadowTextureSize(m_boxSize, shadow));
+-    }
+-
+-    QImage canvas(canvasSize.toSize(), QImage::Format_ARGB32_Premultiplied);
+-    canvas.fill(Qt::transparent);
+-
+-    QRectF boxRect(QPoint(0, 0), m_boxSize);
+-    boxRect.moveCenter(QRect(QPoint(0, 0), canvas.size()).center());
+-
+-    QPainter painter(&canvas);
+-    painter.setRenderHint(QPainter::Antialiasing);
+-    for (const BoxShadowRenderer::Shadow &shadow : std::as_const(m_shadows)) {
+-        renderShadow(&painter, boxRect, shadow);
+-    }
+-    painter.end();
+-
+-    return canvas;
+-}
+-
+-QSize BoxShadowRenderer::calculateMinimumBoxSize(const BoxShadowRenderer::Shadow &shadow)
+-{
+-    const QSize blurExtent = 2 * calculateBlurExtent((shadow.blur));
+-    const QSize spreadExtent = 2 * QSize(shadow.spread, shadow.spread);
+-    return 2 * blurExtent + spreadExtent + QSize(1, 1);
+-}
+-
+-QSizeF BoxShadowRenderer::calculateMinimumShadowTextureSize(QSizeF boxSize, const BoxShadowRenderer::Shadow &shadow)
+-{
+-    // Give the shadow a lot of room
+-    const QSize blurExtent = 4 * calculateBlurExtent((shadow.blur));
+-    const QSize spreadExtent = 4 * QSize(shadow.spread, shadow.spread);
+-    return boxSize + blurExtent + spreadExtent + QSizeF(std::abs(shadow.offset.x()), std::abs(shadow.offset.y()));
+-}
+diff --git a/src/output/qtwidgets/BoxShadowRenderer.h b/src/output/qtwidgets/BoxShadowRenderer.h
+deleted file mode 100644
+index a983435341813f3c60935d713c6717df0a6488fb..0000000000000000000000000000000000000000
+--- a/src/output/qtwidgets/BoxShadowRenderer.h
++++ /dev/null
+@@ -1,96 +0,0 @@
+-/*
+- * SPDX-FileCopyrightText: 2018 Vlad Zahorodnii <vlad.zahorodnii@kde.org>
+- *
+- * SPDX-License-Identifier: LGPL-2.1-only OR LGPL-3.0-only OR LicenseRef-KDE-Accepted-LGPL
+- */
+-
+-#pragma once
+-
+-#include <QColor>
+-#include <QImage>
+-#include <QPoint>
+-#include <QSize>
+-
+-#include "properties/CornersPropertyGroup.h"
+-
+-namespace Union
+-{
+-namespace Widgets
+-{
+-
+-class BoxShadowRenderer
+-{
+-public:
+-    // Adjust the shadow so that its slightly under the widget to
+-    // avoid any gaps. Take this into account when drawing the shadow.
+-    static constexpr int SHADOW_ADJUSTMENT = 2;
+-
+-    struct Shadow {
+-        Shadow() = default;
+-
+-        Shadow(QPoint offset, qreal blur, qreal spread, const QColor &color)
+-            : offset(offset)
+-            , blur(blur)
+-            , spread(spread)
+-            , color(color)
+-        {
+-        }
+-
+-        QPoint offset;
+-        qreal blur;
+-        qreal spread;
+-        QColor color;
+-        Union::Properties::CornersPropertyGroup::CornerRadii cornerRadius;
+-
+-        bool isNone() const
+-        {
+-            return (blur == 0 && spread == 0);
+-        }
+-    };
+-
+-    /**
+-     * Set the size of the box.
+-     * @param size The size of the box.
+-     **/
+-    void setBoxSize(QSizeF size);
+-
+-    /**
+-     * Add a shadow.
+-     * @param Shadow The shadow struct.
+-     **/
+-    void addShadow(const BoxShadowRenderer::Shadow &shadow);
+-
+-    /**
+-     * Render the shadow.
+-     **/
+-    QImage render() const;
+-
+-    /**
+-     * Calculate the minimum size of the box.
+-     *
+-     * This helper computes the minimum size of the box so the shadow behind it has
+-     * full its strength.
+-     *
+-     * @param radius The blur radius of the shadow.
+-     **/
+-    static QSize calculateMinimumBoxSize(const BoxShadowRenderer::Shadow &shadow);
+-
+-    /**
+-     * Calculate the minimum size of the shadow texture.
+-     *
+-     * This helper computes the minimum size of the resulting texture so the shadow
+-     * is not clipped.
+-     *
+-     * @param boxSize The size of the box.
+-     * @param shadow The shadow struct.
+-     **/
+-    static QSizeF calculateMinimumShadowTextureSize(QSizeF boxSize, const BoxShadowRenderer::Shadow &shadow);
+-
+-private:
+-    QSizeF m_boxSize;
+-
+-    QVector<BoxShadowRenderer::Shadow> m_shadows;
+-};
+-
+-}
+-}
+diff --git a/src/output/qtwidgets/CMakeLists.txt b/src/output/qtwidgets/CMakeLists.txt
+index ae46a8554439a9498b910ffd6312e9e28e4b8a4d..8ae485c5dd4dad8ebc50ebe5e9cbe519c1169f00 100644
+--- a/src/output/qtwidgets/CMakeLists.txt
++++ b/src/output/qtwidgets/CMakeLists.txt
+@@ -12,10 +12,11 @@ ecm_qt_declare_logging_category(UnionWidgetsStyle
+ )
+ 
+ target_sources(UnionWidgetsStyle PRIVATE
+-        BoxShadowRenderer.cpp
+         DragEventFilter.cpp
+         Layout.cpp
++        PaintedItem.cpp
+         ShadowRenderer.cpp
++        ShadowTracker.cpp
+         StyleGroupWrapper.cpp
+         StyleUtils.cpp
+         TypeMapping.cpp
+@@ -71,10 +72,12 @@ target_sources(UnionWidgetsStyle PRIVATE
+ target_sources(UnionWidgetsStyle PUBLIC
+         FILE_SET HEADERS
+         FILES
+-        BoxShadowRenderer.h
+         DragEventFilter.h
+         Layout.h
++        PaintedBoxes.h
++        PaintedItem.h
+         ShadowRenderer.h
++        ShadowTracker.h
+         SharedNames.h
+         StyleGroupWrapper.h
+         StyleUtils.h
+@@ -132,6 +135,8 @@ target_link_libraries(UnionWidgetsStyle
+         PUBLIC
+         Qt::Widgets
+         Union::Union
++        PRIVATE
++        UnionPainting
+ )
+ 
+ set_target_properties(UnionWidgetsStyle PROPERTIES
+diff --git a/src/output/qtwidgets/PaintedBoxes.h b/src/output/qtwidgets/PaintedBoxes.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..7148255b91b5bf30f3fa0eea858f3d63d9e640d8
+--- /dev/null
++++ b/src/output/qtwidgets/PaintedBoxes.h
+@@ -0,0 +1,136 @@
++// SPDX-License-Identifier: LGPL-2.1-only OR LGPL-3.0-only OR LicenseRef-KDE-Accepted-LGPL
++// SPDX-FileCopyrightText: 2026 Niccolò Venerandi <niccolo@venerandi.com>
++
++#pragma once
++
++#include <algorithm>
++
++#include <QHash>
++#include <QList>
++#include <QPaintEvent>
++#include <QPainter>
++#include <QRectF>
++#include <QWidget>
++
++namespace Union
++{
++namespace Widgets
++{
++
++/*!
++ * Returns the widget that is being painted by a painter, if any.
++ */
++inline QWidget *paintedWidget(const QPainter *painter)
++{
++    const auto device = painter->device();
++    return device && device->devType() == QInternal::Widget ? static_cast<QWidget *>(device) : nullptr;
++}
++
++/*!
++ * Keeps track of boxes that were painted, along with some data for each.
++ *
++ * Many widgets, like item views or tool bars, paint more than one element and
++ * only while painting it is known where all of these are. When a part of a
++ * widget is painted again, everything in that part that is not painted anymore
++ * should be removed.
++ */
++template<typename Data>
++class PaintedBoxes
++{
++public:
++    struct Box {
++        // The position of the box in the coordinates of the widget.
++        QRectF rect;
++        Data data;
++        bool isPainted = true;
++    };
++
++    /*!
++     * Add a box that is being painted.
++     *
++     * Returns the existing box if there already was one at the same place. A box
++     * that changed its size but is still at the same place is not a new box.
++     */
++    Box &add(QWidget *widget, const QRectF &rect)
++    {
++        auto &boxes = m_boxes[widget];
++        auto itr = std::ranges::find(boxes, rect, &Box::rect);
++        if (itr == boxes.end()) {
++            itr = std::ranges::find_if(boxes, [center = rect.center()](const Box &box) {
++                return !box.isPainted && (box.rect.center() - center).manhattanLength() < 1.0;
++            });
++        }
++        if (itr != boxes.end()) {
++            itr->rect = rect;
++        } else {
++            itr = boxes.insert(boxes.end(), Box{.rect = rect, .data = Data{}});
++        }
++        itr->isPainted = true;
++        return *itr;
++    }
++
++    /*!
++     * Should be called when a widget is about to be painted.
++     *
++     * Returns whether there are any boxes that should be painted by it.
++     */
++    bool paintStarted(const QWidget *widget, const QRegion &region)
++    {
++        const auto itr = m_boxes.find(widget);
++        if (itr == m_boxes.end()) {
++            return false;
++        }
++
++        bool result = false;
++        for (auto &box : *itr) {
++            if (region.intersects(box.rect.toAlignedRect())) {
++                box.isPainted = false;
++                result = true;
++            }
++        }
++        return result;
++    }
++
++    /*!
++     * Remove all boxes that were not painted since paintStarted() was called.
++     *
++     * Returns whether anything was removed.
++     */
++    bool removeUnpainted()
++    {
++        bool result = false;
++        for (auto itr = m_boxes.begin(); itr != m_boxes.end();) {
++            result |= itr->removeIf([](const Box &box) {
++                return !box.isPainted;
++            }) > 0;
++            itr = itr->isEmpty() ? m_boxes.erase(itr) : std::next(itr);
++        }
++        return result;
++    }
++
++    bool removeWidget(const QObject *widget)
++    {
++        return m_boxes.remove(static_cast<const QWidget *>(widget));
++    }
++
++    bool isEmpty() const
++    {
++        return m_boxes.isEmpty();
++    }
++
++    template<typename Function>
++    void forEach(Function &&function)
++    {
++        for (auto itr = m_boxes.begin(); itr != m_boxes.end(); ++itr) {
++            for (auto &box : *itr) {
++                function(const_cast<QWidget *>(itr.key()), box);
++            }
++        }
++    }
++
++private:
++    QHash<const QWidget *, QList<Box>> m_boxes;
++};
++
++}
++}
+diff --git a/src/output/qtwidgets/PaintedItem.cpp b/src/output/qtwidgets/PaintedItem.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..175f98ebd034a2b3f257c56fb087adb7de70d26f
+--- /dev/null
++++ b/src/output/qtwidgets/PaintedItem.cpp
+@@ -0,0 +1,162 @@
++// SPDX-License-Identifier: LGPL-2.1-only OR LGPL-3.0-only OR LicenseRef-KDE-Accepted-LGPL
++// SPDX-FileCopyrightText: 2026 Niccolò Venerandi <niccolo@venerandi.com>
++
++#include "PaintedItem.h"
++
++#include <QAbstractItemView>
++#include <QGraphicsView>
++#include <QHeaderView>
++#include <QPainter>
++#include <QStyleOption>
++
++#include "PaintedBoxes.h"
++
++using namespace Union::Widgets;
++
++template<typename View>
++static View *viewOf(const QWidget *widget)
++{
++    const auto view = widget ? qobject_cast<View *>(widget->parentWidget()) : nullptr;
++    return view && view->viewport() == widget ? view : nullptr;
++}
++
++static QAbstractItemView *itemViewOf(const QWidget *widget)
++{
++    // Headers are item views, but the index of a section is never valid.
++    const auto view = viewOf<QAbstractItemView>(widget);
++    return qobject_cast<QHeaderView *>(view) ? nullptr : view;
++}
++
++static const PaintedItem::Scope *s_scope = nullptr;
++
++PaintedItem::Scope::Scope(const QStyleOption *option, const QPainter *painter)
++    : m_previous(s_scope)
++{
++    const auto itemOption = qstyleoption_cast<const QStyleOptionViewItem *>(option);
++    if (itemOption && itemOption->index.isValid()) {
++        m_index = itemOption->index;
++    } else if (option) {
++        m_object = qobject_cast<QGraphicsObject *>(option->styleObject);
++    }
++
++    if (m_index.isValid() || m_object) {
++        m_widget = paintedWidget(painter);
++        s_scope = this;
++    }
++}
++
++PaintedItem::Scope::~Scope()
++{
++    s_scope = m_previous;
++}
++
++static bool isSelected(const QAbstractItemView *view, const QModelIndex &index)
++{
++    return view->selectionModel() && view->selectionModel()->isSelected(index);
++}
++
++bool PaintedItem::isView(const QWidget *widget)
++{
++    return itemViewOf(widget) || viewOf<QGraphicsView>(widget);
++}
++
++PaintedItem PaintedItem::at(QWidget *widget)
++{
++    PaintedItem result;
++    result.m_widget = widget;
++    result.m_isWidget = true;
++    return result;
++}
++
++PaintedItem PaintedItem::at(QWidget *widget, const QPointF &position)
++{
++    if (!isView(widget)) {
++        return at(widget);
++    }
++
++    PaintedItem result;
++    result.m_widget = widget;
++
++    if (const auto view = itemViewOf(widget)) {
++        return at(widget, view, view->indexAt(position.toPoint()));
++    } else if (const auto view = viewOf<QGraphicsView>(widget)) {
++        auto item = view->itemAt(position.toPoint());
++        while (item && !item->toGraphicsObject()) {
++            item = item->parentItem();
++        }
++        result.m_object = item ? item->toGraphicsObject() : nullptr;
++    }
++
++    return result;
++}
++
++PaintedItem PaintedItem::at(QWidget *widget, const QAbstractItemView *view, const QModelIndex &index)
++{
++    PaintedItem result;
++    result.m_widget = widget;
++    result.m_index = index;
++    result.m_isSelected = isSelected(view, index);
++    result.m_isCurrent = view->currentIndex() == index;
++    return result;
++}
++
++PaintedItem PaintedItem::painted(QWidget *widget, const QPainter *painter, const QRectF &rect)
++{
++    if (s_scope && s_scope->m_widget == widget) {
++        if (const auto view = itemViewOf(widget); view && s_scope->m_index.isValid() && view->model() == s_scope->m_index.model()) {
++            return at(widget, view, s_scope->m_index);
++        }
++        if (const auto view = viewOf<QGraphicsView>(widget); view && s_scope->m_object && s_scope->m_object->scene() == view->scene()) {
++            PaintedItem result;
++            result.m_widget = widget;
++            result.m_object = s_scope->m_object;
++            return result;
++        }
++    }
++    return at(widget, painter->worldTransform().map(rect.center()));
++}
++
++std::optional<QTransform> PaintedItem::transform() const
++{
++    if (!m_widget) {
++        return std::nullopt;
++    }
++
++    if (m_isWidget) {
++        return QTransform{};
++    }
++
++    if (const auto view = itemViewOf(m_widget)) {
++        if (!m_index.isValid()) {
++            return std::nullopt;
++        }
++
++        const auto rect = view->visualRect(m_index);
++        if (rect.isEmpty()) {
++            return std::nullopt;
++        }
++
++        if (!rect.intersects(m_widget->rect())
++            && ((!m_isSelected && !m_isCurrent) || isSelected(view, m_index) != m_isSelected || (view->currentIndex() == m_index) != m_isCurrent)) {
++            return std::nullopt;
++        }
++
++        return QTransform::fromTranslate(rect.x(), rect.y());
++    }
++
++    if (const auto view = viewOf<QGraphicsView>(m_widget)) {
++        if (!m_object || !m_object->isVisible() || m_object->scene() != view->scene()) {
++            return std::nullopt;
++        }
++
++        return m_object->deviceTransform(view->viewportTransform());
++    }
++
++    return std::nullopt;
++}
++
++bool PaintedItem::operator==(const PaintedItem &other) const
++{
++    // The state of an item can change, but it is still the same item.
++    return m_widget == other.m_widget && m_index == other.m_index && m_object == other.m_object && m_isWidget == other.m_isWidget;
++}
+diff --git a/src/output/qtwidgets/PaintedItem.h b/src/output/qtwidgets/PaintedItem.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..d52a99434bda40247ec15c562aee1079dde1830d
+--- /dev/null
++++ b/src/output/qtwidgets/PaintedItem.h
+@@ -0,0 +1,100 @@
++// SPDX-License-Identifier: LGPL-2.1-only OR LGPL-3.0-only OR LicenseRef-KDE-Accepted-LGPL
++// SPDX-FileCopyrightText: 2026 Niccolò Venerandi <niccolo@venerandi.com>
++
++#pragma once
++
++#include <optional>
++
++#include <QGraphicsObject>
++#include <QPersistentModelIndex>
++#include <QPointer>
++#include <QTransform>
++#include <QWidget>
++
++class QAbstractItemView;
++class QPainter;
++class QStyleOption;
++
++namespace Union
++{
++namespace Widgets
++{
++
++/*!
++ * Identifies one of the items that are painted by a widget.
++ *
++ * Styles only know where an item is painted, not which item that is. For views,
++ * where items move when scrolling for example, this looks up what is at that
++ * position, unless the option says it, and can be used to follow it.
++ */
++class PaintedItem
++{
++public:
++    /*!
++     * Remembers which item is painted, for options that say it.
++     */
++    class Scope
++    {
++    public:
++        Scope(const QStyleOption *option, const QPainter *painter);
++        ~Scope();
++
++        Q_DISABLE_COPY_MOVE(Scope)
++
++    private:
++        const Scope *const m_previous;
++        QPointer<QWidget> m_widget;
++        QModelIndex m_index;
++        QGraphicsObject *m_object = nullptr;
++
++        friend class PaintedItem;
++    };
++
++    /*!
++     * Returns whether a widget is the viewport of a view with items that can move.
++     */
++    static bool isView(const QWidget *widget);
++
++    /*!
++     * Returns an item that represents the widget itself.
++     */
++    static PaintedItem at(QWidget *widget);
++
++    /*!
++     * Returns the item that something which is currently painted belongs to.
++     *
++     * If the option does not say it, that is the item at the center of \a rect.
++     */
++    static PaintedItem painted(QWidget *widget, const QPainter *painter, const QRectF &rect);
++
++    PaintedItem() = default;
++
++    /*!
++     * Returns the transformation from the item to its widget.
++     *
++     * If the item is not there anymore this returns nullopt. The same is the
++     * case if the widget will not paint it before it is visible again, while
++     * it is no longer known if it would still look the same.
++     */
++    std::optional<QTransform> transform() const;
++
++    bool operator==(const PaintedItem &other) const;
++    friend std::size_t qHash(const PaintedItem &item, std::size_t seed = 0)
++    {
++        return qHashMulti(seed, item.m_widget.data(), item.m_index, item.m_object.data());
++    }
++
++private:
++    static PaintedItem at(QWidget *widget, const QPointF &position);
++    static PaintedItem at(QWidget *widget, const QAbstractItemView *view, const QModelIndex &index);
++
++    QPointer<QWidget> m_widget;
++    QPersistentModelIndex m_index;
++    bool m_isSelected = false;
++    bool m_isCurrent = false;
++    QPointer<QGraphicsObject> m_object;
++    bool m_isWidget = false;
++};
++
++}
++}
+diff --git a/src/output/qtwidgets/ShadowRenderer.cpp b/src/output/qtwidgets/ShadowRenderer.cpp
+index 2de1bbb1531c951d272c9548fc58d1bbd9b18403..550933d5e16ae01eda887f26359076ca69f26607 100644
+--- a/src/output/qtwidgets/ShadowRenderer.cpp
++++ b/src/output/qtwidgets/ShadowRenderer.cpp
+@@ -5,10 +5,9 @@
+ 
+ #include <QDockWidget>
+ #include <QMenu>
+-#include <QPainter>
+ #include <QToolBar>
+ 
+-#include "UnionPainter.h"
++#include <BoxShadowRenderer.h>
+ 
+ using namespace Qt::StringLiterals;
+ using namespace Union::Properties;
+@@ -21,57 +20,42 @@ ShadowRenderer::ShadowRenderer(const Union::StylePropertyGroupPtr &properties)
+ {
+ }
+ 
++void ShadowRenderer::setProperties(const Union::StylePropertyGroupPtr &properties)
++{
++    if (properties == m_properties) {
++        return;
++    }
++
++    m_properties = properties;
++    m_window = nullptr;
++}
++
+ void ShadowRenderer::drawShadow(QWidget *widget)
+ {
+     if (!isRenderAllowed(widget)) {
+         return;
+     }
+ 
+-    if (widget) {
+-        if (const auto window = widget->windowHandle()) {
+-            m_platform->installWindowShadow(window, shadowTexture(), margins(widget));
+-        }
+-        connect(widget, &QObject::destroyed, this, &ShadowRenderer::shadowRemoved);
++    const auto window = widget->windowHandle();
++    if (!window) {
++        return;
+     }
+-}
+ 
+-QImage ShadowRenderer::shadowTexture()
+-{
+-    BoxShadowRenderer::Shadow params = shadowProperties();
+-    if (params.isNone()) {
+-        return QImage();
++    const auto devicePixelRatio = window->devicePixelRatio();
++    if (window == m_window && devicePixelRatio == m_devicePixelRatio) {
++        return;
+     }
+-    const QSize boxSize = BoxShadowRenderer::calculateMinimumBoxSize(params);
+ 
+-    BoxShadowRenderer boxShadowRenderer;
+-    boxShadowRenderer.setBoxSize(boxSize);
+-    boxShadowRenderer.addShadow(params);
++    m_window = window;
++    m_devicePixelRatio = devicePixelRatio;
+ 
+-    QImage shadowTexture = boxShadowRenderer.render();
+-
+-    const QRect outerRect(QPoint(0, 0), shadowTexture.size());
+-
+-    QRect boxRect(QPoint(0, 0), boxSize);
+-    boxRect.moveCenter(outerRect.center());
+-
+-    // Mask out inner rect, so when menu is turned off the shadow doesn't peek through.
+-    QPainter painter(&shadowTexture);
+-    painter.setRenderHint(QPainter::Antialiasing);
+-
+-    const QMargins margins = QMargins(boxRect.left() - outerRect.left() - BoxShadowRenderer::SHADOW_ADJUSTMENT - params.offset.x(),
+-                                      boxRect.top() - outerRect.top() - BoxShadowRenderer::SHADOW_ADJUSTMENT - params.offset.y(),
+-                                      outerRect.right() - boxRect.right() - BoxShadowRenderer::SHADOW_ADJUSTMENT + params.offset.x(),
+-                                      outerRect.bottom() - boxRect.bottom() - BoxShadowRenderer::SHADOW_ADJUSTMENT + params.offset.y());
+-
+-    painter.setPen(Qt::NoPen);
+-    painter.setBrush(Qt::black);
+-    painter.setCompositionMode(QPainter::CompositionMode_DestinationOut);
+-    auto path = UnionPainter::unevenRadiiRectPath(outerRect - margins, params.cornerRadius);
+-    painter.drawPath(path);
+-
+-    painter.end();
+-
+-    return shadowTexture;
++    const auto texture = Union::BoxShadowRenderer::texture(m_properties.get(), devicePixelRatio);
++    if (texture.image.isNull()) {
++        m_platform->uninstallWindowShadow(window);
++    } else {
++        m_platform->installWindowShadow(window, texture.image, windowMargins(widget, texture.margins));
++        connect(widget, &QObject::destroyed, this, &ShadowRenderer::shadowRemoved, Qt::UniqueConnection);
++    }
+ }
+ 
+ void ShadowRenderer::shadowRemoved(QObject *object)
+@@ -86,8 +70,8 @@ void ShadowRenderer::shadowRemoved(QObject *object)
+ 
+ bool ShadowRenderer::isRenderAllowed(QWidget *widget) const
+ {
+-    // Test if widget is a valid native window
+-    if (!widget || !widget->testAttribute(Qt::WA_WState_Created)) {
++    // Test if widget is a valid window
++    if (!widget || !widget->isWindow() || !widget->testAttribute(Qt::WA_WState_Created)) {
+         return false;
+     } else if (qobject_cast<QMenu *>(widget)) {
+         return true;
+@@ -103,23 +87,8 @@ bool ShadowRenderer::isRenderAllowed(QWidget *widget) const
+     return false;
+ }
+ 
+-QMargins ShadowRenderer::margins(QWidget *widget) const
++QMargins ShadowRenderer::windowMargins(QWidget *widget, QMargins margins) const
+ {
+-    BoxShadowRenderer::Shadow params = shadowProperties();
+-    const QSize boxSize = BoxShadowRenderer::calculateMinimumBoxSize(params);
+-
+-    const QSizeF shadowSize = BoxShadowRenderer::calculateMinimumShadowTextureSize(boxSize, params);
+-
+-    const QRectF shadowRect(QPoint(0, 0), shadowSize);
+-
+-    QRectF boxRect(QPoint(0, 0), boxSize);
+-    boxRect.moveCenter(shadowRect.center());
+-
+-    QMarginsF margins(boxRect.left() - shadowRect.left() - BoxShadowRenderer::SHADOW_ADJUSTMENT - params.offset.x(),
+-                      boxRect.top() - shadowRect.top() - BoxShadowRenderer::SHADOW_ADJUSTMENT - params.offset.y(),
+-                      shadowRect.right() - boxRect.right() - BoxShadowRenderer::SHADOW_ADJUSTMENT + params.offset.x(),
+-                      shadowRect.bottom() - boxRect.bottom() - BoxShadowRenderer::SHADOW_ADJUSTMENT + params.offset.y());
+-
+     // Balloon tip needs special margins to deal with the arrow.
+     if (widget->inherits("QBalloonTip")) {
+         int top = widget->contentsMargins().top();
+@@ -137,21 +106,5 @@ QMargins ShadowRenderer::margins(QWidget *widget) const
+         }
+     }
+ 
+-    return margins.toMargins();
+-}
+-
+-BoxShadowRenderer::Shadow ShadowRenderer::shadowProperties() const
+-{
+-    BoxShadowRenderer::Shadow params;
+-    if (m_properties) {
+-        // Only a single shadow is supported.
+-        const auto shadow = safePropertyLookup(m_properties, Union::BoxShadowList{}, &StylePropertyGroup::shadow, &ShadowPropertyGroup::layers).value(0);
+-        const auto shadowRadius =
+-            safePropertyLookup(m_properties, CornersPropertyGroup::CornerRadii(), &StylePropertyGroup::corners, &CornersPropertyGroup::radii);
+-
+-        // We need to portrude shadow around the edges for the blurAmount (or shadowSize??)
+-        params = BoxShadowRenderer::Shadow(shadow.offset.toPoint(), shadow.blur, shadow.size, shadow.color.toQColor());
+-        params.cornerRadius = shadowRadius;
+-    }
+-    return params;
++    return margins;
+ }
+diff --git a/src/output/qtwidgets/ShadowRenderer.h b/src/output/qtwidgets/ShadowRenderer.h
+index 959f96e1efd696f20a02bd08b28144ca3eff4ee2..954a29b0935c81d7baa7f5fc065535202dbde10a 100644
+--- a/src/output/qtwidgets/ShadowRenderer.h
++++ b/src/output/qtwidgets/ShadowRenderer.h
+@@ -4,12 +4,12 @@
+ #pragma once
+ 
+ #include <QObject>
++#include <QPointer>
++#include <QWindow>
+ 
+ #include <StyleRegistry.h>
+ #include <properties/StylePropertyGroup.h>
+ 
+-#include "BoxShadowRenderer.h"
+-
+ namespace Union
+ {
+ namespace Widgets
+@@ -21,12 +21,13 @@ class ShadowRenderer : public QObject
+ public:
+     explicit ShadowRenderer(const Union::StylePropertyGroupPtr &properties);
+ 
+-    BoxShadowRenderer::Shadow shadowProperties() const;
++    void setProperties(const Union::StylePropertyGroupPtr &properties);
+ 
++    /*!
++     * Set the shadow of the window of a widget, if it does not have it yet.
++     */
+     void drawShadow(QWidget *widget);
+ 
+-    QImage shadowTexture();
+-
+ protected Q_SLOTS:
+ 
+     void shadowRemoved(QObject *object);
+@@ -34,12 +35,15 @@ protected Q_SLOTS:
+ protected:
+     bool isRenderAllowed(QWidget *widget) const;
+ 
+-    QMargins margins(QWidget *widget) const;
++    QMargins windowMargins(QWidget *widget, QMargins margins) const;
+ 
+ private:
+     std::shared_ptr<Union::PlatformPlugin> m_platform;
+ 
+     Union::StylePropertyGroupPtr m_properties;
++    // The window that has the shadow that matches the current properties.
++    QPointer<QWindow> m_window;
++    qreal m_devicePixelRatio = 1.0;
+ };
+ 
+ }
+diff --git a/src/output/qtwidgets/ShadowTracker.cpp b/src/output/qtwidgets/ShadowTracker.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..0a320808baa97f76f70354d436e4ad3ed93b544e
+--- /dev/null
++++ b/src/output/qtwidgets/ShadowTracker.cpp
+@@ -0,0 +1,261 @@
++// SPDX-License-Identifier: LGPL-2.1-only OR LGPL-3.0-only OR LicenseRef-KDE-Accepted-LGPL
++// SPDX-FileCopyrightText: 2026 Niccolò Venerandi <niccolo@venerandi.com>
++
++#include "ShadowTracker.h"
++
++#include <algorithm>
++
++#include <QApplication>
++#include <QPaintEvent>
++#include <QPainter>
++
++#include <BoxShadowRenderer.h>
++
++#include "PaintedBoxes.h"
++
++using namespace Union;
++using namespace Union::Widgets;
++
++static bool hasOuterShadow(const BoxShadowList &shadows)
++{
++    return std::ranges::any_of(shadows, [](const BoxShadow &shadow) {
++        return !shadow.inset;
++    });
++}
++
++static QRect shadowBounds(const BoxShape &shape, const BoxShadowList &shadows, const QTransform &transform)
++{
++    const auto rect = shape.boundingRect().marginsAdded(BoxShadowRenderer::outsets(shape, shadows));
++    // Account for antialiasing.
++    return transform.mapRect(rect).toAlignedRect().adjusted(-1, -1, 1, 1);
++}
++
++ShadowTracker::ShadowTracker()
++    : QObject(qApp)
++{
++    qApp->installEventFilter(this);
++}
++
++ShadowTracker *ShadowTracker::instance()
++{
++    static QPointer<ShadowTracker> instance;
++    if (!instance) {
++        instance = new ShadowTracker{};
++    }
++    return instance;
++}
++
++void ShadowTracker::drawBelowItems(QPainter *painter)
++{
++    if (m_widgets.isEmpty()) {
++        return;
++    }
++
++    const auto itr = m_widgets.find(paintedWidget(painter));
++    if (itr != m_widgets.end() && !itr->isDrawn) {
++        painter->save();
++        painter->setClipping(false);
++        drawShadows(painter, itr.value());
++        painter->restore();
++    }
++}
++
++void ShadowTracker::backgroundPainted(QPainter *painter)
++{
++    if (m_widgets.isEmpty()) {
++        return;
++    }
++
++    const auto itr = m_widgets.find(paintedWidget(painter));
++    if (itr != m_widgets.end()) {
++        drawShadows(painter, itr.value());
++    }
++}
++
++void ShadowTracker::drawItemShadows(QPainter *painter, const BoxShape &shape, const BoxShadowList &shadows)
++{
++    if (!hasOuterShadow(shadows)) {
++        return;
++    }
++
++    const auto widget = paintedWidget(painter);
++    if (!widget) {
++        BoxShadowRenderer::draw(painter, shape, shadows);
++        return;
++    }
++
++    const auto widgetTransform = painter->worldTransform();
++    Shadow shadow{
++        .item = PaintedItem::painted(widget, painter, shape.rect()),
++        .shape = shape,
++        .shadows = shadows,
++        .transform = {},
++        .opacity = painter->opacity(),
++        .widgetTransform = widgetTransform,
++        .bounds = shadowBounds(shape, shadows, widgetTransform),
++    };
++
++    const auto itemTransform = shadow.item.transform();
++    if (!itemTransform) {
++        BoxShadowRenderer::draw(painter, shape, shadows);
++        return;
++    }
++    shadow.transform = widgetTransform * itemTransform->inverted();
++
++    if (!m_widgets.contains(widget)) {
++        connect(widget, &QObject::destroyed, this, &ShadowTracker::widgetDestroyed, Qt::UniqueConnection);
++        // There was nothing that could be drawn below the items.
++        m_widgets[widget].isDrawn = true;
++    }
++
++    auto &data = m_widgets[widget];
++
++    // An item can have more than one box with a shadow. If the box is at the
++    // same place it is certainly the same, otherwise it might have changed.
++    const auto center = shape.rect().center();
++    auto itr = std::ranges::find_if(data.shadows, [&](const Shadow &other) {
++        return other.item == shadow.item && other.shape.rect() == shape.rect() && other.transform == shadow.transform;
++    });
++    if (itr == data.shadows.end()) {
++        itr = std::ranges::find_if(data.shadows, [&](const Shadow &other) {
++            const auto otherCenter = other.widgetTransform.map(other.shape.rect().center());
++            return other.item == shadow.item && !other.isPainted && (otherCenter - widgetTransform.map(center)).manhattanLength() < 1.0;
++        });
++    }
++
++    if (itr == data.shadows.end()) {
++        BoxShadowRenderer::draw(painter, shape, shadows);
++        data.dirtyRegion += shadow.bounds;
++        data.shadows.append(shadow);
++        scheduleUpdate();
++        return;
++    }
++
++    // This always is one frame behind if the shadow changes, but that is not as
++    // noticeable as shadows being drawn twice or on top of other items.
++    if (itr->shape != shape || itr->shadows != shadows || itr->transform != shadow.transform || itr->opacity != shadow.opacity) {
++        data.dirtyRegion += itr->bounds;
++        data.dirtyRegion += shadow.bounds;
++        scheduleUpdate();
++    }
++
++    if (!itr->isDrawn) {
++        BoxShadowRenderer::draw(painter, shape, shadows);
++        data.dirtyRegion += shadow.bounds;
++        scheduleUpdate();
++    }
++
++    shadow.isDrawn = itr->isDrawn;
++    *itr = shadow;
++}
++
++bool ShadowTracker::eventFilter(QObject *watched, QEvent *event)
++{
++    if (event->type() != QEvent::Paint || m_widgets.isEmpty()) {
++        return QObject::eventFilter(watched, event);
++    }
++
++    const auto itr = m_widgets.find(watched);
++    if (itr == m_widgets.end()) {
++        return QObject::eventFilter(watched, event);
++    }
++
++    auto &data = itr.value();
++    const auto widget = static_cast<QWidget *>(watched);
++    const auto region = static_cast<QPaintEvent *>(event)->region();
++
++    // The items may have moved since the last time they were painted.
++    for (auto itr = data.shadows.begin(); itr != data.shadows.end();) {
++        const auto itemTransform = itr->item.transform();
++        if (!itemTransform) {
++            data.dirtyRegion += itr->bounds;
++            itr = data.shadows.erase(itr);
++            continue;
++        }
++
++        itr->widgetTransform = itr->transform * itemTransform.value();
++        itr->bounds = shadowBounds(itr->shape, itr->shadows, itr->widgetTransform);
++        ++itr;
++    }
++
++    data.isDrawn = false;
++    data.paintedRegion = region;
++    for (auto &shadow : data.shadows) {
++        shadow.isDrawn = false;
++        shadow.isPainted = !region.intersects(shadow.widgetTransform.mapRect(shadow.shape.rect()).toAlignedRect());
++    }
++
++    // Only a part of a view that has no items at all may be painted, so do not
++    // wait for the first item.
++    if (PaintedItem::isView(widget)) {
++        QPainter painter{widget};
++        drawShadows(&painter, data);
++    }
++
++    // Something may not be painted anymore.
++    scheduleUpdate();
++
++    return QObject::eventFilter(watched, event);
++}
++
++void ShadowTracker::drawShadows(QPainter *painter, WidgetData &data)
++{
++    data.isDrawn = true;
++    if (data.shadows.isEmpty()) {
++        return;
++    }
++
++    painter->save();
++    painter->resetTransform();
++    painter->setCompositionMode(QPainter::CompositionMode_SourceOver);
++    for (auto &shadow : data.shadows) {
++        shadow.isDrawn = true;
++        if (!data.paintedRegion.intersects(shadow.bounds)) {
++            continue;
++        }
++
++        painter->setWorldTransform(shadow.widgetTransform);
++        painter->setOpacity(shadow.opacity);
++        BoxShadowRenderer::draw(painter, shadow.shape, shadow.shadows);
++    }
++    painter->restore();
++}
++
++void ShadowTracker::scheduleUpdate()
++{
++    if (m_updateScheduled) {
++        return;
++    }
++
++    m_updateScheduled = true;
++    QMetaObject::invokeMethod(this, &ShadowTracker::update, Qt::QueuedConnection);
++}
++
++void ShadowTracker::update()
++{
++    m_updateScheduled = false;
++
++    for (auto itr = m_widgets.begin(); itr != m_widgets.end();) {
++        auto &data = itr.value();
++        data.shadows.removeIf([&data](const Shadow &shadow) {
++            if (!shadow.isPainted) {
++                data.dirtyRegion += shadow.bounds;
++            }
++            return !shadow.isPainted;
++        });
++
++        if (!data.dirtyRegion.isEmpty()) {
++            const auto widget = static_cast<QWidget *>(const_cast<QObject *>(itr.key()));
++            widget->update(std::exchange(data.dirtyRegion, QRegion{}));
++        }
++
++        itr = data.shadows.isEmpty() ? m_widgets.erase(itr) : std::next(itr);
++    }
++}
++
++void ShadowTracker::widgetDestroyed(QObject *widget)
++{
++    m_widgets.remove(widget);
++}
++
++#include "moc_ShadowTracker.cpp"
+diff --git a/src/output/qtwidgets/ShadowTracker.h b/src/output/qtwidgets/ShadowTracker.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..3f6ad08fe8ce71520b1c1d85266872eaa309a3f3
+--- /dev/null
++++ b/src/output/qtwidgets/ShadowTracker.h
+@@ -0,0 +1,101 @@
++// SPDX-License-Identifier: LGPL-2.1-only OR LGPL-3.0-only OR LicenseRef-KDE-Accepted-LGPL
++// SPDX-FileCopyrightText: 2026 Niccolò Venerandi <niccolo@venerandi.com>
++
++#pragma once
++
++#include <QHash>
++#include <QObject>
++#include <QPointer>
++#include <QTransform>
++
++#include <BoxShadow.h>
++#include <BoxShape.h>
++
++#include "PaintedItem.h"
++
++class QPainter;
++
++namespace Union
++{
++namespace Widgets
++{
++
++/*!
++ * Draws shadows of parts of a widget that extend past these parts.
++ *
++ * A widget only knows which parts it has while it is being painted, one part at
++ * a time and often only those that changed. The shadow of an item however is
++ * below all other items, and also visible in places that belong to something
++ * else. So this remembers the shadows that items had when they were last
++ * painted. These get drawn before the first item is, and anything that did not
++ * match what was painted afterwards gets painted again.
++ *
++ * There is a single instance for the entire application.
++ */
++class ShadowTracker : public QObject
++{
++    Q_OBJECT
++
++public:
++    static ShadowTracker *instance();
++
++    /*!
++     * Should be called before painting any item of a widget.
++     */
++    void drawBelowItems(QPainter *painter);
++
++    /*!
++     * Should be called after painting a background that is below all items.
++     *
++     * This is only needed for widgets that do not paint their entire background
++     * before the first item. Only what is not clipped is drawn.
++     */
++    void backgroundPainted(QPainter *painter);
++
++    /*!
++     * Draw the shadows of an item, if these were not already drawn below it.
++     */
++    void drawItemShadows(QPainter *painter, const Union::BoxShape &shape, const Union::BoxShadowList &shadows);
++
++protected:
++    bool eventFilter(QObject *watched, QEvent *event) override;
++
++private:
++    struct Shadow {
++        PaintedItem item;
++        Union::BoxShape shape;
++        Union::BoxShadowList shadows;
++        // From the coordinates of the shape to those of the item.
++        QTransform transform;
++        qreal opacity = 1.0;
++
++        // From the coordinates of the shape to those of the widget.
++        QTransform widgetTransform;
++        // Everything that is covered by the shadow, in the coordinates of the widget.
++        QRect bounds;
++        bool isPainted = true;
++        bool isDrawn = false;
++    };
++
++    struct WidgetData {
++        QList<Shadow> shadows;
++        QRegion dirtyRegion;
++        // What is currently painted
++        QRegion paintedRegion;
++        bool isDrawn = false;
++    };
++
++    ShadowTracker();
++
++    // Draw all shadows, within the current clip of the painter.
++    void drawShadows(QPainter *painter, WidgetData &data);
++    void scheduleUpdate();
++    void update();
++    void widgetDestroyed(QObject *widget);
++
++    QHash<const QObject *, WidgetData> m_widgets;
++    bool m_updateScheduled = false;
++};
++
++}
++}
+diff --git a/src/output/qtwidgets/UnionGraphicsEffect.cpp b/src/output/qtwidgets/UnionGraphicsEffect.cpp
+index 3ee70310bae1840071d38febbec6fb57228b14c1..4c60d64b64ba8b1633afcea52f823f94c9e3f103 100644
+--- a/src/output/qtwidgets/UnionGraphicsEffect.cpp
++++ b/src/output/qtwidgets/UnionGraphicsEffect.cpp
+@@ -3,73 +3,247 @@
+ 
+ #include "UnionGraphicsEffect.h"
+ 
++#include <algorithm>
++
++#include <QImage>
++#include <QPaintEngine>
++#include <QPaintEvent>
++#include <QPainter>
++#include <QPainterPath>
++#include <QWidget>
++
++#include <BoxShadowRenderer.h>
++
+ #include "UnionPainter.h"
+ 
+ using namespace Union::Properties;
+ using namespace Union::Widgets;
+ 
+-UnionGraphicsEffect::UnionGraphicsEffect(QObject *parent)
+-    : QGraphicsDropShadowEffect(parent)
+-    , m_isValid(false)
++UnionGraphicsEffect::Current UnionGraphicsEffect::s_current;
++
++static QMarginsF united(const QMarginsF &first, const QMarginsF &second)
+ {
+-    setEnabled(false);
++    return {std::max(first.left(), second.left()),
++            std::max(first.top(), second.top()),
++            std::max(first.right(), second.right()),
++            std::max(first.bottom(), second.bottom())};
+ }
+ 
+-UnionGraphicsEffect::~UnionGraphicsEffect()
++static QRect toDevicePixels(const QRectF &rect, qreal devicePixelRatio)
+ {
++    // This has to match how widgets are clipped, so that there is no gap.
++    return QRect{(rect.topLeft() * devicePixelRatio).toPoint(), (rect.size() * devicePixelRatio).toSize()};
++}
++
++QRectF UnionGraphicsEffect::Part::boundingRect() const
++{
++    const auto rect = outline ? shape.boundingRect().marginsAdded(BoxPainter::outlineMargins(outline))
++                              : shape.boundingRect().marginsAdded(BoxShadowRenderer::outsets(shape, shadows));
++    return transform.mapRect(rect);
++}
++
++void UnionGraphicsEffect::Part::draw(QPainter *painter) const
++{
++    if (outline) {
++        BoxPainter::drawOutline(painter, shape, outline);
++    } else {
++        BoxShadowRenderer::draw(painter, shape, shadows);
++    }
++}
++
++UnionGraphicsEffect::UnionGraphicsEffect(QWidget *widget)
++    : QGraphicsEffect(widget)
++{
++    widget->installEventFilter(this);
++}
++
++UnionGraphicsEffect::~UnionGraphicsEffect() = default;
++
++QWidget *UnionGraphicsEffect::widget() const
++{
++    return static_cast<QWidget *>(parent());
++}
++
++QMarginsF UnionGraphicsEffect::outsets(const QRectF &rect, const QRectF &bounds)
++{
++    return {std::max(rect.left() - bounds.left(), 0.0),
++            std::max(rect.top() - bounds.top(), 0.0),
++            std::max(bounds.right() - rect.right(), 0.0),
++            std::max(bounds.bottom() - rect.bottom(), 0.0)};
++}
++
++void UnionGraphicsEffect::reserve(QWidget *widget, const QMarginsF &space)
++{
++    // Neither effects nor their size can be changed while painting.
++    if (widget->testAttribute(Qt::WA_WState_InPaintEvent)) {
++        QMetaObject::invokeMethod(
++            widget,
++            [widget, space]() {
++                reserve(widget, space);
++            },
++            Qt::QueuedConnection);
++        return;
++    }
++
++    auto effect = qobject_cast<UnionGraphicsEffect *>(widget->graphicsEffect());
++    if (!effect) {
++        if (space.isNull() || widget->graphicsEffect()) {
++            return;
++        }
++        effect = new UnionGraphicsEffect{widget};
++        widget->setGraphicsEffect(effect);
++    }
++
++    // It never shrinks. Changing it repaints everything that is next to the
++    // widget as well, so do not do that whenever something is hovered.
++    if (const auto enough = united(effect->m_space, space); enough != effect->m_space) {
++        effect->m_space = enough;
++        effect->updateBoundingRect();
++        effect->update();
++    }
++}
++
++void UnionGraphicsEffect::remove(QWidget *widget)
++{
++    if (qobject_cast<UnionGraphicsEffect *>(widget->graphicsEffect())) {
++        widget->setGraphicsEffect(nullptr);
++    }
++}
++
++void UnionGraphicsEffect::addPart(QWidget *widget, const Part &part)
++{
++    const auto bounds = part.boundingRect();
++    const QRectF rect = widget->rect();
++    if (rect.contains(bounds)) {
++        return;
++    }
++
++    const auto effect = qobject_cast<UnionGraphicsEffect *>(widget->graphicsEffect());
++    if (effect) {
++        effect->m_parts.append(part);
++    } else if (widget->findChild<QWidget *>(Qt::FindDirectChildrenOnly)) {
++        return;
++    }
++
++    const auto space = outsets(rect, bounds);
++    if (!effect || united(effect->m_space, space) != effect->m_space) {
++        reserve(widget, space);
++    }
+ }
+ 
+ void UnionGraphicsEffect::draw(QPainter *painter)
+ {
+-    if (m_isValid) {
+-        // Draw shadow first with QGraphicsDropShadowEffect
+-        QGraphicsDropShadowEffect::draw(painter);
+-
+-        // Now draw outline
+-        UnionPainter p(painter, m_properties);
+-        // Use the drawRect with the outline margins so we draw the outline to correct position
+-        p.setRect(m_drawRect.marginsAdded(m_outlineSize.toMargins()));
+-        p.setParts(UnionPainter::Parts::Outline);
+-        p.draw();
+-
+-    } else {
++    // Qt opens a painter for each effect. That does not work inside of a widget
++    // that has an effect as well, since a device can only have one painter. The
++    // painter of the effect around this one is used in that case.
++    const auto outer = s_current;
++    if (!painter->isActive() && !outer.painter) {
++        // The effect around this one is not ours, so there is nothing to paint
++        // with. The widget itself still gets a painter that works.
+         drawSource(painter);
++        return;
++    }
++
++    if (!painter->isActive()) {
++        outer.painter->save();
++        outer.painter->translate(widget()->mapTo(outer.widget, QPoint{0, 0}));
++        draw(outer.painter, painter);
++        outer.painter->restore();
++    } else {
++        draw(painter, painter);
++    }
++    s_current = outer;
++}
++
++void UnionGraphicsEffect::draw(QPainter *painter, QPainter *sourcePainter)
++{
++    s_current = {.widget = widget(), .painter = painter};
++
++    // This is what has to be painted. A widget resets it once it is painted.
++    const auto clip = painter->paintEngine()->systemClip();
++
++    // This makes sure that the paint engine uses the state of our painter again.
++    painter->save();
++    drawSource(sourcePainter);
++    painter->restore();
++
++    drawParts(painter, clip);
++}
++
++void UnionGraphicsEffect::drawParts(QPainter *painter, const QRegion &clip) const
++{
++    if (m_parts.isEmpty()) {
++        return;
++    }
++
++    const auto rect = sourceBoundingRect();
++    const auto transform = painter->worldTransform();
++    const auto devicePixelRatio = painter->device()->devicePixelRatio();
++
++    auto region = QRegion{(toDevicePixels(transform.mapRect(boundingRect()), devicePixelRatio)).adjusted(-1, -1, 1, 1)};
++    if (!clip.isEmpty()) {
++        region &= clip;
++    }
++    region -= toDevicePixels(transform.mapRect(rect), devicePixelRatio);
++    if (region.isEmpty()) {
++        return;
++    }
++
++    QPainterPath path;
++    path.addRegion(region);
++    path = painter->deviceTransform().inverted().map(path);
++
++    if (painter->device()->devType() != QInternal::Image) {
++        painter->save();
++        drawParts(painter, path);
++        painter->restore();
++        return;
++    }
++
++    // The widget is painted to the image of the window with its own painter. As
++    // a paint engine takes over the clip of the widget only once, when painting
++    // starts, our painter can not reach anything outside of the widget anymore.
++    const auto window = static_cast<const QImage *>(painter->device());
++    QImage image{const_cast<uchar *>(window->constBits()), window->width(), window->height(), window->bytesPerLine(), window->format()};
++    image.setDevicePixelRatio(devicePixelRatio);
++
++    QPainter imagePainter{&image};
++    imagePainter.setWorldTransform(transform);
++    if (painter->hasClipping()) {
++        imagePainter.setClipPath(painter->clipPath());
++    }
++    drawParts(&imagePainter, path);
++}
++
++void UnionGraphicsEffect::drawParts(QPainter *painter, const QPainterPath &clip) const
++{
++    painter->setClipPath(clip, Qt::IntersectClip);
++    painter->translate(sourceBoundingRect().topLeft());
++    const auto widgetTransform = painter->worldTransform();
++    for (const auto &part : m_parts) {
++        painter->setWorldTransform(part.transform * widgetTransform);
++        painter->setOpacity(part.opacity);
++        part.draw(painter);
+     }
+ }
+ 
+-void UnionGraphicsEffect::setProperties(Union::StylePropertyGroupPtr properties)
++bool UnionGraphicsEffect::eventFilter(QObject *watched, QEvent *event)
+ {
+-    if (properties) {
+-        m_properties = properties;
+-        // Only a single shadow is supported.
+-        const auto shadow = safePropertyLookup(m_properties, Union::BoxShadowList{}, &StylePropertyGroup::shadow, &ShadowPropertyGroup::layers).value(0);
+-        setColor(shadow.color.toQColor());
+-        setBlurRadius(shadow.blur);
+-        setOffset(shadow.offset);
+-
+-        m_outlineSize.setTop(safePropertyLookup(m_properties, 0.0, &StylePropertyGroup::outline, &OutlinePropertyGroup::top, &LinePropertyGroup::size));
+-        m_outlineSize.setLeft(safePropertyLookup(m_properties, 0.0, &StylePropertyGroup::outline, &OutlinePropertyGroup::left, &LinePropertyGroup::size));
+-        m_outlineSize.setBottom(safePropertyLookup(m_properties, 0.0, &StylePropertyGroup::outline, &OutlinePropertyGroup::bottom, &LinePropertyGroup::size));
+-        m_outlineSize.setRight(safePropertyLookup(m_properties, 0.0, &StylePropertyGroup::outline, &OutlinePropertyGroup::right, &LinePropertyGroup::size));
+-
+-        // If we dont draw shadow, ensure we still give room for the outline
+-        if (blurRadius() <= 0) {
+-            setBlurRadius(std::max({m_outlineSize.top(), m_outlineSize.bottom(), m_outlineSize.right(), m_outlineSize.left()}));
+-        }
+-
+-        m_isValid = true;
+-        setEnabled(true);
++    if (watched == parent() && event->type() == QEvent::Paint) {
++        // Everything in the region is going to be painted again.
++        const auto &region = static_cast<QPaintEvent *>(event)->region();
++        m_parts.removeIf([&region](const Part &part) {
++            return region.intersects(part.transform.mapRect(part.shape.boundingRect()).toAlignedRect());
++        });
+     }
+-}
+ 
+-void UnionGraphicsEffect::setDrawRect(const QRectF &rect)
+-{
+-    m_drawRect = rect;
++    return QGraphicsEffect::eventFilter(watched, event);
+ }
+ 
+ QRectF UnionGraphicsEffect::boundingRectFor(const QRectF &rect) const
+ {
+-    // Ensure our bounding rect has enough space to draw both outline and shadow
+-    auto newRect = QGraphicsDropShadowEffect::boundingRectFor(rect);
+-    return newRect.marginsAdded(m_outlineSize);
++    // Account for antialiasing.
++    return m_space.isNull() ? rect : rect.marginsAdded(m_space).adjusted(-1.0, -1.0, 1.0, 1.0);
+ }
++
++#include "moc_UnionGraphicsEffect.cpp"
+diff --git a/src/output/qtwidgets/UnionGraphicsEffect.h b/src/output/qtwidgets/UnionGraphicsEffect.h
+index e3cf6debf6a068a449bd98418f0b376f6a8fcabf..9288a705ad58d6a58a5d8ab361aeb9bbd8ae28a7 100644
+--- a/src/output/qtwidgets/UnionGraphicsEffect.h
++++ b/src/output/qtwidgets/UnionGraphicsEffect.h
+@@ -3,8 +3,11 @@
+ 
+ #pragma once
+ 
+-#include <QGraphicsDropShadowEffect>
++#include <QGraphicsEffect>
++#include <QRegion>
++#include <QTransform>
+ 
++#include <BoxShape.h>
+ #include <properties/StylePropertyGroup.h>
+ 
+ namespace Union
+@@ -12,25 +15,87 @@ namespace Union
+ namespace Widgets
+ {
+ 
+-class UnionGraphicsEffect : public QGraphicsDropShadowEffect
++/*!
++ * Draws what elements have outside of the widget that paints them.
++ *
++ * Everything that a widget paints is cut off at its edges, while the shadows
++ * and the outline of an element are around it. The widget paints these as usual
++ * and tells its effect about them, which then draws the rest once the widget is
++ * done. That is only outside of the widget, so the order makes no difference.
++ */
++class UnionGraphicsEffect : public QGraphicsEffect
+ {
+     Q_OBJECT
+ public:
+-    UnionGraphicsEffect(QObject *parent);
++    /*!
++     * Something around an element, along with the state of the painter that was
++     * used to draw the element.
++     */
++    struct Part {
++        Union::BoxShape shape;
++        Union::BoxShadowList shadows;
++        // The properties of the outline, if this is one instead of shadows.
++        Union::StylePropertyGroupPtr outline;
++        QTransform transform{};
++        qreal opacity = 1.0;
++
++        QRectF boundingRect() const;
++        void draw(QPainter *painter) const;
++    };
++
+     ~UnionGraphicsEffect() override;
+ 
+-    void setProperties(Union::StylePropertyGroupPtr properties);
++    /*!
++     * Returns how far something extends past the edges of a rectangle.
++     */
++    static QMarginsF outsets(const QRectF &rect, const QRectF &bounds);
++
++    /*!
++     * Make sure that there is space around a widget.
++     *
++     * The space is a part of what gets repainted along with the widget, so it is
++     * better if it is there before the widget is painted. Without an effect, the
++     * widget will get one, unless there is one that belongs to the application.
++     */
++    static void reserve(QWidget *widget, const QMarginsF &space);
++
++    /*!
++     * Remove the effect of a widget again if it has one from here.
++     */
++    static void remove(QWidget *widget);
++
++    /*!
++     * Add something that is outside of the widget that is currently painted.
++     *
++     * If there is not enough space for it, the widget will be painted again with
++     * more. That does not happen for containers without an effect, as all of the
++     * children of a widget with an effect are painted if a single one changes.
++     */
++    static void addPart(QWidget *widget, const Part &part);
++
+     void draw(QPainter *painter) override;
+-    void setDrawRect(const QRectF &rect);
+ 
+     QRectF boundingRectFor(const QRectF &rect) const override;
+ 
++    bool eventFilter(QObject *watched, QEvent *event) override;
++
+ private:
+-    Union::StylePropertyGroupPtr m_properties;
+-    bool m_isValid;
+-    QColor m_outlineColor;
+-    QMarginsF m_outlineSize;
+-    QRectF m_drawRect;
++    // The effect that is being drawn, along with its painter.
++    struct Current {
++        QWidget *widget = nullptr;
++        QPainter *painter = nullptr;
++    };
++    static Current s_current;
++
++    explicit UnionGraphicsEffect(QWidget *widget);
++
++    QWidget *widget() const;
++    void draw(QPainter *painter, QPainter *sourcePainter);
++    void drawParts(QPainter *painter, const QRegion &clip) const;
++    void drawParts(QPainter *painter, const QPainterPath &clip) const;
++
++    QMarginsF m_space;
++    QList<Part> m_parts;
+ };
+ }
+ }
+diff --git a/src/output/qtwidgets/UnionPainter.cpp b/src/output/qtwidgets/UnionPainter.cpp
+index 24ef77f8f95a044765c4787aacc7a7fb4f08c3db..93c277b7e76d341947e61e130f13818da88b01a6 100644
+--- a/src/output/qtwidgets/UnionPainter.cpp
++++ b/src/output/qtwidgets/UnionPainter.cpp
+@@ -1,464 +1,109 @@
+ // SPDX-License-Identifier: LGPL-2.1-only OR LGPL-3.0-only OR LicenseRef-KDE-Accepted-LGPL
+-// SPDX-FileCopyrightText: 2025 Joshua Goins <josh@redstrate.com>
++// SPDX-FileCopyrightText: 2026 Niccolò Venerandi <niccolo@venerandi.com>
+ 
+ #include "UnionPainter.h"
+ 
+ #include <algorithm>
+ 
+-#include <QGuiApplication>
+-#include <QPainter>
+-#include <QPainterPath>
+-#include <QStyleOption>
++#include <properties/LinePropertyGroup.h>
++#include <properties/OutlinePropertyGroup.h>
+ 
+-#include <LruCache.h>
++#include <BoxShadowRenderer.h>
+ 
+-#include "StyleUtils.h"
++#include "PaintedBoxes.h"
++#include "PaintedItem.h"
++#include "ShadowTracker.h"
+ 
++using namespace Union;
+ using namespace Union::Properties;
+ using namespace Union::Widgets;
+ 
+-static Union::LruImageCache imageCache;
+-
+-template<typename F>
+-Borders borderFromProperties(Union::StylePropertyGroupPtr properties, F getter)
++void UnionPainter::setIsItem(bool isItem)
+ {
+-    using BorderType = std::remove_pointer_t<std::invoke_result_t<F, StylePropertyGroup *>>;
+-    Borders borders;
+-    borders.top.size = safePropertyLookup(properties, 0.0, getter, &BorderType::top, &LinePropertyGroup::size);
+-    borders.left.size = safePropertyLookup(properties, 0.0, getter, &BorderType::left, &LinePropertyGroup::LinePropertyGroup::size);
+-    borders.bottom.size = safePropertyLookup(properties, 0.0, getter, &BorderType::bottom, &LinePropertyGroup::LinePropertyGroup::size);
+-    borders.right.size = safePropertyLookup(properties, 0.0, getter, &BorderType::right, &LinePropertyGroup::LinePropertyGroup::size);
+-    borders.top.color = safePropertyLookup(properties, Union::Color(), getter, &BorderType::top, &LinePropertyGroup::LinePropertyGroup::color).toQColor();
+-    borders.left.color = safePropertyLookup(properties, Union::Color(), getter, &BorderType::left, &LinePropertyGroup::LinePropertyGroup::color).toQColor();
+-    borders.bottom.color = safePropertyLookup(properties, Union::Color(), getter, &BorderType::bottom, &LinePropertyGroup::LinePropertyGroup::color).toQColor();
+-    borders.right.color = safePropertyLookup(properties, Union::Color(), getter, &BorderType::right, &LinePropertyGroup::LinePropertyGroup::color).toQColor();
+-    return borders;
++    m_isItem = isItem;
+ }
+ 
+-UnionPainter::UnionPainter(QPainter *painter, const Union::StylePropertyGroupPtr &properties)
+-    : QObject(nullptr)
+-    , m_painter(painter)
+-    , m_properties(properties)
++QMarginsF UnionPainter::outsets(const QRectF &rect, const StylePropertyGroupPtr &properties)
+ {
+-}
++    if (!properties) {
++        return QMarginsF{};
++    }
+ 
+-UnionPainter::~UnionPainter()
+-{
++    const auto shape = BoxPainter::shape(rect, properties);
++    const auto shadows = safePropertyLookup(properties, BoxShadowList{}, &StylePropertyGroup::shadow, &ShadowPropertyGroup::layers);
++    const auto shadowRect = shape.boundingRect().marginsAdded(BoxShadowRenderer::outsets(shape, shadows));
++    auto bounds = shadowRect | shape.boundingRect().marginsAdded(outlineMargins(properties));
++
++    const auto scale = safePropertyLookup(properties, 1.0, &StylePropertyGroup::display, &DisplayPropertyGroup::scale);
++    if (scale > 1.0) {
++        const auto center = rect.center();
++        bounds = QTransform::fromTranslate(center.x(), center.y()).scale(scale, scale).translate(-center.x(), -center.y()).mapRect(bounds | rect);
++    }
++    return UnionGraphicsEffect::outsets(rect, bounds);
+ }
+ 
+ void UnionPainter::draw()
+ {
+-    if (!m_properties) {
++    BoxPainter::draw();
++
++    // Those of items are drawn along with their shadows.
++    if (properties() && outerShadowsEnabled() && parts() != Parts::PanelOnly && !m_isItem && !outlineMargins(properties()).isNull()) {
++        drawPart({.shape = elementShape(), .shadows = {}, .outline = properties()});
++    }
++}
++
++void UnionPainter::drawPart(UnionGraphicsEffect::Part &&part)
++{
++    part.draw(painter());
++
++    // Views, like windows, cut off whatever is outside of them.
++    const auto widget = paintedWidget(painter());
++    if (widget && !widget->isWindow() && !PaintedItem::isView(widget)) {
++        part.transform = painter()->worldTransform();
++        part.opacity = painter()->opacity();
++        UnionGraphicsEffect::addPart(widget, part);
++    }
++}
++
++// An outline that is the same on all sides looks like a shadow without blur, so
++// it can also be drawn below other items in the same way.
++static std::optional<BoxShadow> shadowForOutline(const BoxShape &shape, const OutlinePropertyGroup *outline)
++{
++    const auto top = outline->top();
++    if (shape.hasFlares() || !top) {
++        return std::nullopt;
++    }
++
++    for (const auto side : {outline->left(), outline->right(), outline->bottom()}) {
++        if (!side || *side != *top) {
++            return std::nullopt;
++        }
++    }
++
++    // The corners of shadows that are larger than their radius are less round.
++    const auto size = top->size().value_or(0.0);
++    const auto isSupported = std::ranges::all_of(shape.corners(), [size](const auto &corner) {
++        return corner.radius == 0.0 || corner.radius >= size;
++    });
++    return isSupported ? std::optional{BoxShadow{.offset = {}, .size = size, .color = top->color().value_or(Color{})}} : std::nullopt;
++}
++
++void UnionPainter::drawOuterShadows(const BoxShape &shape, const BoxShadowList &shadows)
++{
++    if (!m_isItem) {
++        drawPart({.shape = shape, .shadows = shadows, .outline = nullptr});
+         return;
+     }
+ 
+-    m_painter->save();
+-
+-    m_painter->setRenderHint(QPainter::Antialiasing, true);
+-
+-    QRectF rect = m_drawRect;
+-    // Remove any insets we may have, we do not want to draw them
+-    if (m_properties->layout() && m_properties->layout()->inset()) {
+-        auto height = rect.height();
+-        auto width = rect.width();
+-        // Ensure we do not go out of bounds
+-        rect = rect.marginsRemoved(m_properties->layout()->inset()->toMargins());
+-        if (rect.height() <= 0 || rect.width() <= 0) {
+-            rect = centerRect(rect.toRect(), width, height);
++    auto itemShadows = shadows;
++    if (!outlineMargins(properties()).isNull()) {
++        if (const auto shadow = shadowForOutline(shape, properties()->outline())) {
++            itemShadows.prepend(*shadow);
++        } else {
++            drawOutline(painter(), shape, properties());
+         }
+     }
+-    QRectF innerRect = rect;
+-
+-    // Borders
+-    bool allBordersEqual = false;
+-    bool allBorderColorsEqual = false;
+-    Borders borders;
+-    if (m_drawParts == Parts::Outline) {
+-        borders = borderFromProperties(m_properties, &StylePropertyGroup::outline);
+-    } else {
+-        borders = borderFromProperties(m_properties, &StylePropertyGroup::border);
+-    }
+-
+-    borders.cornerRadii = safePropertyLookup(m_properties, CornersPropertyGroup::CornerRadii{}, &StylePropertyGroup::corners, &CornersPropertyGroup::radii);
+-
+-    allBordersEqual = qFuzzyCompare(borders.left.size, borders.right.size) && qFuzzyCompare(borders.top.size, borders.bottom.size)
+-        && qFuzzyCompare(borders.left.size, borders.top.size);
+-
+-    allBorderColorsEqual =
+-        (borders.left.color == borders.right.color) && (borders.top.color == borders.bottom.color) && (borders.left.color == borders.top.color);
+-
+-    // Make space for outlines
+-    innerRect -= QMarginsF{borders.left.size, borders.top.size, borders.right.size, borders.bottom.size};
+-
+-    // Corners
+-    Union::Properties::CornersPropertyGroup::CornerRadii constrainedRadii = {0, 0, 0, 0};
+-    Union::Properties::CornersPropertyGroup::CornerRadii innerCornerRadii = {0, 0, 0, 0};
+-    bool allCornerRadiiEqual = false;
+-    constrainedRadii = constrainRadii(rect, borders.cornerRadii);
+-    allCornerRadiiEqual = qFuzzyCompare(constrainedRadii.topLeft, constrainedRadii.topRight)
+-        && qFuzzyCompare(constrainedRadii.bottomLeft, constrainedRadii.bottomRight) && qFuzzyCompare(constrainedRadii.topLeft, constrainedRadii.bottomRight);
+-    innerCornerRadii = constrainedRadii;
+-
+-    // Make space for outlines
+-    // Shrink inner radii
+-    innerCornerRadii = {std::max(innerCornerRadii.topLeft - std::min(borders.top.size, borders.left.size), 0.0),
+-                        std::max(innerCornerRadii.topRight - std::min(borders.top.size, borders.right.size), 0.0),
+-                        std::max(innerCornerRadii.bottomLeft - std::min(borders.bottom.size, borders.left.size), 0.0),
+-                        std::max(innerCornerRadii.bottomRight - std::min(borders.bottom.size, borders.right.size), 0.0)};
+-
+-    // Draw background (panel)
+-    if (m_drawParts != Parts::FrameOnly && m_drawParts != Parts::Outline) {
+-        if (const auto background = m_properties->background()) {
+-            QPainterPath path;
+-            // Draw less complex rectangles if complex ones are not needed
+-            if (allCornerRadiiEqual && !constrainedRadii.topLeft) {
+-                path.addRect(innerRect);
+-            } else if (allCornerRadiiEqual) {
+-                path.addRoundedRect(innerRect, innerCornerRadii.topLeft, innerCornerRadii.topLeft);
+-            } else {
+-                path = unevenRadiiRectPath(innerRect, innerCornerRadii);
+-            }
+-
+-            if (m_overrideColor.isValid()) {
+-                m_painter->setPen(Qt::transparent);
+-                m_painter->setBrush(m_overrideColor);
+-                m_painter->drawPath(path);
+-            } else {
+-                m_painter->setPen(Qt::transparent);
+-                m_painter->setBrush(
+-                    safePropertyLookup(m_properties, Union::Color(), &StylePropertyGroup::background, &BackgroundPropertyGroup::color).toQColor());
+-                m_painter->drawPath(path);
+-            }
+-            // Gradients are not supported yet.
+-            const auto layers = background->images().value_or(Union::ImageLayerList{});
+-            for (auto layer = layers.crbegin(); layer != layers.crend(); ++layer) {
+-                const auto image = std::get_if<Union::ImageLayer::Picture>(&layer->content);
+-                if (!image) {
+-                    continue;
+-                }
+-
+-                m_painter->save();
+-                m_painter->setClipPath(path);
+-
+-                QSizeF imageSize;
+-                imageSize.setHeight(safePropertyLookup(m_properties, 16.0, &StylePropertyGroup::layout, &LayoutPropertyGroup::height));
+-                imageSize.setWidth(safePropertyLookup(m_properties, 16.0, &StylePropertyGroup::layout, &LayoutPropertyGroup::width));
+-                auto loadedImage = imageCache.load(image->source, imageSize);
+-                if (image->flags.testAnyFlag(Union::Properties::ImageFlag::Mask)) {
+-                    m_painter->setBrush(Qt::transparent);
+-                    m_painter->setPen(image->maskColor.toQColor());
+-                    QBitmap mask = QBitmap::fromImage(loadedImage.createAlphaMask());
+-                    auto imageRect = innerRect;
+-                    imageRect.setWidth(mask.width());
+-                    imageRect.setHeight(mask.height());
+-                    imageRect.moveCenter(innerRect.center());
+-                    m_painter->drawPixmap(imageRect.topLeft(), mask);
+-                } else {
+-                    m_painter->drawImage(innerRect, loadedImage);
+-                }
+-
+-                m_painter->restore();
+-            }
+-        }
+-    }
+-    // Draw borders and corners (frame)
+-    const bool hasFrame = borders.top.size != 0 || borders.right.size != 0 || borders.bottom.size != 0 || borders.left.size != 0;
+-    if (m_drawParts != Parts::PanelOnly && hasFrame) {
+-        m_painter->setRenderHint(QPainter::Antialiasing, true);
+-        // Make simpler border shapes if complex ones are not necessary
+-        if (allBordersEqual && allBorderColorsEqual && allCornerRadiiEqual) { // All radii and borders identical
+-            QPainterPath rectangularOutline;
+-            QPainterPath innerRectangularOutline;
+-            innerRectangularOutline.addRoundedRect(innerRect, innerCornerRadii.topLeft, innerCornerRadii.topLeft);
+-            rectangularOutline.addRoundedRect(rect, constrainedRadii.topLeft, constrainedRadii.topLeft);
+-            rectangularOutline = rectangularOutline.subtracted(innerRectangularOutline);
+-
+-            m_painter->setPen(Qt::transparent);
+-            m_painter->setBrush(borders.top.color);
+-            m_painter->drawPath(rectangularOutline);
+-        } else if (allBordersEqual && allBorderColorsEqual) { // All borders identical
+-            QPainterPath rectangularOutline;
+-            QPainterPath innerRectangularOutline;
+-            innerRectangularOutline = unevenRadiiRectPath(innerRect, innerCornerRadii);
+-            rectangularOutline = unevenRadiiRectPath(rect, constrainedRadii);
+-            rectangularOutline = rectangularOutline.subtracted(innerRectangularOutline);
+-
+-            m_painter->setPen(Qt::transparent);
+-            m_painter->setBrush(borders.top.color);
+-            m_painter->drawPath(rectangularOutline);
+-        } else { // All other complex scenarios
+-            // Draw borders
+-            if (borders.top.size > 0) {
+-                drawLineProperty(rect, SubNodeIndex::Top, borders);
+-            }
+-            if (borders.right.size > 0) {
+-                drawLineProperty(rect, SubNodeIndex::Right, borders);
+-            }
+-            if (borders.bottom.size > 0) {
+-                drawLineProperty(rect, SubNodeIndex::Bottom, borders);
+-            }
+-            if (borders.left.size > 0) {
+-                drawLineProperty(rect, SubNodeIndex::Left, borders);
+-            }
+-            // Draw corners if at least one border is present
+-            if (borders.top.size || borders.left.size) {
+-                drawCornerProperty(rect, SubNodeIndex::TopLeft, borders);
+-            }
+-            if (borders.top.size || borders.right.size) {
+-                drawCornerProperty(rect, SubNodeIndex::TopRight, borders);
+-            }
+-            if (borders.bottom.size || borders.right.size) {
+-                drawCornerProperty(rect, SubNodeIndex::BottomRight, borders);
+-            }
+-            if (borders.bottom.size || borders.left.size) {
+-                drawCornerProperty(rect, SubNodeIndex::BottomLeft, borders);
+-            }
+-        }
+-    }
+-
+-    m_painter->restore();
++    ShadowTracker::instance()->drawItemShadows(painter(), shape, itemShadows);
+ }
+ 
+-QPainterPath UnionPainter::unevenRadiiRectPath(const QRectF &rect, const Union::Properties::CornersPropertyGroup::CornerRadii &cornerRadii)
+-{
+-    QPainterPath path;
+-
+-    // Path
+-    path.moveTo(rect.x(), rect.y() + rect.height() - cornerRadii.bottomLeft);
+-
+-    // Top Left
+-    path.lineTo(rect.x(), rect.y() + cornerRadii.topLeft);
+-    if (cornerRadii.topLeft) {
+-        path.arcTo(QRectF(rect.x(), rect.y(), cornerRadii.topLeft * 2, cornerRadii.topLeft * 2), 180, -90);
+-    }
+-
+-    // Top Right
+-    path.lineTo(rect.x() + rect.width() - cornerRadii.topRight, rect.top());
+-    if (cornerRadii.topRight) {
+-        path.arcTo(QRectF(rect.x() + rect.width() - cornerRadii.topRight * 2, rect.y(), cornerRadii.topRight * 2, cornerRadii.topRight * 2), 90, -90);
+-    }
+-
+-    // Bottom Right
+-    path.lineTo(rect.x() + rect.width(), rect.y() + rect.height() - cornerRadii.bottomRight);
+-    if (cornerRadii.bottomRight) {
+-        path.arcTo(QRectF(rect.x() + rect.width() - cornerRadii.bottomRight * 2,
+-                          rect.y() + rect.height() - cornerRadii.bottomRight * 2,
+-                          cornerRadii.bottomRight * 2,
+-                          cornerRadii.bottomRight * 2),
+-                   0,
+-                   -90);
+-    }
+-
+-    // Bottom Left
+-    path.lineTo(rect.x() + cornerRadii.bottomLeft, rect.y() + rect.height());
+-    if (cornerRadii.bottomLeft) {
+-        path.arcTo(QRectF(rect.x(), rect.y() + rect.height() - cornerRadii.bottomLeft * 2, cornerRadii.bottomLeft * 2, cornerRadii.bottomLeft * 2), -90, -90);
+-    }
+-
+-    path.closeSubpath();
+-
+-    return path;
+-}
+-
+-void UnionPainter::setParts(Parts parts)
+-{
+-    m_drawParts = parts;
+-}
+-
+-void UnionPainter::setOverrideBackgroundColor(const QColor &color)
+-{
+-    m_overrideColor = color;
+-}
+-
+-void UnionPainter::setRect(const QRectF &rect)
+-{
+-    m_drawRect = rect;
+-}
+-
+-Union::Properties::CornersPropertyGroup::CornerRadii UnionPainter::constrainRadii(const QRectF &rect,
+-                                                                                  const Union::Properties::CornersPropertyGroup::CornerRadii &cornerRadii)
+-{
+-    auto topLeft = std::min({rect.width() / 2.0, rect.height() / 2.0, cornerRadii.topLeft});
+-    auto topRight = std::min({rect.width() / 2.0, rect.height() / 2.0, cornerRadii.topRight});
+-    auto bottomLeft = std::min({rect.width() / 2.0, rect.height() / 2.0, cornerRadii.bottomLeft});
+-    auto bottomRight = std::min({rect.width() / 2.0, rect.height() / 2.0, cornerRadii.bottomRight});
+-
+-    Union::Properties::CornersPropertyGroup::CornerRadii constrainedRadii = {std::max(topLeft, 0.0),
+-                                                                             std::max(topRight, 0.0),
+-                                                                             std::max(bottomLeft, 0.0),
+-                                                                             std::max(bottomRight, 0.0)};
+-
+-    return constrainedRadii;
+-}
+-
+-void UnionPainter::drawLineProperty(const QRectF &rect, SubNodeIndex subNodeIndex, const Borders &borders)
+-{
+-    auto cornerRadii = safePropertyLookup(m_properties, CornersPropertyGroup::CornerRadii{}, &StylePropertyGroup::corners, &CornersPropertyGroup::radii);
+-
+-    QRectF lineRect;
+-    QColor color;
+-    switch (subNodeIndex) {
+-    case SubNodeIndex::Left: {
+-        const qreal topMargin = cornerRadii.topLeft;
+-        const qreal bottomMargin = cornerRadii.bottomLeft;
+-
+-        lineRect = QRectF{static_cast<double>(rect.x()),
+-                          rect.y() + borders.top.size + topMargin,
+-                          borders.left.size,
+-                          rect.height() - borders.top.size - borders.bottom.size - bottomMargin - topMargin};
+-        color = borders.left.color;
+-    } break;
+-    case SubNodeIndex::Right: {
+-        const qreal topMargin = cornerRadii.topRight;
+-        const qreal bottomMargin = cornerRadii.bottomRight;
+-
+-        lineRect = QRectF{rect.x() + rect.width() - borders.right.size,
+-                          rect.y() + borders.top.size + topMargin,
+-                          borders.right.size,
+-                          rect.height() - borders.top.size - borders.bottom.size - bottomMargin - topMargin};
+-        color = borders.right.color;
+-    } break;
+-    case SubNodeIndex::Top: {
+-        const qreal leftMargin = cornerRadii.topLeft;
+-        const qreal rightMargin = cornerRadii.topRight;
+-
+-        lineRect = QRectF{rect.x() + borders.left.size + leftMargin,
+-                          static_cast<double>(rect.y()),
+-                          rect.width() - borders.left.size - borders.right.size - rightMargin - leftMargin,
+-                          borders.top.size};
+-        color = borders.top.color;
+-    } break;
+-    case SubNodeIndex::Bottom: {
+-        const qreal leftMargin = cornerRadii.bottomLeft;
+-        const qreal rightMargin = cornerRadii.bottomRight;
+-
+-        lineRect = QRectF{rect.x() + borders.left.size + leftMargin,
+-                          rect.y() + rect.height() - borders.bottom.size,
+-                          rect.width() - borders.left.size - borders.right.size - rightMargin - leftMargin,
+-                          borders.bottom.size};
+-        color = borders.bottom.color;
+-    } break;
+-    default:
+-        Q_UNREACHABLE();
+-    }
+-
+-    if (color.isValid()) {
+-        m_painter->save();
+-        m_painter->setPen(Qt::transparent);
+-        m_painter->setBrush(color);
+-        m_painter->drawRect(lineRect);
+-        m_painter->restore();
+-    }
+-}
+-
+-// TODO: Fix tiny gaps caused by antialiasing between corners and borders
+-void UnionPainter::drawCornerProperty(const QRectF &rect, SubNodeIndex subNodeIndex, const Borders &borders)
+-{
+-    QPainterPath path;
+-    QLinearGradient cornerTransition;
+-
+-    // Start, end, top and left assume a top-left corner being drawn clockwise which gets rotated
+-    qreal cornerRadius = 0.0;
+-    double topMargin = 0.0;
+-    double leftMargin = 0.0;
+-    QColor startColor = Qt::transparent;
+-    QColor endColor = Qt::transparent;
+-
+-    m_painter->save();
+-    m_painter->setPen(Qt::transparent);
+-
+-    switch (subNodeIndex) {
+-    case SubNodeIndex::TopLeft: {
+-        leftMargin = borders.left.size;
+-        topMargin = borders.top.size;
+-
+-        startColor = borders.left.color.isValid() ? borders.left.color : Qt::transparent;
+-        endColor = borders.top.color.isValid() ? borders.top.color : Qt::transparent;
+-
+-        cornerRadius = borders.cornerRadii.topLeft;
+-
+-        m_painter->translate(rect.x(), rect.y());
+-    } break;
+-
+-    case SubNodeIndex::TopRight: {
+-        leftMargin = borders.top.size;
+-        topMargin = borders.right.size;
+-
+-        startColor = borders.top.color.isValid() ? borders.top.color : Qt::transparent;
+-        endColor = borders.right.color.isValid() ? borders.right.color : Qt::transparent;
+-
+-        cornerRadius = borders.cornerRadii.topRight;
+-
+-        m_painter->translate(rect.x() + rect.width(), rect.y());
+-        m_painter->rotate(90);
+-    } break;
+-
+-    case SubNodeIndex::BottomRight: {
+-        leftMargin = borders.right.size;
+-        topMargin = borders.bottom.size;
+-
+-        startColor = borders.right.color.isValid() ? borders.right.color : Qt::transparent;
+-        endColor = borders.bottom.color.isValid() ? borders.bottom.color : Qt::transparent;
+-
+-        cornerRadius = borders.cornerRadii.bottomRight;
+-
+-        m_painter->translate(rect.x() + rect.width(), rect.y() + rect.height());
+-        m_painter->rotate(180);
+-    } break;
+-
+-    case SubNodeIndex::BottomLeft: {
+-        leftMargin = borders.bottom.size;
+-        topMargin = borders.left.size;
+-
+-        startColor = borders.bottom.color.isValid() ? borders.bottom.color : Qt::transparent;
+-        endColor = borders.left.color.isValid() ? borders.left.color : Qt::transparent;
+-
+-        cornerRadius = borders.cornerRadii.bottomLeft;
+-
+-        m_painter->translate(rect.x(), rect.y() + rect.height());
+-        m_painter->rotate(270);
+-    } break;
+-
+-    default: {
+-        break;
+-    }
+-    }
+-
+-    const auto radius = std::min<double>({static_cast<double>(rect.width()) / 2, static_cast<double>(rect.height()) / 2, cornerRadius});
+-    double innerRadius = 0.0;
+-
+-    innerRadius = std::max(radius - std::min(topMargin, leftMargin), 0.0);
+-
+-    // Draw path only when necessary, otherwise draw a simple rectangle
+-    if (radius) {
+-        path.moveTo(radius + leftMargin, 0);
+-
+-        path.lineTo(radius, 0);
+-        path.arcTo(QRectF(0, 0, radius * 2, radius * 2), 90, 90);
+-        path.lineTo(0, radius + topMargin);
+-        path.lineTo(leftMargin, radius + topMargin);
+-        path.lineTo(leftMargin, innerRadius + topMargin);
+-        if (innerRadius) {
+-            path.arcTo(QRectF(leftMargin, topMargin, innerRadius * 2, innerRadius * 2), 180, -90);
+-        }
+-        path.lineTo(leftMargin + radius, topMargin);
+-        path.lineTo(leftMargin + radius, 0);
+-        path.lineTo(radius, 0);
+-
+-        path.closeSubpath();
+-    } else {
+-        path.addRect(QRectF(0, 0, leftMargin, topMargin));
+-    }
+-
+-    if (startColor == endColor) {
+-        m_painter->setBrush(startColor);
+-    } else {
+-        cornerTransition = QLinearGradient(QPointF(0, radius + topMargin), QPointF(radius + leftMargin, 0));
+-        cornerTransition.setColorAt(0, startColor);
+-        cornerTransition.setColorAt(1, endColor);
+-        m_painter->setBrush(QBrush(cornerTransition));
+-    }
+-
+-    m_painter->drawPath(path);
+-    m_painter->restore();
+-}
++#include "moc_UnionPainter.cpp"
+diff --git a/src/output/qtwidgets/UnionPainter.h b/src/output/qtwidgets/UnionPainter.h
+index 9ebfa77550a9229b078ce66cef12ecfce0425a38..e12de4c84f7836b5bedc7fb2907e30727bdbc38f 100644
+--- a/src/output/qtwidgets/UnionPainter.h
++++ b/src/output/qtwidgets/UnionPainter.h
+@@ -1,94 +1,57 @@
+ // SPDX-License-Identifier: LGPL-2.1-only OR LGPL-3.0-only OR LicenseRef-KDE-Accepted-LGPL
+-// SPDX-FileCopyrightText: 2025 Joshua Goins <josh@redstrate.com>
++// SPDX-FileCopyrightText: 2026 Niccolò Venerandi <niccolo@venerandi.com>
+ 
+ #pragma once
+ 
+ #include <QPainter>
+-#include <QPainterPath>
+ #include <QStyle>
+ 
+-#include <properties/StylePropertyGroup.h>
++#include <BoxPainter.h>
++
++#include "UnionGraphicsEffect.h"
+ 
+ namespace Union
+ {
+ namespace Widgets
+ {
+ 
+-struct Line {
+-    qreal size = 0.0;
+-    QColor color;
+-};
+-struct Borders {
+-    Union::Properties::CornersPropertyGroup::CornerRadii cornerRadii;
+-    Line top;
+-    Line left;
+-    Line bottom;
+-    Line right;
+-};
+-
+-class UnionPainter : public QObject
++/*!
++ * \brief Paints the box of an element that is part of a widget.
++ *
++ * This keeps the pointer light and the backdrop of the window up to date.
++ */
++class UnionPainter : public Union::BoxPainter
+ {
+     Q_OBJECT
+ public:
+-    enum class Parts {
+-        All,
+-        PanelOnly,
+-        FrameOnly,
+-        Outline
+-    };
+-    Q_ENUM(Parts)
+-
+-    UnionPainter(QPainter *painter, const Union::StylePropertyGroupPtr &properties);
+-    ~UnionPainter() override;
++    using BoxPainter::BoxPainter;
+ 
+     /*!
+-     * \brief Draw a Union StylePropertyGroup, such as the center, border and corners.
++     * Set whether the element is one of several items in a widget.
++     *
++     * The shadows of items are drawn below all of the items.
+      */
+-    void draw();
++    void setIsItem(bool isItem);
+ 
+     /*!
+-     * \brief Generates a QPainterPath to use with outlines and rounded corners.
++     * Returns the space that is needed outside of a rectangle that an element is drawn in.
+      */
+-    static QPainterPath unevenRadiiRectPath(const QRectF &rect, const Union::Properties::CornersPropertyGroup::CornerRadii &cornerRadii);
++    static QMarginsF outsets(const QRectF &rect, const Union::StylePropertyGroupPtr &properties);
+ 
+-    void setParts(Parts parts);
+-    void setOverrideBackgroundColor(const QColor &color);
+-    void setRect(const QRectF &rect);
++    /*!
++     * Draw the box and everything around it, but not the contents.
++     *
++     * What is outside of the widget is left to the effect of the widget.
++     */
++    void draw() override;
++
++protected:
++    void drawOuterShadows(const Union::BoxShape &shape, const Union::BoxShadowList &shadows) override;
+ 
+ private:
+-    enum class SubNodeIndex {
+-        Left,
+-        Right,
+-        Top,
+-        Bottom,
+-        TopLeft,
+-        TopRight,
+-        BottomLeft,
+-        BottomRight,
+-    };
++    void drawPart(UnionGraphicsEffect::Part &&part);
+ 
+-    /*!
+-     * \brief Constrains the corner radii to not go over the rectangle's size or under zero.
+-     */
+-    Union::Properties::CornersPropertyGroup::CornerRadii constrainRadii(const QRectF &rect,
+-                                                                        const Union::Properties::CornersPropertyGroup::CornerRadii &cornerRadii);
+-
+-    /*!
+-     * \brief Draw a Union LineProperty.
+-     */
+-    void drawLineProperty(const QRectF &rect, SubNodeIndex subNodeIndex, const Borders &borders);
+-
+-    /*!
+-     * \brief Draw a Union CornerProperty.
+-     */
+-    void drawCornerProperty(const QRectF &rect, SubNodeIndex subNodeIndex, const Borders &borders);
+-
+-    QPainter *m_painter;
+-    Union::StylePropertyGroupPtr m_properties;
+-
+-    Parts m_drawParts = Parts::All;
+-    QRectF m_drawRect;
+-    QColor m_overrideColor;
++    bool m_isItem = false;
+ };
+ }
+ }
+diff --git a/src/output/qtwidgets/UnionStyle.cpp b/src/output/qtwidgets/UnionStyle.cpp
+index 96f2e9500a80d359a8624607fc2f96f43f07d03d..f33f190f46ed03ca7bee9aa5e243e1b05d32475f 100644
+--- a/src/output/qtwidgets/UnionStyle.cpp
++++ b/src/output/qtwidgets/UnionStyle.cpp
+@@ -590,6 +590,7 @@ void UnionStyle::unpolish(QWidget *widget)
+ {
+     m_dragFilter->uninstallWidget(widget);
+     m_elements.remove(widget);
++    UnionGraphicsEffect::remove(widget);
+     QCommonStyle::unpolish(widget);
+ }
+ 
+@@ -675,7 +676,14 @@ bool UnionStyle::eventFilter(QObject *object, QEvent *event)
+ 
+ QIcon UnionStyle::unionIcon(const Union::StylePropertyGroupPtr &properties, const QString &defaultName) const
+ {
+-    auto name = safePropertyLookup(properties, defaultName, &StylePropertyGroup::icon, &IconPropertyGroup::name);
++    auto name = safePropertyLookup(properties, QString{}, &StylePropertyGroup::icon, &IconPropertyGroup::name);
++    if (name.isEmpty()) {
++        // Platforms treat an absolute path like the name of an icon.
++        name = safePropertyLookup(properties, QUrl{}, &StylePropertyGroup::icon, &IconPropertyGroup::source).toLocalFile();
++    }
++    if (name.isEmpty()) {
++        name = defaultName;
++    }
+     if (!name.isEmpty()) {
+         QColor color = safePropertyLookup(properties, Union::Color{}, &StylePropertyGroup::display, &DisplayPropertyGroup::color).toQColor();
+         if (!color.isValid()) {
+diff --git a/src/output/qtwidgets/elements/AbstractElement.cpp b/src/output/qtwidgets/elements/AbstractElement.cpp
+index 32421ceadaab6957b873f13846e342df46cb2684..29a25caf0094d7e5a2c6cc034dd9ac4efe480233 100644
+--- a/src/output/qtwidgets/elements/AbstractElement.cpp
++++ b/src/output/qtwidgets/elements/AbstractElement.cpp
+@@ -8,6 +8,7 @@
+ 
+ #include <StyleRegistry.h>
+ 
++#include "ShadowTracker.h"
+ #include "UnionGraphicsEffect.h"
+ 
+ #include "qtwidgets_logging.h"
+@@ -257,19 +258,59 @@ void AbstractElement::update(const QStyleOption *option)
+ 
+         doLayout();
+ 
+-        if (m_widget) {
+-            auto effect = qobject_cast<UnionGraphicsEffect *>(m_widget->graphicsEffect());
+-            if (effect) {
+-                effect->setDrawRect(m_rect);
+-                effect->setProperties(m_elementProperties.properties());
+-            }
++        if (m_widget && isFlagSet(AbstractElementFlag::OutsideOfWidget)) {
++            UnionGraphicsEffect::reserve(m_widget, UnionPainter::outsets(m_widget->rect(), properties()));
+         }
+ 
+         m_changed = false;
+     }
+ }
+ 
+-bool AbstractElement::draw([[maybe_unused]] const QStyleOption *option, [[maybe_unused]] QPainter *painter, [[maybe_unused]] DrawVariant what) const
++bool AbstractElement::draw(const QStyleOption *option, QPainter *painter, DrawVariant what) const
++{
++    if (isFlagSet(AbstractElementFlag::Item)) {
++        ShadowTracker::instance()->drawBelowItems(painter);
++    }
++
++    // Elements without their own properties use those of their parent, which has
++    // already applied them. The same goes for elements that draw themselves in
++    // several steps.
++    if (!m_element || m_drawing) {
++        return paint(option, painter, what);
++    }
++
++    m_drawing = true;
++    const auto current = properties();
++    const auto display = current ? current->display() : nullptr;
++    const auto opacity = display ? display->opacity().value_or(1.0) : 1.0;
++    const auto scale = display ? display->scale().value_or(1.0) : 1.0;
++
++    bool result = false;
++    if (opacity == 1.0 && scale == 1.0) {
++        result = paint(option, painter, what);
++    } else {
++        painter->save();
++        painter->setOpacity(painter->opacity() * opacity);
++        if (scale != 1.0) {
++            const auto center = m_rect.center();
++            painter->translate(center);
++            painter->scale(scale, scale);
++            painter->translate(-center);
++        }
++        result = paint(option, painter, what);
++        painter->restore();
++    }
++    m_drawing = false;
++
++    return result;
++}
++
++bool AbstractElement::isDrawing() const
++{
++    return m_drawing;
++}
++
++bool AbstractElement::paint([[maybe_unused]] const QStyleOption *option, [[maybe_unused]] QPainter *painter, [[maybe_unused]] DrawVariant what) const
+ {
+     return false;
+ }
+@@ -381,6 +422,11 @@ void AbstractElement::setParentElement(const AbstractElement::Ptr &newParentElem
+ }
+ 
+ void AbstractElement::drawBackground(QPainter *painter, UnionPainter::Parts parts) const
++{
++    drawBackgroundAt(m_rect, painter, parts);
++}
++
++void AbstractElement::drawBackgroundAt(const QRectF &rect, QPainter *painter, UnionPainter::Parts parts) const
+ {
+     if (!isVisible()) {
+         return;
+@@ -388,10 +434,21 @@ void AbstractElement::drawBackground(QPainter *painter, UnionPainter::Parts part
+ 
+     UnionPainter unionPainter(painter, m_elementProperties.properties());
+     unionPainter.setParts(parts);
+-    unionPainter.setRect(m_rect);
++    unionPainter.setRect(rect);
++    unionPainter.setOuterShadowsEnabled(!hasExternalShadow());
++    unionPainter.setIsItem(isFlagSet(AbstractElementFlag::Item));
+     unionPainter.draw();
+ }
+ 
++bool AbstractElement::hasExternalShadow() const
++{
++    if (!m_widget || isFlagSet(AbstractElementFlag::SubElement) || isFlagSet(AbstractElementFlag::Item)) {
++        return false;
++    }
++
++    return isFlagSet(AbstractElementFlag::WindowShadow) || m_widget->isWindow();
++}
++
+ QRectF AbstractElement::rectOf(const std::shared_ptr<AbstractElement> &childElement)
+ {
+     return childElement ? childElement->rect() : QRectF{};
+diff --git a/src/output/qtwidgets/elements/AbstractElement.h b/src/output/qtwidgets/elements/AbstractElement.h
+index 8b5a00246bbb271170bbfe7ea2b38a5509cf284e..9e608e6e0736de138fd0367ddb77dd0103c6050a 100644
+--- a/src/output/qtwidgets/elements/AbstractElement.h
++++ b/src/output/qtwidgets/elements/AbstractElement.h
+@@ -14,7 +14,6 @@
+ #include "StyleGroupWrapper.h"
+ #include "StyleUtils.h"
+ #include "TypeMapping.h"
+-#include "UnionGraphicsEffect.h"
+ #include "UnionPainter.h"
+ #include "UnionStyle.h"
+ 
+@@ -23,7 +22,6 @@ namespace Union
+ namespace Widgets
+ {
+ 
+-
+ class AbstractElement : public QObject, public std::enable_shared_from_this<AbstractElement>
+ {
+     Q_OBJECT
+@@ -35,6 +33,16 @@ public:
+         ContentsSizeIncludesAveragePadding = 1 << 0,
+         DrawMnemonics = 1 << 1,
+         SubElement = 1 << 2,
++        // The element represents one of many items and is always updated right
++        // before it is used, with the option of that item.
++        Item = 1 << 3,
++        // Shadows around the element are those of its window, so these are not
++        // drawn if it is not a window.
++        WindowShadow = 1 << 4,
++        // What is around the element is not cut off at the edges of its widget.
++        // All children of the widget are painted along with it, so this is not
++        // for containers.
++        OutsideOfWidget = 1 << 5,
+     };
+     Q_DECLARE_FLAGS(AbstractElementFlags, AbstractElementFlag)
+ 
+@@ -115,7 +123,16 @@ public:
+     virtual void update(const QStyleOption *option);
+ 
+     using DrawVariant = std::variant<std::nullopt_t, QStyle::ControlElement, QStyle::ComplexControl, QStyle::PrimitiveElement>;
+-    virtual bool draw(const QStyleOption *option, QPainter *painter, DrawVariant what = std::nullopt) const;
++    /*!
++     * \brief Draw the element, taking into account properties that affect the element as a whole.
++     *
++     * Returns false if the element does not know how to draw \a what.
++     */
++    bool draw(const QStyleOption *option, QPainter *painter, DrawVariant what = std::nullopt) const;
++    /*!
++     * Returns whether draw() is currently being called.
++     */
++    bool isDrawing() const;
+ 
+     /*!
+      * \brief Return the contents size of the element with padding applied by default.
+@@ -160,11 +177,30 @@ protected:
+ 
+     void setParentElement(const AbstractElement::Ptr &newParentElement);
+ 
++    /*!
++     * \brief Paint the element.
++     *
++     * This is called by draw() and should be reimplemented to do the actual drawing.
++     */
++    virtual bool paint(const QStyleOption *option, QPainter *painter, DrawVariant what) const;
++
+     /*!
+      * \brief Draw whole background of the element.
+      */
+     virtual void drawBackground(QPainter *painter, UnionPainter::Parts parts = UnionPainter::Parts::All) const;
+ 
++    /*!
++     * \brief Draw whole background of the element in \a rect, for those that
++     * only cover a part of their own.
++     */
++    void drawBackgroundAt(const QRectF &rect, QPainter *painter, UnionPainter::Parts parts = UnionPainter::Parts::All) const;
++
++    /*!
++     * Returns whether shadows around the element are not drawn by the element
++     * itself, but by its window.
++     */
++    bool hasExternalShadow() const;
++
+     template<typename FilterType = void>
+     void drawChildren(const QStyleOption *option, QPainter *painter, DrawVariant what = std::nullopt) const
+     {
+@@ -206,6 +242,7 @@ private:
+     Qt::LayoutDirection m_direction = Qt::LayoutDirectionAuto;
+     bool m_changed = true;
+     bool m_layoutDirty = true;
++    mutable bool m_drawing = false;
+     std::optional<bool> m_explicitVisible = std::nullopt;
+     std::optional<bool> m_explicitEnabled = std::nullopt;
+ };
+diff --git a/src/output/qtwidgets/elements/BranchElement.cpp b/src/output/qtwidgets/elements/BranchElement.cpp
+index 771ecf3777d53dda2295ff587b7e8fea5e54039c..780393651bdff131f71fc2925c7478b47335ece0 100644
+--- a/src/output/qtwidgets/elements/BranchElement.cpp
++++ b/src/output/qtwidgets/elements/BranchElement.cpp
+@@ -50,7 +50,7 @@ void BranchElement::update(const QStyleOption *option)
+     AbstractElement::update(option);
+ }
+ 
+-bool BranchElement::draw(const QStyleOption *option, QPainter *painter, DrawVariant what) const
++bool BranchElement::paint(const QStyleOption *option, QPainter *painter, DrawVariant what) const
+ {
+     // As this element is a subelement, we need a parent for proper context.
+     // Otherwise rely on our fallback system.
+diff --git a/src/output/qtwidgets/elements/BranchElement.h b/src/output/qtwidgets/elements/BranchElement.h
+index 7ff24a0c9c7a34cd2299dca6f0f0480040d25a02..0a584d9ef3b58892a0efb1212c1742090c4587c0 100644
+--- a/src/output/qtwidgets/elements/BranchElement.h
++++ b/src/output/qtwidgets/elements/BranchElement.h
+@@ -18,7 +18,7 @@ public:
+     BranchElement(const UnionStyle *style, QWidget *widget);
+ 
+     void update(const QStyleOption *option) override;
+-    bool draw(const QStyleOption *option, QPainter *painter, DrawVariant what = std::nullopt) const override;
++    bool paint(const QStyleOption *option, QPainter *painter, DrawVariant what = std::nullopt) const override;
+     std::optional<qreal> pixelMetric(const QStyleOption *option, QStyle::PixelMetric pixelMetric) const override;
+ 
+ private:
+diff --git a/src/output/qtwidgets/elements/ButtonElement.cpp b/src/output/qtwidgets/elements/ButtonElement.cpp
+index 1693652414f885e6cf95f816e98372dad34f36d7..b74ff649407e6b52e77c1b9914247ff1c3b6418c 100644
+--- a/src/output/qtwidgets/elements/ButtonElement.cpp
++++ b/src/output/qtwidgets/elements/ButtonElement.cpp
+@@ -33,9 +33,7 @@ static TypeMapping::Registration buttonRegistration{[] {
+ ButtonElement::ButtonElement(const UnionStyle *style, QWidget *widget)
+     : AbstractElement(style, widget)
+ {
+-    if (widget) {
+-        widget->setGraphicsEffect(new UnionGraphicsEffect(widget));
+-    }
++    setFlag(AbstractElementFlag::OutsideOfWidget);
+ }
+ 
+ void ButtonElement::update(const QStyleOption *option)
+@@ -76,7 +74,7 @@ void ButtonElement::update(const QStyleOption *option)
+     AbstractElement::update(option);
+ }
+ 
+-bool ButtonElement::draw(const QStyleOption *option, QPainter *painter, DrawVariant what) const
++bool ButtonElement::paint(const QStyleOption *option, QPainter *painter, DrawVariant what) const
+ {
+     /* clang-format off */
+     bool handled = false;
+diff --git a/src/output/qtwidgets/elements/ButtonElement.h b/src/output/qtwidgets/elements/ButtonElement.h
+index dba606333994941fb08b55bcff98ab74316e7ae0..f6b7b2ba02bb233701a8f96949bc1617f9cc9b99 100644
+--- a/src/output/qtwidgets/elements/ButtonElement.h
++++ b/src/output/qtwidgets/elements/ButtonElement.h
+@@ -21,7 +21,7 @@ public:
+ 
+     void update(const QStyleOption *option) override;
+ 
+-    bool draw(const QStyleOption *option, QPainter *painter, DrawVariant what) const override;
++    bool paint(const QStyleOption *option, QPainter *painter, DrawVariant what) const override;
+ 
+     std::optional<QRectF> subElementRect(const QStyleOption *option, QStyle::SubElement element) const override;
+     std::optional<QSizeF> contentsSize(const QStyleOption *option, QSizeF contentsSizeFromStyle, QStyle::ContentsType contentsType) const override;
+diff --git a/src/output/qtwidgets/elements/CheckableElement.cpp b/src/output/qtwidgets/elements/CheckableElement.cpp
+index e1a6107c23e2d1d6483ecede0771503f04f41b8f..a048f12b4c2d2860eef5d4f4ee90d181ce88aa8a 100644
+--- a/src/output/qtwidgets/elements/CheckableElement.cpp
++++ b/src/output/qtwidgets/elements/CheckableElement.cpp
+@@ -19,7 +19,7 @@ CheckableElement::CheckableElement(const UnionStyle *style, QWidget *widget)
+ {
+ }
+ 
+-bool CheckableElement::draw(const QStyleOption *option, QPainter *painter, DrawVariant what) const
++bool CheckableElement::paint(const QStyleOption *option, QPainter *painter, DrawVariant what) const
+ {
+     /* clang-format off */
+     bool handled = false;
+diff --git a/src/output/qtwidgets/elements/CheckableElement.h b/src/output/qtwidgets/elements/CheckableElement.h
+index 0f23f6dfb4157cd74fe79efe04f2eef77af3fdda..f088312ac3dfe9ab535c1366c8984e05ccd013ba 100644
+--- a/src/output/qtwidgets/elements/CheckableElement.h
++++ b/src/output/qtwidgets/elements/CheckableElement.h
+@@ -19,7 +19,7 @@ class CheckableElement : public AbstractElement
+ public:
+     CheckableElement(const UnionStyle *style, QWidget *widget);
+ 
+-    bool draw(const QStyleOption *option, QPainter *painter, DrawVariant what) const override;
++    bool paint(const QStyleOption *option, QPainter *painter, DrawVariant what) const override;
+     std::optional<QRectF> subElementRect(const QStyleOption *option, QStyle::SubElement element) const override;
+     std::optional<QSizeF> contentsSize(const QStyleOption *option, QSizeF contentsSizeFromStyle, QStyle::ContentsType contentsType) const override;
+     std::optional<qreal> pixelMetric(const QStyleOption *option, QStyle::PixelMetric pixelMetric) const override;
+diff --git a/src/output/qtwidgets/elements/ComboBoxElement.cpp b/src/output/qtwidgets/elements/ComboBoxElement.cpp
+index fd2fedfdb4e0afc03793bc38ed6b8e61952f78d6..825fbdc3cfdad436c6f426ed04781a9215691712 100644
+--- a/src/output/qtwidgets/elements/ComboBoxElement.cpp
++++ b/src/output/qtwidgets/elements/ComboBoxElement.cpp
+@@ -29,6 +29,7 @@ static TypeMapping::Registration comboBoxRegistration{[] {
+ ComboBoxElement::ComboBoxElement(const UnionStyle *style, QWidget *widget)
+     : AbstractElement(style, widget)
+ {
++    setFlag(AbstractElementFlag::OutsideOfWidget);
+ }
+ 
+ void ComboBoxElement::update(const QStyleOption *option)
+@@ -60,21 +61,10 @@ void ComboBoxElement::update(const QStyleOption *option)
+         m_iconElement->setVisible(!comboOption->currentIcon.isNull());
+     }
+ 
+-    if (widget()) {
+-        // Adding shadows to editable widgets seems to cause issues with the painter
+-        if (!m_editable) {
+-            if (!widget()->graphicsEffect()) {
+-                widget()->setGraphicsEffect(new UnionGraphicsEffect(widget()));
+-            }
+-        } else if (qobject_cast<UnionGraphicsEffect *>(widget()->graphicsEffect())) {
+-            widget()->setGraphicsEffect(nullptr);
+-        }
+-    }
+-
+     AbstractElement::update(option);
+ }
+ 
+-bool ComboBoxElement::draw(const QStyleOption *option, QPainter *painter, DrawVariant what) const
++bool ComboBoxElement::paint(const QStyleOption *option, QPainter *painter, DrawVariant what) const
+ {
+     /* clang-format off */
+     bool handled = false;
+diff --git a/src/output/qtwidgets/elements/ComboBoxElement.h b/src/output/qtwidgets/elements/ComboBoxElement.h
+index 9c9884885d017aa671e380071e958fac78736e1d..3c5ed9ec74e441f58aae90714bb5f4f0de1d8dad 100644
+--- a/src/output/qtwidgets/elements/ComboBoxElement.h
++++ b/src/output/qtwidgets/elements/ComboBoxElement.h
+@@ -20,7 +20,7 @@ public:
+     ComboBoxElement(const UnionStyle *style, QWidget *widget);
+ 
+     void update(const QStyleOption *option) override;
+-    bool draw(const QStyleOption *option, QPainter *painter, DrawVariant what) const override;
++    bool paint(const QStyleOption *option, QPainter *painter, DrawVariant what) const override;
+ 
+     std::optional<QRectF> subControlRect(const QStyleOption *option, QStyle::SubControl subControl) const override;
+     std::optional<QSizeF> contentsSize(const QStyleOption *option, QSizeF contentsSizeFromStyle, QStyle::ContentsType contentsType) const override;
+diff --git a/src/output/qtwidgets/elements/DockWidgetElement.cpp b/src/output/qtwidgets/elements/DockWidgetElement.cpp
+index 20c2f459367e8bdfc4969ec43989ebc3696b47e9..97005537d8c2479ced53a45384fbe995af627aef 100644
+--- a/src/output/qtwidgets/elements/DockWidgetElement.cpp
++++ b/src/output/qtwidgets/elements/DockWidgetElement.cpp
+@@ -80,7 +80,7 @@ void DockWidgetElement::update(const QStyleOption *option)
+     AbstractElement::update(option);
+ }
+ 
+-bool DockWidgetElement::draw(const QStyleOption *option, QPainter *painter, DrawVariant what) const
++bool DockWidgetElement::paint(const QStyleOption *option, QPainter *painter, DrawVariant what) const
+ {
+     if (std::holds_alternative<QStyle::ControlElement>(what)) {
+         if (std::get<QStyle::ControlElement>(what) == QStyle::CE_DockWidgetTitle) {
+diff --git a/src/output/qtwidgets/elements/DockWidgetElement.h b/src/output/qtwidgets/elements/DockWidgetElement.h
+index afa624845547c6b6d0e08872fd5a7bbac02937f7..caecb863f826f185b7c3243e137c20cd5146387d 100644
+--- a/src/output/qtwidgets/elements/DockWidgetElement.h
++++ b/src/output/qtwidgets/elements/DockWidgetElement.h
+@@ -18,7 +18,7 @@ public:
+     DockWidgetElement(const UnionStyle *style, QWidget *widget);
+ 
+     void update(const QStyleOption *option) override;
+-    bool draw(const QStyleOption *option, QPainter *painter, DrawVariant what = std::nullopt) const override;
++    bool paint(const QStyleOption *option, QPainter *painter, DrawVariant what = std::nullopt) const override;
+ 
+     std::optional<QRectF> subElementRect(const QStyleOption *option, QStyle::SubElement subElement) const override;
+     std::optional<qreal> pixelMetric(const QStyleOption *option, QStyle::PixelMetric pixelMetric) const override;
+diff --git a/src/output/qtwidgets/elements/FocusElement.cpp b/src/output/qtwidgets/elements/FocusElement.cpp
+index a87ea3429dd8ed8a5897e66c3b48f7d34eef623d..35fea4c4e6592a8b427bd7adc1303ed934b0abc6 100644
+--- a/src/output/qtwidgets/elements/FocusElement.cpp
++++ b/src/output/qtwidgets/elements/FocusElement.cpp
+@@ -17,10 +17,7 @@ static TypeMapping::Registration focusRegistration{[] {
+ FocusElement::FocusElement(const UnionStyle *style, QWidget *widget)
+     : AbstractElement(style, widget)
+ {
+-    if (widget) {
+-        auto effect = new UnionGraphicsEffect(widget);
+-        widget->setGraphicsEffect(effect);
+-    }
++    setFlag(AbstractElementFlag::OutsideOfWidget);
+ }
+ 
+ void FocusElement::update(const QStyleOption *option)
+@@ -39,7 +36,7 @@ void FocusElement::update(const QStyleOption *option)
+     AbstractElement::update(option);
+ }
+ 
+-bool FocusElement::draw([[maybe_unused]] const QStyleOption *option, QPainter *painter, DrawVariant what) const
++bool FocusElement::paint([[maybe_unused]] const QStyleOption *option, QPainter *painter, DrawVariant what) const
+ {
+     if (std::holds_alternative<QStyle::PrimitiveElement>(what)) {
+         switch (std::get<QStyle::PrimitiveElement>(what)) {
+@@ -74,5 +71,6 @@ void FocusElement::drawBackground(QPainter *painter, UnionPainter::Parts parts)
+         unionPainter.setOverrideBackgroundColor(m_backgroundColor);
+     }
+     unionPainter.setParts(parts);
++    unionPainter.setOuterShadowsEnabled(!hasExternalShadow());
+     unionPainter.draw();
+ }
+diff --git a/src/output/qtwidgets/elements/FocusElement.h b/src/output/qtwidgets/elements/FocusElement.h
+index 2f0195c13b28da4f9b9581d1ab5eedd80ea0d57e..f0ef6b1af715f6f238a4741db541c70c18202a44 100644
+--- a/src/output/qtwidgets/elements/FocusElement.h
++++ b/src/output/qtwidgets/elements/FocusElement.h
+@@ -17,7 +17,7 @@ public:
+     FocusElement(const UnionStyle *style, QWidget *widget);
+ 
+     void update(const QStyleOption *option) override;
+-    bool draw(const QStyleOption *option, QPainter *painter, DrawVariant what = std::nullopt) const override;
++    bool paint(const QStyleOption *option, QPainter *painter, DrawVariant what = std::nullopt) const override;
+     std::optional<qreal> pixelMetric(const QStyleOption *option, QStyle::PixelMetric pixelMetric) const override;
+ 
+ protected:
+diff --git a/src/output/qtwidgets/elements/FrameElement.cpp b/src/output/qtwidgets/elements/FrameElement.cpp
+index 8135cb0bb47b58446526320574fef4a6845a8c59..837b689cfd40cb1dd7ee91c06f74e558825f0ce4 100644
+--- a/src/output/qtwidgets/elements/FrameElement.cpp
++++ b/src/output/qtwidgets/elements/FrameElement.cpp
+@@ -3,6 +3,8 @@
+ 
+ #include "FrameElement.h"
+ 
++#include <cmath>
++
+ #include <QAbstractScrollArea>
+ #include <QComboBox>
+ #include <QDockWidget>
+@@ -55,6 +57,7 @@ void FrameElement::update(const QStyleOption *option)
+     }
+ 
+     m_frameShape = frameOption->frameShape;
++    m_lineWidth = frameOption->lineWidth;
+ 
+     e->setHints(frameHintsFor(frameOption));
+ 
+@@ -76,12 +79,15 @@ void FrameElement::update(const QStyleOption *option)
+ 
+     AbstractElement::update(option);
+ 
+-    if (properties() && widget() && !m_shadowRenderer) {
+-        m_shadowRenderer = std::make_unique<ShadowRenderer>(properties());
++    if (properties() && widget()) {
++        if (!m_shadowRenderer) {
++            m_shadowRenderer = std::make_unique<ShadowRenderer>(properties());
++        }
++        m_shadowRenderer->setProperties(properties());
+     }
+ }
+ 
+-bool FrameElement::draw([[maybe_unused]] const QStyleOption *option, QPainter *painter, DrawVariant what) const
++bool FrameElement::paint([[maybe_unused]] const QStyleOption *option, QPainter *painter, DrawVariant what) const
+ {
+     // Application has requested to disable frames for this element
+     if (widget()) {
+@@ -113,7 +119,7 @@ bool FrameElement::draw([[maybe_unused]] const QStyleOption *option, QPainter *p
+             // We always allow HLine/VLine
+             case QFrame::HLine:
+             case QFrame::VLine:
+-                drawBackground(painter);
++                drawBackgroundAt(lineRect(), painter);
+                 break;
+             case QFrame::Box:
+             case QFrame::Panel:
+@@ -334,6 +340,29 @@ Union::IdentifierList FrameElement::frameHintsFor(const QStyleOptionFrame *frame
+     return hints;
+ }
+ 
++QRectF FrameElement::lineRect() const
++{
++    const auto isHorizontal = m_frameShape == QFrame::HLine;
++    const auto wrapper = propertyWrapper();
++    const auto styleWidth = isHorizontal ? wrapper.height() : wrapper.width();
++    const auto inset = wrapper.inset();
++    const auto width = (styleWidth > 0 ? styleWidth : m_lineWidth) + (isHorizontal ? inset.top() + inset.bottom() : inset.left() + inset.right());
++
++    // Layouts can give the frame more space than the line needs
++    auto result = rect();
++    const auto space = (isHorizontal ? result.height() : result.width()) - width;
++    if (space <= 0) {
++        return result;
++    }
++    const auto before = std::floor(space / 2);
++    if (isHorizontal) {
++        result.adjust(0, before, 0, before - space);
++    } else {
++        result.adjust(before, 0, before - space, 0);
++    }
++    return result;
++}
++
+ qreal Union::Widgets::FrameElement::frameWidth() const
+ {
+     // Use same heuristics for drawing frames as Breeze does.
+diff --git a/src/output/qtwidgets/elements/FrameElement.h b/src/output/qtwidgets/elements/FrameElement.h
+index 2747fb5ee675f09d251c345bac5312fa9ebd2897..96e537ca2df95fc363196bcbd49963f704e65af3 100644
+--- a/src/output/qtwidgets/elements/FrameElement.h
++++ b/src/output/qtwidgets/elements/FrameElement.h
+@@ -20,7 +20,7 @@ public:
+     FrameElement(const UnionStyle *style, QWidget *widget);
+ 
+     void update(const QStyleOption *option) override;
+-    bool draw(const QStyleOption *option, QPainter *painter, DrawVariant what = std::nullopt) const override;
++    bool paint(const QStyleOption *option, QPainter *painter, DrawVariant what = std::nullopt) const override;
+ 
+     std::optional<qreal> pixelMetric(const QStyleOption *option, QStyle::PixelMetric pixelMetric) const override;
+     std::optional<QRectF> subElementRect(const QStyleOption *option, QStyle::SubElement element) const override;
+@@ -31,7 +31,14 @@ public:
+ private:
+     qreal frameWidth() const;
+ 
++    /*!
++     * Where to draw the line of frames that are one, in the middle of the
++     * frame.
++     */
++    QRectF lineRect() const;
++
+     QFrame::Shape m_frameShape = QFrame::Shape::NoFrame;
++    int m_lineWidth = 0;
+     void drawShadow() const;
+     std::shared_ptr<ShadowRenderer> m_shadowRenderer;
+ };
+diff --git a/src/output/qtwidgets/elements/GroupBoxElement.cpp b/src/output/qtwidgets/elements/GroupBoxElement.cpp
+index 6dc22358eefa1c785998357a60f01462f0f6b2cc..87616230f7350da29bfaa0651f957fd1c9e55e25 100644
+--- a/src/output/qtwidgets/elements/GroupBoxElement.cpp
++++ b/src/output/qtwidgets/elements/GroupBoxElement.cpp
+@@ -55,7 +55,7 @@ void GroupBoxElement::update(const QStyleOption *option)
+     AbstractElement::update(option);
+ }
+ 
+-bool GroupBoxElement::draw(const QStyleOption *option, QPainter *painter, DrawVariant what) const
++bool GroupBoxElement::paint(const QStyleOption *option, QPainter *painter, DrawVariant what) const
+ {
+     /* clang-format off */
+     bool handled = false;
+diff --git a/src/output/qtwidgets/elements/GroupBoxElement.h b/src/output/qtwidgets/elements/GroupBoxElement.h
+index 212d640eec7df60053bd8e83df6566205dac8511..49ce5a59d271d0cc5d359f0881c1a7bdbcbb2569 100644
+--- a/src/output/qtwidgets/elements/GroupBoxElement.h
++++ b/src/output/qtwidgets/elements/GroupBoxElement.h
+@@ -17,7 +17,7 @@ public:
+     GroupBoxElement(const UnionStyle *style, QWidget *widget);
+ 
+     void update(const QStyleOption *option) override;
+-    bool draw(const QStyleOption *option, QPainter *painter, DrawVariant what = std::nullopt) const override;
++    bool paint(const QStyleOption *option, QPainter *painter, DrawVariant what = std::nullopt) const override;
+     std::optional<QRectF> subControlRect(const QStyleOption *option, QStyle::SubControl subControl) const override;
+     std::optional<int> styleHint(const QStyleOption *option, QStyle::StyleHint styleHint) const override;
+     std::optional<qreal> pixelMetric(const QStyleOption *option, QStyle::PixelMetric pixelMetric) const override;
+diff --git a/src/output/qtwidgets/elements/HeaderViewElement.cpp b/src/output/qtwidgets/elements/HeaderViewElement.cpp
+index bd410069076e9d57ddf4218f341334cde7ca735a..8bab09bf175f865166f18f7c19a8b6dbdb6bd791 100644
+--- a/src/output/qtwidgets/elements/HeaderViewElement.cpp
++++ b/src/output/qtwidgets/elements/HeaderViewElement.cpp
+@@ -84,7 +84,7 @@ void HeaderViewElement::update(const QStyleOption *option)
+     AbstractElement::update(option);
+ }
+ 
+-bool HeaderViewElement::draw(const QStyleOption *option, QPainter *painter, DrawVariant what) const
++bool HeaderViewElement::paint(const QStyleOption *option, QPainter *painter, DrawVariant what) const
+ {
+     bool handled = false;
+     std::visit(overloaded{[](std::nullopt_t) { },
+diff --git a/src/output/qtwidgets/elements/HeaderViewElement.h b/src/output/qtwidgets/elements/HeaderViewElement.h
+index 266a4900da9ed4ef79a0e9f86eba9ddace1979f1..2a717600a0d2337a939330dd2ca62ae0c38754b4 100644
+--- a/src/output/qtwidgets/elements/HeaderViewElement.h
++++ b/src/output/qtwidgets/elements/HeaderViewElement.h
+@@ -17,7 +17,7 @@ public:
+     HeaderViewElement(const UnionStyle *style, QWidget *widget);
+ 
+     void update(const QStyleOption *option) override;
+-    bool draw(const QStyleOption *option, QPainter *painter, DrawVariant what = std::nullopt) const override;
++    bool paint(const QStyleOption *option, QPainter *painter, DrawVariant what = std::nullopt) const override;
+ 
+     std::optional<QRectF> subElementRect(const QStyleOption *option, QStyle::SubElement element) const override;
+     std::optional<QSizeF> contentsSize(const QStyleOption *option, QSizeF contentsSizeFromStyle, QStyle::ContentsType contentsType) const override;
+diff --git a/src/output/qtwidgets/elements/IconSubElement.cpp b/src/output/qtwidgets/elements/IconSubElement.cpp
+index 7cf52ddaa3e967ff95e6a39d349ff2151df3fcfe..7f7b66892a29ce6d1405ed8637becdfee7578d3d 100644
+--- a/src/output/qtwidgets/elements/IconSubElement.cpp
++++ b/src/output/qtwidgets/elements/IconSubElement.cpp
+@@ -65,7 +65,7 @@ void IconSubElement::update(const QStyleOption *option)
+     AbstractElement::update(option);
+ }
+ 
+-bool IconSubElement::draw([[maybe_unused]] const QStyleOption *option, QPainter *painter, [[maybe_unused]] DrawVariant what) const
++bool IconSubElement::paint([[maybe_unused]] const QStyleOption *option, QPainter *painter, [[maybe_unused]] DrawVariant what) const
+ {
+     if (m_icon.isNull()) {
+         return true;
+@@ -83,4 +83,3 @@ bool IconSubElement::draw([[maybe_unused]] const QStyleOption *option, QPainter
+     style()->drawIcon(painter, paintRect, unionIcon, m_enabled);
+     return true;
+ }
+-
+diff --git a/src/output/qtwidgets/elements/IconSubElement.h b/src/output/qtwidgets/elements/IconSubElement.h
+index ee3815537b0b779d70e7cf18131daccfcaf04d67..76411f27395546e22a116ff169607d746a72c709 100644
+--- a/src/output/qtwidgets/elements/IconSubElement.h
++++ b/src/output/qtwidgets/elements/IconSubElement.h
+@@ -23,7 +23,7 @@ public:
+ 
+     void update(const QStyleOption *option) override;
+ 
+-    bool draw(const QStyleOption *option, QPainter *painter, DrawVariant what = std::nullopt) const override;
++    bool paint(const QStyleOption *option, QPainter *painter, DrawVariant what = std::nullopt) const override;
+ 
+ private:
+     const QString m_subElement;
+diff --git a/src/output/qtwidgets/elements/IndicatorSubElement.cpp b/src/output/qtwidgets/elements/IndicatorSubElement.cpp
+index 8cb41e7f92f0e908b4ad54891684ab462cc444d3..f4e1bfbca53850555a1e1027910a3eaee5fb0070 100644
+--- a/src/output/qtwidgets/elements/IndicatorSubElement.cpp
++++ b/src/output/qtwidgets/elements/IndicatorSubElement.cpp
+@@ -38,7 +38,7 @@ void IndicatorSubElement::update(const QStyleOption *option)
+     AbstractElement::update(option);
+ }
+ 
+-bool IndicatorSubElement::draw([[maybe_unused]] const QStyleOption *option, QPainter *painter, [[maybe_unused]] DrawVariant what) const
++bool IndicatorSubElement::paint([[maybe_unused]] const QStyleOption *option, QPainter *painter, [[maybe_unused]] DrawVariant what) const
+ {
+     return drawAtRect(painter, rect());
+ }
+diff --git a/src/output/qtwidgets/elements/IndicatorSubElement.h b/src/output/qtwidgets/elements/IndicatorSubElement.h
+index 8b862013617ac87cbd52882739f09ed42d2a1685..d154b0b32af65872e1ddcbe0560282b2fa0577b0 100644
+--- a/src/output/qtwidgets/elements/IndicatorSubElement.h
++++ b/src/output/qtwidgets/elements/IndicatorSubElement.h
+@@ -20,7 +20,7 @@ public:
+ 
+     void update(const QStyleOption *option) override;
+ 
+-    bool draw(const QStyleOption *option, QPainter *painter, DrawVariant what = std::nullopt) const override;
++    bool paint(const QStyleOption *option, QPainter *painter, DrawVariant what = std::nullopt) const override;
+ 
+     bool drawAtRect(QPainter *painter, const QRectF &rect) const;
+ 
+diff --git a/src/output/qtwidgets/elements/ItemViewContainer.cpp b/src/output/qtwidgets/elements/ItemViewContainer.cpp
+index 1dac9353bbe812f41ab895de2844501e430cf6de..22e3855d80774ad9a938d50e13565658e3b6e76e 100644
+--- a/src/output/qtwidgets/elements/ItemViewContainer.cpp
++++ b/src/output/qtwidgets/elements/ItemViewContainer.cpp
+@@ -51,7 +51,7 @@ std::optional<QRectF> ItemViewContainer::subElementRect(const QStyleOption *opti
+     return FrameElement::subElementRect(option, element);
+ }
+ 
+-bool ItemViewContainer::draw(const QStyleOption *option, QPainter *painter, DrawVariant what) const
++bool ItemViewContainer::paint(const QStyleOption *option, QPainter *painter, DrawVariant what) const
+ {
+     if (auto viewItemOption = qstyleoption_cast<const QStyleOptionViewItem *>(option)) {
+         auto subElement = m_items.value(viewItemOption->index);
+@@ -60,7 +60,7 @@ bool ItemViewContainer::draw(const QStyleOption *option, QPainter *painter, Draw
+         }
+     }
+ 
+-    return FrameElement::draw(option, painter, what);
++    return FrameElement::paint(option, painter, what);
+ }
+ 
+ std::optional<qreal> ItemViewContainer::pixelMetric(const QStyleOption *option, QStyle::PixelMetric pixelMetric) const
+diff --git a/src/output/qtwidgets/elements/ItemViewContainer.h b/src/output/qtwidgets/elements/ItemViewContainer.h
+index 94969569adad523a5c6ea8f2d29e63e9d8ff72ba..4d237cd9edeafb2b8fc072b50c7c220067f83f7c 100644
+--- a/src/output/qtwidgets/elements/ItemViewContainer.h
++++ b/src/output/qtwidgets/elements/ItemViewContainer.h
+@@ -19,7 +19,7 @@ public:
+     ItemViewContainer(const UnionStyle *style, QWidget *widget);
+ 
+     void update(const QStyleOption *option) override;
+-    bool draw(const QStyleOption *option, QPainter *painter, DrawVariant what = std::nullopt) const override;
++    bool paint(const QStyleOption *option, QPainter *painter, DrawVariant what = std::nullopt) const override;
+ 
+     std::optional<QRectF> subElementRect(const QStyleOption *option, QStyle::SubElement element) const override;
+     std::optional<QSizeF> contentsSize(const QStyleOption *option, QSizeF contentsSizeFromStyle, QStyle::ContentsType contentsType) const override;
+diff --git a/src/output/qtwidgets/elements/ItemViewElement.cpp b/src/output/qtwidgets/elements/ItemViewElement.cpp
+index df2215d3013a7bc59fe6889cc12fcdef9b07ae74..04dd36c7214e0ae17b2a264131acf1677d56faf2 100644
+--- a/src/output/qtwidgets/elements/ItemViewElement.cpp
++++ b/src/output/qtwidgets/elements/ItemViewElement.cpp
+@@ -105,7 +105,7 @@ std::optional<QRectF> ItemViewElement::subElementRect(const QStyleOption *option
+     return r;
+ }
+ 
+-bool ItemViewElement::draw(const QStyleOption *option, QPainter *painter, DrawVariant what) const
++bool ItemViewElement::paint(const QStyleOption *option, QPainter *painter, DrawVariant what) const
+ {
+     /* clang-format off */
+     bool handled = false;
+diff --git a/src/output/qtwidgets/elements/ItemViewElement.h b/src/output/qtwidgets/elements/ItemViewElement.h
+index 827710a156bc4800457a0cef062d1593048bf58c..0ba499a3ff1a6097423b02973c0729bcd97f17db 100644
+--- a/src/output/qtwidgets/elements/ItemViewElement.h
++++ b/src/output/qtwidgets/elements/ItemViewElement.h
+@@ -22,7 +22,7 @@ public:
+     ItemViewElement(const UnionStyle *style, QWidget *widget);
+ 
+     void update(const QStyleOption *option) override;
+-    bool draw(const QStyleOption *option, QPainter *painter, DrawVariant what = std::nullopt) const override;
++    bool paint(const QStyleOption *option, QPainter *painter, DrawVariant what = std::nullopt) const override;
+ 
+     std::optional<QRectF> subElementRect(const QStyleOption *option, QStyle::SubElement element) const override;
+     std::optional<QSizeF> contentsSize(const QStyleOption *option, QSizeF contentsSizeFromStyle, QStyle::ContentsType contentsType) const override;
+diff --git a/src/output/qtwidgets/elements/LineEditElement.cpp b/src/output/qtwidgets/elements/LineEditElement.cpp
+index 6bd97cafefbe7018ec85121e15e85f1a7d1fb995..8d47c8ed6b41bbb0fd5b995b1d78eb19d292e83f 100644
+--- a/src/output/qtwidgets/elements/LineEditElement.cpp
++++ b/src/output/qtwidgets/elements/LineEditElement.cpp
+@@ -3,6 +3,8 @@
+ 
+ #include "LineEditElement.h"
+ 
++#include <QAbstractSpinBox>
++#include <QComboBox>
+ #include <QLineEdit>
+ 
+ #include "FrameElement.h"
+@@ -66,15 +68,22 @@ void LineEditElement::update(const QStyleOption *option)
+         m_iconElement = emplaceChildElement<IconSubElement>(style(), widget());
+     }
+ 
++    setFlag(AbstractElementFlag::OutsideOfWidget, m_hasFrame && !isEmbedded());
++
+     AbstractElement::update(option);
+ }
+ 
+-bool LineEditElement::draw(const QStyleOption *option, QPainter *painter, DrawVariant what) const
++bool LineEditElement::isEmbedded() const
++{
++    const auto parent = widget() ? widget()->parentWidget() : nullptr;
++    return qobject_cast<const QComboBox *>(parent) || qobject_cast<const QAbstractSpinBox *>(parent);
++}
++
++bool LineEditElement::paint(const QStyleOption *option, QPainter *painter, DrawVariant what) const
+ {
+     // For spinboxes and comboboxes, we do not want to draw this element
+     // TODO: maybe this should be handleable by the CSS
+-    const auto parent = widget() ? widget()->parentWidget() : nullptr;
+-    if (parent && (parent->inherits("QComboBox") || parent->inherits("QAbstractSpinBox"))) {
++    if (isEmbedded()) {
+         return true;
+     }
+ 
+@@ -91,7 +100,7 @@ bool LineEditElement::draw(const QStyleOption *option, QPainter *painter, DrawVa
+         }
+     }
+ 
+-    return FrameElement::draw(option, painter, what);
++    return FrameElement::paint(option, painter, what);
+ }
+ 
+ void LineEditElement::drawBackground(QPainter *painter, UnionPainter::Parts parts) const
+diff --git a/src/output/qtwidgets/elements/LineEditElement.h b/src/output/qtwidgets/elements/LineEditElement.h
+index 26b50384e009745d48614b9c63585cd474241467..d8cba4968d27a8c3350efa22e9fae1af0c05e08d 100644
+--- a/src/output/qtwidgets/elements/LineEditElement.h
++++ b/src/output/qtwidgets/elements/LineEditElement.h
+@@ -19,7 +19,7 @@ public:
+     LineEditElement(const UnionStyle *style, QWidget *widget);
+ 
+     void update(const QStyleOption *option) override;
+-    bool draw(const QStyleOption *option, QPainter *painter, DrawVariant what = std::nullopt) const override;
++    bool paint(const QStyleOption *option, QPainter *painter, DrawVariant what = std::nullopt) const override;
+     std::optional<QSizeF> contentsSize(const QStyleOption *option, QSizeF contentsSizeFromStyle, QStyle::ContentsType contentsType) const override;
+     std::optional<QRectF> subElementRect(const QStyleOption *option, QStyle::SubElement element) const override;
+     std::optional<qreal> pixelMetric(const QStyleOption *option, QStyle::PixelMetric pixelMetric) const override;
+@@ -28,6 +28,9 @@ protected:
+     void drawBackground(QPainter *painter, UnionPainter::Parts parts = UnionPainter::Parts::All) const override;
+ 
+ private:
++    // Whether this is a part of another field, which draws the box of both.
++    bool isEmbedded() const;
++
+     bool m_hasFrame = true;
+     std::optional<QBrush> m_backgroundBrush;
+     std::shared_ptr<IconSubElement> m_iconElement;
+diff --git a/src/output/qtwidgets/elements/MenuBarElement.cpp b/src/output/qtwidgets/elements/MenuBarElement.cpp
+index a9628085c606b1df776f79cdff201bbb99e4c1c5..f36edba928bf47fabe7744ba36e9183ebb6cdd59 100644
+--- a/src/output/qtwidgets/elements/MenuBarElement.cpp
++++ b/src/output/qtwidgets/elements/MenuBarElement.cpp
+@@ -8,6 +8,7 @@
+ #include <QMenuBar>
+ 
+ #include "MenuBarItemElement.h"
++#include "ShadowTracker.h"
+ 
+ using namespace Qt::StringLiterals;
+ using namespace Union::Widgets;
+@@ -47,7 +48,7 @@ void MenuBarElement::update(const QStyleOption *option)
+     }
+ }
+ 
+-bool MenuBarElement::draw(const QStyleOption *option, QPainter *painter, DrawVariant what) const
++bool MenuBarElement::paint(const QStyleOption *option, QPainter *painter, DrawVariant what) const
+ {
+     /* clang-format off */
+     bool handled = false;
+@@ -59,10 +60,15 @@ bool MenuBarElement::draw(const QStyleOption *option, QPainter *painter, DrawVar
+             case QStyle::CE_MenuBarItem: {
+                 // We need to also draw the MenuBar background underneath the menu item as otherwise
+                 // we can end up with missing background since QMenuBar does not treat the menu bar
+-                // as a single rectangle.
++                // as a single rectangle. It should look like a single rectangle
++                // however, so draw the part of it that is behind the item.
++                painter->save();
++                painter->setClipRect(option->rect, Qt::IntersectClip);
+                 UnionPainter unionPainter(painter, properties());
+-                unionPainter.setRect(option->rect);
++                unionPainter.setRect(widget() ? widget()->rect() : option->rect);
+                 unionPainter.draw();
++                ShadowTracker::instance()->backgroundPainted(painter);
++                painter->restore();
+ 
+                 if (auto menuOption = qstyleoption_cast<const QStyleOptionMenuItemV2 *>(option)) {
+                     auto subElement = m_items.value(menuOption->text);
+@@ -75,6 +81,7 @@ bool MenuBarElement::draw(const QStyleOption *option, QPainter *painter, DrawVar
+             }
+             case QStyle::CE_MenuBarEmptyArea:
+                 drawBackground(painter);
++                ShadowTracker::instance()->backgroundPainted(painter);
+                 handled = true;
+                 break;
+             default:
+diff --git a/src/output/qtwidgets/elements/MenuBarElement.h b/src/output/qtwidgets/elements/MenuBarElement.h
+index ac17918f542abec845d8496f17e7aaf1aa1acd4a..fefbe16b3d6990f0290a81723d8c1ea79424b94d 100644
+--- a/src/output/qtwidgets/elements/MenuBarElement.h
++++ b/src/output/qtwidgets/elements/MenuBarElement.h
+@@ -19,7 +19,7 @@ public:
+     MenuBarElement(const UnionStyle *style, QWidget *widget);
+ 
+     void update(const QStyleOption *option) override;
+-    bool draw(const QStyleOption *option, QPainter *painter, DrawVariant what = std::nullopt) const override;
++    bool paint(const QStyleOption *option, QPainter *painter, DrawVariant what = std::nullopt) const override;
+     std::optional<QSizeF> contentsSize(const QStyleOption *option, QSizeF contentsSizeFromStyle, QStyle::ContentsType contentsType) const override;
+     std::optional<int> styleHint(const QStyleOption *option, QStyle::StyleHint styleHint) const override;
+     std::optional<qreal> pixelMetric(const QStyleOption *option, QStyle::PixelMetric pixelMetric) const override;
+diff --git a/src/output/qtwidgets/elements/MenuBarItemElement.cpp b/src/output/qtwidgets/elements/MenuBarItemElement.cpp
+index cdb1c367a236b563064f954ef02151ea6f86e541..1af213281c4a1c3c275ad49e043abbee2288a93e 100644
+--- a/src/output/qtwidgets/elements/MenuBarItemElement.cpp
++++ b/src/output/qtwidgets/elements/MenuBarItemElement.cpp
+@@ -38,7 +38,7 @@ void MenuBarItemElement::update(const QStyleOption *option)
+     AbstractElement::update(option);
+ }
+ 
+-bool MenuBarItemElement::draw(const QStyleOption *option, QPainter *painter, DrawVariant what) const
++bool MenuBarItemElement::paint(const QStyleOption *option, QPainter *painter, DrawVariant what) const
+ {
+     if (auto controlElement = std::get_if<QStyle::ControlElement>(&what); *controlElement == QStyle::CE_MenuBarItem) {
+         drawBackground(painter);
+diff --git a/src/output/qtwidgets/elements/MenuBarItemElement.h b/src/output/qtwidgets/elements/MenuBarItemElement.h
+index 8c5671449a12226af1d82b75768b623449999f9d..a91c68a2d4480ef25c8fa69723d814365300fdfd 100644
+--- a/src/output/qtwidgets/elements/MenuBarItemElement.h
++++ b/src/output/qtwidgets/elements/MenuBarItemElement.h
+@@ -18,7 +18,7 @@ public:
+     MenuBarItemElement(const UnionStyle *style, QWidget *widget);
+ 
+     void update(const QStyleOption *option) override;
+-    bool draw(const QStyleOption *option, QPainter *painter, DrawVariant what = std::nullopt) const override;
++    bool paint(const QStyleOption *option, QPainter *painter, DrawVariant what = std::nullopt) const override;
+ };
+ }
+ }
+diff --git a/src/output/qtwidgets/elements/MenuElement.cpp b/src/output/qtwidgets/elements/MenuElement.cpp
+index 0ef5e380196f65a860ecbbe53db71da61b5fe0da..566391f5b91597813951c12173a16c3af15b44e1 100644
+--- a/src/output/qtwidgets/elements/MenuElement.cpp
++++ b/src/output/qtwidgets/elements/MenuElement.cpp
+@@ -40,13 +40,16 @@ void MenuElement::update(const QStyleOption *option)
+         subElement->update(option);
+         return;
+     }
+-    if (properties() && widget() && !m_shadowRenderer) {
+-        m_shadowRenderer = std::make_unique<ShadowRenderer>(properties());
+-    }
+     AbstractElement::update(option);
++    if (properties() && widget()) {
++        if (!m_shadowRenderer) {
++            m_shadowRenderer = std::make_unique<ShadowRenderer>(properties());
++        }
++        m_shadowRenderer->setProperties(properties());
++    }
+ }
+ 
+-bool MenuElement::draw(const QStyleOption *option, QPainter *painter, DrawVariant what) const
++bool MenuElement::paint(const QStyleOption *option, QPainter *painter, DrawVariant what) const
+ {
+     /* clang-format off */
+     bool handled = false;
+@@ -64,7 +67,8 @@ bool MenuElement::draw(const QStyleOption *option, QPainter *painter, DrawVarian
+                 }
+                 break;
+             case QStyle::CE_MenuEmptyArea:
+-                drawBackground(painter);
++                // PE_PanelMenu has already drawn this. If the background is
++                // translucent, drawing it again makes these areas more opaque.
+                 handled = true;
+                 break;
+             default:
+@@ -82,7 +86,8 @@ bool MenuElement::draw(const QStyleOption *option, QPainter *painter, DrawVarian
+                 handled = true;
+                 break;
+             case QStyle::PE_FrameMenu:
+-                drawBackground(painter, UnionPainter::Parts::FrameOnly);
++                // This is always drawn after PE_PanelMenu, which already includes
++                // the frame.
+                 handled = true;
+                 break;
+             default:
+diff --git a/src/output/qtwidgets/elements/MenuElement.h b/src/output/qtwidgets/elements/MenuElement.h
+index 702aede1a8c3f17147a9dc9a5891a3effa0f2e9c..d446c24e58aa3e244b9941eaf1c71bff70cef672 100644
+--- a/src/output/qtwidgets/elements/MenuElement.h
++++ b/src/output/qtwidgets/elements/MenuElement.h
+@@ -20,7 +20,7 @@ public:
+     MenuElement(const UnionStyle *style, QWidget *widget);
+ 
+     void update(const QStyleOption *option) override;
+-    bool draw(const QStyleOption *option, QPainter *painter, DrawVariant what = std::nullopt) const override;
++    bool paint(const QStyleOption *option, QPainter *painter, DrawVariant what = std::nullopt) const override;
+     std::optional<QSizeF> contentsSize(const QStyleOption *option, QSizeF contentsSizeFromStyle, QStyle::ContentsType contentsType) const override;
+     std::optional<qreal> pixelMetric(const QStyleOption *option, QStyle::PixelMetric pixelMetric) const override;
+     std::optional<int> styleHint(const QStyleOption *option, QStyle::StyleHint styleHint) const override;
+diff --git a/src/output/qtwidgets/elements/MenuItemElement.cpp b/src/output/qtwidgets/elements/MenuItemElement.cpp
+index 313fa05f1bae205809ca6af85b47533fe3f552c6..7bb1c9a16aa4900ed30f7cba1d3eb79cc50efa87 100644
+--- a/src/output/qtwidgets/elements/MenuItemElement.cpp
++++ b/src/output/qtwidgets/elements/MenuItemElement.cpp
+@@ -118,7 +118,7 @@ void MenuItemElement::update(const QStyleOption *option)
+     AbstractElement::update(option);
+ }
+ 
+-bool MenuItemElement::draw(const QStyleOption *option, QPainter *painter, DrawVariant what) const
++bool MenuItemElement::paint(const QStyleOption *option, QPainter *painter, DrawVariant what) const
+ {
+     /* clang-format off */
+     auto handled = false;
+diff --git a/src/output/qtwidgets/elements/MenuItemElement.h b/src/output/qtwidgets/elements/MenuItemElement.h
+index d1b2a4d64a06b0d1a6163e076f5c24d66b34d61e..24cd7a64ad302853cfe34c6e7ee556fc19f7e402 100644
+--- a/src/output/qtwidgets/elements/MenuItemElement.h
++++ b/src/output/qtwidgets/elements/MenuItemElement.h
+@@ -21,7 +21,7 @@ public:
+     MenuItemElement(const UnionStyle *style, QWidget *widget, bool hasCheckableItems = false);
+ 
+     void update(const QStyleOption *option) override;
+-    bool draw(const QStyleOption *option, QPainter *painter, DrawVariant what = std::nullopt) const override;
++    bool paint(const QStyleOption *option, QPainter *painter, DrawVariant what = std::nullopt) const override;
+ 
+     std::optional<QSizeF> contentsSize(const QStyleOption *option, QSizeF contentsSizeFromStyle, QStyle::ContentsType contentsType) const override;
+     std::optional<qreal> pixelMetric(const QStyleOption *option, QStyle::PixelMetric pixelMetric) const override;
+diff --git a/src/output/qtwidgets/elements/ProgressBarElement.cpp b/src/output/qtwidgets/elements/ProgressBarElement.cpp
+index d8017aee10ea749ae3ebe5b677c5383e8ab7d404..71ee70c0afdaa337fc493d8eee6392409a9605fe 100644
+--- a/src/output/qtwidgets/elements/ProgressBarElement.cpp
++++ b/src/output/qtwidgets/elements/ProgressBarElement.cpp
+@@ -61,7 +61,7 @@ void ProgressBarElement::update(const QStyleOption *option)
+     m_filledIndicator->setRect(filledIndicatorRect(progressOption));
+ }
+ 
+-bool ProgressBarElement::draw(const QStyleOption *option, QPainter *painter, DrawVariant what) const
++bool ProgressBarElement::paint(const QStyleOption *option, QPainter *painter, DrawVariant what) const
+ {
+     /* clang-format off */
+     bool handled = false;
+diff --git a/src/output/qtwidgets/elements/ProgressBarElement.h b/src/output/qtwidgets/elements/ProgressBarElement.h
+index cfa7d2ff7ca728cc356f3695eb89f3118a8a8c86..28deed24a1ca5e8ac6c4b2959b22d86495127380 100644
+--- a/src/output/qtwidgets/elements/ProgressBarElement.h
++++ b/src/output/qtwidgets/elements/ProgressBarElement.h
+@@ -19,7 +19,7 @@ public:
+     ProgressBarElement(const UnionStyle *style, QWidget *widget);
+ 
+     void update(const QStyleOption *option) override;
+-    bool draw(const QStyleOption *option, QPainter *painter, DrawVariant what = std::nullopt) const override;
++    bool paint(const QStyleOption *option, QPainter *painter, DrawVariant what = std::nullopt) const override;
+ 
+     std::optional<QSizeF> contentsSize(const QStyleOption *option, QSizeF contentsSizeFromStyle, QStyle::ContentsType contentsType) const override;
+     std::optional<QRectF> subElementRect(const QStyleOption *option, QStyle::SubElement element) const override;
+diff --git a/src/output/qtwidgets/elements/RubberBandElement.cpp b/src/output/qtwidgets/elements/RubberBandElement.cpp
+index 70c59d76c7e74755235512dc0a67ace203392415..df6fb52f82ef2d91cd5822e1e08784b319369045 100644
+--- a/src/output/qtwidgets/elements/RubberBandElement.cpp
++++ b/src/output/qtwidgets/elements/RubberBandElement.cpp
+@@ -26,7 +26,7 @@ void RubberBandElement::update(const QStyleOption *option)
+     AbstractElement::update(option);
+ }
+ 
+-bool RubberBandElement::draw([[maybe_unused]] const QStyleOption *option, QPainter *painter, DrawVariant what) const
++bool RubberBandElement::paint([[maybe_unused]] const QStyleOption *option, QPainter *painter, DrawVariant what) const
+ {
+     bool handled = false;
+     std::visit(overloaded{[](std::nullopt_t) { },
+diff --git a/src/output/qtwidgets/elements/RubberBandElement.h b/src/output/qtwidgets/elements/RubberBandElement.h
+index ca02844de9a2230c90cf2496c06bb4f85d18c6b0..568e7ec6eda721b3895f5a535278987b5189cb23 100644
+--- a/src/output/qtwidgets/elements/RubberBandElement.h
++++ b/src/output/qtwidgets/elements/RubberBandElement.h
+@@ -18,8 +18,7 @@ public:
+     RubberBandElement(const UnionStyle *style, QWidget *widget);
+ 
+     void update(const QStyleOption *option) override;
+-    bool draw(const QStyleOption *option, QPainter *painter, DrawVariant what = std::nullopt) const override;
+-
++    bool paint(const QStyleOption *option, QPainter *painter, DrawVariant what = std::nullopt) const override;
+ };
+ }
+ }
+diff --git a/src/output/qtwidgets/elements/ScrollAreaCornerElement.cpp b/src/output/qtwidgets/elements/ScrollAreaCornerElement.cpp
+index 83cd790ce4b65d0706007619048709827c28ad90..ea15100b8c74a1c07d9097863699304e911efe02 100644
+--- a/src/output/qtwidgets/elements/ScrollAreaCornerElement.cpp
++++ b/src/output/qtwidgets/elements/ScrollAreaCornerElement.cpp
+@@ -22,7 +22,7 @@ void ScrollAreaCornerElement::update(const QStyleOption *option)
+     AbstractElement::update(option);
+ }
+ 
+-bool ScrollAreaCornerElement::draw([[maybe_unused]] const QStyleOption *option, QPainter *painter, DrawVariant what) const
++bool ScrollAreaCornerElement::paint([[maybe_unused]] const QStyleOption *option, QPainter *painter, DrawVariant what) const
+ {
+     bool handled = false;
+     std::visit(overloaded{[](std::nullopt_t) { },
+@@ -41,4 +41,3 @@ bool ScrollAreaCornerElement::draw([[maybe_unused]] const QStyleOption *option,
+                what);
+     return handled;
+ }
+-
+diff --git a/src/output/qtwidgets/elements/ScrollAreaCornerElement.h b/src/output/qtwidgets/elements/ScrollAreaCornerElement.h
+index 3dd90fc08374f1084962664dd21eb28c3c5a86dc..5f900199354c2bb27b73cf2ff3ccef5e949258ae 100644
+--- a/src/output/qtwidgets/elements/ScrollAreaCornerElement.h
++++ b/src/output/qtwidgets/elements/ScrollAreaCornerElement.h
+@@ -18,8 +18,7 @@ public:
+     ScrollAreaCornerElement(const UnionStyle *style, QWidget *widget);
+ 
+     void update(const QStyleOption *option) override;
+-    bool draw(const QStyleOption *option, QPainter *painter, DrawVariant what = std::nullopt) const override;
+-
++    bool paint(const QStyleOption *option, QPainter *painter, DrawVariant what = std::nullopt) const override;
+ };
+ }
+ }
+diff --git a/src/output/qtwidgets/elements/ScrollBarElement.cpp b/src/output/qtwidgets/elements/ScrollBarElement.cpp
+index 1be7856e2c74dfdcae1267e4237d997fa89d8fca..bddf93f74438d536921b67137c64569939dcb30f 100644
+--- a/src/output/qtwidgets/elements/ScrollBarElement.cpp
++++ b/src/output/qtwidgets/elements/ScrollBarElement.cpp
+@@ -49,7 +49,7 @@ void ScrollBarElement::update(const QStyleOption *option)
+     m_handle->update(option);
+ }
+ 
+-bool ScrollBarElement::draw(const QStyleOption *option, QPainter *painter, DrawVariant what) const
++bool ScrollBarElement::paint(const QStyleOption *option, QPainter *painter, DrawVariant what) const
+ {
+     bool handled = false;
+     std::visit(overloaded{//
+diff --git a/src/output/qtwidgets/elements/ScrollBarElement.h b/src/output/qtwidgets/elements/ScrollBarElement.h
+index c74208779f6e20bcaba1bdf9af5cf07d55651bf2..c295a9dffd3dd618396812277fef76feb766d1ec 100644
+--- a/src/output/qtwidgets/elements/ScrollBarElement.h
++++ b/src/output/qtwidgets/elements/ScrollBarElement.h
+@@ -19,7 +19,7 @@ public:
+     ScrollBarElement(const UnionStyle *style, QWidget *widget);
+ 
+     void update(const QStyleOption *option) override;
+-    bool draw(const QStyleOption *option, QPainter *painter, DrawVariant what = std::nullopt) const override;
++    bool paint(const QStyleOption *option, QPainter *painter, DrawVariant what = std::nullopt) const override;
+ 
+     std::optional<QRectF> subControlRect(const QStyleOption *option, QStyle::SubControl subControl) const override;
+     std::optional<QSizeF> contentsSize(const QStyleOption *option, QSizeF contentsSizeFromStyle, QStyle::ContentsType contentsType) const override;
+diff --git a/src/output/qtwidgets/elements/SizeGripElement.cpp b/src/output/qtwidgets/elements/SizeGripElement.cpp
+index 78da93218e0cee898ea8ae8c492fcb0c9986a682..3d87cc607a84184e9ee07210f1327ed9ecad8cb1 100644
+--- a/src/output/qtwidgets/elements/SizeGripElement.cpp
++++ b/src/output/qtwidgets/elements/SizeGripElement.cpp
+@@ -26,7 +26,7 @@ void SizeGripElement::update(const QStyleOption *option)
+     AbstractElement::update(option);
+ }
+ 
+-bool SizeGripElement::draw([[maybe_unused]] const QStyleOption *option, QPainter *painter, DrawVariant what) const
++bool SizeGripElement::paint([[maybe_unused]] const QStyleOption *option, QPainter *painter, DrawVariant what) const
+ {
+     bool handled = false;
+     std::visit(overloaded{[](std::nullopt_t) { },
+@@ -56,4 +56,3 @@ std::optional<qreal> SizeGripElement::pixelMetric([[maybe_unused]] const QStyleO
+     }
+     return std::nullopt;
+ }
+-
+diff --git a/src/output/qtwidgets/elements/SizeGripElement.h b/src/output/qtwidgets/elements/SizeGripElement.h
+index 50a900ca70e07c7e772f41f25822279f6f721303..779b961bd6e09297c9b85c964c64f24ae5f05e06 100644
+--- a/src/output/qtwidgets/elements/SizeGripElement.h
++++ b/src/output/qtwidgets/elements/SizeGripElement.h
+@@ -18,7 +18,7 @@ public:
+     SizeGripElement(const UnionStyle *style, QWidget *widget);
+ 
+     void update(const QStyleOption *option) override;
+-    bool draw(const QStyleOption *option, QPainter *painter, DrawVariant what = std::nullopt) const override;
++    bool paint(const QStyleOption *option, QPainter *painter, DrawVariant what = std::nullopt) const override;
+     std::optional<qreal> pixelMetric(const QStyleOption *option, QStyle::PixelMetric pixelMetric) const override;
+ };
+ }
+diff --git a/src/output/qtwidgets/elements/SliderElement.cpp b/src/output/qtwidgets/elements/SliderElement.cpp
+index 583d52eb2f38bc3d91a8aaea873230b505213cf8..e5742e714bc0e017872a20cb62f0ce44fb30698a 100644
+--- a/src/output/qtwidgets/elements/SliderElement.cpp
++++ b/src/output/qtwidgets/elements/SliderElement.cpp
+@@ -98,7 +98,7 @@ void SliderElement::update(const QStyleOption *option)
+     }
+ }
+ 
+-bool SliderElement::draw(const QStyleOption *option, QPainter *painter, DrawVariant what) const
++bool SliderElement::paint(const QStyleOption *option, QPainter *painter, DrawVariant what) const
+ {
+     bool handled = false;
+     std::visit(overloaded{//
+diff --git a/src/output/qtwidgets/elements/SliderElement.h b/src/output/qtwidgets/elements/SliderElement.h
+index 364497acc153a82c6edc262eba20776fe4d45b75..b06153223d8637cb68ee82b2380251ae2cb5392f 100644
+--- a/src/output/qtwidgets/elements/SliderElement.h
++++ b/src/output/qtwidgets/elements/SliderElement.h
+@@ -19,7 +19,7 @@ public:
+     SliderElement(const UnionStyle *style, QWidget *widget);
+ 
+     void update(const QStyleOption *option) override;
+-    bool draw(const QStyleOption *option, QPainter *painter, DrawVariant what = std::nullopt) const override;
++    bool paint(const QStyleOption *option, QPainter *painter, DrawVariant what = std::nullopt) const override;
+ 
+     std::optional<QRectF> subControlRect(const QStyleOption *option, QStyle::SubControl subControl) const override;
+     std::optional<QSizeF> contentsSize(const QStyleOption *option, QSizeF contentsSizeFromStyle, QStyle::ContentsType contentsType) const override;
+diff --git a/src/output/qtwidgets/elements/SpinBoxElement.cpp b/src/output/qtwidgets/elements/SpinBoxElement.cpp
+index 8689092f33cebf654891ffff4145c32ab07b0b8e..ad03a0ee3c2e86cd218c1fb1d3fe67f34e9cdb37 100644
+--- a/src/output/qtwidgets/elements/SpinBoxElement.cpp
++++ b/src/output/qtwidgets/elements/SpinBoxElement.cpp
+@@ -32,7 +32,7 @@ SpinBoxElement::SpinBoxElement(const UnionStyle *style, QWidget *widget)
+     , m_hasFrame(true)
+     , m_usesArrows(true)
+ {
+-    setFlags(AbstractElementFlag::ContentsSizeIncludesAveragePadding);
++    setFlags({AbstractElementFlag::ContentsSizeIncludesAveragePadding, AbstractElementFlag::OutsideOfWidget});
+ }
+ 
+ void SpinBoxElement::update(const QStyleOption *option)
+@@ -77,12 +77,12 @@ void SpinBoxElement::update(const QStyleOption *option)
+     AbstractElement::update(option);
+ }
+ 
+-bool SpinBoxElement::draw(const QStyleOption *option, QPainter *painter, DrawVariant what) const
++bool SpinBoxElement::paint(const QStyleOption *option, QPainter *painter, DrawVariant what) const
+ {
+     bool handled = false;
+     std::visit(overloaded{//
+-                          [](std::nullopt_t) { },
+-                          [](QStyle::ControlElement) { },
++                          [](std::nullopt_t) {},
++                          [](QStyle::ControlElement) {},
+                           [&](QStyle::ComplexControl complex) {
+                               switch (complex) {
+                               case QStyle::CC_SpinBox:
+diff --git a/src/output/qtwidgets/elements/SpinBoxElement.h b/src/output/qtwidgets/elements/SpinBoxElement.h
+index 80968b738efab67229e177030f1c0d8142d7bde2..b96d875a4086886a96c891b0be0244d0ab7c0a87 100644
+--- a/src/output/qtwidgets/elements/SpinBoxElement.h
++++ b/src/output/qtwidgets/elements/SpinBoxElement.h
+@@ -19,7 +19,7 @@ public:
+     SpinBoxElement(const UnionStyle *style, QWidget *widget);
+ 
+     void update(const QStyleOption *option) override;
+-    bool draw(const QStyleOption *option, QPainter *painter, DrawVariant what = std::nullopt) const override;
++    bool paint(const QStyleOption *option, QPainter *painter, DrawVariant what = std::nullopt) const override;
+     std::optional<qreal> pixelMetric(const QStyleOption *option, QStyle::PixelMetric pixelMetric) const override;
+     std::optional<QSizeF> contentsSize(const QStyleOption *option, QSizeF contentsSizeFromStyle, QStyle::ContentsType contentsType) const override;
+     std::optional<QRectF> subControlRect(const QStyleOption *option, QStyle::SubControl subControl) const override;
+diff --git a/src/output/qtwidgets/elements/SplitterElement.cpp b/src/output/qtwidgets/elements/SplitterElement.cpp
+index bd59f9e555b04ee86493b7c7a98e95e98700380f..608f7a268be0a20d21943a134ba461335bc73749 100644
+--- a/src/output/qtwidgets/elements/SplitterElement.cpp
++++ b/src/output/qtwidgets/elements/SplitterElement.cpp
+@@ -29,7 +29,7 @@ void SplitterElement::update(const QStyleOption *option)
+     AbstractElement::update(option);
+ }
+ 
+-bool SplitterElement::draw(const QStyleOption *option, QPainter *painter, DrawVariant what) const
++bool SplitterElement::paint(const QStyleOption *option, QPainter *painter, DrawVariant what) const
+ {
+     /* clang-format off */
+     bool handled = false;
+@@ -53,7 +53,7 @@ bool SplitterElement::draw(const QStyleOption *option, QPainter *painter, DrawVa
+     if (handled) {
+         return true;
+     }
+-    return FrameElement::draw(option, painter, what);
++    return FrameElement::paint(option, painter, what);
+ }
+ 
+ std::optional<qreal> SplitterElement::pixelMetric(const QStyleOption *option, QStyle::PixelMetric pixelMetric) const
+diff --git a/src/output/qtwidgets/elements/SplitterElement.h b/src/output/qtwidgets/elements/SplitterElement.h
+index 17aebd2a3e9170894677db8683f5faeb2bcc4cd1..8e9f4763d0688090e967922037cbad53da0460dd 100644
+--- a/src/output/qtwidgets/elements/SplitterElement.h
++++ b/src/output/qtwidgets/elements/SplitterElement.h
+@@ -18,7 +18,7 @@ public:
+     SplitterElement(const UnionStyle *style, QWidget *widget);
+ 
+     void update(const QStyleOption *option) override;
+-    bool draw(const QStyleOption *option, QPainter *painter, DrawVariant what = std::nullopt) const override;
++    bool paint(const QStyleOption *option, QPainter *painter, DrawVariant what = std::nullopt) const override;
+     std::optional<qreal> pixelMetric(const QStyleOption *option, QStyle::PixelMetric pixelMetric) const override;
+ };
+ 
+diff --git a/src/output/qtwidgets/elements/StatusBarElement.cpp b/src/output/qtwidgets/elements/StatusBarElement.cpp
+index fd354fd844940fcb39bad3835fd925213345ef3e..87cd732a5822764b375c2539dfb83f19b4e6e86f 100644
+--- a/src/output/qtwidgets/elements/StatusBarElement.cpp
++++ b/src/output/qtwidgets/elements/StatusBarElement.cpp
+@@ -29,7 +29,7 @@ void StatusBarElement::update(const QStyleOption *option)
+     AbstractElement::update(option);
+ }
+ 
+-bool StatusBarElement::draw([[maybe_unused]] const QStyleOption *option, QPainter *painter, DrawVariant what) const
++bool StatusBarElement::paint([[maybe_unused]] const QStyleOption *option, QPainter *painter, DrawVariant what) const
+ {
+     bool handled = false;
+     std::visit(overloaded{[](std::nullopt_t) { },
+diff --git a/src/output/qtwidgets/elements/StatusBarElement.h b/src/output/qtwidgets/elements/StatusBarElement.h
+index 7fd7b8b2ea775093e6d900b28e5b510c68559e6c..24b5f8e42f3fd36e845f5099cfa931409e9ab49b 100644
+--- a/src/output/qtwidgets/elements/StatusBarElement.h
++++ b/src/output/qtwidgets/elements/StatusBarElement.h
+@@ -18,7 +18,7 @@ public:
+     StatusBarElement(const UnionStyle *style, QWidget *widget);
+ 
+     void update(const QStyleOption *option) override;
+-    bool draw(const QStyleOption *option, QPainter *painter, DrawVariant what = std::nullopt) const override;
++    bool paint(const QStyleOption *option, QPainter *painter, DrawVariant what = std::nullopt) const override;
+ 
+ private:
+     std::shared_ptr<IndicatorSubElement> m_item;
+diff --git a/src/output/qtwidgets/elements/TabBarElement.cpp b/src/output/qtwidgets/elements/TabBarElement.cpp
+index 5b61923a5c652f964f1a86106aa006a394f2ffd6..3e7ab8d00c41f1a38ce0062bb2e32d01db9e7166 100644
+--- a/src/output/qtwidgets/elements/TabBarElement.cpp
++++ b/src/output/qtwidgets/elements/TabBarElement.cpp
+@@ -93,7 +93,7 @@ void TabBarElement::update(const QStyleOption *option)
+     AbstractElement::update(option);
+ }
+ 
+-bool TabBarElement::draw(const QStyleOption *option, QPainter *painter, DrawVariant what) const
++bool TabBarElement::paint(const QStyleOption *option, QPainter *painter, DrawVariant what) const
+ {
+     if (auto primitive = std::get_if<QStyle::PrimitiveElement>(&what); primitive) {
+         switch (*primitive) {
+diff --git a/src/output/qtwidgets/elements/TabBarElement.h b/src/output/qtwidgets/elements/TabBarElement.h
+index a10af2bc8fabc4a812c67e407a593dd832c83f0f..ed64f58d7595a6abe9ae0bb8d633c8d7e80b6129 100644
+--- a/src/output/qtwidgets/elements/TabBarElement.h
++++ b/src/output/qtwidgets/elements/TabBarElement.h
+@@ -23,7 +23,7 @@ public:
+     void setTabDirection(TabElement::Direction direction);
+ 
+     void update(const QStyleOption *option) override;
+-    bool draw(const QStyleOption *option, QPainter *painter, DrawVariant what = std::nullopt) const override;
++    bool paint(const QStyleOption *option, QPainter *painter, DrawVariant what = std::nullopt) const override;
+ 
+     std::optional<QSizeF> contentsSize(const QStyleOption *option, QSizeF contentsSizeFromStyle, QStyle::ContentsType contentsType) const override;
+     std::optional<QRectF> subElementRect(const QStyleOption *option, QStyle::SubElement element) const override;
+diff --git a/src/output/qtwidgets/elements/TabElement.cpp b/src/output/qtwidgets/elements/TabElement.cpp
+index 4541c508ad927199527982477ee8c62f38d329f2..eea80c4a279e8fb91d4fdf76551454e6c54b46c5 100644
+--- a/src/output/qtwidgets/elements/TabElement.cpp
++++ b/src/output/qtwidgets/elements/TabElement.cpp
+@@ -23,6 +23,7 @@ static TypeMapping::Registration tabRegistration{[] {
+ TabElement::TabElement(const UnionStyle *style, QWidget *widget)
+     : AbstractElement(style, widget)
+ {
++    setFlag(AbstractElementFlag::Item);
+ }
+ 
+ void TabElement::setImmutable(bool immutable)
+@@ -104,7 +105,7 @@ void TabElement::doLayout()
+     }
+ }
+ 
+-bool TabElement::draw(const QStyleOption *option, QPainter *painter, DrawVariant what) const
++bool TabElement::paint(const QStyleOption *option, QPainter *painter, DrawVariant what) const
+ {
+     // Rotate the painter if needed, remember to restore after
+     // TODO: Tab buttons have some issues with shadows on vertical tabs
+@@ -176,8 +177,8 @@ bool TabElement::draw(const QStyleOption *option, QPainter *painter, DrawVariant
+                 }
+ 
+                 // We get a painter in indicator coordinates for painting the indicator, but
+-                // the indicator's rect is in tabbar coordinates. This means we need to adjust
+-                // drawing to account for the translation by using 0 as position.
++                // the indicator's rect is in tabbar coordinates. This means we need to move
++                // the painter so that the indicator is at 0.
+                 // We also need to handle rotation of the painter, but slightly differently from
+                 // saveAndRotatePainter as we need to just rotate around the center.
+                 painter->save();
+@@ -192,7 +193,8 @@ bool TabElement::draw(const QStyleOption *option, QPainter *painter, DrawVariant
+                     painter->translate(-indicatorSize.width() / 2, -indicatorSize.height() / 2);
+                 }
+ 
+-                indicator->drawAtRect(painter, QRectF{QPointF{0, 0}, indicatorSize});
++                painter->translate(-indicator->rect().topLeft());
++                indicator->draw(option, painter);
+                 painter->restore();
+                 handled = true;
+             }
+diff --git a/src/output/qtwidgets/elements/TabElement.h b/src/output/qtwidgets/elements/TabElement.h
+index db5484a79bcbde202afcf3fac248aac0431900c7..1ca9b7378ac815a41d45e7dfe958467ea6163d2e 100644
+--- a/src/output/qtwidgets/elements/TabElement.h
++++ b/src/output/qtwidgets/elements/TabElement.h
+@@ -33,7 +33,7 @@ public:
+     void setDirection(Direction direction);
+ 
+     void update(const QStyleOption *option) override;
+-    bool draw(const QStyleOption *option, QPainter *painter, DrawVariant what = std::nullopt) const override;
++    bool paint(const QStyleOption *option, QPainter *painter, DrawVariant what = std::nullopt) const override;
+ 
+     std::optional<QRectF> subElementRect(const QStyleOption *option, QStyle::SubElement element) const override;
+     std::optional<QSizeF> contentsSize(const QStyleOption *option, QSizeF contentsSizeFromStyle, QStyle::ContentsType contentsType) const override;
+diff --git a/src/output/qtwidgets/elements/TabWidgetElement.cpp b/src/output/qtwidgets/elements/TabWidgetElement.cpp
+index 54367598ae18c2896c2d1cf4f727992a4abe0c7b..0091a9dfd55ea3e1d57171c8bbb00d2311f50e42 100644
+--- a/src/output/qtwidgets/elements/TabWidgetElement.cpp
++++ b/src/output/qtwidgets/elements/TabWidgetElement.cpp
+@@ -62,7 +62,7 @@ void TabWidgetElement::update(const QStyleOption *option)
+     return AbstractElement::update(option);
+ }
+ 
+-bool TabWidgetElement::draw([[maybe_unused]] const QStyleOption *option, QPainter *painter, DrawVariant what) const
++bool TabWidgetElement::paint([[maybe_unused]] const QStyleOption *option, QPainter *painter, DrawVariant what) const
+ {
+     if (auto primitive = std::get_if<QStyle::PrimitiveElement>(&what); primitive && *primitive == QStyle::PE_FrameTabWidget) {
+         // For some obscure reason, QTabBar has a property that determines if it should be drawing a background or
+diff --git a/src/output/qtwidgets/elements/TabWidgetElement.h b/src/output/qtwidgets/elements/TabWidgetElement.h
+index 11b44cdc1d9626abe4a88e68f4dc52778ea2e090..ae0ae9f88282ad88c0bce4877b329c96a0b17c3c 100644
+--- a/src/output/qtwidgets/elements/TabWidgetElement.h
++++ b/src/output/qtwidgets/elements/TabWidgetElement.h
+@@ -20,7 +20,7 @@ public:
+     TabWidgetElement(const UnionStyle *style, QWidget *widget);
+ 
+     void update(const QStyleOption *option) override;
+-    bool draw(const QStyleOption *option, QPainter *painter, DrawVariant what = std::nullopt) const override;
++    bool paint(const QStyleOption *option, QPainter *painter, DrawVariant what = std::nullopt) const override;
+     std::optional<QRectF> subElementRect(const QStyleOption *option, QStyle::SubElement element) const override;
+     std::optional<qreal> pixelMetric(const QStyleOption *option, QStyle::PixelMetric pixelMetric) const override;
+ 
+diff --git a/src/output/qtwidgets/elements/TextSubElement.cpp b/src/output/qtwidgets/elements/TextSubElement.cpp
+index 3299077874c2b234698804117a731e8a4fe221b0..fb851c0ee76feea3a2cabfa6c72e954933c34871 100644
+--- a/src/output/qtwidgets/elements/TextSubElement.cpp
++++ b/src/output/qtwidgets/elements/TextSubElement.cpp
+@@ -48,7 +48,7 @@ void TextSubElement::update(const QStyleOption *option)
+     AbstractElement::update(option);
+ }
+ 
+-bool TextSubElement::draw(const QStyleOption *option, QPainter *painter, [[maybe_unused]] DrawVariant what) const
++bool TextSubElement::paint(const QStyleOption *option, QPainter *painter, [[maybe_unused]] DrawVariant what) const
+ {
+     if (m_text.isEmpty()) {
+         return true;
+diff --git a/src/output/qtwidgets/elements/TextSubElement.h b/src/output/qtwidgets/elements/TextSubElement.h
+index d0095a573e5900d8f3b56be526f045d2e896f623..b110b9db1db0b3b763f61f5e0430408ac9603ae8 100644
+--- a/src/output/qtwidgets/elements/TextSubElement.h
++++ b/src/output/qtwidgets/elements/TextSubElement.h
+@@ -20,7 +20,7 @@ public:
+ 
+     void update(const QStyleOption *option) override;
+ 
+-    bool draw(const QStyleOption *option, QPainter *painter, DrawVariant what) const override;
++    bool paint(const QStyleOption *option, QPainter *painter, DrawVariant what) const override;
+ 
+ private:
+     const QString m_subElement;
+diff --git a/src/output/qtwidgets/elements/TitleBarElement.cpp b/src/output/qtwidgets/elements/TitleBarElement.cpp
+index a0a84b8dbd3322db1f7f6d696b47dcaba7068f62..92d1a56d8e405734920b06473141304dcf90dba2 100644
+--- a/src/output/qtwidgets/elements/TitleBarElement.cpp
++++ b/src/output/qtwidgets/elements/TitleBarElement.cpp
+@@ -97,7 +97,7 @@ void TitleBarElement::update(const QStyleOption *option)
+     AbstractElement::update(option);
+ }
+ 
+-bool TitleBarElement::draw(const QStyleOption *option, QPainter *painter, DrawVariant what) const
++bool TitleBarElement::paint(const QStyleOption *option, QPainter *painter, DrawVariant what) const
+ {
+     const auto titleBarOption = qstyleoption_cast<const QStyleOptionTitleBar *>(option);
+     if (!titleBarOption) {
+diff --git a/src/output/qtwidgets/elements/TitleBarElement.h b/src/output/qtwidgets/elements/TitleBarElement.h
+index e8385447d06f7393352cc9c4b36da975a90ed975..4495dbbd1f7c7e379c8218c50d53a32099ecf185 100644
+--- a/src/output/qtwidgets/elements/TitleBarElement.h
++++ b/src/output/qtwidgets/elements/TitleBarElement.h
+@@ -21,7 +21,7 @@ public:
+     TitleBarElement(const UnionStyle *style, QWidget *widget);
+ 
+     void update(const QStyleOption *option) override;
+-    bool draw(const QStyleOption *option, QPainter *painter, DrawVariant what = std::nullopt) const override;
++    bool paint(const QStyleOption *option, QPainter *painter, DrawVariant what = std::nullopt) const override;
+ 
+     std::optional<QRectF> subControlRect(const QStyleOption *option, QStyle::SubControl subControl) const override;
+     std::optional<QSizeF> contentsSize(const QStyleOption *option, QSizeF contentsSizeFromStyle, QStyle::ContentsType contentsType) const override;
+diff --git a/src/output/qtwidgets/elements/ToolBarElement.cpp b/src/output/qtwidgets/elements/ToolBarElement.cpp
+index aded70ba1759a435faf6d29959d4044acacba05f..53ed45ddaeb805638b165055ef18c10850872cec 100644
+--- a/src/output/qtwidgets/elements/ToolBarElement.cpp
++++ b/src/output/qtwidgets/elements/ToolBarElement.cpp
+@@ -67,7 +67,7 @@ void ToolBarElement::update(const QStyleOption *option)
+     AbstractElement::update(option);
+ }
+ 
+-bool ToolBarElement::draw(const QStyleOption *option, QPainter *painter, DrawVariant what) const
++bool ToolBarElement::paint(const QStyleOption *option, QPainter *painter, DrawVariant what) const
+ {
+     /* clang-format off */
+     bool handled = false;
+diff --git a/src/output/qtwidgets/elements/ToolBarElement.h b/src/output/qtwidgets/elements/ToolBarElement.h
+index 1a9bac2899099ac26d4a128ebf0013fd1275dbd2..416ecd3ded8bb4cf97f9364a39c3499315d61966 100644
+--- a/src/output/qtwidgets/elements/ToolBarElement.h
++++ b/src/output/qtwidgets/elements/ToolBarElement.h
+@@ -19,7 +19,7 @@ public:
+     ToolBarElement(const UnionStyle *style, QWidget *widget);
+ 
+     void update(const QStyleOption *option) override;
+-    bool draw(const QStyleOption *option, QPainter *painter, DrawVariant what = std::nullopt) const override;
++    bool paint(const QStyleOption *option, QPainter *painter, DrawVariant what = std::nullopt) const override;
+     std::optional<QRectF> subElementRect(const QStyleOption *option, QStyle::SubElement subElement) const override;
+     std::optional<qreal> pixelMetric(const QStyleOption *option, QStyle::PixelMetric pixelMetric) const override;
+     std::optional<QIcon> standardPixmap(const QStyleOption *option, QStyle::StandardPixmap pixmap) const override;
+diff --git a/src/output/qtwidgets/elements/ToolBoxTabElement.cpp b/src/output/qtwidgets/elements/ToolBoxTabElement.cpp
+index cd487b422da5fb23d6a2d11e907a66e4e8618fc0..53365b21389438a94dd16b14e1a6ca45420e9036 100644
+--- a/src/output/qtwidgets/elements/ToolBoxTabElement.cpp
++++ b/src/output/qtwidgets/elements/ToolBoxTabElement.cpp
+@@ -39,7 +39,7 @@ void ToolBoxTabElement::update(const QStyleOption *option)
+     AbstractElement::update(option);
+ }
+ 
+-bool ToolBoxTabElement::draw(const QStyleOption *option, QPainter *painter, DrawVariant what) const
++bool ToolBoxTabElement::paint(const QStyleOption *option, QPainter *painter, DrawVariant what) const
+ {
+     bool handled = false;
+     std::visit(overloaded{[](std::nullopt_t) { },
+diff --git a/src/output/qtwidgets/elements/ToolBoxTabElement.h b/src/output/qtwidgets/elements/ToolBoxTabElement.h
+index 2d01719a2eb05cedc75e2eeec71421e54621ce62..91a3c3598ac98a9b8619b83b0abf36b507ef4c26 100644
+--- a/src/output/qtwidgets/elements/ToolBoxTabElement.h
++++ b/src/output/qtwidgets/elements/ToolBoxTabElement.h
+@@ -17,7 +17,7 @@ public:
+     ToolBoxTabElement(const UnionStyle *style, QWidget *widget);
+ 
+     void update(const QStyleOption *option) override;
+-    bool draw(const QStyleOption *option, QPainter *painter, DrawVariant what = std::nullopt) const override;
++    bool paint(const QStyleOption *option, QPainter *painter, DrawVariant what = std::nullopt) const override;
+ 
+     std::optional<QRectF> subElementRect(const QStyleOption *option, QStyle::SubElement element) const override;
+ 
+diff --git a/src/output/qtwidgets/elements/ToolButtonElement.cpp b/src/output/qtwidgets/elements/ToolButtonElement.cpp
+index 7fe7826ebd32daf70c12765e1ef3d30aaab1c873..9dea674761fc4ca0cb100d61c4bbd55995b457e3 100644
+--- a/src/output/qtwidgets/elements/ToolButtonElement.cpp
++++ b/src/output/qtwidgets/elements/ToolButtonElement.cpp
+@@ -25,9 +25,7 @@ static TypeMapping::Registration toolButtonRegistration{[] {
+ ToolButtonElement::ToolButtonElement(const UnionStyle *style, QWidget *widget)
+     : AbstractElement(style, widget)
+ {
+-    if (widget) {
+-        widget->setGraphicsEffect(new UnionGraphicsEffect(widget));
+-    }
++    setFlag(AbstractElementFlag::OutsideOfWidget);
+ }
+ 
+ void ToolButtonElement::update(const QStyleOption *option)
+@@ -119,7 +117,7 @@ void ToolButtonElement::update(const QStyleOption *option)
+     AbstractElement::update(option);
+ }
+ 
+-bool ToolButtonElement::draw([[maybe_unused]] const QStyleOption *option, QPainter *painter, DrawVariant what) const
++bool ToolButtonElement::paint([[maybe_unused]] const QStyleOption *option, QPainter *painter, DrawVariant what) const
+ {
+     /* clang-format off */
+     bool handled = false;
+diff --git a/src/output/qtwidgets/elements/ToolButtonElement.h b/src/output/qtwidgets/elements/ToolButtonElement.h
+index 4806d8a8929a0d63dcefd1178fb2068ad144c14d..a78fc1a53a7c2e59382b73cbe5064f77512952aa 100644
+--- a/src/output/qtwidgets/elements/ToolButtonElement.h
++++ b/src/output/qtwidgets/elements/ToolButtonElement.h
+@@ -26,7 +26,7 @@ public:
+     ToolButtonElement(const UnionStyle *style, QWidget *widget);
+ 
+     void update(const QStyleOption *option) override;
+-    bool draw(const QStyleOption *option, QPainter *painter, DrawVariant what = std::nullopt) const override;
++    bool paint(const QStyleOption *option, QPainter *painter, DrawVariant what = std::nullopt) const override;
+ 
+     std::optional<QSizeF> contentsSize(const QStyleOption *option, QSizeF contentsSizeFromStyle, QStyle::ContentsType contentsType) const override;
+     std::optional<QRectF> subControlRect(const QStyleOption *option, QStyle::SubControl subControl) const override;
+diff --git a/src/output/qtwidgets/elements/ToolTipElement.cpp b/src/output/qtwidgets/elements/ToolTipElement.cpp
+index dfbbe919dc17792e6b2af70876fa589580cfd867..68eefb54c475815246b601f3570733f81dca528d 100644
+--- a/src/output/qtwidgets/elements/ToolTipElement.cpp
++++ b/src/output/qtwidgets/elements/ToolTipElement.cpp
+@@ -38,7 +38,7 @@ void ToolTipElement::update(const QStyleOption *option)
+     AbstractElement::update(option);
+ }
+ 
+-bool ToolTipElement::draw(const QStyleOption *option, QPainter *painter, DrawVariant what) const
++bool ToolTipElement::paint(const QStyleOption *option, QPainter *painter, DrawVariant what) const
+ {
+     if (std::holds_alternative<QStyle::PrimitiveElement>(what)) {
+         if (std::get<QStyle::PrimitiveElement>(what) == QStyle::PE_PanelTipLabel) {
+@@ -47,7 +47,7 @@ bool ToolTipElement::draw(const QStyleOption *option, QPainter *painter, DrawVar
+         }
+     }
+ 
+-    return FrameElement::draw(option, painter, what);
++    return FrameElement::paint(option, painter, what);
+ }
+ 
+ std::optional<QRectF> Union::Widgets::ToolTipElement::subElementRect(const QStyleOption *option, QStyle::SubElement element) const
+diff --git a/src/output/qtwidgets/elements/ToolTipElement.h b/src/output/qtwidgets/elements/ToolTipElement.h
+index c435dcdd6c3891b2482939472562aed48d1c8e4c..a01ac9e2ef55221a9548b99ce0597ea13cb5941c 100644
+--- a/src/output/qtwidgets/elements/ToolTipElement.h
++++ b/src/output/qtwidgets/elements/ToolTipElement.h
+@@ -18,7 +18,7 @@ public:
+     ToolTipElement(const UnionStyle *style, QWidget *widget);
+ 
+     void update(const QStyleOption *option) override;
+-    bool draw(const QStyleOption *option, QPainter *painter, DrawVariant what = std::nullopt) const override;
++    bool paint(const QStyleOption *option, QPainter *painter, DrawVariant what = std::nullopt) const override;
+ 
+     std::optional<QRectF> subElementRect(const QStyleOption *option, QStyle::SubElement element) const override;
+     std::optional<qreal> pixelMetric(const QStyleOption *option, QStyle::PixelMetric pixelMetric) const override;
+

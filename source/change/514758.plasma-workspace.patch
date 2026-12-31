@@ -1,0 +1,107 @@
+From c4535740c28b5dea11316baa0c61aeae6784c5a4 Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Thu, 24 Dec 2026 00:46:40 +0000
+Subject: [PATCH] libtaskmanager: show transients of windows that skip the taskbar
+
+Some Wine apps make their main window transient for a tiny hidden owner
+that skips the taskbar, so it had no task entry at all. A transient now
+hides behind a leader only if that leader is shown, else it has its own.
+
+BUG: 514758
+---
+diff --git a/libtaskmanager/waylandtasksmodel.cpp b/libtaskmanager/waylandtasksmodel.cpp
+index e7cabe34a86016fe674c18bf2e2c84762c62e50e..a254602a20ff509414f3389ec8a3c9fd42ea8932 100644
+--- a/libtaskmanager/waylandtasksmodel.cpp
++++ b/libtaskmanager/waylandtasksmodel.cpp
+@@ -513,6 +513,8 @@ public:
+     void initWayland();
+     auto findWindow(PlasmaWindow *window) const;
+     void addWindow(PlasmaWindow *window);
++    PlasmaWindow *taskWindow(PlasmaWindow *window) const;
++    void updateTransientsSkipTaskbar(PlasmaWindow *leader);
+     void updateActiveTask();
+ 
+     const AppData &appData(PlasmaWindow *window);
+@@ -706,6 +708,7 @@ void WaylandTasksModel::Private::addWindow(PlasmaWindow *window)
+         if (transients.remove(window)) {
+             if (leader) { // leader change.
+                 transients.insert(window, leader);
++                dataChanged(window, SkipTaskbar);
+             } else { // lost a leader, add to regular windows list.
+                 dataChanged(window, QList<int>{SkipTaskbar, IsTransient});
+             }
+@@ -713,6 +716,8 @@ void WaylandTasksModel::Private::addWindow(PlasmaWindow *window)
+             transients.insert(window, leader);
+             dataChanged(window, QList<int>{SkipTaskbar, IsTransient});
+         }
++
++        updateTransientsSkipTaskbar(window);
+     });
+ 
+     QObject::connect(window, &PlasmaWindow::closeableChanged, q, [window, this] {
+@@ -817,13 +822,16 @@ void WaylandTasksModel::Private::addWindow(PlasmaWindow *window)
+             } else if (transientsDemandingAttention.remove(leader, window)) {
+                 this->dataChanged(leader, QList<int>{IsDemandingAttention});
+             }
+-        } else {
+-            this->dataChanged(window, QList<int>{IsDemandingAttention});
+         }
++
++        // A transient whose leaders all skip the taskbar has its own task.
++        this->dataChanged(window, QList<int>{IsDemandingAttention});
+     });
+ 
+     QObject::connect(window, &PlasmaWindow::skipTaskbarChanged, q, [window, this] {
+         this->dataChanged(window, SkipTaskbar);
++        updateTransientsSkipTaskbar(window);
++        updateActiveTask();
+     });
+ 
+     QObject::connect(window, &PlasmaWindow::applicationMenuChanged, q, [window, this] {
+@@ -894,13 +902,32 @@ QString WaylandTasksModel::Private::groupMimeType()
+     return u"windowsystem/multiple-winids+" + uuid.toString();
+ }
+ 
++// A transient is represented by its topmost leader that is shown in the taskbar. If all
++// of its leaders skip the taskbar, it is shown on its own.
++PlasmaWindow *WaylandTasksModel::Private::taskWindow(PlasmaWindow *window) const
++{
++    PlasmaWindow *task = window;
++    for (PlasmaWindow *leader = window->parentWindow.data(); leader; leader = leader->parentWindow.data()) {
++        if (!leader->windowState.testFlag(PlasmaWindow::state::state_skiptaskbar)) {
++            task = leader;
++        }
++    }
++    return task;
++}
++
++void WaylandTasksModel::Private::updateTransientsSkipTaskbar(PlasmaWindow *leader)
++{
++    const auto children = transients.keys(leader);
++    for (PlasmaWindow *transient : children) {
++        dataChanged(transient, SkipTaskbar);
++        updateTransientsSkipTaskbar(transient);
++    }
++}
++
+ void WaylandTasksModel::Private::updateActiveTask()
+ {
+     // A change anywhere in the active window's parent chain can change its task.
+-    PlasmaWindow *task = focusedWindow;
+-    while (task && task->parentWindow) {
+-        task = task->parentWindow.data();
+-    }
++    PlasmaWindow *task = focusedWindow ? taskWindow(focusedWindow) : nullptr;
+ 
+     if (task) {
+         lastActivated[task] = focusedWindowLastActivated;
+@@ -1033,7 +1060,7 @@ QVariant WaylandTasksModel::data(const QModelIndex &index, int role) const
+     case IsDemandingAttention:
+         return window->windowState.testFlag(PlasmaWindow::state::state_demands_attention) || d->transientsDemandingAttention.contains(window);
+     case SkipTaskbar:
+-        return window->windowState.testFlag(PlasmaWindow::state::state_skiptaskbar) || d->transients.contains(window);
++        return window->windowState.testFlag(PlasmaWindow::state::state_skiptaskbar) || d->taskWindow(window) != window;
+     case IsTransient:
+         return d->transients.contains(window);
+     case SkipPager:
+

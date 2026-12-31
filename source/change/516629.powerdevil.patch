@@ -1,0 +1,194 @@
+From 1a24ccf962f1261d945855fc24749da15248cdf5 Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Sun, 22 Nov 2026 15:11:46 +0000
+Subject: [PATCH] daemon, kcm: turn off keyboard backlight when idle
+
+The keyboard backlight stayed on at its level even while the keyboard
+was not used. Power profiles can now turn it off after a chosen idle
+time, and it comes back at its previous level on the next input.
+
+BUG: 516629
+---
+diff --git a/PowerDevilProfileSettings.kcfg b/PowerDevilProfileSettings.kcfg
+index 1c7821349992844f54ee21849f05a01260ca39a4..f67e688bb8b7fd947f5006a5e8ab648f231ad9b5 100644
+--- a/PowerDevilProfileSettings.kcfg
++++ b/PowerDevilProfileSettings.kcfg
+@@ -28,6 +28,12 @@ SPDX-License-Identifier: CC0-1.0
+         <entry name="KeyboardBrightness" type="Int">
+             <default>50</default>
+         </entry>
++        <entry name="TurnOffKeyboardBacklightWhenIdle" type="Bool">
++            <default>false</default>
++        </entry>
++        <entry name="TurnOffKeyboardBacklightIdleTimeoutSec" type="Int">
++            <default>10</default>
++        </entry>
+         <entry name="TurnOffKeyboardBacklightDuringDay" type="Bool">
+             <default>false</default>
+         </entry>
+diff --git a/daemon/actions/bundled/keyboardbrightnesscontrol.cpp b/daemon/actions/bundled/keyboardbrightnesscontrol.cpp
+index 517e4f81a9c745dfeb620b95ad9d36ed2f737c17..93dbb69905d95e571c5bbf8b037bbcfca0a0c6df 100644
+--- a/daemon/actions/bundled/keyboardbrightnesscontrol.cpp
++++ b/daemon/actions/bundled/keyboardbrightnesscontrol.cpp
+@@ -124,6 +124,7 @@ void KeyboardBrightnessControl::onProfileUnload()
+     m_scheduleProvider.reset();
+     m_skewNotifier.reset();
+     m_isDaytime.reset();
++    restoreBacklightAfterIdle();
+ }
+ 
+ void KeyboardBrightnessControl::applyProfileBrightness(const QString &previousProfile, const QString &newProfile)
+@@ -156,7 +157,11 @@ bool KeyboardBrightnessControl::loadAction(const PowerDevil::ProfileSettings &pr
+     m_defaultValue = profileSettings.useProfileSpecificKeyboardBrightness() ? profileSettings.keyboardBrightness() : -1;
+     m_turnOffDuringDay = profileSettings.turnOffKeyboardBacklightDuringDay();
+ 
+-    return m_defaultValue >= 0 || m_turnOffDuringDay;
++    if (profileSettings.turnOffKeyboardBacklightWhenIdle()) {
++        registerIdleTimeout(std::chrono::seconds(profileSettings.turnOffKeyboardBacklightIdleTimeoutSec()));
++    }
++
++    return m_defaultValue >= 0 || m_turnOffDuringDay || profileSettings.turnOffKeyboardBacklightWhenIdle();
+ }
+ 
+ static QDateTime transitionBreakPoint(const KDarkLightTransition &transition)
+@@ -208,8 +213,39 @@ bool KeyboardBrightnessControl::updateDayNight()
+     return true;
+ }
+ 
++void KeyboardBrightnessControl::onIdleTimeout(std::chrono::milliseconds /*timeout*/)
++{
++    // Leave it alone if it's already off, e.g. because the display was dimmed or the user turned it off
++    const int brightness = keyboardBrightness();
++    if (m_brightnessBeforeIdle > 0 || brightness <= 0) {
++        return;
++    }
++    qCDebug(POWERDEVIL) << "KeyboardBrightnessControl: turning off keyboard backlight on idle timeout";
++    m_brightnessBeforeIdle = brightness;
++    core()->keyboardBrightnessController()->setBrightness(0);
++}
++
++void KeyboardBrightnessControl::onWakeupFromIdle()
++{
++    restoreBacklightAfterIdle();
++}
++
++void KeyboardBrightnessControl::restoreBacklightAfterIdle()
++{
++    const int brightness = std::exchange(m_brightnessBeforeIdle, 0);
++    // Don't override a brightness that was set in the meantime
++    if (brightness > 0 && keyboardBrightness() == 0) {
++        qCDebug(POWERDEVIL) << "KeyboardBrightnessControl: restoring keyboard backlight to" << brightness;
++        core()->keyboardBrightnessController()->setBrightness(brightness);
++    }
++}
++
+ void KeyboardBrightnessControl::turnOffForDay()
+ {
++    // Don't bring it back on input if it was turned off while idle
++    if (m_brightnessBeforeIdle > 0) {
++        m_brightnessBeforeDay = std::exchange(m_brightnessBeforeIdle, 0);
++    }
+     const int brightness = keyboardBrightness();
+     if (brightness > 0) {
+         qCDebug(POWERDEVIL) << "Turning off keyboard backlight for the day";
+diff --git a/daemon/actions/bundled/keyboardbrightnesscontrol.h b/daemon/actions/bundled/keyboardbrightnesscontrol.h
+index 3043f783b61022e2fe630d8b88e9acefe3ce7cd1..9e75510500d26317492a40faa0a87702b20b3af2 100644
+--- a/daemon/actions/bundled/keyboardbrightnesscontrol.h
++++ b/daemon/actions/bundled/keyboardbrightnesscontrol.h
+@@ -30,6 +30,8 @@ public:
+ protected:
+     void onProfileLoad(const QString &previousProfile, const QString &newProfile) override;
+     void onProfileUnload() override;
++    void onIdleTimeout(std::chrono::milliseconds timeout) override;
++    void onWakeupFromIdle() override;
+     bool isSupported() override;
+ 
+ public:
+@@ -62,8 +64,11 @@ private:
+     void turnOffForDay();
+     void turnOnForNight();
+ 
++    void restoreBacklightAfterIdle();
++
+     int m_defaultValue = -1;
+     int m_lastKeyboardBrightness = -1;
++    int m_brightnessBeforeIdle = 0;
+ 
+     bool m_turnOffDuringDay = false;
+     int m_brightnessBeforeDay = 0;
+diff --git a/kcm/ui/ProfileConfig.qml b/kcm/ui/ProfileConfig.qml
+index 1a22c84cedecb85c434ed15ac2d8b90cf42b48c6..2fad3ad679cfce600f9ce4abcb8a7f4603e99739 100644
+--- a/kcm/ui/ProfileConfig.qml
++++ b/kcm/ui/ProfileConfig.qml
+@@ -673,6 +673,70 @@ Kirigami.Form {
+                 onToggled: { root.profileSettings.turnOffKeyboardBacklightDuringDay = checked; }
+             }
+         }
++
++        Kirigami.FormEntry {
++            title: i18nc("@label:combobox Turn off keyboard backlight after X seconds", "Turn off keyboard bac&klight:")
++            visible: kcm.supportedActions["KeyboardBrightnessControl"] === true
++            clickEnabled: contentItem.enabled
++            contentItem: TimeDurationComboBox {
++                id: keyboardBacklightIdleTimeoutCombo
++                Layout.fillWidth: true
++
++                durationPromptLabel: i18nc("@label:spinbox Turn off keyboard backlight after X seconds", "Turn off keyboard bac&klight after:")
++                durationPromptAcceptsUnits: [DurationPromptDialog.Unit.Seconds, DurationPromptDialog.Unit.Minutes]
++
++                function translateSeconds(n, formatUnit = DurationPromptDialog.Unit.Seconds) {
++                    return formatUnit == DurationPromptDialog.Unit.Minutes
++                        ? translateMinutes(n / 60) : i18ncp("@option:combobox Turn off keyboard backlight", "%1 second", "%1 seconds", n);
++                }
++                function translateMinutes(n) { return i18ncp("@option:combobox Turn off keyboard backlight", "%1 minute", "%1 minutes", n); }
++
++                valueRole: "seconds"
++                textRole: "text"
++                unitOfValueRole: DurationPromptDialog.Unit.Seconds
++                durationPromptFromValue: 1
++                presetOptions: [
++                    { seconds: -1, text: i18nc("@option:combobox Turn off keyboard backlight", "Never") },
++                    { seconds: 5, text: translateSeconds(5), unit: DurationPromptDialog.Unit.Seconds },
++                    { seconds: 10, text: translateSeconds(10), unit: DurationPromptDialog.Unit.Seconds },
++                    { seconds: 30, text: translateSeconds(30), unit: DurationPromptDialog.Unit.Seconds },
++                    { seconds: 1 * 60, text: translateMinutes(1), unit: DurationPromptDialog.Unit.Minutes },
++                    { seconds: 5 * 60, text: translateMinutes(5), unit: DurationPromptDialog.Unit.Minutes },
++                    { seconds: -2, text: i18nc("@option:combobox Choose a custom value outside the list of preset values", "Custom…") },
++                ]
++                customRequesterValue: -2
++                configuredValue: root.profileSettings.turnOffKeyboardBacklightWhenIdle ? root.profileSettings.turnOffKeyboardBacklightIdleTimeoutSec : -1
++                configuredDisplayUnit: model[indexOfValue(configuredValue)]?.unit ?? DurationPromptDialog.Unit.Seconds
++
++                onRegularValueActivated: {
++                    root.profileSettings.turnOffKeyboardBacklightIdleTimeoutSec = currentValue;
++                    root.profileSettings.turnOffKeyboardBacklightWhenIdle = currentValue > 0;
++                }
++                onCustomDurationAccepted: {
++                    root.profileSettings.turnOffKeyboardBacklightIdleTimeoutSec = valueToUnit(
++                        customDuration.value, customDuration.unit, DurationPromptDialog.Unit.Seconds);
++                    root.profileSettings.turnOffKeyboardBacklightWhenIdle = customDuration.value > 0;
++                }
++
++                onConfiguredValueOptionMissing: {
++                    const unit = configuredValue % 60 === 0
++                        ? customDuration?.unit ?? DurationPromptDialog.Unit.Minutes
++                        : DurationPromptDialog.Unit.Seconds;
++
++                    customOptions = [{
++                        seconds: configuredValue,
++                        text: translateSeconds(configuredValue, unit),
++                        unit: unit,
++                    }];
++                    customDuration = null;
++                }
++
++                KCM.SettingStateBinding {
++                    configObject: root.profileSettings
++                    settingName: "TurnOffKeyboardBacklightIdleTimeoutSec"
++                }
++            }
++        }
+     }
+ 
+     Kirigami.FormGroup {
+

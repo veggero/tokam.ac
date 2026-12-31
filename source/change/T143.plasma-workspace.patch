@@ -1,0 +1,126 @@
+From 7becf2f4997bc94e64f73c9772b2caa502ec74c7 Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Tue, 29 Dec 2026 18:53:52 +0000
+Subject: [PATCH] systemdaskpassword: Watch the directory instead of checking it every second
+
+KDirWatch misses requests after the directory or a symlink in its place
+is replaced, so a timer woke kded up every second. Watch the directory
+and its parents, which also tell when it is replaced.
+---
+diff --git a/systemdaskpassword/askpasswordagent.cpp b/systemdaskpassword/askpasswordagent.cpp
+index 8ecad64c2bcf21721508e9c15e9e0412584000c2..cb97110ee5c033e8cd4c9f734ebd5d2d3d3cbbd6 100644
+--- a/systemdaskpassword/askpasswordagent.cpp
++++ b/systemdaskpassword/askpasswordagent.cpp
+@@ -7,7 +7,6 @@
+ #include "askpasswordagent.h"
+ #include "systemdaskpassword_debug.h"
+ 
+-#include <KDirWatch>
+ #include <KLocalizedString>
+ #include <KPasswordDialog>
+ #include <KPasswordLineEdit>
+@@ -15,6 +14,8 @@
+ #include <QChronoTimer>
+ #include <QDir>
+ #include <QFile>
++#include <QFileInfo>
++#include <QFileSystemWatcher>
+ #include <QScopeGuard>
+ #include <QSet>
+ #include <QSocketNotifier>
+@@ -112,19 +113,12 @@ static std::chrono::nanoseconds timeUntil(quint64 deadline)
+ AskPasswordAgent::AskPasswordAgent(const QString &directory, QObject *parent)
+     : QObject(parent)
+     , m_directory(directory)
+-    , m_watcher(new KDirWatch(this))
++    , m_watcher(new QFileSystemWatcher(this))
+ {
+     if (!QDir().mkpath(m_directory)) {
+         qCWarning(SystemdAskPassword) << "Failed to create ask-password directory:" << m_directory;
+     }
+-    connect(m_watcher, &KDirWatch::dirty, this, &AskPasswordAgent::scanDirectory, Qt::QueuedConnection);
+-    connect(m_watcher, &KDirWatch::created, this, &AskPasswordAgent::scanDirectory, Qt::QueuedConnection);
+-    connect(m_watcher, &KDirWatch::deleted, this, &AskPasswordAgent::scanDirectory, Qt::QueuedConnection);
+-    auto *timer = new QTimer(this);
+-    timer->setInterval(1s);
+-    // KDirWatch can miss requests after a symlink target changes while the old target still exists.
+-    connect(timer, &QTimer::timeout, this, &AskPasswordAgent::scanDirectory);
+-    timer->start();
++    connect(m_watcher, &QFileSystemWatcher::directoryChanged, this, &AskPasswordAgent::scanDirectory, Qt::QueuedConnection);
+     QTimer::singleShot(0, this, &AskPasswordAgent::scanDirectory);
+ }
+ 
+@@ -133,12 +127,29 @@ AskPasswordAgent::~AskPasswordAgent()
+     finishRequest();
+ }
+ 
++void AskPasswordAgent::watchDirectories()
++{
++    if (const auto directories = m_watcher->directories(); !directories.isEmpty()) {
++        m_watcher->removePaths(directories);
++    }
++    // The parents tell when the directory, a symlink in its place or its parent is replaced.
++    QFileInfo info(m_directory);
++    for (int i = 0; i < 3; ++i) {
++        if (info.isDir()) {
++            m_watcher->addPath(info.absoluteFilePath());
++        }
++        info.setFile(info.absolutePath());
++    }
++}
++
+ void AskPasswordAgent::scanDirectory()
+ {
+     struct stat identity;
+     if (!QDir().mkpath(m_directory) || stat(QFile::encodeName(m_directory).constData(), &identity) < 0) {
+         finishRequest();
+         m_seen.clear();
++        m_directoryIdentity = {};
++        watchDirectories();
+         return;
+     }
+     const FileIdentity directoryIdentity{identity.st_dev, identity.st_ino};
+@@ -147,8 +158,9 @@ void AskPasswordAgent::scanDirectory()
+         finishRequest();
+         m_seen.clear();
+         m_directoryIdentity = directoryIdentity;
+-        m_watcher->removeDir(m_directory);
+-        m_watcher->addDir(m_directory, KDirWatch::WatchFiles);
++        watchDirectories();
++        // The directory may have been replaced again before it was watched.
++        QTimer::singleShot(0, this, &AskPasswordAgent::scanDirectory);
+     }
+     // Requesters remove their files after receiving a response.
+     // Keeping completed requests in m_seen prevents another scan from displaying the same prompt.
+diff --git a/systemdaskpassword/askpasswordagent.h b/systemdaskpassword/askpasswordagent.h
+index 64192223596d447c4288171d35085aaae594da6e..41b42ef8ecfdbe42f6d04f52a7522c58c6a55b30 100644
+--- a/systemdaskpassword/askpasswordagent.h
++++ b/systemdaskpassword/askpasswordagent.h
+@@ -13,8 +13,8 @@
+ #include <sys/types.h>
+ #include <utility>
+ 
+-class KDirWatch;
+ class KPasswordDialog;
++class QFileSystemWatcher;
+ 
+ class AskPasswordAgent : public QObject
+ {
+@@ -27,6 +27,7 @@ public:
+ private:
+     using FileIdentity = std::pair<dev_t, ino_t>;
+ 
++    void watchDirectories();
+     void scanDirectory();
+     void processRequest(const QString &filePath);
+     void finishRequest();
+@@ -34,7 +35,7 @@ private:
+     int sendResponse(const QString &password, bool success);
+ 
+     QString m_directory;
+-    KDirWatch *m_watcher;
++    QFileSystemWatcher *m_watcher;
+     FileIdentity m_directoryIdentity{};
+     QHash<QString, FileIdentity> m_seen;
+     QString m_requestPath;
+

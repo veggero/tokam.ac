@@ -1,0 +1,164 @@
+From 2ba28690ecd31e58058fadf762a35f2f2bd64c11 Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Wed, 09 Dec 2026 17:09:55 +0000
+Subject: [PATCH] applets/weather: show later hourly forecast pages as calendar days
+
+Pages were 24-hour slices from the first forecast point, so when the data
+starts at the current hour the Thursday page mostly showed Friday. The
+first page still shows the next 24 hours, later ones a whole local day.
+
+BUG: 529045
+---
+diff --git a/applets/weather/qml/HourlyForecastGraph.qml b/applets/weather/qml/HourlyForecastGraph.qml
+index faff2685f13e0674b806a547570455576cb15354..11e277223a09dc5319fcf8e5fb1195f914578f31 100644
+--- a/applets/weather/qml/HourlyForecastGraph.qml
++++ b/applets/weather/qml/HourlyForecastGraph.qml
+@@ -27,9 +27,17 @@ ColumnLayout {
+ 
+     readonly property int dateTimeSection: WeatherData.FutureHoursPoints.Timestamp
+ 
+-    readonly property int hoursPerPage: root.futureHoursPoints?.hoursPerDay ?? 0
++    readonly property date firstDate: root.futureHoursPoints?.minDate ?? new Date()
+ 
+-    readonly property int currentIndex: hoursPerPage * currentPageIndex
++    readonly property date firstDayStart: {
++        const date = new Date(root.firstDate);
++        date.setHours(0, 0, 0, 0);
++        return date;
++    }
++
++    readonly property int currentIndex: firstIndexFrom(pageStart(currentPageIndex))
++
++    readonly property int hoursPerPage: firstIndexFrom(pageEnd(currentPageIndex)) - currentIndex
+ 
+     readonly property int horizontalLabelsCount: 5
+     readonly property int verticalLabelsCount: 4
+@@ -126,15 +134,38 @@ ColumnLayout {
+ 
+     spacing: 0
+ 
++    function dayStart(dayIndex) {
++        const date = new Date(root.firstDayStart);
++        date.setDate(date.getDate() + dayIndex);
++        return date;
++    }
++
++    // The first page shows the next 24 hours, the following pages one calendar day each.
++    function pageStart(pageIndex) {
++        return pageIndex === 0 ? root.firstDate : dayStart(pageIndex);
++    }
++
++    function pageEnd(pageIndex) {
++        return pageIndex === 0 ? new Date(root.firstDate.getTime() + 24 * 60 * 60 * 1000) : dayStart(pageIndex + 1);
++    }
++
++    function firstIndexFrom(date) {
++        if (!root.futureHoursPoints) {
++            return 0;
++        }
++        const count = root.futureHoursPoints.columnCount();
++        for (let i = 0; i < count; ++i) {
++            const timestamp = root.futureHoursPoints.data(root.futureHoursPoints.index(root.dateTimeSection, i), Qt.DisplayRole);
++            if (timestamp >= date) {
++                return i;
++            }
++        }
++        return count;
++    }
++
+     function scrollToIndex(dayIndex) {
+-        const totalSpan = forecastGraph.axisX.max - forecastGraph.axisX.min;
+-
+-        // Calculate the width of the visible window based on zoom level
+-        // (Zoom is totalDays, making the window exactly 1 day wide)
+-        const windowWidth = totalSpan / forecastGraph.axisX.zoom;
+-
+         // Shift left by dayIndex to bring subsequent days into the view window
+-        forecastGraph.axisX.pan = forecastGraph.axisX.pan - (currentPageIndex - dayIndex) * windowWidth;
++        forecastGraph.axisX.pan = forecastGraph.axisX.pan + (pageStart(dayIndex) - pageStart(currentPageIndex));
+ 
+         currentPageIndex = dayIndex;
+     }
+@@ -150,7 +181,7 @@ ColumnLayout {
+             const totalWidth = forecastGraph.axisX.max - forecastGraph.axisX.min;
+             const visibleWidth = forecastGraph.axisX.visualMax - forecastGraph.axisX.visualMin;
+             forecastGraph.axisX.pan = -(totalWidth - visibleWidth) / 2;
+-            const pointSpacing = visibleWidth / root.hoursPerPage;
++            const pointSpacing = visibleWidth / root.futureHoursPoints.hoursPerDay;
+             // Shift the viewport by half a point spacing so points from the
+             // next day are not partially visible at the right edge and the leftmost
+             // point is not clipped.
+@@ -248,7 +279,7 @@ ColumnLayout {
+ 
+                 metaData: root.metaData
+ 
+-                minDate: root.futureHoursPoints?.minDate ?? new Date()
++                minDate: root.firstDate
+ 
+                 // Use the end of the last day rather than futureHoursPoints.maxDate so each page displays a full day.
+                 // This also preserves the layout of the graph.
+@@ -256,22 +287,11 @@ ColumnLayout {
+                     if (!root.futureHoursPoints?.minDate) {
+                         return new Date();
+                     }
+-                    const maxDate = new Date(root.futureHoursPoints.minDate);
+-
+-                    // The UTC offset can change between minDate and maxDate due to daylight
+-                    // saving time. Compensate for this difference to keep the graph's date
+-                    // range aligned with the expected number of hours.
+-                    const minDateOffset = root.futureHoursPoints.minDate.getTimezoneOffset();
+-                    const maxDateOffset = root.futureHoursPoints.maxDate.getTimezoneOffset();
+-
+-                    const dstDifferenceHours = (minDateOffset - maxDateOffset) / 60;
+-
+-                    maxDate.setHours(maxDate.getHours() + root.futureHoursPoints.totalDays * 24 + dstDifferenceHours);
+-
+-                    return maxDate;
++                    return new Date(Math.max(root.pageEnd(0), root.dayStart(root.futureHoursPoints.totalDays)));
+                 }
+ 
+-                zoom: root.futureHoursPoints?.totalDays ?? 0
++                // Make the visible window exactly 24 hours wide
++                zoom: (maxDate - minDate) / (24 * 60 * 60 * 1000)
+ 
+                 invalidUnit: root.invalidUnit
+                 displayTemperatureUnit: root.displayTemperatureUnit
+diff --git a/applets/weather/qml/graph/ForecastGraph.qml b/applets/weather/qml/graph/ForecastGraph.qml
+index e8c9faccc1d16847e2ce950c6f53cd02adb6ba2d..edaefa4ee3913bdd579f452232f782511acd1ffe 100644
+--- a/applets/weather/qml/graph/ForecastGraph.qml
++++ b/applets/weather/qml/graph/ForecastGraph.qml
+@@ -26,7 +26,7 @@ Item {
+ 
+     property var currentPointValues: ({})
+ 
+-    property int zoom: 1
++    property real zoom: 1
+ 
+     property bool hovered: false
+ 
+diff --git a/applets/weather/weatherdata/futurehours.cpp b/applets/weather/weatherdata/futurehours.cpp
+index b6a3beb80ed348dc7108347a3b0071ecad4b73e6..73937971a5d6b7535c1de4d1c607c065f98c3c9c 100644
+--- a/applets/weather/weatherdata/futurehours.cpp
++++ b/applets/weather/weatherdata/futurehours.cpp
+@@ -216,7 +216,7 @@ int FutureHoursPoints::totalDays() const
+ 
+     int days = 1;
+ 
+-    QDateTime startDate = m_futureHours->data(m_futureHours->index(0), FutureHours::Timestamp).toDateTime();
++    const QDate startDay = m_futureHours->data(m_futureHours->index(0), FutureHours::Timestamp).toDateTime().toLocalTime().date();
+ 
+     for (int hourPosition = 1; hourPosition < m_futureHours->rowCount(); ++hourPosition) {
+         QDateTime date = m_futureHours->data(m_futureHours->index(hourPosition), FutureHours::Timestamp).toDateTime();
+@@ -225,10 +225,7 @@ int FutureHoursPoints::totalDays() const
+             break;
+         }
+ 
+-        if (date >= startDate.addDays(1)) {
+-            startDate = date;
+-            ++days;
+-        }
++        days = startDay.daysTo(date.toLocalTime().date()) + 1;
+     }
+ 
+     return days;
+

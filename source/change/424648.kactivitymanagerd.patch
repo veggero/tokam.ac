@@ -1,0 +1,182 @@
+From 2ebd0a57f9852f6bea92450e1c60122db9277e0c Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Fri, 25 Dec 2026 02:14:55 +0000
+Subject: [PATCH] Add a manual sort order for activities
+
+Activities had no fixed order: they were listed by name and switchers
+sorted them by last use. The manager now keeps an order per activity,
+lists and walks activities in it, and lets clients change it.
+
+BUG: 424648
+---
+diff --git a/src/service/Activities.cpp b/src/service/Activities.cpp
+index b4a7ec50867ee5877dc2230788ada3957d631097..5ee0b913f4c61c4b3735f1d553f757399b2c47f5 100644
+--- a/src/service/Activities.cpp
++++ b/src/service/Activities.cpp
+@@ -42,12 +42,15 @@ inline bool nameBasedOrdering(const ActivityInfo &info, const ActivityInfo &othe
+     return comp < 0 || (comp == 0 && info.id < other.id);
+ }
+ 
+-inline bool manualSortOrdering(const ActivityInfo *info, const ActivityInfo *other)
++inline bool sortOrderBasedOrdering(const ActivityInfo &info, const ActivityInfo &other)
+ {
+-    if (info->sortOrder != other->sortOrder) {
+-        return info->sortOrder < other->sortOrder;
++    // Activities without a position go after the ones that have one
++    const bool unset = info.sortOrder == ActivityInfo::UNSET_SORT_ORDER;
++    const bool otherUnset = other.sortOrder == ActivityInfo::UNSET_SORT_ORDER;
++    if (unset != otherUnset) {
++        return otherUnset;
+     }
+-    return nameBasedOrdering(*info, *other);
++    return info.sortOrder != other.sortOrder ? info.sortOrder < other.sortOrder : nameBasedOrdering(info, other);
+ }
+ }
+ 
+@@ -93,12 +96,20 @@ void Activities::Private::updateSortedActivityList()
+         a.append(q->ActivityInformation(activity));
+     }
+ 
+-    std::sort(a.begin(), a.end(), &nameBasedOrdering);
++    std::sort(a.begin(), a.end(), &sortOrderBasedOrdering);
+ 
+     QWriteLocker lock(&activitiesLock);
+     sortedActivities = a;
+ }
+ 
++void Activities::Private::writeSortOrder()
++{
++    for (int i = 0; i < sortedActivities.size(); ++i) {
++        sortedActivities[i].sortOrder = i;
++        activitySortOrderConfig().writeEntry(sortedActivities[i].id, i);
++    }
++}
++
+ void Activities::Private::loadLastActivity()
+ {
+     // This is called from constructor, no need for locking
+@@ -205,6 +216,7 @@ QString Activities::Private::addActivity(const QString &name)
+         activitiesCount = activities.size();
+     }
+ 
++    activitySortOrderConfig().writeEntry(activity, activitiesCount - 1);
+     q->SetActivityName(activity, name);
+ 
+     updateSortedActivityList();
+@@ -224,32 +236,15 @@ QString Activities::Private::addActivity(const QString &name)
+     return activity;
+ }
+ 
+-QList<ActivityInfo *> Activities::Private::createSortedActivitiesByOrder()
+-{
+-    QList<ActivityInfo *> sortedActivitiesByOrder;
+-    sortedActivitiesByOrder.reserve(sortedActivities.size());
+-
+-    for (auto &info : sortedActivities) {
+-        sortedActivitiesByOrder.append(&info);
+-    }
+-
+-    return sortedActivitiesByOrder;
+-}
+-
+-void Activities::Private::writeActivitiesSortOrder(const QList<ActivityInfo *> sortedActivitiesByOrder)
+-{
+-    for (int i = 0; i < sortedActivitiesByOrder.size(); i++) {
+-        sortedActivitiesByOrder[i]->sortOrder = i;
+-        activitySortOrderConfig().writeEntry(sortedActivitiesByOrder[i]->id, i);
+-    }
+-}
+-
+ void Activities::Private::reorderActivitiesByName()
+ {
+     {
+         QWriteLocker lock(&activitiesLock);
+-        auto sortedActivitiesByOrder = createSortedActivitiesByOrder();
+-        writeActivitiesSortOrder(sortedActivitiesByOrder);
++        for (auto &info : sortedActivities) {
++            info.name = activityName(info.id);
++        }
++        std::sort(sortedActivities.begin(), sortedActivities.end(), &nameBasedOrdering);
++        writeSortOrder();
+     }
+ 
+     Q_EMIT q->ActivitiesSortOrderChanged(sortedActivities);
+@@ -261,19 +256,13 @@ void Activities::Private::moveActivityInSortOrder(const QString &activity, int n
+     {
+         QWriteLocker lock(&activitiesLock);
+ 
+-        if (newPosition < 0 || newPosition >= activities.size()) {
++        const auto index = std::ranges::find(sortedActivities, activity, &ActivityInfo::id);
++        if (index == sortedActivities.end() || newPosition < 0 || newPosition >= sortedActivities.size()) {
+             return;
+         }
+ 
+-        auto sortedActivitiesByOrder = createSortedActivitiesByOrder();
+-        std::ranges::sort(sortedActivitiesByOrder, &manualSortOrdering);
+-
+-        auto index = std::ranges::find(sortedActivitiesByOrder, activity, &ActivityInfo::id);
+-
+-        if (index != std::ranges::end(sortedActivitiesByOrder)) {
+-            sortedActivitiesByOrder.move(std::ranges::distance(sortedActivitiesByOrder.begin(), index), newPosition);
+-            writeActivitiesSortOrder(sortedActivitiesByOrder);
+-        }
++        sortedActivities.move(std::distance(sortedActivities.begin(), index), newPosition);
++        writeSortOrder();
+     }
+ 
+     Q_EMIT q->ActivitiesSortOrderChanged(sortedActivities);
+@@ -315,6 +304,8 @@ void Activities::Private::removeActivity(const QString &activity)
+                 break;
+             }
+         }
++
++        writeSortOrder();
+     }
+ 
+     activityNameConfig().deleteEntry(activity);
+@@ -322,14 +313,6 @@ void Activities::Private::removeActivity(const QString &activity)
+     activityIconConfig().deleteEntry(activity);
+     activitySortOrderConfig().deleteEntry(activity);
+ 
+-    // Update sortOrder of activities
+-    {
+-        QWriteLocker lock(&activitiesLock);
+-        auto sortedActivitiesByOrder = createSortedActivitiesByOrder();
+-        std::ranges::sort(sortedActivitiesByOrder, &manualSortOrdering);
+-        writeActivitiesSortOrder(sortedActivitiesByOrder);
+-    }
+-
+     QMetaObject::invokeMethod(q, "ActivityRemoved", Qt::QueuedConnection, Q_ARG(QString, activity));
+ 
+     QMetaObject::invokeMethod(this, "configSync", Qt::QueuedConnection);
+@@ -384,6 +367,15 @@ Activities::Activities(QObject *parent)
+     d->configSyncTimer.setSingleShot(true);
+ 
+     d->updateSortedActivityList();
++
++    // Activities created before manual sorting existed have no sort order yet
++    if (std::ranges::any_of(d->sortedActivities, [](const ActivityInfo &info) {
++            return info.sortOrder == ActivityInfo::UNSET_SORT_ORDER;
++        })) {
++        d->writeSortOrder();
++        d->scheduleConfigSync();
++    }
++
+     // Loading the last used activity, if possible
+     d->loadLastActivity();
+ }
+diff --git a/src/service/Activities_p.h b/src/service/Activities_p.h
+index bf10ee9f1f9232b94deba9e56d8f552bc0986a52..8cadc9504b6a0268c795eaaa12a30781bafff4fb 100644
+--- a/src/service/Activities_p.h
++++ b/src/service/Activities_p.h
+@@ -38,8 +38,7 @@ public Q_SLOTS:
+     void updateSortedActivityList();
+ 
+ public:
+-    QList<ActivityInfo *> createSortedActivitiesByOrder();
+-    void writeActivitiesSortOrder(const QList<ActivityInfo *> sortedActivitiesByOrder);
++    void writeSortOrder();
+     void moveActivityInSortOrder(const QString &activity, int newPosition);
+     void reorderActivitiesByName();
+ 
+

@@ -1,0 +1,849 @@
+From 1177bdaaf7427fe0780a1e8a63efd9f5235fc278 Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Fri, 25 Dec 2026 20:29:15 +0000
+Subject: [PATCH] Let a style have settings
+
+A style can declare numbers in its metadata, each with a range, a default
+and names to show. The style sheets get them as variables. The platform
+plugin has the values of the user, which for Plasma are in kdeglobals, and
+the style is loaded again in every program once they change.
+---
+diff --git a/autotests/TestStylePackage.cpp b/autotests/TestStylePackage.cpp
+index f53e34710cdc607a5609477f2c592ad65adba55c..14101c285e980bc812ff99090cec7e5ca971c72d 100644
+--- a/autotests/TestStylePackage.cpp
++++ b/autotests/TestStylePackage.cpp
+@@ -69,6 +69,22 @@ private Q_SLOTS:
+         QCOMPARE(package.authors(), (QStringList{u"Test Author 1"_s, u"Test Author 2"_s}));
+     }
+ 
++    void testSettings()
++    {
++        QTest::ignoreMessage(QtWarningMsg, QRegularExpression(u"^Ignoring an invalid setting"_s));
++        auto package = makePackage(u"ValidTestStyle");
++
++        const auto settings = package.settings();
++        QCOMPARE(settings.size(), 1);
++        QCOMPARE(settings.first().id, u"size"_s);
++        QCOMPARE(settings.first().name, u"Size"_s);
++
++        using Values = QMap<QString, double>;
++        QCOMPARE(package.settingValues(), (Values{{u"size"_s, 2.0}}));
++        QCOMPARE(package.settingValues({{u"size"_s, 9.0}, {u"unknown"_s, 1.0}}), (Values{{u"size"_s, 5.0}}));
++        QCOMPARE(package.load({{u"size"_s, 3.0}})->settings(), (Values{{u"size"_s, 3.0}}));
++    }
++
+     void testLoad()
+     {
+         auto package = makePackage(u"ValidTestStyle");
+diff --git a/autotests/TestStylePackageData/ValidTestStyle/metadata.json b/autotests/TestStylePackageData/ValidTestStyle/metadata.json
+index 2b6dddf076a159f2964ad16d1cfd5cdd78ec3139..a8059f63c1b48f712148debd6b170907b1422e01 100644
+--- a/autotests/TestStylePackageData/ValidTestStyle/metadata.json
++++ b/autotests/TestStylePackageData/ValidTestStyle/metadata.json
+@@ -7,5 +7,18 @@
+     "authors": [
+         "Test Author 1",
+         "Test Author 2"
++    ],
++    "settings": [
++        {
++            "id": "size",
++            "name": "Size",
++            "minimum": 1,
++            "maximum": 5,
++            "default": 2
++        },
++        {
++            "id": "without-a-range",
++            "name": "Invalid"
++        }
+     ]
+ }
+diff --git a/autotests/input/TestCssLoader.cpp b/autotests/input/TestCssLoader.cpp
+index 4c2e89bf72c07c599ca0bff98b96a031ff749983..9ebac7d73f5ae4f8adadd57f5d627b28983467ab 100644
+--- a/autotests/input/TestCssLoader.cpp
++++ b/autotests/input/TestCssLoader.cpp
+@@ -23,7 +23,7 @@ class TestCssLoader : public QObject
+ private:
+     // Load a style that has "test { <declarations> }" as its only contents and
+     // return the properties of that rule.
+-    StylePropertyGroup *load(const QByteArray &declarations, const QByteArray &variables = {})
++    StylePropertyGroup *load(const QByteArray &declarations, const QByteArray &variables = {}, const QMap<QString, double> &settings = {})
+     {
+         ++m_styleCount;
+         const QString path = m_directory.filePath(u"style%1"_s.arg(m_styleCount));
+@@ -39,6 +39,7 @@ private:
+         file.close();
+ 
+         m_style = Style::create(path.toStdString(), std::make_unique<CssLoader>());
++        m_style->setSettings(settings);
+         if (!m_style->load()) {
+             return nullptr;
+         }
+@@ -266,6 +267,14 @@ private Q_SLOTS:
+         QVERIFY(m_style->hasErrors());
+     }
+ 
++    void testSettings()
++    {
++        QTest::failOnWarning();
++        const auto properties = load("width: calc(2px * var(--size));", {}, {{u"size"_s, 3.0}});
++        QVERIFY(properties && properties->layout());
++        QCOMPARE(properties->layout()->width(), 6.0);
++    }
++
+     void testColors_data()
+     {
+         QTest::addColumn<QByteArray>("value");
+diff --git a/doc/working-with-styles.qdoc b/doc/working-with-styles.qdoc
+index 6d1fa0ba5ee7d0069b089465393272c3347f181a..0148d0639acc09f3da0c92b9e9ea64c30e304cfb 100644
+--- a/doc/working-with-styles.qdoc
++++ b/doc/working-with-styles.qdoc
+@@ -58,6 +58,37 @@ can reference them from your CSS file as relative URLs like
+ To find out more about how to write CSS for a Union style, please refer to
+ the \l{css-styling-applications.html}{Styling Applications with CSS} page.
+ 
++\section1 Settings of a Style
++
++A style can have settings, like how round its corners are, which the user can
++change on the style selection page of the system. They are numbers, and
++\c{metadata.json} describes them:
++
++\code
++"settings": [
++    {
++        "id": "corner-radius",
++        "name": "Corners",
++        "name[it]": "Angoli",
++        "minimum-name": "Square",
++        "maximum-name": "Round",
++        "minimum": 0,
++        "maximum": 16,
++        "step-size": 1,
++        "default": 9
++    }
++]
++\endcode
++
++In the CSS of the style, the value is a variable with the ID as its name.
++\c{calc()}, \c{min()} and \c{max()} make lengths and other values of it:
++
++\code
++button {
++    border-radius: calc(1px * var(--corner-radius));
++}
++\endcode
++
+ \section1 Installing, Uninstalling and Updating Styles
+ 
+ After creating a style, you will need to install it for Union to be able to use
+diff --git a/src/ElementQuery.cpp b/src/ElementQuery.cpp
+index 519a84e6970c54e7d1af939d4c6e153c5baf5608..c9eab2f5d81d64c3f25ddb19444957125d37eb09 100644
+--- a/src/ElementQuery.cpp
++++ b/src/ElementQuery.cpp
+@@ -5,6 +5,7 @@
+ 
+ #include "LruCache.h"
+ #include "Style.h"
++#include "Style_p.h"
+ 
+ #include "union_query_logging.h"
+ 
+@@ -127,7 +128,7 @@ bool ElementQuery::execute()
+ 
+     qCInfo(UNION_QUERY) << "Trying to match" << d->elements;
+ 
+-    auto cacheKey = elementListCacheKey(d->elements, QHashSeed::globalSeed(), {qHash(d->style.get())});
++    auto cacheKey = elementListCacheKey(d->elements, QHashSeed::globalSeed(), {std::size_t(d->style->d->serial)});
+     if (auto cached = ElementQueryPrivate::s_matchesCache.value(cacheKey); cached) {
+         qCInfo(UNION_QUERY) << "Matched from cache";
+         d->properties = cached.value();
+diff --git a/src/PlatformPlugin.cpp b/src/PlatformPlugin.cpp
+index beb7432ab97b5e8caa890ad4ff54fef4a5f45979..50d9f90ed2ae14d57d804f4ae50d0c83ec79cdc1 100644
+--- a/src/PlatformPlugin.cpp
++++ b/src/PlatformPlugin.cpp
+@@ -23,6 +23,11 @@ PlatformPlugin::PlatformPlugin(QObject *parent)
+ {
+ }
+ 
++QMap<QString, double> PlatformPlugin::styleSettings([[maybe_unused]] const QString &styleId)
++{
++    return {};
++}
++
+ QList<std::filesystem::path> Union::PlatformPlugin::stylePackagePaths()
+ {
+     const auto paths = QStandardPaths::locateAll(QStandardPaths::GenericDataLocation, u"union/styles"_s, QStandardPaths::LocateDirectory);
+diff --git a/src/PlatformPlugin.h b/src/PlatformPlugin.h
+index 3aea0a631e5ee9f4f7593576e91098c6bbccd8ae..fea38ebab6e6649e4372140afdffb10fd4cf8833 100644
+--- a/src/PlatformPlugin.h
++++ b/src/PlatformPlugin.h
+@@ -6,6 +6,7 @@
+ #include <optional>
+ 
+ #include <QImage>
++#include <QMap>
+ #include <QMarginsF>
+ #include <QWindow>
+ 
+@@ -38,6 +39,15 @@ public:
+      * Returns the platform's default style name.
+      */
+     virtual QString defaultStyleName() = 0;
++    /*!
++     * Returns the settings of the style with the ID \a styleId that the user changed, by their ID.
++     *
++     * The platform should call sendDefaultStyleChangedEvent() if they change, after StyleRegistry::reloadStyle(). By
++     * default this returns nothing, so that all settings have their default values.
++     *
++     * \sa StylePackage::settings()
++     */
++    virtual QMap<QString, double> styleSettings(const QString &styleId);
+     /*!
+      * Returns the list of directories that should be searched for style packages.
+      *
+diff --git a/src/Style.cpp b/src/Style.cpp
+index d7ce7ca8952df0780c30493ad7d67dfc78074254..b5d7da1101a129bbebfd44d577d22068edb0d3e5 100644
+--- a/src/Style.cpp
++++ b/src/Style.cpp
+@@ -170,6 +170,16 @@ StyleLoader *Style::loader() const
+     return d->loader.get();
+ }
+ 
++QMap<QString, double> Style::settings() const
++{
++    return d->settings;
++}
++
++void Style::setSettings(const QMap<QString, double> &newSettings)
++{
++    d->settings = newSettings;
++}
++
+ bool Style::load()
+ {
+     Q_ASSERT_X(d->loader, "Union::Style", "Style requires a StyleLoader instance to function");
+diff --git a/src/Style.h b/src/Style.h
+index e09b43bdb4b7a7f1fd9a79b33e88c5cb68fa44e3..9feccce51c424963a576269e91f7347a5ceb4cf6 100644
+--- a/src/Style.h
++++ b/src/Style.h
+@@ -6,6 +6,7 @@
+ #include <filesystem>
+ #include <memory>
+ 
++#include <QMap>
+ #include <QObject>
+ 
+ #include "Element.h"
+@@ -73,6 +74,20 @@ public:
+      */
+     StyleLoader *loader() const;
+ 
++    /*!
++     * Returns the values of the settings of the style by their ID.
++     *
++     * \sa StylePackage::settings()
++     */
++    QMap<QString, double> settings() const;
++    /*!
++     * Set the values of the settings of the style.
++     *
++     * They are used by the loader, so this has no effect on a style that is
++     * loaded already.
++     */
++    void setSettings(const QMap<QString, double> &newSettings);
++
+     /*!
+      * Load the style.
+      *
+@@ -142,6 +157,7 @@ public:
+ private:
+     friend class StyleRegistry;
+     friend class StyleRegistryPrivate;
++    friend class ElementQuery;
+ 
+     const std::unique_ptr<StylePrivate> d;
+ };
+diff --git a/src/StyleCache.cpp b/src/StyleCache.cpp
+index 343414beed8329daa0f41226f8aa25ecd93890bc..8272bbe95919e6faa46d6e49d2482ba715c790eb 100644
+--- a/src/StyleCache.cpp
++++ b/src/StyleCache.cpp
+@@ -26,7 +26,7 @@ static constexpr quint64 CacheMagic = 0x23'55'4E'49'4F'55'43'46;
+ // way the cache is structured. We include a hash of the properties.yml file
+ // that is used to generate the data model so changes to that file do not need
+ // to bump the cache version.
+-static constexpr uint32_t CacheVersion = 16;
++static constexpr uint32_t CacheVersion = 17;
+ 
+ class StyleCache::Private
+ {
+@@ -61,7 +61,7 @@ bool StyleCache::hasEntry(const fs::path &path) const
+     return fs::exists(d->cachePath(path));
+ }
+ 
+-std::unique_ptr<StylePrivate> StyleCache::load(const fs::path &path) const
++std::unique_ptr<StylePrivate> StyleCache::load(const fs::path &path, const QMap<QString, double> &settings) const
+ {
+     if (!enabled()) {
+         qCDebug(UNION_GENERAL) << "Ignoring cache for style" << path.string() << "because caching has been disabled";
+@@ -121,6 +121,13 @@ std::unique_ptr<StylePrivate> StyleCache::load(const fs::path &path) const
+     }
+ 
+     auto result = std::make_unique<StylePrivate>();
++    reader >> result->settings;
++
++    if (result->settings != settings) {
++        qCDebug(UNION_GENERAL) << "Ignoring cache for style" << path.string() << "settings mismatch";
++        return nullptr;
++    }
++
+     reader >> result->path;
+ 
+     if (result->path != path) {
+@@ -201,6 +208,7 @@ bool Union::StyleCache::save(const StylePrivate *style) const
+     writer << Properties::StylePropertyGroup::dataModelHash();
+     writer << QGuiApplication::font().toString();
+ 
++    writer << style->settings;
+     writer << style->path;
+ 
+     writer << style->cachePaths;
+diff --git a/src/StyleCache_p.h b/src/StyleCache_p.h
+index 5e2c7d834b95ee548a5d9cf041e2cf56f4fe2bea..3c0a7f4bbf5303ea0405cff73b7dd05300d6960c 100644
+--- a/src/StyleCache_p.h
++++ b/src/StyleCache_p.h
+@@ -48,8 +48,8 @@ public:
+     // This will return nullptr when the cached data cannot be loaded. Cached
+     // data may not be loaded for a number of reasons, including changes to the
+     // underlying style files as well as changes to the code or structure of
+-    // cache files.
+-    std::unique_ptr<StylePrivate> load(const std::filesystem::path &path) const;
++    // cache files. It also needs to be created with the same settings.
++    std::unique_ptr<StylePrivate> load(const std::filesystem::path &path, const QMap<QString, double> &settings = {}) const;
+ 
+     // Save the style data to a cache file.
+     //
+diff --git a/src/StylePackage.cpp b/src/StylePackage.cpp
+index 7d8df8bb33f924055ad38ed0c24b7b4b13ec1271..9d75d3be2830db60d9271a2e1e381e68c84f3d0e 100644
+--- a/src/StylePackage.cpp
++++ b/src/StylePackage.cpp
+@@ -3,8 +3,14 @@
+ 
+ #include "StylePackage.h"
+ 
++#include <algorithm>
++#include <optional>
++
+ #include <QFile>
+ #include <QJsonArray>
++#include <QJsonDocument>
++#include <QJsonObject>
++#include <QLocale>
+ 
+ #include "InputPlugin.h"
+ #include "Style.h"
+@@ -23,6 +29,7 @@ struct StyleMetaData {
+     QString license;
+     QUrl url;
+     QStringList authors;
++    QList<StyleSetting> settings;
+     bool hidden = false;
+ };
+ 
+@@ -35,6 +42,31 @@ QString localizedValue(const QHash<QString, QString> &values)
+     return values.value(u"en_US"_s);
+ }
+ 
++// Finds "key[locale]", or "key" if there is no translation.
++static QString localizedValue(const QJsonObject &object, const QString &key)
++{
++    const auto localized = object.value(key + u'[' + QLocale{}.name() + u']');
++    return (localized.isString() ? localized : object.value(key)).toString();
++}
++
++static std::optional<StyleSetting> toStyleSetting(const QJsonObject &object)
++{
++    StyleSetting setting{
++        .id = object.value(u"id").toString(),
++        .name = localizedValue(object, u"name"_s),
++        .minimumName = localizedValue(object, u"minimum-name"_s),
++        .maximumName = localizedValue(object, u"maximum-name"_s),
++        .minimum = object.value(u"minimum").toDouble(),
++        .maximum = object.value(u"maximum").toDouble(),
++        .stepSize = object.value(u"step-size").toDouble(),
++        .defaultValue = object.value(u"default").toDouble(),
++    };
++    if (setting.id.isEmpty() || setting.minimum >= setting.maximum || setting.defaultValue < setting.minimum || setting.defaultValue > setting.maximum) {
++        return std::nullopt;
++    }
++    return setting;
++}
++
+ class UNION_NO_EXPORT StylePackage::Private
+ {
+ public:
+@@ -183,6 +215,27 @@ QStringList StylePackage::authors() const
+     return {};
+ }
+ 
++QList<StyleSetting> StylePackage::settings() const
++{
++    loadMetadata();
++
++    if (d->metaData) {
++        return d->metaData->settings;
++    }
++
++    return {};
++}
++
++QMap<QString, double> StylePackage::settingValues(const QMap<QString, double> &changedValues) const
++{
++    QMap<QString, double> result;
++    const auto available = settings();
++    for (const auto &setting : available) {
++        result.insert(setting.id, std::clamp(changedValues.value(setting.id, setting.defaultValue), setting.minimum, setting.maximum));
++    }
++    return result;
++}
++
+ bool StylePackage::isHidden() const
+ {
+     loadMetadata();
+@@ -212,7 +265,7 @@ StylePackage::Error StylePackage::error() const
+     return d->error;
+ }
+ 
+-Style::Ptr StylePackage::load()
++Style::Ptr StylePackage::load(const QMap<QString, double> &changedSettings)
+ {
+     if (!isValid()) {
+         return nullptr;
+@@ -225,7 +278,11 @@ Style::Ptr StylePackage::load()
+         return nullptr;
+     }
+ 
+-    return inputPlugin->createStyle(*this);
++    auto style = inputPlugin->createStyle(*this);
++    if (style) {
++        style->setSettings(settingValues(changedSettings));
++    }
++    return style;
+ }
+ 
+ void StylePackage::validate() const
+@@ -319,6 +376,15 @@ void StylePackage::loadMetadata() const
+             std::ranges::transform(authors, std::back_inserter(metaData.authors), [](const QJsonValue &value) {
+                 return value.toString();
+             });
++        } else if (keyString == u"settings") {
++            const auto settings = value.toArray();
++            for (const auto &object : settings) {
++                if (const auto setting = toStyleSetting(object.toObject())) {
++                    metaData.settings.append(*setting);
++                } else {
++                    qCWarning(UNION_GENERAL) << "Ignoring an invalid setting in the metadata of package" << d->path.string();
++                }
++            }
+         }
+     }
+ 
+diff --git a/src/StylePackage.h b/src/StylePackage.h
+index 0a826323a324b8cf5cc7c7bbed7c3d64dfc1f487..479b929fa4dd4134222583d38a9e3d014ca7ee8b 100644
+--- a/src/StylePackage.h
++++ b/src/StylePackage.h
+@@ -5,6 +5,8 @@
+ 
+ #include <filesystem>
+ 
++#include <QList>
++#include <QMap>
+ #include <QObject>
+ 
+ #include "union_export.h"
+@@ -14,6 +16,31 @@ namespace Union
+ class InputPlugin;
+ class Style;
+ 
++/*!
++ * Something about a style that can be changed by the user, like how round its corners are.
++ *
++ * Settings are numbers. They are described by the metadata of a style package, and the input decides what to do with
++ * the value: a CSS style can use it as a variable with the ID of the setting as its name.
++ */
++struct UNION_EXPORT StyleSetting {
++    QString id;
++    /*!
++     * What to call the setting, in the language of the user.
++     */
++    QString name;
++    /*!
++     * What the lowest and the highest value mean, in the language of the user.
++     */
++    QString minimumName;
++    QString maximumName;
++    double minimum = 0.0;
++    double maximum = 1.0;
++    double stepSize = 0.0;
++    double defaultValue = 0.0;
++
++    bool operator==(const StyleSetting &other) const = default;
++};
++
+ /*!
+  * A bundle of assets that represent a style.
+  *
+@@ -98,6 +125,17 @@ public:
+      * This is just a list of author names.
+      */
+     QStringList authors() const;
++    /*!
++     * Returns what the user can change about this style, in the order in which it should be shown.
++     */
++    QList<StyleSetting> settings() const;
++    /*!
++     * Returns the values of all settings by their ID.
++     *
++     * Settings that are not in \a changedValues have their default value. Values that are out of range are limited to
++     * it, and those of unknown settings are ignored.
++     */
++    QMap<QString, double> settingValues(const QMap<QString, double> &changedValues = {}) const;
+     /*!
+      * Returns if this package should be shown in listings of packages.
+      */
+@@ -120,8 +158,10 @@ public:
+     Error error() const;
+     /*!
+      * Load the package fully and use it to create a new Style instance.
++     *
++     * The settings of the style have their default values, except for those in \a changedSettings.
+      */
+-    std::shared_ptr<Style> load();
++    std::shared_ptr<Style> load(const QMap<QString, double> &changedSettings = {});
+ 
+ private:
+     void validate() const;
+diff --git a/src/StyleRegistry.cpp b/src/StyleRegistry.cpp
+index 06a5f8d66ac4c6c32d08a1ed9c96934a45965153..d65d1bbfd49ed846bdb48e4a46fbf9439416a3b0 100644
+--- a/src/StyleRegistry.cpp
++++ b/src/StyleRegistry.cpp
+@@ -185,8 +185,9 @@ std::shared_ptr<Style> StyleRegistry::style(const QString &styleId)
+         return nullptr;
+     }
+ 
++    const auto changedSettings = platform()->styleSettings(styleId);
+     if (d->styleCache->hasEntry(stylePackage.path())) {
+-        if (auto data = d->styleCache->load(stylePackage.path()); data) {
++        if (auto data = d->styleCache->load(stylePackage.path(), stylePackage.settingValues(changedSettings)); data) {
+             auto style = std::make_shared<Style>(std::move(data));
+             qCDebug(UNION_GENERAL) << "Loaded style" << styleId << "from cached data";
+             d->styles.insert(stylePackage.path(), style);
+@@ -194,7 +195,7 @@ std::shared_ptr<Style> StyleRegistry::style(const QString &styleId)
+         }
+     }
+ 
+-    auto style = stylePackage.load();
++    auto style = stylePackage.load(changedSettings);
+     if (!style) {
+         qCWarning(UNION_GENERAL) << "Style" << styleId << "failed to load";
+         return nullptr;
+@@ -210,6 +211,27 @@ std::shared_ptr<Style> StyleRegistry::style(const QString &styleId)
+     return style;
+ }
+ 
++void StyleRegistry::reloadStyle(const QString &styleId)
++{
++    auto itr = std::ranges::find_if(d->styles, [&styleId](const Style::Ptr &style) {
++        return style->id() == styleId;
++    });
++    if (itr == d->styles.end()) {
++        return;
++    }
++
++    const auto path = itr.key();
++    const auto current = d->styles.take(path);
++    if (const auto reloaded = style(styleId)) {
++        // Everything that uses the style has a pointer to it.
++        std::swap(*current->d, *reloaded->d);
++    }
++    d->styles.insert(path, current);
++
++    StyleChangedEvent event;
++    QCoreApplication::sendEvent(current.get(), &event);
++}
++
+ void Union::StyleRegistry::addStyle(const std::shared_ptr<Style> &style)
+ {
+     if (d->styles.contains(style->path())) {
+diff --git a/src/StyleRegistry.h b/src/StyleRegistry.h
+index 41fc6c7b70c8ec930b7e5cc1da59bc7d1938ae21..537f314b28c68e00c83c879b143130332a3fdbbb 100644
+--- a/src/StyleRegistry.h
++++ b/src/StyleRegistry.h
+@@ -67,6 +67,16 @@ public:
+      */
+     std::shared_ptr<Style> style(const QString &styleId);
+ 
++    /*!
++     * Load a style again because its settings changed.
++     *
++     * Instances of it stay valid. If the style is not loaded yet, this does
++     * nothing.
++     *
++     * \a styleId The ID of the style.
++     */
++    void reloadStyle(const QString &styleId);
++
+     /*!
+      * Programatically add a style to the registry.
+      *
+diff --git a/src/Style_p.h b/src/Style_p.h
+index a2cdccccb62e79c09fbddb47d87061569a3722a8..42b35c61f42cc98252fa6c4e70db5c24073830e5 100644
+--- a/src/Style_p.h
++++ b/src/Style_p.h
+@@ -3,11 +3,13 @@
+ 
+ #pragma once
+ 
++#include <atomic>
+ #include <filesystem>
+ #include <optional>
+ 
+ #include <QHash>
+ #include <QList>
++#include <QMap>
+ #include <QString>
+ 
+ #include "Element.h"
+@@ -23,6 +25,10 @@ public:
+     std::unique_ptr<StyleLoader> loader;
+ 
+     std::filesystem::path path;
++    QMap<QString, double> settings;
++
++    // Other than the address, this is never used again for another style.
++    quint64 serial = nextSerial++;
+ 
+     bool modified = false;
+     bool hasErrors = false;
+@@ -50,6 +56,9 @@ public:
+ 
+     void updateRuleIndex();
+     QList<qsizetype> rulesForElement(const Element *element) const;
++
++private:
++    inline static std::atomic<quint64> nextSerial = 0;
+ };
+ 
+ }
+diff --git a/src/input/css/CssLoader.cpp b/src/input/css/CssLoader.cpp
+index 8b527fdc3a42c985c7cfdaece2e0a9503a5ccaec..9ca72b4fc4045312cb16f6fc78fedb1be03fbff4 100644
+--- a/src/input/css/CssLoader.cpp
++++ b/src/input/css/CssLoader.cpp
+@@ -3,6 +3,7 @@
+ 
+ #include "CssLoader.h"
+ 
++#include <format>
+ #include <span>
+ 
+ #include <QFile>
+@@ -270,6 +271,17 @@ bool CssLoader::load(Style::Ptr style)
+     auto defaultsPath =
+         fs::path(QStandardPaths::locate(QStandardPaths::GenericDataLocation, u"union/css/defaults/default.css"_s, QStandardPaths::LocateFile).toStdString());
+     styleSheet.import(defaultsPath);
++
++    // The rules of the style can use the settings as variables.
++    std::string variables;
++    const auto settings = style->settings();
++    for (const auto &[id, value] : settings.asKeyValueRange()) {
++        variables += std::format("--{}: {};", id.toStdString(), value);
++    }
++    if (!variables.empty()) {
++        styleSheet.parseString(":root {" + variables + "}");
++    }
++
+     styleSheet.parse();
+ 
+     const auto paths = styleSheet.paths();
+diff --git a/src/output/kirigami/Units.cpp b/src/output/kirigami/Units.cpp
+index dda83ebccf6e74bfb44679aa1add4e2e120e2ba3..8b005cbfa434e35e4e0118714807629aa94fbd1d 100644
+--- a/src/output/kirigami/Units.cpp
++++ b/src/output/kirigami/Units.cpp
+@@ -13,15 +13,23 @@ using namespace Qt::StringLiterals;
+ Units::Units(QObject *parent)
+     : Kirigami::Platform::Units(parent)
+ {
+-    setCornerRadius();
++    updateFromStyle();
+ 
+     auto platform = Union::StyleRegistry::instance()->platform();
++    platform->installEventFilter(this);
+     connect(platform.get(), &Union::PlatformPlugin::animationSpeedMultiplierChanged, this, &Units::setAnimationSpeeds);
+     setAnimationSpeeds();
+ }
+ 
+-// Controls that draw their own corners use this, like bread crumbs and segmented controls.
+-void Units::setCornerRadius()
++bool Units::eventFilter(QObject *watched, QEvent *event)
++{
++    if (event->type() == Union::DefaultStyleChangedEvent::s_type) {
++        updateFromStyle();
++    }
++    return Kirigami::Platform::Units::eventFilter(watched, event);
++}
++
++void Units::updateFromStyle()
+ {
+     const auto registry = Union::StyleRegistry::instance();
+     registry->load();
+@@ -34,7 +42,18 @@ void Units::setCornerRadius()
+     units->setType(u"Units"_s);
+     Union::ElementQuery query{style};
+     query.setElements({units});
+-    const auto corners = query.execute() ? query.properties()->corners() : nullptr;
++    const auto properties = query.execute() ? query.properties() : nullptr;
++
++    // What applications lay out themselves is as dense as the controls. The default sizes are 4, 6 and 8.
++    if (const auto layout = properties ? properties->layout() : nullptr; layout && layout->spacing()) {
++        const auto spacing = *layout->spacing();
++        setSmallSpacing(qRound(spacing / 2));
++        setMediumSpacing(qRound(spacing * 3 / 4));
++        setLargeSpacing(qRound(spacing));
++    }
++
++    // Controls that draw their own corners use this, like bread crumbs and segmented controls.
++    const auto corners = properties ? properties->corners() : nullptr;
+     const auto corner = corners ? corners->topLeft() : nullptr;
+     if (const auto radius = corner ? corner->radius() : std::nullopt) {
+         setcornerRadius(*radius);
+diff --git a/src/output/kirigami/Units.h b/src/output/kirigami/Units.h
+index 69f9cbac98fa9eeffbf963c9c1836f916fa6bc22..55460f2cd9a0f8a376a2748ad9a5329f7d207aef 100644
+--- a/src/output/kirigami/Units.h
++++ b/src/output/kirigami/Units.h
+@@ -11,7 +11,10 @@ class Units : public Kirigami::Platform::Units
+ public:
+     explicit Units(QObject *parent = nullptr);
+ 
++protected:
++    bool eventFilter(QObject *watched, QEvent *event) override;
++
+ private:
+     void setAnimationSpeeds();
+-    void setCornerRadius();
++    void updateFromStyle();
+ };
+diff --git a/src/output/qtquick/plugin/QuickElement.cpp b/src/output/qtquick/plugin/QuickElement.cpp
+index 156a0275312b20c3c243daa23aa922f8f71893ed..c444f509047ced37c7d03f8f5b38e40777746530 100644
+--- a/src/output/qtquick/plugin/QuickElement.cpp
++++ b/src/output/qtquick/plugin/QuickElement.cpp
+@@ -523,7 +523,11 @@ bool QuickElement::eventFilter(QObject *watched, QEvent *event)
+     }
+ 
+     if (event->type() == DefaultStyleChangedEvent::s_type) {
+-        if (m_styleId.isEmpty() && !attachedParent()) {
++        if (!m_styleId.isEmpty()) {
++            // Not the default style, but its settings can change as well.
++            setStyle(m_style);
++            update();
++        } else if (!attachedParent()) {
+             setStyle(StyleRegistry::instance()->defaultStyle());
+             update();
+         }
+diff --git a/src/output/qtwidgets/UnionStyle.cpp b/src/output/qtwidgets/UnionStyle.cpp
+index 978d61d0b91f5716c96131688fd29240e4816de8..d02906e3e4e8d1888d01dd6d59b85147fa59e19c 100644
+--- a/src/output/qtwidgets/UnionStyle.cpp
++++ b/src/output/qtwidgets/UnionStyle.cpp
+@@ -19,6 +19,7 @@
+ #include <QMenu>
+ #include <QScrollBar>
+ #include <QStackedWidget>
++#include <QStyleFactory>
+ #include <QWindow>
+ 
+ #include <StyleRegistry.h>
+@@ -104,6 +105,7 @@ UnionStyle::UnionStyle()
+ {
+     qApp->installEventFilter(this);
+     Union::StyleRegistry::instance()->load();
++    Union::StyleRegistry::instance()->platform()->installEventFilter(this);
+ }
+ 
+ UnionStyle::~UnionStyle() noexcept
+@@ -899,6 +901,20 @@ void UnionStyle::setMnemonics(bool enabled)
+ 
+ bool UnionStyle::eventFilter(QObject *object, QEvent *event)
+ {
++    if (event->type() == Union::DefaultStyleChangedEvent::s_type) {
++        // Widgets keep sizes and attributes that they got from the style until there is another one. This deletes the
++        // current style, so not while it handles an event.
++        if (QApplication::style() == this) {
++            QMetaObject::invokeMethod(
++                this,
++                [this] {
++                    QApplication::setStyle(QStyleFactory::create(name()));
++                },
++                Qt::QueuedConnection);
++        }
++        return false;
++    }
++
+     PopupOrigin::eventReceived(object, event);
+ 
+     switch (event->type()) {
+diff --git a/src/platform/plasma/PlasmaPlatformPlugin.cpp b/src/platform/plasma/PlasmaPlatformPlugin.cpp
+index 16bf4916edcb4d8bfe6f6b9aafabad58505a6cb0..dd4bc8e3a7a910eacc1c22581a1da641e13774a5 100644
+--- a/src/platform/plasma/PlasmaPlatformPlugin.cpp
++++ b/src/platform/plasma/PlasmaPlatformPlugin.cpp
+@@ -25,6 +25,8 @@
+ using namespace Qt::StringLiterals;
+ 
+ static const QString DefaultStyleId = u"breeze"_s;
++// Has a group with the changed settings of each style.
++static const QString StyleSettingsGroup = u"Union Style Settings"_s;
+ 
+ static KWindowEffects::RoundedRect toRoundedRect(const Union::BoxShape &shape)
+ {
+@@ -87,6 +89,9 @@ void PlasmaPlatformPlugin::watchConfig()
+             if (names.contains("unionStyle"_ba)) {
+                 setDefaultStyle(group.readEntry(u"unionStyle"_s, DefaultStyleId));
+             }
++        } else if (group.parent().name() == StyleSettingsGroup) {
++            Union::StyleRegistry::instance()->reloadStyle(group.name());
++            sendDefaultStyleChangedEvent();
+         }
+     });
+ }
+@@ -114,6 +119,20 @@ QString PlasmaPlatformPlugin::defaultStyleName()
+     return m_defaultStyle;
+ }
+ 
++QMap<QString, double> PlasmaPlatformPlugin::styleSettings(const QString &styleId)
++{
++    QMap<QString, double> result;
++    const auto group = KSharedConfig::openConfig()->group(StyleSettingsGroup).group(styleId);
++    const auto ids = group.keyList();
++    for (const auto &id : ids) {
++        bool ok = false;
++        if (const auto value = group.readEntry(id).toDouble(&ok); ok) {
++            result.insert(id, value);
++        }
++    }
++    return result;
++}
++
+ QIcon PlasmaPlatformPlugin::platformIcon(const QString &name, const QColor &color, const QColor &accentColor)
+ {
+     if (color != Qt::transparent) {
+diff --git a/src/platform/plasma/PlasmaPlatformPlugin.h b/src/platform/plasma/PlasmaPlatformPlugin.h
+index 4854edc90e2ab32777e34d2adeb46bb77972ca78..883642ba43d9136e9c939a646c47483ddbb49e6e 100644
+--- a/src/platform/plasma/PlasmaPlatformPlugin.h
++++ b/src/platform/plasma/PlasmaPlatformPlugin.h
+@@ -20,6 +20,8 @@ public:
+ 
+     QString defaultStyleName() override;
+ 
++    QMap<QString, double> styleSettings(const QString &styleId) override;
++
+     QIcon platformIcon(const QString &name, const QColor &color, const QColor &accentColor) override;
+ 
+     bool smoothScroll() override;
+

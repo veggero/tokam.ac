@@ -1,0 +1,372 @@
+From 6d55e3783d510342254c9f03e8db0e88dceebd7a Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Tue, 22 Dec 2026 06:14:37 +0000
+Subject: [PATCH] shadow: Support window shadows with a device pixel ratio
+
+
+---
+diff --git a/autotests/integration/internal_window.cpp b/autotests/integration/internal_window.cpp
+index a305105c092f9597cb3198228adaeb10e4ea7c49..61d8f328b3a9ae0126da141ae87e173936214b1e 100644
+--- a/autotests/integration/internal_window.cpp
++++ b/autotests/integration/internal_window.cpp
+@@ -12,6 +12,7 @@
+ #include "effect/effecthandler.h"
+ #include "internalwindow.h"
+ #include "pointer_input.h"
++#include "shadow.h"
+ #include "wayland/surface.h"
+ #include "wayland_server.h"
+ #include "workspace.h"
+@@ -22,6 +23,7 @@
+ 
+ #include <KWayland/Client/seat.h>
+ #include <KWayland/Client/surface.h>
++#include <KWindowShadow>
+ #include <KWindowSystem>
+ 
+ #include <linux/input.h>
+@@ -49,6 +51,7 @@ private Q_SLOTS:
+     void testModifierScroll();
+     void testPopup();
+     void testScale();
++    void testShadowScale();
+     void testEffectWindow();
+     void testReentrantMoveResize();
+     void testDismissPopup();
+@@ -584,6 +587,43 @@ void InternalWindowTest::testScale()
+     QCOMPARE(internalWindow->bufferScale(), 2);
+ }
+ 
++void InternalWindowTest::testShadowScale()
++{
++    // the size of a shadow is the same in logical pixels whatever resolution its images have
++    HelperWindow win;
++    win.setGeometry(0, 0, 100, 100);
++
++    const auto createTile = [](const QSizeF &size) {
++        QImage image((size * 1.5).toSize(), QImage::Format_ARGB32_Premultiplied);
++        image.setDevicePixelRatio(1.5);
++        image.fill(Qt::black);
++        auto tile = KWindowShadowTile::Ptr::create();
++        tile->setImage(image);
++        return tile;
++    };
++    KWindowShadow shadow;
++    shadow.setWindow(&win);
++    shadow.setTopLeftTile(createTile(QSizeF(10, 12)));
++    shadow.setTopTile(createTile(QSizeF(2, 12)));
++    shadow.setPadding(QMargins(1, 2, 3, 4));
++    QVERIFY(shadow.create());
++
++    QSignalSpy windowAddedSpy(workspace(), &Workspace::windowAdded);
++    win.show();
++    QTRY_COMPARE(windowAddedSpy.count(), 1);
++    auto internalWindow = windowAddedSpy.first().first().value<InternalWindow *>();
++    QVERIFY(internalWindow);
++
++    const Shadow *serverShadow = internalWindow->shadow();
++    QVERIFY(serverShadow);
++    QCOMPARE(serverShadow->devicePixelRatio(), 1.5);
++    QCOMPARE(serverShadow->offset(), QMarginsF(1, 2, 3, 4));
++    QCOMPARE(serverShadow->elementSize(Shadow::ShadowElementTopLeft), QSizeF(10, 12));
++    QCOMPARE(serverShadow->elementSize(Shadow::ShadowElementTop), QSizeF(2, 12));
++    QCOMPARE(serverShadow->elementSize(Shadow::ShadowElementRight), QSizeF(0, 0));
++    QCOMPARE(serverShadow->shadowElement(Shadow::ShadowElementTopLeft).size(), QSize(15, 18));
++}
++
+ void InternalWindowTest::testEffectWindow()
+ {
+     QSignalSpy windowAddedSpy(workspace(), &Workspace::windowAdded);
+diff --git a/autotests/wayland/client/CMakeLists.txt b/autotests/wayland/client/CMakeLists.txt
+index 0f51f6f634cef8cabda123978328feb1652db601..6453610c8f9135cf0737fd6586aa84a2aac600a8 100644
+--- a/autotests/wayland/client/CMakeLists.txt
++++ b/autotests/wayland/client/CMakeLists.txt
+@@ -90,7 +90,12 @@ set( testShadow_SRCS
+         test_shadow.cpp
+     )
+ add_executable(testShadow ${testShadow_SRCS})
+-target_link_libraries( testShadow Qt::Test Qt::Gui Plasma::KWaylandClient kwin)
++qt6_generate_wayland_protocol_client_sources(testShadow
++    PRIVATE_CODE
++    FILES
++        ${PLASMA_WAYLAND_PROTOCOLS_DIR}/shadow.xml
++)
++target_link_libraries( testShadow Qt::Test Qt::Gui Plasma::KWaylandClient Wayland::Client kwin)
+ add_test(NAME kwayland-testShadow COMMAND testShadow)
+ ecm_mark_as_test(testShadow)
+ 
+diff --git a/autotests/wayland/client/test_shadow.cpp b/autotests/wayland/client/test_shadow.cpp
+index 89a4325c38fdc8034e84702c1f5ff819d09e9154..8963cb5549506224f951255b718ae8efd1656477 100644
+--- a/autotests/wayland/client/test_shadow.cpp
++++ b/autotests/wayland/client/test_shadow.cpp
+@@ -21,6 +21,8 @@
+ #include "wayland/display.h"
+ #include "wayland/shadow.h"
+ 
++#include "qwayland-shadow.h"
++
+ using namespace KWin;
+ 
+ class ShadowTest : public QObject
+@@ -32,6 +34,8 @@ private Q_SLOTS:
+ 
+     void testCreateShadow();
+     void testShadowElements();
++    void testBufferScale();
++    void testInvalidBufferScale();
+     void testSurfaceDestroy();
+ 
+ private:
+@@ -234,6 +238,78 @@ void ShadowTest::testShadowElements()
+     QCOMPARE(bufferToImage(serverShadow->left()), leftImage);
+ }
+ 
++// KWayland's client doesn't know about the scale
++class ShadowV3 : public QtWayland::org_kde_kwin_shadow
++{
++public:
++    ShadowV3(KWayland::Client::ConnectionThread *connection, KWayland::Client::EventQueue *queue, KWayland::Client::Surface *surface)
++    {
++        KWayland::Client::Registry registry;
++        QSignalSpy interfacesAnnouncedSpy(&registry, &KWayland::Client::Registry::interfacesAnnounced);
++        registry.setEventQueue(queue);
++        registry.create(connection);
++        registry.setup();
++        if (interfacesAnnouncedSpy.wait()) {
++            const auto global = registry.interface(KWayland::Client::Registry::Interface::Shadow);
++            m_manager.init(registry, global.name, 3);
++            init(m_manager.create(*surface));
++        }
++    }
++
++    ~ShadowV3() override
++    {
++        if (isInitialized()) {
++            destroy();
++            m_manager.destroy();
++        }
++    }
++
++private:
++    QtWayland::org_kde_kwin_shadow_manager m_manager;
++};
++
++void ShadowTest::testBufferScale()
++{
++    QSignalSpy surfaceCreatedSpy(m_compositorInterface, &CompositorInterface::surfaceCreated);
++    std::unique_ptr<KWayland::Client::Surface> surface(m_compositor->createSurface());
++    QVERIFY(surfaceCreatedSpy.wait());
++    auto serverSurface = surfaceCreatedSpy.first().first().value<SurfaceInterface *>();
++    QVERIFY(serverSurface);
++    QSignalSpy shadowChangedSpy(serverSurface, &SurfaceInterface::shadowChanged);
++
++    ShadowV3 shadow(m_connection, m_queue, surface.get());
++    QVERIFY(shadow.isInitialized());
++    shadow.set_left_offset(wl_fixed_from_double(5));
++    shadow.commit();
++    surface->commit(KWayland::Client::Surface::CommitFlag::None);
++    QVERIFY(shadowChangedSpy.wait());
++    QCOMPARE(serverSurface->shadow()->bufferScale(), 1.0);
++
++    // the scale is applied with the next commit of the shadow, and the offsets don't depend on it
++    shadow.set_buffer_scale(180);
++    shadow.set_top_offset(wl_fixed_from_double(6));
++    // the requests are handled in order: when the server has the next surface, it has seen these
++    std::unique_ptr<KWayland::Client::Surface> next(m_compositor->createSurface());
++    QVERIFY(surfaceCreatedSpy.wait());
++    QCOMPARE(serverSurface->shadow()->bufferScale(), 1.0);
++    shadow.commit();
++    m_connection->flush();
++    QTRY_COMPARE(serverSurface->shadow()->bufferScale(), 1.5);
++    QCOMPARE(serverSurface->shadow()->offset().top(), 6.0);
++}
++
++void ShadowTest::testInvalidBufferScale()
++{
++    std::unique_ptr<KWayland::Client::Surface> surface(m_compositor->createSurface());
++    ShadowV3 shadow(m_connection, m_queue, surface.get());
++    QVERIFY(shadow.isInitialized());
++
++    QSignalSpy errorSpy(m_connection, &KWayland::Client::ConnectionThread::errorOccurred);
++    shadow.set_buffer_scale(0);
++    m_connection->flush();
++    QVERIFY(errorSpy.wait());
++}
++
+ void ShadowTest::testSurfaceDestroy()
+ {
+     using namespace KWin;
+diff --git a/src/shadow.cpp b/src/shadow.cpp
+index 07129660bbb5e9f9f87f72bcf8c279e3ede767b8..e8bcbd8c7234982b6cb8bfff28f9152f5127382e 100644
+--- a/src/shadow.cpp
++++ b/src/shadow.cpp
+@@ -221,12 +221,14 @@ bool Shadow::init(KDecoration3::Decoration *decoration)
+     return true;
+ }
+ 
+-static QImage shadowTileForBuffer(GraphicsBuffer *buffer)
++static QImage shadowTileForBuffer(GraphicsBuffer *buffer, qreal scale)
+ {
+     if (buffer) {
+         const GraphicsBufferView view(buffer);
+         if (!view.isNull()) {
+-            return view.image()->copy();
++            QImage tile = view.image()->copy();
++            tile.setDevicePixelRatio(scale);
++            return tile;
+         }
+     }
+     return QImage();
+@@ -238,14 +240,15 @@ bool Shadow::init(const QPointer<ShadowInterface> &shadow)
+         return false;
+     }
+ 
+-    m_shadowElements[ShadowElementTop] = shadowTileForBuffer(shadow->top());
+-    m_shadowElements[ShadowElementTopRight] = shadowTileForBuffer(shadow->topRight());
+-    m_shadowElements[ShadowElementRight] = shadowTileForBuffer(shadow->right());
+-    m_shadowElements[ShadowElementBottomRight] = shadowTileForBuffer(shadow->bottomRight());
+-    m_shadowElements[ShadowElementBottom] = shadowTileForBuffer(shadow->bottom());
+-    m_shadowElements[ShadowElementBottomLeft] = shadowTileForBuffer(shadow->bottomLeft());
+-    m_shadowElements[ShadowElementLeft] = shadowTileForBuffer(shadow->left());
+-    m_shadowElements[ShadowElementTopLeft] = shadowTileForBuffer(shadow->topLeft());
++    const qreal scale = shadow->bufferScale();
++    m_shadowElements[ShadowElementTop] = shadowTileForBuffer(shadow->top(), scale);
++    m_shadowElements[ShadowElementTopRight] = shadowTileForBuffer(shadow->topRight(), scale);
++    m_shadowElements[ShadowElementRight] = shadowTileForBuffer(shadow->right(), scale);
++    m_shadowElements[ShadowElementBottomRight] = shadowTileForBuffer(shadow->bottomRight(), scale);
++    m_shadowElements[ShadowElementBottom] = shadowTileForBuffer(shadow->bottom(), scale);
++    m_shadowElements[ShadowElementBottomLeft] = shadowTileForBuffer(shadow->bottomLeft(), scale);
++    m_shadowElements[ShadowElementLeft] = shadowTileForBuffer(shadow->left(), scale);
++    m_shadowElements[ShadowElementTopLeft] = shadowTileForBuffer(shadow->topLeft(), scale);
+ 
+     m_offset = shadow->offset().toMargins();
+     m_opacity = 1.0;
+@@ -349,7 +352,16 @@ QImage Shadow::decorationShadowImage() const
+ 
+ qreal Shadow::devicePixelRatio() const
+ {
+-    return m_decorationShadow ? m_decorationShadow->shadow().devicePixelRatio() : 1.0;
++    if (m_decorationShadow) {
++        return m_decorationShadow->shadow().devicePixelRatio();
++    }
++    // All tiles have the same one
++    for (const QImage &element : m_shadowElements) {
++        if (!element.isNull()) {
++            return element.devicePixelRatio();
++        }
++    }
++    return 1.0;
+ }
+ 
+ QSizeF Shadow::elementSize(Shadow::ShadowElements element) const
+@@ -376,7 +388,7 @@ QSizeF Shadow::elementSize(Shadow::ShadowElements element) const
+             return QSize();
+         }
+     } else {
+-        return m_shadowElements[element].size();
++        return m_shadowElements[element].deviceIndependentSize();
+     }
+ }
+ 
+diff --git a/src/wayland/shadow.h b/src/wayland/shadow.h
+index 6c6cc74564ccb522cb64bc62aaa50025d6db27d7..66e11e87b5a21e243e6f7282979600e60a9ea77f 100644
+--- a/src/wayland/shadow.h
++++ b/src/wayland/shadow.h
+@@ -52,6 +52,11 @@ public:
+ 
+     QMarginsF offset() const;
+ 
++    /**
++     * Returns how many pixels the buffers have per logical pixel.
++     */
++    qreal bufferScale() const;
++
+ private:
+     explicit ShadowInterface(SurfaceInterface *surface, wl_resource *resource);
+     friend class ShadowManagerInterfacePrivate;
+diff --git a/src/wayland/shadow_interface.cpp b/src/wayland/shadow_interface.cpp
+index b453c3c901de13c1f6ad42fad5212f0ce4147e4f..5b696de83b42acf6f143fa97c5409386899dc1af 100644
+--- a/src/wayland/shadow_interface.cpp
++++ b/src/wayland/shadow_interface.cpp
+@@ -13,7 +13,8 @@
+ namespace KWin
+ {
+ 
+-static const quint32 s_version = 2;
++static const quint32 s_version = 3;
++static const qreal s_scaleDenominator = 120;
+ 
+ class ShadowManagerInterfacePrivate : public QtWaylandServer::org_kde_kwin_shadow_manager
+ {
+@@ -90,6 +91,7 @@ public:
+             BottomBuffer = 1 << 6,
+             BottomLeftBuffer = 1 << 7,
+             Offset = 1 << 8,
++            BufferScale = 1 << 9,
+         };
+         QPointer<GraphicsBuffer> left;
+         QPointer<GraphicsBuffer> topLeft;
+@@ -100,6 +102,7 @@ public:
+         QPointer<GraphicsBuffer> bottom;
+         QPointer<GraphicsBuffer> bottomLeft;
+         QMarginsF offset;
++        qreal bufferScale = 1.0;
+         Flags flags = Flags::None;
+     };
+ 
+@@ -119,6 +122,7 @@ public:
+     GraphicsBufferRef bottom;
+     GraphicsBufferRef bottomLeft;
+     QMarginsF offset;
++    qreal bufferScale = 1.0;
+ 
+ protected:
+     void org_kde_kwin_shadow_destroy_resource(Resource *resource) override;
+@@ -135,6 +139,7 @@ protected:
+     void org_kde_kwin_shadow_set_top_offset(Resource *resource, wl_fixed_t offset) override;
+     void org_kde_kwin_shadow_set_right_offset(Resource *resource, wl_fixed_t offset) override;
+     void org_kde_kwin_shadow_set_bottom_offset(Resource *resource, wl_fixed_t offset) override;
++    void org_kde_kwin_shadow_set_buffer_scale(Resource *resource, uint32_t scale) override;
+ };
+ 
+ void ShadowInterfacePrivate::org_kde_kwin_shadow_commit(Resource *resource)
+@@ -167,6 +172,9 @@ void ShadowInterfacePrivate::org_kde_kwin_shadow_commit(Resource *resource)
+     if (pending.flags & Commit::Flags::Offset) {
+         offset = pending.offset;
+     }
++    if (pending.flags & Commit::Flags::BufferScale) {
++        bufferScale = pending.bufferScale;
++    }
+     pending = Commit();
+ }
+ 
+@@ -286,6 +294,16 @@ void ShadowInterfacePrivate::org_kde_kwin_shadow_set_bottom_offset(Resource *res
+     pending.offset.setBottom(wl_fixed_to_double(offset) / surface->clientToCompositorScale());
+ }
+ 
++void ShadowInterfacePrivate::org_kde_kwin_shadow_set_buffer_scale(Resource *resource, uint32_t scale)
++{
++    if (scale == 0) {
++        wl_resource_post_error(resource->handle, error_invalid_buffer_scale, "the scale of the buffers is zero");
++        return;
++    }
++    pending.flags = Commit::Flags(pending.flags | Commit::BufferScale);
++    pending.bufferScale = scale / s_scaleDenominator;
++}
++
+ ShadowInterfacePrivate::ShadowInterfacePrivate(ShadowInterface *_q, wl_resource *resource)
+     : QtWaylandServer::org_kde_kwin_shadow(resource)
+     , q(_q)
+@@ -306,6 +324,11 @@ QMarginsF ShadowInterface::offset() const
+     return d->offset;
+ }
+ 
++qreal ShadowInterface::bufferScale() const
++{
++    return d->bufferScale;
++}
++
+ GraphicsBuffer *ShadowInterface::left() const
+ {
+     return d->left.get();
+

@@ -1,0 +1,148 @@
+From f489b67c3d0f31a9a56ea7f1e76e4fb93f298e2a Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Fri, 25 Dec 2026 22:50:31 +0000
+Subject: [PATCH] applets/notes: insert pasted and dropped text as paragraphs
+
+Pasted, dropped and unformatted text had every newline turned into a
+<br>, making long text one huge paragraph that Qt Quick lays out and
+renders as a whole, blocking plasmashell. Insert each line as a block.
+
+BUG: 499057
+---
+diff --git a/applets/notes/documenthandler.cpp b/applets/notes/documenthandler.cpp
+index 3425f48e30f0ec90fbdf82fbc020a24c0a052ae5..cea1968b7efd9b0bcb648276b98933e03f2fc286 100644
+--- a/applets/notes/documenthandler.cpp
++++ b/applets/notes/documenthandler.cpp
+@@ -82,13 +82,42 @@ void DocumentHandler::pasteWithoutFormatting()
+         return;
+     }
+ 
+-    QString content = KTextToHTML::convertToHtml(mimeData->text(), KTextToHTML::Options(KTextToHTML::PreserveSpaces));
++    insertPlainText(cursor, mimeData->text());
++}
+ 
+-    if (content.endsWith("</a>"_L1, Qt::CaseInsensitive)) {
+-        content += " "_L1;
++void DocumentHandler::insertPlainText(int position, const QString &text)
++{
++    if (!m_doc) {
++        return;
+     }
+ 
+-    cursor.insertHtml(content);
++    QTextCursor cursor(m_doc);
++    cursor.setPosition(position);
++    insertPlainText(cursor, text);
++}
++
++void DocumentHandler::insertPlainText(QTextCursor &cursor, const QString &text)
++{
++    // Each line gets its own paragraph, as a paragraph is always laid out
++    // and rendered as a whole, which is very slow for long text
++    const QStringList lines = text.split(u'\n');
++
++    cursor.beginEditBlock();
++    cursor.removeSelectedText();
++    for (qsizetype i = 0; i < lines.size(); ++i) {
++        if (i > 0) {
++            cursor.insertBlock(cursor.blockFormat(), QTextCharFormat());
++        }
++
++        QString content = KTextToHTML::convertToHtml(lines.at(i), KTextToHTML::Options(KTextToHTML::PreserveSpaces));
++
++        if (i == lines.size() - 1 && content.endsWith("</a>"_L1, Qt::CaseInsensitive)) {
++            content += " "_L1;
++        }
++
++        cursor.insertHtml(content);
++    }
++    cursor.endEditBlock();
+ }
+ 
+ void DocumentHandler::setText(const QString &arg)
+diff --git a/applets/notes/documenthandler.h b/applets/notes/documenthandler.h
+index 7b396f9ccc6fd87b15d9e57c71fffe9a59905879..eded090e36930dd9f1dc60c555d8fccc1b171165 100644
+--- a/applets/notes/documenthandler.h
++++ b/applets/notes/documenthandler.h
+@@ -109,6 +109,7 @@ public Q_SLOTS:
+     void setDocumentTitle(QString arg);
+ 
+     void pasteWithoutFormatting();
++    void insertPlainText(int position, const QString &text);
+     void reset();
+ 
+ Q_SIGNALS:
+@@ -137,6 +138,7 @@ Q_SIGNALS:
+ 
+ private:
+     QTextCursor textCursor() const;
++    void insertPlainText(QTextCursor &cursor, const QString &text);
+     QTextCharFormat currentCharFormat() const;
+     void mergeFormatOnWordOrSelection(const QTextCharFormat &format);
+ 
+diff --git a/applets/notes/qml/main.qml b/applets/notes/qml/main.qml
+index 9a25d47eb2b6e6ec13cbf8d8d86884f2ee76db69..6e03f39467188503ae3461b432b6d5948b38c072 100644
+--- a/applets/notes/qml/main.qml
++++ b/applets/notes/qml/main.qml
+@@ -39,6 +39,7 @@ PlasmoidItem {
+     readonly property int horizontalMargins: Math.round(fullRepresentationItem.width * 0.07)
+     readonly property int verticalMargins: Math.round(fullRepresentationItem.height * 0.07)
+     readonly property PlasmaComponents3.TextArea mainTextArea: (fullRepresentationItem as FullRepresentation)?.mainTextArea
++    readonly property DocumentHandler documentHandler: (fullRepresentationItem as FullRepresentation)?.documentHandler
+     readonly property bool inPanel: [PlasmaCore.Types.TopEdge, PlasmaCore.Types.RightEdge,PlasmaCore.Types.BottomEdge, PlasmaCore.Types.LeftEdge].includes(Plasmoid.location)
+     readonly property bool compactInPanel: inPanel && !!compactRepresentationItem?.visible
+     // In a panel when it is translucent, the panel background is used, so we use the normal text color, and remove any margins.
+@@ -141,7 +142,8 @@ PlasmoidItem {
+         // if we dropped a text file, we want its contents,
+         // otherwise we take the external data verbatim
+         let contents = NotesHelper.fileContents(data) || data
+-        mainTextArea.text = String(contents).replace(/\n/g, "<br>") // what about richtext?
++        mainTextArea.clear()
++        documentHandler.insertPlainText(0, String(contents)) // what about richtext?
+         mainTextArea.textDocument.modified = true
+ 
+         // place cursor at the end of text
+@@ -224,6 +226,7 @@ PlasmoidItem {
+             }
+         }
+ 
++        property alias documentHandler: documentHandler
+         // TODO figure out what element is missing in the requiredWidth calculation...
+         Layout.minimumWidth: {
+             if (root.inPanel && !root.compactInPanel) {
+@@ -572,10 +575,9 @@ PlasmoidItem {
+                             _iconName: "edit-clear-all"
+                             onTriggered: {
+                                 const richText = mainTextArea.getFormattedText(mainTextArea.selectionStart, mainTextArea.selectionEnd)
+-                                let unformattedText = documentHandler.strip(richText)
+-                                unformattedText = unformattedText.replace(/\n/g, "<br>")
++                                const unformattedText = documentHandler.strip(richText)
+                                 mainTextArea.remove(mainTextArea.selectionStart, mainTextArea.selectionEnd)
+-                                contextMenu.retFocus(() => mainTextArea.insert(mainTextArea.selectionStart, unformattedText))
++                                contextMenu.retFocus(() => documentHandler.insertPlainText(mainTextArea.selectionStart, unformattedText))
+                             }
+                         }
+ 
+@@ -670,18 +672,18 @@ PlasmoidItem {
+ 
+                 onDrop: event => {
+                     const mimeData = event.mimeData
+-                    let text = ""
+                     if (mimeData.hasUrls) {
++                        let text = ""
+                         const urls = mimeData.urls
+                         for (let i = 0, j = urls.length; i < j; ++i) {
+                             const url = urls[i]
+                             text += "<a href=\"" + url + "\">" + url + "</a><br>"
+                         }
++                        mainTextArea.insert(positionOfDrop(event), text)
+                     } else {
+-                        text = mimeData.text.replace(/\n/g, "<br>")
++                        documentHandler.insertPlainText(positionOfDrop(event), mimeData.text)
+                     }
+ 
+-                    mainTextArea.insert(positionOfDrop(event), text)
+                     event.accept(Qt.CopyAction)
+                 }
+                 onDragMove: event => {
+

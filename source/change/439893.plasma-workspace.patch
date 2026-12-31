@@ -1,0 +1,181 @@
+From d9ef1f05f8d84766c93a2a7ec7f535bba5342de1 Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Wed, 25 Nov 2026 23:51:38 +0000
+Subject: [PATCH] applets/notifications: add a shortcut to focus the latest notification
+
+Popups could only be used with the mouse, so replying meant leaving the
+keyboard. A new global shortcut activates the newest popup and, once it is
+active, starts its inline reply or focuses its first action button.
+
+BUG: 439893
+---
+diff --git a/applets/notifications/NotificationPopup.qml b/applets/notifications/NotificationPopup.qml
+index 95a15a21a50068da8a3349db814068235ea4f93f..c0be7f325416fdcdb562d2e82ee01e0d5baa2041 100644
+--- a/applets/notifications/NotificationPopup.qml
++++ b/applets/notifications/NotificationPopup.qml
+@@ -36,6 +36,9 @@ NotificationsApplet.NotificationWindow {
+     property var defaultActionFallbackWindowIdx
+     property string defaultActionFallbackApplication
+ 
++    // Focused through the "Focus Latest Notification" global shortcut
++    property bool keyboardFocused: false
++
+     signal expired
+     signal hoverEntered
+     signal hoverExited
+@@ -52,7 +55,32 @@ NotificationsApplet.NotificationWindow {
+     }
+ 
+     // On wayland we need focus to copy to the clipboard, we change on mouse interaction until the cursor leaves
+-    takeFocus: notificationItem.modelInterface.replying || focusListener.wantsFocus
++    takeFocus: notificationItem.modelInterface.replying || focusListener.wantsFocus || keyboardFocused
++
++    function focusFromKeyboard() {
++        keyboardFocused = true;
++        if (active) {
++            focusFirstControl();
++        } else {
++            requestActivate();
++        }
++    }
++
++    function focusFirstControl() {
++        if (modelInterface.hasReplyAction || (modelInterface.actionNames || []).length > 0) {
++            modelInterface.keyboardFocusRequested();
++        } else {
++            mainItem.nextItemInFocusChain(true)?.forceActiveFocus(Qt.TabFocusReason);
++        }
++    }
++
++    onActiveChanged: {
++        if (!active) {
++            keyboardFocused = false;
++        } else if (keyboardFocused) {
++            focusFirstControl();
++        }
++    }
+ 
+     visible: false
+ 
+@@ -86,6 +114,8 @@ NotificationsApplet.NotificationWindow {
+         acceptedButtons: Qt.AllButtons
+         hoverEnabled: true
+         onPressed: wantsFocus = true
++
++        Keys.onEscapePressed: timer.triggered()
+         onContainsMouseChanged: {
+             wantsFocus = wantsFocus && containsMouse
+             if (containsMouse) {
+@@ -190,6 +220,9 @@ NotificationsApplet.NotificationWindow {
+                     if (notificationItem.dragging || notificationItem.menuOpen || activateDefaultActionDropArea.containsAcceptableDrag) {
+                         return false;
+                     }
++                    if (notificationPopup.keyboardFocused) {
++                        return false;
++                    }
+                     if (notificationItem.modelInterface.replying
+                             && (notificationPopup.active || notificationItem.modelInterface.hasPendingReply)) {
+                         return false;
+diff --git a/applets/notifications/components/ActionContainer.qml b/applets/notifications/components/ActionContainer.qml
+index a9b26eb6daee740a894049ffbdb8de3fd94cc2f9..4b2c0a05e00f349a5901bda9b3ef245f19d111ed 100644
+--- a/applets/notifications/components/ActionContainer.qml
++++ b/applets/notifications/components/ActionContainer.qml
+@@ -29,6 +29,17 @@ PlasmaComponents3.StackView {
+         currentItem.activate()
+     }
+ 
++    Connections {
++        target: actionContainer.modelInterface
++        function onKeyboardFocusRequested() {
++            if (actionContainer.modelInterface.hasReplyAction) {
++                actionContainer.beginReply();
++            } else {
++                actionRepeater.itemAt(0)?.forceActiveFocus(Qt.TabFocusReason);
++            }
++        }
++    }
++
+     pushEnter: Transition {
+         NumberAnimation {
+             property: "opacity"
+diff --git a/applets/notifications/components/ModelInterface.qml b/applets/notifications/components/ModelInterface.qml
+index 712e7cbd3aacfe30e21b428eb4375c59457a7902..770baf90ad89298fa4b0bef5dfb6b748ec17e5ab 100644
+--- a/applets/notifications/components/ModelInterface.qml
++++ b/applets/notifications/components/ModelInterface.qml
+@@ -87,6 +87,7 @@ QtObject {
+     signal openUrl(string url, string mimeType)
+     signal fileActionInvoked(QtObject action)
+     signal forceActiveFocusRequested
++    signal keyboardFocusRequested
+ 
+     signal suspendJobClicked
+     signal resumeJobClicked
+diff --git a/applets/notifications/global/Globals.qml b/applets/notifications/global/Globals.qml
+index 8843234d887ea745167c89c8a401ab10859a6a31..45c6f1710dadefd59101051913583a43e7091ce6 100644
+--- a/applets/notifications/global/Globals.qml
++++ b/applets/notifications/global/Globals.qml
+@@ -850,8 +850,20 @@ QtObject {
+         }
+     }
+ 
++    function focusLatestPopup() {
++        let latestPopup = null;
++        for (let i = 0; i < popupInstantiator.count; ++i) {
++            const popup = popupInstantiator.objectAt(i);
++            if (popup && popup.visible && (!latestPopup || popup.modelInterface.time > latestPopup.modelInterface.time)) {
++                latestPopup = popup;
++            }
++        }
++        latestPopup?.focusFromKeyboard();
++    }
++
+     property Notifications.GlobalShortcuts shortcuts: Notifications.GlobalShortcuts {
+         onToggleDoNotDisturbTriggered: globals.toggleDoNotDisturbMode()
+         onClearHistoryTriggered: plasmoidItem.clearNotificationHistoryAndShowOsd()
++        onFocusLatestNotificationTriggered: globals.focusLatestPopup()
+     }
+ }
+diff --git a/applets/notifications/globalshortcuts.cpp b/applets/notifications/globalshortcuts.cpp
+index c3613d49ad1a22c6adf05b97ae03b4afdabc7854..106ba51e4611b75ac87222b4ba1c93f77ee8564b 100644
+--- a/applets/notifications/globalshortcuts.cpp
++++ b/applets/notifications/globalshortcuts.cpp
+@@ -18,6 +18,7 @@ GlobalShortcuts::GlobalShortcuts(QObject *parent)
+     : QObject(parent)
+     , m_toggleDoNotDisturbAction(new QAction(this))
+     , m_clearHistoryAction(new QAction(this))
++    , m_focusLatestNotificationAction(new QAction(this))
+ {
+     m_toggleDoNotDisturbAction->setObjectName(QStringLiteral("toggle do not disturb"));
+     m_toggleDoNotDisturbAction->setProperty("componentName", QStringLiteral("plasmashell"));
+@@ -36,6 +37,15 @@ GlobalShortcuts::GlobalShortcuts(QObject *parent)
+     connect(m_clearHistoryAction, &QAction::triggered, this, &GlobalShortcuts::clearHistoryTriggered);
+ 
+     KGlobalAccel::self()->setGlobalShortcut(m_clearHistoryAction, QKeySequence());
++
++    m_focusLatestNotificationAction->setObjectName(QStringLiteral("focus latest notification"));
++    m_focusLatestNotificationAction->setProperty("componentName", QStringLiteral("plasmashell"));
++    m_focusLatestNotificationAction->setText(i18nc("@action", "Focus Latest Notification"));
++    m_focusLatestNotificationAction->setIcon(QIcon::fromTheme(QStringLiteral("notifications")));
++    m_focusLatestNotificationAction->setShortcutContext(Qt::ApplicationShortcut);
++    connect(m_focusLatestNotificationAction, &QAction::triggered, this, &GlobalShortcuts::focusLatestNotificationTriggered);
++
++    KGlobalAccel::self()->setGlobalShortcut(m_focusLatestNotificationAction, QKeySequence());
+ }
+ 
+ GlobalShortcuts::~GlobalShortcuts() = default;
+diff --git a/applets/notifications/globalshortcuts.h b/applets/notifications/globalshortcuts.h
+index 60d097344df06d03908ffe2ad67fc736d45678c1..64f614833e024a0ce56bd31f781a9db7e42ad755 100644
+--- a/applets/notifications/globalshortcuts.h
++++ b/applets/notifications/globalshortcuts.h
+@@ -26,8 +26,10 @@ public:
+ Q_SIGNALS:
+     void toggleDoNotDisturbTriggered();
+     void clearHistoryTriggered();
++    void focusLatestNotificationTriggered();
+ 
+ private:
+     QAction *m_toggleDoNotDisturbAction;
+     QAction *m_clearHistoryAction;
++    QAction *m_focusLatestNotificationAction;
+ };
+

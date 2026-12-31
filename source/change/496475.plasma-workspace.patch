@@ -1,0 +1,110 @@
+From 5601f85bf50daadc792b8672225b8919766e53b3 Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Thu, 24 Dec 2026 16:42:17 +0000
+Subject: [PATCH] klipper: Remember the size of the Meta+V popup after it is resized
+
+The popup can be resized with Meta+right-drag, but it went back to its
+default size every time it opened. Save the size the user picks in state
+config, reuse it when the popup opens and keep it above a minimum size.
+
+BUG: 496475
+---
+diff --git a/klipper/declarative/qml/KlipperPopup.qml b/klipper/declarative/qml/KlipperPopup.qml
+index a7dc8bb98f4eba9880602d980d2ca5d12d208f2e..5aa796ef8174412c9b36b0aa3f451b3b8844ec26 100644
+--- a/klipper/declarative/qml/KlipperPopup.qml
++++ b/klipper/declarative/qml/KlipperPopup.qml
+@@ -8,6 +8,7 @@ pragma ComponentBehavior: Bound
+ 
+ import QtQuick
+ import QtQuick.Controls as QQC
++import QtQuick.Layouts
+ import QtQuick.Window
+ 
+ import org.kde.plasma.extras as PlasmaExtras
+@@ -19,6 +20,8 @@ PlasmaExtras.Representation {
+ 
+     implicitWidth: 100 // A friendly initial size
+     implicitHeight: 100
++    Layout.minimumWidth: Kirigami.Units.gridUnit * 15
++    Layout.minimumHeight: Kirigami.Units.gridUnit * 10
+ 
+     signal requestHidePopup()
+ 
+diff --git a/klipper/klipperpopup.cpp b/klipper/klipperpopup.cpp
+index b1a1808dee341f8ef37f790550100581bf4a91a7..71820d9ae302a6528af57b7dcce8c7094422b920 100644
+--- a/klipper/klipperpopup.cpp
++++ b/klipper/klipperpopup.cpp
+@@ -12,9 +12,12 @@
+ #include <QDBusMessage>
+ #include <QDBusReply>
+ #include <QQmlEngine>
++#include <QQmlProperty>
+ #include <QQuickItem>
+ 
++#include <KConfigGroup>
+ #include <KLocalizedString>
++#include <KSharedConfig>
+ 
+ #include <Plasma/Plasma>
+ #include <PlasmaQuick/PlasmaQuick>
+@@ -47,6 +50,9 @@ KlipperPopup::KlipperPopup()
+     connect(item, SIGNAL(requestHidePopup()), this, SLOT(hide()));
+ 
+     connect(qGuiApp, &QGuiApplication::focusWindowChanged, this, &KlipperPopup::onFocusWindowChanged);
++
++    const KConfigGroup config = KSharedConfig::openStateConfig()->group(u"klipper"_s).group(u"Popup"_s);
++    m_savedSize = QSize(config.readEntry("popupWidth", 0), config.readEntry("popupHeight", 0));
+ }
+ 
+ KlipperPopup::~KlipperPopup()
+@@ -83,16 +89,31 @@ void KlipperPopup::showCurrentBarcode()
+ void KlipperPopup::hide()
+ {
+     m_hadFocus = false;
++
++    // Only remember the size when the user resized the popup, so the default size keeps following the screen size
++    if (isVisible() && size() != m_appliedSize) {
++        m_savedSize = size().shrunkBy(padding());
++        KConfigGroup config = KSharedConfig::openStateConfig()->group(u"klipper"_s).group(u"Popup"_s);
++        config.writeEntry("popupWidth", m_savedSize.width());
++        config.writeEntry("popupHeight", m_savedSize.height());
++        config.sync();
++    }
++
+     QWindow::hide();
+     destroy(); // Required to recreate wl_surface
+ }
+ 
+ void KlipperPopup::resizePopup()
+ {
+-    // If the popup is off-screen, move it to the closest edge of the screen
+-    const QSize popupSize = QSize(mainItem()->implicitWidth(), mainItem()->implicitHeight()).grownBy(padding()).boundedTo(screen()->availableSize());
++    const QSize minimumSize(QQmlProperty::read(mainItem(), u"Layout.minimumWidth"_s, qmlContext(mainItem())).toInt(),
++                            QQmlProperty::read(mainItem(), u"Layout.minimumHeight"_s, qmlContext(mainItem())).toInt());
++    setMinimumSize(minimumSize.grownBy(padding()));
+ 
+-    resize(popupSize);
++    const QSize contentSize = m_savedSize.isEmpty() ? QSize(mainItem()->implicitWidth(), mainItem()->implicitHeight()) : m_savedSize.expandedTo(minimumSize);
++    // If the popup is off-screen, move it to the closest edge of the screen
++    m_appliedSize = contentSize.grownBy(padding()).boundedTo(screen()->availableSize());
++
++    resize(m_appliedSize);
+ }
+ 
+ void KlipperPopup::showEvent(QShowEvent *event)
+diff --git a/klipper/klipperpopup.h b/klipper/klipperpopup.h
+index ab3a37465cedd815bfc1c3d4cbfe257d43dabe71..301c2af17727857014dba611af190b5fd6b61827 100644
+--- a/klipper/klipperpopup.h
++++ b/klipper/klipperpopup.h
+@@ -46,4 +46,10 @@ private:
+     std::shared_ptr<QQmlEngine> m_engine;
+ 
+     bool m_hadFocus = false;
++
++    /**
++     * The size the user picked by resizing the popup, without padding
++     */
++    QSize m_savedSize;
++    QSize m_appliedSize;
+ };
+

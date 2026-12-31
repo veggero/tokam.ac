@@ -1,0 +1,188 @@
+From eae797edc9a9fce8594f2a4718b769597c530b93 Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Tue, 24 Nov 2026 22:37:00 +0000
+Subject: [PATCH] applets/batterymonitor: let manual sleep blocking end after a while
+
+Manually blocking sleep and screen locking stayed on until it was turned
+off again, so it was easy to forget. Like Do Not Disturb, the switch now
+asks for how long to block: 1 hour, 4 hours or until manually unblocked.
+
+BUG: 458095
+---
+diff --git a/applets/batterymonitor/InhibitionItem.qml b/applets/batterymonitor/InhibitionItem.qml
+index aa3bc4fb194c8b7fadc0588373ceae670f1dc7b2..e315ad0881d39f104952761ac6412ddbca33e0ad 100644
+--- a/applets/batterymonitor/InhibitionItem.qml
++++ b/applets/batterymonitor/InhibitionItem.qml
+@@ -12,6 +12,7 @@ import QtQuick.Layouts
+ 
+ import org.kde.notification
+ import org.kde.plasma.components as PlasmaComponents3
++import org.kde.plasma.extras as PlasmaExtras
+ import org.kde.kirigami as Kirigami
+ 
+ PlasmaComponents3.ItemDelegate {
+@@ -20,10 +21,12 @@ PlasmaComponents3.ItemDelegate {
+     property bool pluggedIn
+ 
+     signal inhibitionChangeRequested(bool inhibit)
++    signal timedInhibitionRequested(date until)
+     signal inhibitionAllowedRequested(string name, string reason, bool allowed)
+ 
+     property bool isManuallyInhibited
+     property bool isManuallyInhibitedError
++    property date manuallyInhibitedUntil
+     // List of currently requested power management inhibitions (applications that
+     // are blocking sleep and screen locking). Not all are necessarily active.
+     //
+@@ -99,7 +102,50 @@ PlasmaComponents3.ItemDelegate {
+                     }
+                 }
+ 
+-                onToggled: root.inhibitionChangeRequested(!root.isManuallyInhibited);
++                Accessible.onPressAction: root.inhibitionChangeRequested(!root.isManuallyInhibited)
++
++                // Let the menu open on press
++                onPressed: {
++                    if (!root.isManuallyInhibited) {
++                        inhibitionMenu.date = new Date();
++                        inhibitionMenu.open(0, 0);
++                    }
++                }
++
++                onToggled: {
++                    if (root.isManuallyInhibited) {
++                        root.inhibitionChangeRequested(false);
++                        return;
++                    }
++                    // Only enable once something is chosen from the menu
++                    checked = false;
++                    if (inhibitionMenu.status !== PlasmaExtras.Menu.Open) {
++                        inhibitionMenu.date = new Date();
++                        inhibitionMenu.open(0, 0);
++                    }
++                }
++
++                PlasmaExtras.ModelContextMenu {
++                    id: inhibitionMenu
++                    property date date
++                    visualParent: inhibitionSwitch
++
++                    onClicked: model => {
++                        if (model.hours) {
++                            const until = inhibitionMenu.date;
++                            until.setHours(until.getHours() + model.hours);
++                            root.timedInhibitionRequested(until);
++                        } else {
++                            root.inhibitionChangeRequested(true);
++                        }
++                    }
++
++                    model: [
++                        { hours: 1, text: i18nc("@action:inmenu Block sleep and screen locking", "For 1 hour") },
++                        { hours: 4, text: i18nc("@action:inmenu Block sleep and screen locking", "For 4 hours") },
++                        { hours: 0, text: i18nc("@action:inmenu Block sleep and screen locking", "Until manually unblocked") },
++                    ]
++                }
+ 
+                 Connections {
+                     target: root
+@@ -123,6 +169,14 @@ PlasmaComponents3.ItemDelegate {
+                 }
+             }
+ 
++            InhibitionHint {
++                Layout.fillWidth: true
++                iconSource: "chronometer"
++
++                visible: root.isManuallyInhibited && !isNaN(root.manuallyInhibitedUntil.getTime())
++                text: visible ? i18nc("@label %1 is the time when manually blocking sleep and screen locking ends", "Automatically ends at %1", root.manuallyInhibitedUntil.toLocaleTimeString(Qt.locale(), Locale.ShortFormat)) : ""
++            }
++
+             InhibitionHint {
+                 Layout.fillWidth: true
+                 iconSource: "dialog-warning"
+diff --git a/applets/batterymonitor/PopupDialog.qml b/applets/batterymonitor/PopupDialog.qml
+index 0a530935615007f5b5d8fcc3a5d09bd161ea652e..3b27452762dd7764cb2feecafbf155b7a0c332ab 100644
+--- a/applets/batterymonitor/PopupDialog.qml
++++ b/applets/batterymonitor/PopupDialog.qml
+@@ -20,6 +20,7 @@ PlasmaExtras.Representation {
+     property bool chargingFullyOnce
+     property bool isManuallyInhibited
+     property bool isManuallyInhibitedError
++    property date manuallyInhibitedUntil
+ 
+     property int remainingTime
+ 
+@@ -51,6 +52,7 @@ PlasmaExtras.Representation {
+     required property var profileHolds
+ 
+     signal inhibitionChangeRequested(bool inhibit)
++    signal timedInhibitionRequested(date until)
+     signal inhibitionAllowedRequested(string appName, string reason, bool allowed)
+     signal activateProfileRequested(string profile)
+     signal chargingFullyOnceRequested(bool enabled)
+@@ -165,10 +167,12 @@ PlasmaExtras.Representation {
+                 requestedInhibitions: dialog.requestedInhibitions
+                 isManuallyInhibited: dialog.isManuallyInhibited
+                 isManuallyInhibitedError: dialog.isManuallyInhibitedError
++                manuallyInhibitedUntil: dialog.manuallyInhibitedUntil
+                 inhibitsLidAction: dialog.inhibitsLidAction
+                 pluggedIn: dialog.pluggedIn
+ 
+                 onInhibitionChangeRequested: inhibit => dialog.inhibitionChangeRequested(inhibit)
++                onTimedInhibitionRequested: until => dialog.timedInhibitionRequested(until)
+                 onInhibitionAllowedRequested: (name, reason, allowed) => dialog.inhibitionAllowedRequested(name, reason, allowed)
+ 
+                 onActiveFocusChanged: if (activeFocus) scrollView.positionViewAtItem(this)
+diff --git a/applets/batterymonitor/main.qml b/applets/batterymonitor/main.qml
+index 9268e5251e1a9fe94bef1db738b4222c8e2eb2a9..c1f1be72deda01e599c4e50302d5d67873e52b8c 100644
+--- a/applets/batterymonitor/main.qml
++++ b/applets/batterymonitor/main.qml
+@@ -72,18 +72,25 @@ PlasmoidItem {
+     }
+ 
+     signal inhibitionChangeRequested(bool inhibit)
++    signal timedInhibitionRequested(date until)
++
++    readonly property string manualInhibitionReason: i18n("The battery applet has enabled suppressing sleep and screen locking")
+ 
+     onInhibitionChangeRequested: inhibit => {
+         inhibitionControl.isSilent = expanded; // show OSD only when the plasmoid isn't expanded since the changing switch is feedback enough
+ 
+         if (inhibit) {
+-            const reason = i18n("The battery applet has enabled suppressing sleep and screen locking");
+-            inhibitionControl.inhibit(reason)
++            inhibitionControl.inhibit(manualInhibitionReason)
+         } else {
+             inhibitionControl.uninhibit()
+         }
+     }
+ 
++    onTimedInhibitionRequested: until => {
++        inhibitionControl.isSilent = expanded;
++        inhibitionControl.inhibit(manualInhibitionReason, until)
++    }
++
+     signal activateProfileRequested(string profile)
+ 
+     onActivateProfileRequested: profile => {
+@@ -288,6 +295,7 @@ PlasmoidItem {
+ 
+         isManuallyInhibited: inhibitionControl.isManuallyInhibited
+         isManuallyInhibitedError: inhibitionControl.isManuallyInhibitedError
++        manuallyInhibitedUntil: inhibitionControl.manuallyInhibitedUntil
+         pluggedIn: batteryControl.pluggedIn
+         chargingFullyOnce: chargeLimitControl.chargingFullyOnce
+         remainingTime: batteryControl.remainingTime
+@@ -314,6 +322,10 @@ PlasmoidItem {
+             batterymonitor.inhibitionChangeRequested(inhibit);
+         }
+ 
++        onTimedInhibitionRequested: until => {
++            batterymonitor.timedInhibitionRequested(until);
++        }
++
+         onInhibitionAllowedRequested: (name, reason, allowed) => {
+             inhibitionControl.setInhibitionAllowed(name, reason, allowed)
+         }
+

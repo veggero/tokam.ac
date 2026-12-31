@@ -1,0 +1,644 @@
+From cc0b3ad827227707bfe687339a1b26a7fddb7ac0 Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Tue, 22 Dec 2026 12:23:01 +0000
+Subject: [PATCH] Widgets: Place and elide text like the font that is drawn
+
+A style can change the font, so text was cut off too early or too late
+when it was elided with the metrics of the font of the widget.
+
+The rectangle of a text was rounded to whole logical pixels, so centered
+text could be half a pixel off with a scale factor of 2. Round it to
+physical pixels, and use the height of a line that Qt Quick has. Without a
+scale factor, nothing changes.
+
+The names of items, headers and shortcuts are plain texts, so "Science &
+Math" keeps its ampersand.
+---
+diff --git a/autotests/output/widgets/TestWidgets.cpp b/autotests/output/widgets/TestWidgets.cpp
+index f912dedf562c2a6b2cb66103fd31d198089aa1b5..7147ec7dfcd1f0d1f7a96fbdcc4e5ed9ec20552f 100644
+--- a/autotests/output/widgets/TestWidgets.cpp
++++ b/autotests/output/widgets/TestWidgets.cpp
+@@ -1,6 +1,7 @@
+ // SPDX-License-Identifier: LGPL-2.1-only OR LGPL-3.0-only OR LicenseRef-KDE-Accepted-LGPL
+ // SPDX-FileCopyrightText: 2026 Niccolò Venerandi <niccolo@venerandi.com>
+ 
++#include <cmath>
+ #include <memory>
+ 
+ #include <QAbstractButton>
+@@ -8,6 +9,7 @@
+ #include <QActionGroup>
+ #include <QButtonGroup>
+ #include <QCheckBox>
++#include <QComboBox>
+ #include <QCommonStyle>
+ #include <QCompleter>
+ #include <QGraphicsOpacityEffect>
+@@ -15,10 +17,12 @@
+ #include <QListWidget>
+ #include <QMainWindow>
+ #include <QMenuBar>
++#include <QPainter>
+ #include <QPluginLoader>
+ #include <QPushButton>
+ #include <QScreen>
+ #include <QSpinBox>
++#include <QStyleOptionViewItem>
+ #include <QStylePlugin>
+ #include <QTabBar>
+ #include <QTest>
+@@ -163,6 +167,72 @@ private Q_SLOTS:
+         popup->hide();
+     }
+ 
++    void testItemMnemonics()
++    {
++        const auto drawText = [](const QString &text) {
++            QListWidget list;
++            QStyleOptionViewItem option;
++            option.initFrom(&list);
++            option.widget = &list;
++            option.features = QStyleOptionViewItem::HasDisplay;
++            option.rect = QRect{0, 0, 200, 40};
++            option.text = text;
++            option.palette.setColor(QPalette::Text, Qt::black);
++            QImage image{200, 40, QImage::Format_ARGB32_Premultiplied};
++            image.fill(Qt::white);
++            QPainter painter{&image};
++            list.style()->drawControl(QStyle::CE_ItemViewItem, &option, &painter, &list);
++            return image;
++        };
++        // Nothing can be activated by pressing Alt and a letter of an item.
++        QVERIFY(drawText(u"M&M"_s) != drawText(u"MM"_s));
++    }
++
++    // Text has the same position as a Text item of Qt Quick, whose height is a
++    // whole number.
++    void testTextPosition()
++    {
++        QListWidget list;
++        for (auto size = 9; size < 25; ++size) {
++            QImage image{200, 80, QImage::Format_ARGB32_Premultiplied};
++            image.setDevicePixelRatio(2);
++            image.fill(Qt::white);
++
++            auto font = list.font();
++            font.setPixelSize(size);
++            QStyleOptionViewItem option;
++            option.initFrom(&list);
++            option.widget = &list;
++            option.features = QStyleOptionViewItem::HasDisplay;
++            option.rect = QRect{0, 0, 100, 40};
++            option.text = u"H"_s;
++            option.font = font;
++            option.fontMetrics = QFontMetrics{font};
++            option.palette.setColor(QPalette::Text, Qt::black);
++            QPainter painter{&image};
++            painter.setFont(font);
++            list.style()->drawControl(QStyle::CE_ItemViewItem, &option, &painter, &list);
++            painter.end();
++
++            auto bottom = image.height();
++            const auto isEmpty = [&image](int y) {
++                for (auto x = 0; x < image.width(); ++x) {
++                    if (qGray(image.pixel(x, y)) < 128) {
++                        return false;
++                    }
++                }
++                return true;
++            };
++            while (bottom > 0 && isEmpty(bottom - 1)) {
++                --bottom;
++            }
++
++            const QFontMetricsF metrics{font, &image};
++            const auto baseline = (40 - std::ceil(metrics.height())) / 2 + metrics.ascent();
++            QCOMPARE(bottom, qRound(baseline * 2));
++        }
++    }
++
+     // The shadow of an item is outside of the item, so what is around it needs
+     // to be painted when that shadow changes.
+     void testItemShadow()
+@@ -284,6 +354,36 @@ private Q_SLOTS:
+         QCOMPARE(color({40, 100}), QColor{Qt::white});
+     }
+ 
++    void testComboBoxText()
++    {
++        const auto text = u"Drag windows from titlebar, menubar and toolbars"_s;
++        const auto create = [](const QString &text) {
++            auto comboBox = std::make_unique<QComboBox>();
++            comboBox->addItem(text);
++            return comboBox;
++        };
++        const auto grab = [&create](const QString &text, int width) {
++            const auto comboBox = create(text);
++            comboBox->resize(width, comboBox->sizeHint().height());
++            return comboBox->grab().toImage();
++        };
++
++        const auto comboBox = create(text);
++        const auto width = comboBox->sizeHint().width();
++        const auto fontMetrics = comboBox->fontMetrics();
++        const auto textWidth = fontMetrics.boundingRect(text).width();
++        QCOMPARE(width, textWidth + 20 + 4 + 10);
++
++        // All of the text is there, until where the indicator starts.
++        const auto image = grab(text, width);
++        const auto beforeIndicator = QRect{0, 0, width - 20, image.height()};
++        QCOMPARE(image.copy(beforeIndicator), grab(text, width + 40).copy(beforeIndicator));
++
++        const auto elided = fontMetrics.elidedText(text, Qt::ElideRight, textWidth - 14);
++        QVERIFY(elided != text);
++        QCOMPARE(grab(text, width - 14), grab(elided, width - 14));
++    }
++
+     // Everything with a side is on the other one, where it is also painted.
+     void testRightToLeft()
+     {
+@@ -301,6 +401,19 @@ private Q_SLOTS:
+         QCOMPARE(spinBox.grab().toImage().pixelColor(up.topLeft() + QPoint{1, 1}), QColor(Qt::green));
+     }
+ 
++    // The new text needs a new layout, also if the button keeps its size.
++    void testChangedText()
++    {
++        QPushButton button{u"One"_s};
++        button.resize(300, 40);
++        button.grab();
++        button.setText(u"Something much longer"_s);
++
++        QPushButton expected{u"Something much longer"_s};
++        expected.resize(300, 40);
++        QCOMPARE(button.grab().toImage(), expected.grab().toImage());
++    }
++
+     void testLines_data()
+     {
+         QTest::addColumn<QFrame::Shape>("shape");
+diff --git a/autotests/output/widgets/TestWidgetsData/test/contents/css/style.css b/autotests/output/widgets/TestWidgetsData/test/contents/css/style.css
+index 857bfad5a78c5a098eec95cbffa9b5ca1f026476..2c55a70b6177b4aecb400143d6346433d3fff663 100644
+--- a/autotests/output/widgets/TestWidgetsData/test/contents/css/style.css
++++ b/autotests/output/widgets/TestWidgetsData/test/contents/css/style.css
+@@ -119,6 +119,25 @@ combobox {
+     }
+ }
+ 
++/* testComboBoxText */
++
++combobox {
++    padding: 0px 10px;
++    spacing: 4px;
++    layout-alignment: content fill center 0;
++
++    &::part(text) {
++        layout-alignment: content fill center 0;
++        text-elide: right;
++    }
++
++    &::part(indicator) {
++        width: 10px;
++        height: 10px;
++        layout-alignment: content end center 0;
++    }
++}
++
+ /* testCheckBoxShadow, testButtonOutline */
+ 
+ checkbox::part(indicator) {
+diff --git a/src/output/qtwidgets/Layout.cpp b/src/output/qtwidgets/Layout.cpp
+index 0e30784fd203703495a468649489b88777891679..65c06f077489e09ef8cfa524768fecd6e00a088d 100644
+--- a/src/output/qtwidgets/Layout.cpp
++++ b/src/output/qtwidgets/Layout.cpp
+@@ -155,13 +155,8 @@ QList<Union::Layouter::LayoutItem> WidgetsLayouter::createItems(AbstractElement
+             auto textFlags = propertyWrapper.textFlags(subElement->direction());
+             textFlags |= Qt::TextShowMnemonic;
+ 
+-            auto fontMetrics = QFontMetrics{QFont{}};
+-            if (subElement->widget()) {
+-                fontMetrics = QFontMetrics(subElement->widget()->font());
+-            }
+-            if (properties->text() && properties->text()->font()) {
+-                fontMetrics = QFontMetrics(properties->text()->font()->toQFont());
+-            }
++            const auto widget = subElement->widget();
++            const QFontMetrics fontMetrics{propertyWrapper.font(widget ? widget->font() : QFont{})};
+             elementRect = fontMetrics.boundingRect(rect.toRect(), textFlags, optionText);
+         } else {
+             // The padding of a part is around its width and height, as in Qt Quick.
+diff --git a/src/output/qtwidgets/StyleGroupWrapper.cpp b/src/output/qtwidgets/StyleGroupWrapper.cpp
+index 85d5b1c17b73c767e48d44fb91095b4fc4442460..469e273da573a5b96b36c7ae0c4349cd695f25d0 100644
+--- a/src/output/qtwidgets/StyleGroupWrapper.cpp
++++ b/src/output/qtwidgets/StyleGroupWrapper.cpp
+@@ -159,11 +159,10 @@ int StyleGroupWrapper::textFlags(Qt::LayoutDirection direction) const
+     int textFlags = 0;
+     Qt::Alignment horizontalAlignment =
+         Qt::AlignmentFlag(m_properties->safePropertyLookup(HorizontalTextAlignment::Start, &StylePropertyGroup::text, &TextPropertyGroup::horizontalAlignment));
+-    Qt::Alignment verticalAlignment =
++    const Qt::Alignment verticalAlignment =
+         Qt::AlignmentFlag(m_properties->safePropertyLookup(VerticalTextAlignment::Middle, &StylePropertyGroup::text, &TextPropertyGroup::verticalAlignment));
+ 
+     horizontalAlignment = UnionStyle::visualAlignment(direction, horizontalAlignment);
+-    verticalAlignment = UnionStyle::visualAlignment(direction, verticalAlignment);
+ 
+     const auto textAlign = horizontalAlignment | verticalAlignment;
+     auto textWrapMode = toQtWrapMode(textWrap());
+@@ -182,6 +181,12 @@ QMarginsF StyleGroupWrapper::margins() const
+     return margins;
+ }
+ 
++QColor StyleGroupWrapper::color() const
++{
++    const auto color = safePropertyLookup(m_properties, Union::Color{}, &StylePropertyGroup::display, &DisplayPropertyGroup::color);
++    return color.isValid() ? color.toQColor() : QColor{};
++}
++
+ Union::Properties::TextElide StyleGroupWrapper::textElide() const
+ {
+     return safePropertyLookup(m_properties, TextElide::None, &StylePropertyGroup::text, &TextPropertyGroup::elide);
+diff --git a/src/output/qtwidgets/StyleGroupWrapper.h b/src/output/qtwidgets/StyleGroupWrapper.h
+index cafea3ffd92a3da517b76916c83340ebc7e5fcbf..40d022c0c5a3200e030d40b727a7f491f21357c1 100644
+--- a/src/output/qtwidgets/StyleGroupWrapper.h
++++ b/src/output/qtwidgets/StyleGroupWrapper.h
+@@ -45,6 +45,9 @@ public:
+ 
+     QMarginsF margins() const;
+ 
++    // The color of contents, or an invalid one if the style doesn't set it
++    QColor color() const;
++
+     /*!
+      * Returns \a base with everything that the style sets, so that a font that an application
+      * has chosen is still that font.
+diff --git a/src/output/qtwidgets/UnionStyle.cpp b/src/output/qtwidgets/UnionStyle.cpp
+index fd3d6fc04d097a1fdbdbea503dbd7b5277132bbe..ff1ec4f9209d0c2538893183fcc9fb02df93074a 100644
+--- a/src/output/qtwidgets/UnionStyle.cpp
++++ b/src/output/qtwidgets/UnionStyle.cpp
+@@ -5,6 +5,8 @@
+ 
+ #include "UnionStyle.h"
+ 
++#include <cmath>
++
+ #include <QAbstractItemView>
+ #include <QApplication>
+ #include <QFormLayout>
+@@ -621,6 +623,31 @@ void UnionStyle::drawItemText(QPainter *painter,
+                               bool enabled,
+                               const QString &text,
+                               QPalette::ColorRole textRole) const
++{
++    QCommonStyle::drawItemText(painter, rect, mnemonicFlags(flags), pal, enabled, text, textRole);
++}
++
++void UnionStyle::drawItemText(QPainter *painter, const QRectF &rect, int flags, const QString &text) const
++{
++    const auto scale = painter->device()->devicePixelRatioF();
++    const auto toPixels = [scale](qreal value) {
++        return std::floor(value * scale + 0.5) / scale;
++    };
++    QRectF textRect{QPointF{toPixels(rect.left()), toPixels(rect.top())}, QPointF{toPixels(rect.right()), toPixels(rect.bottom())}};
++
++    // The size of text is not a whole number if the painter is scaled. QPainter centers it with its exact height, Qt
++    // Quick with the size of the item, which is a whole number: the baseline would be a device pixel off in one of them.
++    if (flags & Qt::AlignVCenter) {
++        const auto height = std::ceil(QFontMetricsF{painter->font(), painter->device()}.boundingRect(textRect, flags, text).height());
++        textRect.moveTop(textRect.top() + (textRect.height() - height) / 2);
++        textRect.setHeight(height);
++        flags = (flags & ~Qt::AlignVertical_Mask) | Qt::AlignTop;
++    }
++
++    painter->drawText(textRect, mnemonicFlags(flags), text);
++}
++
++int UnionStyle::mnemonicFlags(int flags) const
+ {
+     // Only toggle mnemonics for items that have it explicitly flagged
+     auto flagControl = QFlags<Qt::TextFlag>(flags);
+@@ -635,7 +662,7 @@ void UnionStyle::drawItemText(QPainter *painter,
+             flagControl.setFlag(Qt::TextHideMnemonic);
+         }
+     }
+-    QCommonStyle::drawItemText(painter, rect, flagControl, pal, enabled, text, textRole);
++    return flagControl;
+ }
+ 
+ void UnionStyle::setMnemonics(bool enabled)
+diff --git a/src/output/qtwidgets/UnionStyle.h b/src/output/qtwidgets/UnionStyle.h
+index 2449855cc9368eaf95b62e401d128e4bb07812c2..172e1bdaeca79c37a4fa7a6134c0eb6740556de4 100644
+--- a/src/output/qtwidgets/UnionStyle.h
++++ b/src/output/qtwidgets/UnionStyle.h
+@@ -57,7 +57,8 @@ public:
+     bool eventFilter(QObject *object, QEvent *event) override;
+ 
+     // QStyle::visualAlignment, but constexpr
+-    static constexpr Qt::Alignment visualAlignment(Qt::LayoutDirection direction, Qt::Alignment alignment, Qt::Alignment defaultHorizontalAlignment = Qt::AlignLeft)
++    static constexpr Qt::Alignment
++    visualAlignment(Qt::LayoutDirection direction, Qt::Alignment alignment, Qt::Alignment defaultHorizontalAlignment = Qt::AlignLeft)
+     {
+         if (!alignment.testAnyFlags(Qt::AlignHorizontal_Mask)) {
+             alignment |= defaultHorizontalAlignment & Qt::AlignHorizontal_Mask;
+@@ -133,6 +134,13 @@ public:
+                       const QString &text,
+                       QPalette::ColorRole textRole = QPalette::NoRole) const override;
+ 
++    /*!
++     * Draw \a text in \a rect with the pen and font of \a painter.
++     *
++     * The text is placed on device pixels, at the same position as a \c Text item of Qt Quick with that size and alignment.
++     */
++    void drawItemText(QPainter *painter, const QRectF &rect, int flags, const QString &text) const;
++
+     QIcon unionIcon(const Union::StylePropertyGroupPtr &properties, const QString &defaultName) const;
+ 
+     /*!
+@@ -142,6 +150,7 @@ public:
+ 
+ private:
+     void setMnemonics(bool enabled);
++    int mnemonicFlags(int flags) const;
+ 
+     bool m_showMnemonics = false;
+     std::unique_ptr<DragEventFilter> m_dragFilter;
+diff --git a/src/output/qtwidgets/elements/AbstractElement.cpp b/src/output/qtwidgets/elements/AbstractElement.cpp
+index e5c91cb41ede701f8e1e79adcd3187a70a209708..6c0ffb5d1a53179250a7359530723ca60ba3d763 100644
+--- a/src/output/qtwidgets/elements/AbstractElement.cpp
++++ b/src/output/qtwidgets/elements/AbstractElement.cpp
+@@ -222,6 +222,15 @@ void AbstractElement::markDirty()
+     m_matchChanged = true;
+ }
+ 
++void AbstractElement::markContentsDirty()
++{
++    markDirty();
++    if (const auto parent = parentElement()) {
++        parent->m_changed = true;
++        parent->m_layoutDirty = true;
++    }
++}
++
+ void AbstractElement::markWidgetDirty(const UnionStyle *style, const QWidget *widget)
+ {
+     if (const auto element = style->element(widget, nullptr)) {
+diff --git a/src/output/qtwidgets/elements/AbstractElement.h b/src/output/qtwidgets/elements/AbstractElement.h
+index 8a80eb838923234184326ae075dcdd275722df46..9a53ca1a946732e6c56217f8a73e7010b8f82033 100644
+--- a/src/output/qtwidgets/elements/AbstractElement.h
++++ b/src/output/qtwidgets/elements/AbstractElement.h
+@@ -119,6 +119,11 @@ public:
+ 
+     bool isDirty() const;
+     void markDirty();
++    /*!
++     * Mark a part of an element as dirty because its size may have changed, so that
++     * the element needs a new layout.
++     */
++    void markContentsDirty();
+     /*!
+      * Mark the element of a widget as dirty, or those of its closest descendants if it has none.
+      */
+diff --git a/src/output/qtwidgets/elements/ComboBoxElement.cpp b/src/output/qtwidgets/elements/ComboBoxElement.cpp
+index 825fbdc3cfdad436c6f426ed04781a9215691712..2a1eeca0354b2e0bdcf9cdeeee2ed9f1fbbf392f 100644
+--- a/src/output/qtwidgets/elements/ComboBoxElement.cpp
++++ b/src/output/qtwidgets/elements/ComboBoxElement.cpp
+@@ -48,6 +48,7 @@ void ComboBoxElement::update(const QStyleOption *option)
+         e->setHint(u"flat"_s, !m_hasFrame);
+ 
+         withFirstChild<TextSubElement>(!comboOption->currentText.isEmpty(), [&](auto element) {
++            element->setFlag(AbstractElementFlag::DrawMnemonics, false);
+             element->setText(comboOption->currentText);
+         });
+ 
+diff --git a/src/output/qtwidgets/elements/HeaderViewElement.cpp b/src/output/qtwidgets/elements/HeaderViewElement.cpp
+index 8bab09bf175f865166f18f7c19a8b6dbdb6bd791..4a51b5e18c5629efaa03d88ab483960043068982 100644
+--- a/src/output/qtwidgets/elements/HeaderViewElement.cpp
++++ b/src/output/qtwidgets/elements/HeaderViewElement.cpp
+@@ -61,6 +61,7 @@ void HeaderViewElement::update(const QStyleOption *option)
+     e->setHint(u"sort-descending"_s, headerOption->sortIndicator == QStyleOptionHeader::SortUp);
+ 
+     withFirstChild<TextSubElement>(m_hasText, [&](auto element) {
++        element->setFlag(AbstractElementFlag::DrawMnemonics, false);
+         element->setText(headerOption->text);
+     });
+ 
+diff --git a/src/output/qtwidgets/elements/IconSubElement.cpp b/src/output/qtwidgets/elements/IconSubElement.cpp
+index 7f7b66892a29ce6d1405ed8637becdfee7578d3d..937aeb6bc823ab5f1d5c6513fc845545b621830b 100644
+--- a/src/output/qtwidgets/elements/IconSubElement.cpp
++++ b/src/output/qtwidgets/elements/IconSubElement.cpp
+@@ -28,7 +28,7 @@ void IconSubElement::setIcon(const QIcon &icon)
+     }
+ 
+     m_icon = icon;
+-    markDirty();
++    markContentsDirty();
+ }
+ 
+ QSize IconSubElement::size() const
+@@ -45,7 +45,7 @@ void IconSubElement::setSize(QSize size)
+ 
+     m_size = scaledSize;
+ 
+-    markDirty();
++    markContentsDirty();
+ }
+ 
+ void IconSubElement::update(const QStyleOption *option)
+diff --git a/src/output/qtwidgets/elements/ItemViewElement.cpp b/src/output/qtwidgets/elements/ItemViewElement.cpp
+index 1483e41bfcf0b92b53e0dcd98ded815073f74722..f0980fdbc7ce3acbeaf948a25014dc178bba9dc5 100644
+--- a/src/output/qtwidgets/elements/ItemViewElement.cpp
++++ b/src/output/qtwidgets/elements/ItemViewElement.cpp
+@@ -70,6 +70,7 @@ void ItemViewElement::update(const QStyleOption *option)
+     m_indicatorElement->setVisible(m_hasCheckBox);
+ 
+     withFirstChild<TextSubElement>(m_hasText, [&](auto element) {
++        element->setFlag(AbstractElementFlag::DrawMnemonics, false);
+         element->setText(viewItemOption->text);
+     });
+ 
+diff --git a/src/output/qtwidgets/elements/MenuItemElement.cpp b/src/output/qtwidgets/elements/MenuItemElement.cpp
+index b0ef682587bf7419bb633caf61ccc83938b953be..7fdaf9fd870285fccd052e56e0f3a0d4fc112902 100644
+--- a/src/output/qtwidgets/elements/MenuItemElement.cpp
++++ b/src/output/qtwidgets/elements/MenuItemElement.cpp
+@@ -112,6 +112,7 @@ void MenuItemElement::update(const QStyleOption *option)
+ 
+     if (!m_shortcutTextElement) {
+         m_shortcutTextElement = emplaceChildElement<TextSubElement>(style(), widget(), SubElementNames::Shortcut);
++        m_shortcutTextElement->setFlag(AbstractElementFlag::DrawMnemonics, false);
+     }
+     m_shortcutTextElement->setText(shortcutText);
+     m_shortcutTextElement->setVisible(!shortcutText.isEmpty());
+diff --git a/src/output/qtwidgets/elements/ProgressBarElement.cpp b/src/output/qtwidgets/elements/ProgressBarElement.cpp
+index 71ee70c0afdaa337fc493d8eee6392409a9605fe..11483fb22670a6efac769cb8055ac7a82bcdf468 100644
+--- a/src/output/qtwidgets/elements/ProgressBarElement.cpp
++++ b/src/output/qtwidgets/elements/ProgressBarElement.cpp
+@@ -53,6 +53,7 @@ void ProgressBarElement::update(const QStyleOption *option)
+     e->setHint(u"vertical"_s, !m_isHorizontal);
+ 
+     withFirstChild<TextSubElement>(!progressOption->text.isEmpty() && progressOption->textVisible, [&](auto element) {
++        element->setFlag(AbstractElementFlag::DrawMnemonics, false);
+         element->setText(progressOption->text);
+     });
+ 
+diff --git a/src/output/qtwidgets/elements/TextSubElement.cpp b/src/output/qtwidgets/elements/TextSubElement.cpp
+index fb851c0ee76feea3a2cabfa6c72e954933c34871..f1fa46b7438e6f216fea47b13b535db9866da1cc 100644
+--- a/src/output/qtwidgets/elements/TextSubElement.cpp
++++ b/src/output/qtwidgets/elements/TextSubElement.cpp
+@@ -26,7 +26,38 @@ void TextSubElement::setText(const QString &text)
+     }
+ 
+     m_text = text;
+-    markDirty();
++    markContentsDirty();
++}
++
++void TextSubElement::setAlignment(std::optional<Qt::Alignment> alignment)
++{
++    m_alignment = alignment;
++}
++
++void TextSubElement::setFont(const QFont &font)
++{
++    m_font = font;
++}
++
++void TextSubElement::setElideMode(Qt::TextElideMode mode)
++{
++    m_elideMode = mode;
++}
++
++QSizeF TextSubElement::textSize(const QFont &widgetFont) const
++{
++    return textSize(widgetFont, m_text);
++}
++
++QSizeF TextSubElement::textSize(const QFont &widgetFont, const QString &text) const
++{
++    const auto textFlags = isFlagSet(AbstractElementFlag::DrawMnemonics) ? Qt::TextShowMnemonic : 0;
++    return QFontMetrics{propertyWrapper().font(widgetFont)}.size(textFlags, text);
++}
++
++qreal TextSubElement::lineHeight(const QFont &widgetFont) const
++{
++    return QFontMetrics{propertyWrapper().font(widgetFont)}.height();
+ }
+ 
+ void TextSubElement::update(const QStyleOption *option)
+@@ -54,16 +85,14 @@ bool TextSubElement::paint(const QStyleOption *option, QPainter *painter, [[mayb
+         return true;
+     }
+ 
+-    int textFlags = 0;
+-    auto horizontalAlign =
+-        safePropertyLookup(properties(), Union::Properties::HorizontalTextAlignment::Start, &StylePropertyGroup::text, &TextPropertyGroup::horizontalAlignment);
+-    textFlags |= int(horizontalAlign);
+-    auto verticalAlign =
+-        safePropertyLookup(properties(), Union::Properties::VerticalTextAlignment::Middle, &StylePropertyGroup::text, &TextPropertyGroup::verticalAlignment);
+-    textFlags |= int(verticalAlign);
+     auto text = m_text;
+-    const auto font = propertyWrapper().font(painter->font());
+-    textFlags = propertyWrapper().textFlags(m_direction);
++    const auto font = propertyWrapper().font(m_font.value_or(painter->font()));
++    auto textFlags = propertyWrapper().textFlags(m_direction);
++    if (m_alignment) {
++        // The style still says where it is vertically if that is only about left and right.
++        textFlags &= ~((*m_alignment & Qt::AlignVertical_Mask) ? Qt::AlignHorizontal_Mask | Qt::AlignVertical_Mask : Qt::AlignHorizontal_Mask);
++        textFlags |= UnionStyle::visualAlignment(m_direction, *m_alignment).toInt();
++    }
+     if (isFlagSet(AbstractElementFlag::DrawMnemonics)) {
+         textFlags |= Qt::TextHideMnemonic;
+     }
+@@ -71,13 +100,19 @@ bool TextSubElement::paint(const QStyleOption *option, QPainter *painter, [[mayb
+     // Ensure we always make room to draw the text
+     auto r = rect();
+     if (option) {
+-        const auto textSize = option->fontMetrics.size(textFlags, text);
+-        const auto elide = safePropertyLookup(properties(), TextElide::None, &StylePropertyGroup::text, &TextPropertyGroup::elide);
++        const auto fontMetrics = QFontMetrics{font, painter->device()};
++        const auto textSize = fontMetrics.size(textFlags, text);
++        const auto elide =
++            m_elideMode.value_or(toQtElideMode(safePropertyLookup(properties(), TextElide::None, &StylePropertyGroup::text, &TextPropertyGroup::elide)));
+         const auto hasMnemonic = isFlagSet(AbstractElementFlag::DrawMnemonics) ? Qt::TextShowMnemonic : 0;
+         if (textSize.height() > rect().height()) {
+             r = centerRect(rect(), rect().width(), textSize.height());
+         }
+-        text = option->fontMetrics.elidedText(text, toQtElideMode(elide), r.width(), hasMnemonic);
++        // Widgets ask for the width of what is visible in their size hints. That can
++        // be a bit less than the text, which has space after its last letter.
++        if (fontMetrics.boundingRect(text).width() > r.width()) {
++            text = fontMetrics.elidedText(text, elide, r.width(), hasMnemonic);
++        }
+     }
+ 
+     auto color =
+@@ -91,9 +126,7 @@ bool TextSubElement::paint(const QStyleOption *option, QPainter *painter, [[mayb
+     painter->save();
+     painter->setPen(color);
+     painter->setFont(font);
+-    // We handle disabled/enabled colors for text in CSS, we don't want the
+-    // drawing to do anything with it.
+-    style()->drawItemText(painter, r.toRect(), textFlags, QPalette{}, true, text);
++    style()->drawItemText(painter, r, textFlags, text);
+     painter->restore();
+ 
+     return true;
+diff --git a/src/output/qtwidgets/elements/TextSubElement.h b/src/output/qtwidgets/elements/TextSubElement.h
+index b110b9db1db0b3b763f61f5e0430408ac9603ae8..cffc6a35d09bfafb424842a9500f748304d6837e 100644
+--- a/src/output/qtwidgets/elements/TextSubElement.h
++++ b/src/output/qtwidgets/elements/TextSubElement.h
+@@ -3,6 +3,10 @@
+ 
+ #pragma once
+ 
++#include <optional>
++
++#include <QFont>
++
+ #include "AbstractElement.h"
+ 
+ namespace Union
+@@ -18,6 +22,34 @@ public:
+     QString text() const;
+     void setText(const QString &text);
+ 
++    /*!
++     * Use these instead of what the style says.
++     *
++     * For texts where it depends on the text itself, like the numbers in a table
++     * that are at the right, or the paths in it that are elided in the middle.
++     */
++    void setAlignment(std::optional<Qt::Alignment> alignment);
++    void setFont(const QFont &font);
++    void setElideMode(Qt::TextElideMode mode);
++
++    /*!
++     * The size of the text in the font it is drawn with.
++     *
++     * Widgets measure their text with their own font, which is \a widgetFont, but
++     * the style can change its size or weight.
++     */
++    QSizeF textSize(const QFont &widgetFont) const;
++
++    /*!
++     * The size of another \a text in the font that this is drawn with.
++     */
++    QSizeF textSize(const QFont &widgetFont, const QString &text) const;
++
++    /*!
++     * The height of a line of text, which is a lot faster than measuring the text.
++     */
++    qreal lineHeight(const QFont &widgetFont) const;
++
+     void update(const QStyleOption *option) override;
+ 
+     bool paint(const QStyleOption *option, QPainter *painter, DrawVariant what) const override;
+@@ -25,6 +57,9 @@ public:
+ private:
+     const QString m_subElement;
+     QString m_text;
++    std::optional<Qt::Alignment> m_alignment;
++    std::optional<QFont> m_font;
++    std::optional<Qt::TextElideMode> m_elideMode;
+     bool m_enabled = true;
+     QColor m_color;
+     Qt::LayoutDirection m_direction = Qt::LayoutDirection::LayoutDirectionAuto;
+

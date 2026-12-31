@@ -1,0 +1,314 @@
+From f310eb04b888e033ac07f4f9e801421e2029cab4 Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Sat, 26 Dec 2026 13:20:59 +0000
+Subject: [PATCH] Tokamak: merge fix: build IdleWatcher into the notifications plugin that Globals.qml now lives in
+
+
+---
+diff --git a/applets/notifications/CMakeLists.txt b/applets/notifications/CMakeLists.txt
+index 2fb4711447ec41bdf4027b5afa69d44f0ac9cdcb..3f543249168265d20353c8ab7433f94bfad8b6d9 100644
+--- a/applets/notifications/CMakeLists.txt
++++ b/applets/notifications/CMakeLists.txt
+@@ -7,8 +7,6 @@ set(notificationapplet_SRCS
+     jobaggregator.h
+ )
+ 
+-qt_add_dbus_interface(notificationapplet_SRCS ${SCREENSAVER_DBUS_INTERFACE} screensaver_interface)
+-
+ plasma_add_applet(org.kde.plasma.notifications QML_ARGS DEPENDENCIES QtCore QtQuick org.kde.plasma.core)
+ 
+ target_sources(org.kde.plasma.notifications PRIVATE ${notificationapplet_SRCS})
+diff --git a/applets/notifications/idlewatcher.cpp b/applets/notifications/idlewatcher.cpp
+deleted file mode 100644
+index 2cabbf4c793fb282fada42c924f36bac77c7947f..0000000000000000000000000000000000000000
+--- a/applets/notifications/idlewatcher.cpp
++++ /dev/null
+@@ -1,78 +0,0 @@
+-/*
+-    SPDX-FileCopyrightText: 2026 Niccolò Venerandi <niccolo@venerandi.com>
+-
+-    SPDX-License-Identifier: GPL-2.0-only OR GPL-3.0-only OR LicenseRef-KDE-Accepted-GPL
+-*/
+-
+-#include "idlewatcher.h"
+-
+-#include <chrono>
+-
+-#include <QDBusPendingCallWatcher>
+-#include <QDBusPendingReply>
+-
+-#include <KIdleTime>
+-
+-#include "screensaver_interface.h"
+-
+-using namespace std::chrono_literals;
+-
+-IdleWatcher::IdleWatcher(QObject *parent)
+-    : QObject(parent)
+-    , m_screenSaver(
+-          new org::freedesktop::ScreenSaver(QStringLiteral("org.freedesktop.ScreenSaver"), QStringLiteral("/ScreenSaver"), QDBusConnection::sessionBus(), this))
+-{
+-    KIdleTime *idleTime = KIdleTime::instance();
+-
+-    connect(idleTime, &KIdleTime::timeoutReached, this, [this, idleTime](int identifier) {
+-        if (identifier == m_timeoutId) {
+-            m_userIdle = true;
+-            updateIdle();
+-            idleTime->catchNextResumeEvent();
+-        }
+-    });
+-    connect(idleTime, &KIdleTime::resumingFromIdle, this, [this] {
+-        m_userIdle = false;
+-        updateIdle();
+-    });
+-
+-    m_timeoutId = idleTime->addIdleTimeout(15s);
+-
+-    // Typing the password on the lock screen already counts as activity, so
+-    // keep popups waiting until the screen is unlocked.
+-    connect(m_screenSaver, &org::freedesktop::ScreenSaver::ActiveChanged, this, [this](bool active) {
+-        m_screenLocked = active;
+-        updateIdle();
+-    });
+-
+-    auto *watcher = new QDBusPendingCallWatcher(m_screenSaver->GetActive(), this);
+-    connect(watcher, &QDBusPendingCallWatcher::finished, this, [this](QDBusPendingCallWatcher *watcher) {
+-        QDBusPendingReply<bool> reply = *watcher;
+-        if (!reply.isError()) {
+-            m_screenLocked = reply.value();
+-            updateIdle();
+-        }
+-        watcher->deleteLater();
+-    });
+-}
+-
+-IdleWatcher::~IdleWatcher()
+-{
+-    KIdleTime::instance()->removeIdleTimeout(m_timeoutId);
+-}
+-
+-bool IdleWatcher::idle() const
+-{
+-    return m_idle;
+-}
+-
+-void IdleWatcher::updateIdle()
+-{
+-    const bool idle = m_userIdle || m_screenLocked;
+-    if (m_idle != idle) {
+-        m_idle = idle;
+-        Q_EMIT idleChanged();
+-    }
+-}
+-
+-#include "moc_idlewatcher.cpp"
+diff --git a/applets/notifications/idlewatcher.h b/applets/notifications/idlewatcher.h
+deleted file mode 100644
+index 35e4b2f1cdde37c49aed8e5d7b52d8aadf77bbb0..0000000000000000000000000000000000000000
+--- a/applets/notifications/idlewatcher.h
++++ /dev/null
+@@ -1,38 +0,0 @@
+-/*
+-    SPDX-FileCopyrightText: 2026 Niccolò Venerandi <niccolo@venerandi.com>
+-
+-    SPDX-License-Identifier: GPL-2.0-only OR GPL-3.0-only OR LicenseRef-KDE-Accepted-GPL
+-*/
+-
+-#pragma once
+-
+-#include <QObject>
+-#include <qqmlregistration.h>
+-
+-class OrgFreedesktopScreenSaverInterface;
+-
+-class IdleWatcher : public QObject
+-{
+-    Q_OBJECT
+-    QML_ELEMENT
+-
+-    Q_PROPERTY(bool idle READ idle NOTIFY idleChanged)
+-
+-public:
+-    explicit IdleWatcher(QObject *parent = nullptr);
+-    ~IdleWatcher() override;
+-
+-    bool idle() const;
+-
+-Q_SIGNALS:
+-    void idleChanged();
+-
+-private:
+-    void updateIdle();
+-
+-    OrgFreedesktopScreenSaverInterface *const m_screenSaver;
+-    int m_timeoutId = -1;
+-    bool m_userIdle = false;
+-    bool m_screenLocked = false;
+-    bool m_idle = false;
+-};
+diff --git a/components/notifications/CMakeLists.txt b/components/notifications/CMakeLists.txt
+index 5cdb8642df45fa126b214142bb8d3024b2137f1d..afdaf222a311db83810c914ef0161c28fb8e10e3 100644
+--- a/components/notifications/CMakeLists.txt
++++ b/components/notifications/CMakeLists.txt
+@@ -11,12 +11,16 @@ target_sources(notificationsprivateplugin PRIVATE
+     filemenu.cpp filemenu.h
+     focusedplasmadialog.cpp focusedplasmadialog.h
+     globalshortcuts.cpp globalshortcuts.h
++    idlewatcher.cpp idlewatcher.h
+     inputdisabler.cpp inputdisabler.h
+     jobdetailsstate.cpp jobdetailsstate.h
+     notificationwindow.cpp notificationwindow.h
+     thumbnailer.cpp thumbnailer.h
+ )
+ 
++qt_add_dbus_interface(notificationsprivateplugin_dbus_SRCS ${SCREENSAVER_DBUS_INTERFACE} screensaver_interface)
++target_sources(notificationsprivateplugin PRIVATE ${notificationsprivateplugin_dbus_SRCS})
++
+ ecm_target_qml_sources(notificationsprivateplugin SOURCES
+     components/ActionContainer.qml
+     components/Body.qml
+@@ -74,6 +78,7 @@ ecm_qt_declare_logging_category(notificationsprivateplugin
+ )
+ 
+ target_link_libraries(notificationsprivateplugin PRIVATE
++    Qt::DBus
+     Qt::Gui
+     Qt::Quick
+     KF6::ConfigGui # for KStandardActions
+@@ -81,6 +86,7 @@ target_link_libraries(notificationsprivateplugin PRIVATE
+     Plasma::PlasmaQuick
+     KF6::CoreAddons
+     KF6::GlobalAccel
++    KF6::IdleTime
+     KF6::KIOGui
+     KF6::KIOWidgets # for PreviewJob
+     KF6::Notifications # for KNotificationJobUiDelegate
+diff --git a/components/notifications/idlewatcher.cpp b/components/notifications/idlewatcher.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..2cabbf4c793fb282fada42c924f36bac77c7947f
+--- /dev/null
++++ b/components/notifications/idlewatcher.cpp
+@@ -0,0 +1,78 @@
++/*
++    SPDX-FileCopyrightText: 2026 Niccolò Venerandi <niccolo@venerandi.com>
++
++    SPDX-License-Identifier: GPL-2.0-only OR GPL-3.0-only OR LicenseRef-KDE-Accepted-GPL
++*/
++
++#include "idlewatcher.h"
++
++#include <chrono>
++
++#include <QDBusPendingCallWatcher>
++#include <QDBusPendingReply>
++
++#include <KIdleTime>
++
++#include "screensaver_interface.h"
++
++using namespace std::chrono_literals;
++
++IdleWatcher::IdleWatcher(QObject *parent)
++    : QObject(parent)
++    , m_screenSaver(
++          new org::freedesktop::ScreenSaver(QStringLiteral("org.freedesktop.ScreenSaver"), QStringLiteral("/ScreenSaver"), QDBusConnection::sessionBus(), this))
++{
++    KIdleTime *idleTime = KIdleTime::instance();
++
++    connect(idleTime, &KIdleTime::timeoutReached, this, [this, idleTime](int identifier) {
++        if (identifier == m_timeoutId) {
++            m_userIdle = true;
++            updateIdle();
++            idleTime->catchNextResumeEvent();
++        }
++    });
++    connect(idleTime, &KIdleTime::resumingFromIdle, this, [this] {
++        m_userIdle = false;
++        updateIdle();
++    });
++
++    m_timeoutId = idleTime->addIdleTimeout(15s);
++
++    // Typing the password on the lock screen already counts as activity, so
++    // keep popups waiting until the screen is unlocked.
++    connect(m_screenSaver, &org::freedesktop::ScreenSaver::ActiveChanged, this, [this](bool active) {
++        m_screenLocked = active;
++        updateIdle();
++    });
++
++    auto *watcher = new QDBusPendingCallWatcher(m_screenSaver->GetActive(), this);
++    connect(watcher, &QDBusPendingCallWatcher::finished, this, [this](QDBusPendingCallWatcher *watcher) {
++        QDBusPendingReply<bool> reply = *watcher;
++        if (!reply.isError()) {
++            m_screenLocked = reply.value();
++            updateIdle();
++        }
++        watcher->deleteLater();
++    });
++}
++
++IdleWatcher::~IdleWatcher()
++{
++    KIdleTime::instance()->removeIdleTimeout(m_timeoutId);
++}
++
++bool IdleWatcher::idle() const
++{
++    return m_idle;
++}
++
++void IdleWatcher::updateIdle()
++{
++    const bool idle = m_userIdle || m_screenLocked;
++    if (m_idle != idle) {
++        m_idle = idle;
++        Q_EMIT idleChanged();
++    }
++}
++
++#include "moc_idlewatcher.cpp"
+diff --git a/components/notifications/idlewatcher.h b/components/notifications/idlewatcher.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..35e4b2f1cdde37c49aed8e5d7b52d8aadf77bbb0
+--- /dev/null
++++ b/components/notifications/idlewatcher.h
+@@ -0,0 +1,38 @@
++/*
++    SPDX-FileCopyrightText: 2026 Niccolò Venerandi <niccolo@venerandi.com>
++
++    SPDX-License-Identifier: GPL-2.0-only OR GPL-3.0-only OR LicenseRef-KDE-Accepted-GPL
++*/
++
++#pragma once
++
++#include <QObject>
++#include <qqmlregistration.h>
++
++class OrgFreedesktopScreenSaverInterface;
++
++class IdleWatcher : public QObject
++{
++    Q_OBJECT
++    QML_ELEMENT
++
++    Q_PROPERTY(bool idle READ idle NOTIFY idleChanged)
++
++public:
++    explicit IdleWatcher(QObject *parent = nullptr);
++    ~IdleWatcher() override;
++
++    bool idle() const;
++
++Q_SIGNALS:
++    void idleChanged();
++
++private:
++    void updateIdle();
++
++    OrgFreedesktopScreenSaverInterface *const m_screenSaver;
++    int m_timeoutId = -1;
++    bool m_userIdle = false;
++    bool m_screenLocked = false;
++    bool m_idle = false;
++};
+

@@ -1,0 +1,141 @@
+From 8ca300634586d90d25c4b851ffa1742ab8d5c8e6 Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Sat, 21 Nov 2026 20:35:36 +0000
+Subject: [PATCH] applets/taskmanager: let apps name their audio streams in .desktop files
+
+Apps like MPD frontends don't play audio themselves, so their window
+can't be matched to the stream and gets no volume controls. They can
+now list the stream's app names in X-KDE-AudioStreamAppNames instead.
+
+BUG: 511921
+---
+diff --git a/applets/taskmanager/audioinfo.cpp b/applets/taskmanager/audioinfo.cpp
+index b80a68520f37057fe2ce60b32da4beb883f5c5cd..79d379cf889237eb2c93d59ca83fdc72c0c92905 100644
+--- a/applets/taskmanager/audioinfo.cpp
++++ b/applets/taskmanager/audioinfo.cpp
+@@ -93,6 +93,25 @@ void AudioInfo::setAppName(const QString &appName)
+     }
+ }
+ 
++QStringList AudioInfo::audioStreamAppNames() const
++{
++    return m_audioStreamAppNames;
++}
++
++void AudioInfo::setAudioStreamAppNames(const QStringList &audioStreamAppNames)
++{
++    if (audioStreamAppNames == m_audioStreamAppNames) {
++        return;
++    }
++
++    m_audioStreamAppNames = audioStreamAppNames;
++    Q_EMIT audioStreamAppNamesChanged();
++
++    if (m_complete) {
++        update();
++    }
++}
++
+ qint64 AudioInfo::pid() const
+ {
+     return m_pid;
+@@ -222,6 +241,10 @@ void AudioInfo::update()
+                 }
+             }
+         }
++    } else if (!m_audioStreamAppNames.isEmpty()) {
++        for (const QString &appName : std::as_const(m_audioStreamAppNames)) {
++            m_streams << streamsForAppName(appName);
++        }
+     } else if (!s_pidMatches.contains(m_appName)) {
+         // We only want to fall back to appName matching if we never managed to map
+         // a PID to an audio stream window. Otherwise if you have two instances of
+diff --git a/applets/taskmanager/audioinfo.h b/applets/taskmanager/audioinfo.h
+index e70bc6cbf8f03fa3e2a0e8541ff0bc7f2d8c3cd8..3a68eaf909455eb28220e7eb9560c68470050ef0 100644
+--- a/applets/taskmanager/audioinfo.h
++++ b/applets/taskmanager/audioinfo.h
+@@ -22,6 +22,8 @@ class AudioInfo : public QObject, public QQmlParserStatus
+     Q_PROPERTY(QString appId READ appId WRITE setAppId NOTIFY appIdChanged FINAL)
+     Q_PROPERTY(qint64 pid READ pid WRITE setPid NOTIFY pidChanged FINAL)
+     Q_PROPERTY(QString appName READ appName WRITE setAppName NOTIFY appNameChanged FINAL)
++    // application names of the streams played for this app by another program (X-KDE-AudioStreamAppNames)
++    Q_PROPERTY(QStringList audioStreamAppNames READ audioStreamAppNames WRITE setAudioStreamAppNames NOTIFY audioStreamAppNamesChanged FINAL)
+     // titles of this window, of the other windows of its process and the playing track
+     Q_PROPERTY(QString windowTitle MEMBER m_windowTitle NOTIFY windowTitlesChanged FINAL)
+     Q_PROPERTY(QStringList otherWindowTitles MEMBER m_otherWindowTitles NOTIFY windowTitlesChanged FINAL)
+@@ -48,6 +50,10 @@ public:
+     void setAppName(const QString &appName);
+     Q_SIGNAL void appNameChanged();
+ 
++    QStringList audioStreamAppNames() const;
++    void setAudioStreamAppNames(const QStringList &audioStreamAppNames);
++    Q_SIGNAL void audioStreamAppNamesChanged();
++
+     qint64 pid() const;
+     void setPid(qint64 pid);
+     Q_SIGNAL void pidChanged();
+@@ -87,6 +93,7 @@ private:
+ 
+     QString m_appId;
+     QString m_appName;
++    QStringList m_audioStreamAppNames;
+     qint64 m_pid = -1;
+     QString m_windowTitle;
+     QStringList m_otherWindowTitles;
+diff --git a/applets/taskmanager/backend.cpp b/applets/taskmanager/backend.cpp
+index e27a1fc0a20687f6c8655327689fbace338f2554..35e0ba47be2aa6e0d8c6e9ad0f9c3740ba0d1b1b 100644
+--- a/applets/taskmanager/backend.cpp
++++ b/applets/taskmanager/backend.cpp
+@@ -217,6 +217,19 @@ QString Backend::applicationSource(const QUrl &launcherUrl)
+     return QString();
+ }
+ 
++QStringList Backend::audioStreamAppNames(const QUrl &launcherUrl)
++{
++    const QUrl desktopEntryUrl = tryDecodeApplicationsUrl(launcherUrl);
++
++    if (!desktopEntryUrl.isValid() || !desktopEntryUrl.isLocalFile() || !KDesktopFile::isDesktopFile(desktopEntryUrl.toLocalFile())) {
++        return QStringList();
++    }
++
++    KDesktopFile desktopFile(desktopEntryUrl.toLocalFile());
++
++    return desktopFile.desktopGroup().readXdgListEntry(QStringLiteral("X-KDE-AudioStreamAppNames"));
++}
++
+ QVariantList Backend::jumpListActions(const QUrl &launcherUrl, QObject *parent)
+ {
+     QVariantList actions;
+diff --git a/applets/taskmanager/backend.h b/applets/taskmanager/backend.h
+index 779fa7e3a7fc19ebc4eae466719a1c55dbe576f7..691840e0b7b3b170be33213c2db776649023bf81 100644
+--- a/applets/taskmanager/backend.h
++++ b/applets/taskmanager/backend.h
+@@ -75,6 +75,7 @@ public:
+     Q_INVOKABLE static QStringList applicationCategories(const QUrl &launcherUrl);
+     Q_INVOKABLE static QString applicationMenuId(const QUrl &launcherUrl);
+     Q_INVOKABLE static QString applicationSource(const QUrl &launcherUrl);
++    Q_INVOKABLE static QStringList audioStreamAppNames(const QUrl &launcherUrl);
+ 
+     int screen() const;
+     void setScreen(int screen);
+diff --git a/applets/taskmanager/qml/Task.qml b/applets/taskmanager/qml/Task.qml
+index e0ac6b949d3028f07053684d5a60cd75bee09ba5..1013f43e215911ce886a42940b4d90e02ba1eb1b 100644
+--- a/applets/taskmanager/qml/Task.qml
++++ b/applets/taskmanager/qml/Task.qml
+@@ -66,6 +66,7 @@ PlasmaCore.ToolTipArea {
+     readonly property int pid: model.AppPid
+     readonly property string appName: model.AppName
+     readonly property string appId: model.AppId
++    readonly property var audioStreamAppNames: backend.audioStreamAppNames(model.LauncherUrlWithoutIcon)
+     readonly property bool isIcon: tasksRoot.iconsOnly || ((model.IsLauncher || Plasmoid.configuration.iconOnlyAppIds.includes(model.AppId)) && !tasksRoot.vertical)
+     property bool toolTipOpen: false
+     property bool inPopup: false
+@@ -748,6 +749,7 @@ PlasmaCore.ToolTipArea {
+         appId: task.appId
+         pid: task.pid
+         appName: task.appName
++        audioStreamAppNames: task.audioStreamAppNames
+         windowTitle: task.model.display ?? ""
+     }
+ 
+

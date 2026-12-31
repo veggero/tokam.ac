@@ -1,0 +1,156 @@
+From da9d5f28509c7b077b271ba46aaee8b10254ea02 Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Sat, 26 Dec 2026 12:21:47 +0000
+Subject: [PATCH] plugins/slidingpopups: don't animate popups that won't be painted
+
+Slide animations started while the screen is locked or outputs are off
+never advance, so each closed panel window kept its last buffer until
+plasmashell spun waiting for a free one. Don't start or keep them then.
+
+BUG: 525746
+---
+diff --git a/src/plugins/slidingpopups/slidingpopups.cpp b/src/plugins/slidingpopups/slidingpopups.cpp
+index 20d36000b5a439f78e32f008e9f2807eba6aa512..a27f2ef85f3e15cea9104c9250743680995be177 100644
+--- a/src/plugins/slidingpopups/slidingpopups.cpp
++++ b/src/plugins/slidingpopups/slidingpopups.cpp
+@@ -11,14 +11,19 @@
+ #include "slidingpopups.h"
+ #include "slidingpopupsconfig.h"
+ 
++#include "core/backendoutput.h"
++#include "core/output.h"
+ #include "core/renderviewport.h"
+ #include "effect/effecthandler.h"
++#include "scene/scene.h"
+ #include "scene/windowitem.h"
+ #include "wayland/display.h"
+ #include "wayland/slide.h"
+ #include "wayland/surface.h"
+ #include "window.h"
+ 
++#include <algorithm>
++
+ #include <QFontMetrics>
+ #include <QGuiApplication>
+ #include <QTimer>
+@@ -69,6 +74,23 @@ SlidingPopupsEffect::SlidingPopupsEffect()
+             this, &SlidingPopupsEffect::stopAnimations);
+     connect(effects, &EffectsHandler::screenLockingChanged,
+             this, &SlidingPopupsEffect::stopAnimations);
++    connect(effects, &EffectsHandler::viewRemoved, this, [this]() {
++        pruneInactiveAnimations();
++    });
++    const auto watchOutputDpms = [this](LogicalOutput *screen) {
++        if (BackendOutput *backend = screen ? screen->backendOutput() : nullptr) {
++            disconnect(backend, &BackendOutput::dpmsModeChanged, this, nullptr);
++            connect(backend, &BackendOutput::dpmsModeChanged, this, [this, backend]() {
++                if (backend->dpmsMode() != BackendOutput::DpmsMode::On) {
++                    pruneInactiveAnimations();
++                }
++            });
++        }
++    };
++    connect(effects, &EffectsHandler::screenAdded, this, watchOutputDpms);
++    for (LogicalOutput *screen : effects->screens()) {
++        watchOutputDpms(screen);
++    }
+ 
+     reconfigure(ReconfigureAll);
+ 
+@@ -501,13 +523,35 @@ bool SlidingPopupsEffect::eventFilter(QObject *watched, QEvent *event)
+     return false;
+ }
+ 
++static bool isViewActive(const SceneView *view)
++{
++    const BackendOutput *backend = view->backendOutput();
++    return !backend || backend->dpmsMode() == BackendOutput::DpmsMode::On;
++}
++
++static bool hasActiveSceneView(const EffectWindow *w)
++{
++    Window *window = w->window();
++    WindowItem *item = w->windowItem();
++    if (!window || !item || !item->scene()) {
++        return false;
++    }
++    const RectF geometry = w->expandedGeometry();
++    const auto views = item->scene()->sceneViews();
++    return std::ranges::any_of(views, [window, &geometry](SceneView *view) {
++        return isViewActive(view)
++            && !view->shouldHideWindow(window)
++            && view->viewport().intersects(geometry);
++    });
++}
++
+ void SlidingPopupsEffect::slideIn(EffectWindow *w)
+ {
+     if (effects->activeFullScreenEffect()) {
+         return;
+     }
+ 
+-    if (!w->isOnCurrentDesktop() || !w->isOnCurrentActivity() || isHiddenByLockScreen(w)) {
++    if (effects->isScreenLocked() || !w->isOnCurrentDesktop() || !w->isOnCurrentActivity() || !hasActiveSceneView(w)) {
+         return;
+     }
+ 
+@@ -542,7 +586,7 @@ void SlidingPopupsEffect::slideOut(EffectWindow *w)
+         return;
+     }
+ 
+-    if (!w->isOnCurrentDesktop() || !w->isOnCurrentActivity() || isHiddenByLockScreen(w)) {
++    if (isHiddenByLockScreen(w)) {
+         return;
+     }
+ 
+@@ -551,9 +595,14 @@ void SlidingPopupsEffect::slideOut(EffectWindow *w)
+         return;
+     }
+ 
++    EffectWindowVisibleRef visibleRef(w, EffectWindow::PAINT_DISABLED);
++    if (!w->windowItem()->isVisible() || !hasActiveSceneView(w)) {
++        return;
++    }
++
+     Animation &animation = m_animations[w];
+     animation.deletedRef = EffectWindowDeletedRef(w);
+-    animation.visibleRef = EffectWindowVisibleRef(w, EffectWindow::PAINT_DISABLED);
++    animation.visibleRef = visibleRef;
+     animation.kind = AnimationKind::Out;
+     animation.timeLine.setDirection(TimeLine::Backward);
+     animation.timeLine.setDuration((*dataIt).slideOutDuration);
+@@ -585,6 +634,21 @@ void SlidingPopupsEffect::stopAnimations()
+     m_animations.clear();
+ }
+ 
++void SlidingPopupsEffect::pruneInactiveAnimations()
++{
++    for (auto it = m_animations.begin(); it != m_animations.end();) {
++        EffectWindow *window = it->first;
++        if (!window->windowItem()->isVisible() || !hasActiveSceneView(window)) {
++            if (!window->isDeleted()) {
++                window->setData(WindowForceBlurRole, QVariant());
++            }
++            it = m_animations.erase(it);
++        } else {
++            ++it;
++        }
++    }
++}
++
+ bool SlidingPopupsEffect::isActive() const
+ {
+     return !m_animations.empty();
+diff --git a/src/plugins/slidingpopups/slidingpopups.h b/src/plugins/slidingpopups/slidingpopups.h
+index f67cd1e1f2ec1e54eb9b4335d93fafecc67e311c..0be9832d930294eca14b37d553b00d4a4e9d08c4 100644
+--- a/src/plugins/slidingpopups/slidingpopups.h
++++ b/src/plugins/slidingpopups/slidingpopups.h
+@@ -59,6 +59,7 @@ private Q_SLOTS:
+     void slideIn(KWin::EffectWindow *w);
+     void slideOut(KWin::EffectWindow *w);
+     void stopAnimations();
++    void pruneInactiveAnimations();
+ 
+ private:
+     void setupAnimData(EffectWindow *w);
+

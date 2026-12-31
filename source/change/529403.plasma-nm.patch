@@ -1,0 +1,97 @@
+From 48fa45594aca844945fe57fdbbf000779d5241c5 Mon Sep 17 00:00:00 2001
+From: shore zero <shorezero@proton.me>
+Date: Wed, 25 Nov 2026 10:25:25 +0000
+Subject: [PATCH] connectionicon: don't show disconnected icon when a dummy device is primary
+
+VPN kill switches (e.g. Proton VPN's "pvpn-killswitch") give a dummy
+device the lowest-metric default route, making it NetworkManager's
+primary connection. setIcons() treated its Device::Dummy as an
+unhandled device and showed the disconnected icon despite full
+connectivity. NetworkManagerQt reports "dummy" connections as Wired,
+so detect them by device type and show the physical uplink instead.
+
+BUG: 529403
+---
+diff --git a/libs/connectionicon.cpp b/libs/connectionicon.cpp
+index efb04d24021c94f02704bd921a831979eb5423a8..34e9591d8007dd71cc64ed3c45882651295ce6b0 100644
+--- a/libs/connectionicon.cpp
++++ b/libs/connectionicon.cpp
+@@ -23,6 +23,59 @@
+ 
+ #include <algorithm>
+ 
++namespace
++{
++// A dummy device carries no traffic of its own and has no icon. NetworkManagerQt also
++// reports a "dummy" connection's type as Wired (ConnectionSettings::typeFromString() has
++// no case for it and defaults to Wired), so such connections are identified by device.
++bool isOnDummyDevice(const NetworkManager::ActiveConnection::Ptr &connection)
++{
++    if (!connection || connection->devices().isEmpty()) {
++        return false;
++    }
++    const NetworkManager::Device::Ptr device = NetworkManager::findNetworkInterface(connection->devices().first());
++    return device && device->type() == NetworkManager::Device::Dummy;
++}
++
++// The activated connection whose device best represents the physical uplink, or null.
++NetworkManager::ActiveConnection::Ptr physicalUplinkConnection()
++{
++    NetworkManager::ActiveConnection::Ptr best;
++    int bestRank = 0;
++    for (const NetworkManager::ActiveConnection::Ptr &activeConnection : NetworkManager::activeConnections()) {
++        if (activeConnection->state() != NetworkManager::ActiveConnection::Activated || activeConnection->devices().isEmpty()) {
++            continue;
++        }
++        const NetworkManager::Device::Ptr device = NetworkManager::findNetworkInterface(activeConnection->devices().first());
++        if (!device) {
++            continue;
++        }
++        int rank = 0;
++        switch (device->type()) {
++        case NetworkManager::Device::Ethernet:
++            rank = 4;
++            break;
++        case NetworkManager::Device::Wifi:
++            rank = 3;
++            break;
++        case NetworkManager::Device::Modem:
++            rank = 2;
++            break;
++        case NetworkManager::Device::Bluetooth:
++            rank = 1;
++            break;
++        default:
++            break;
++        }
++        if (rank > bestRank) {
++            best = activeConnection;
++            bestRank = rank;
++        }
++    }
++    return best;
++}
++}
++
+ ConnectionIcon::ConnectionIcon(QObject *parent)
+     : QObject(parent)
+     , m_wirelessNetwork(nullptr)
+@@ -342,6 +395,17 @@ void ConnectionIcon::setIcons()
+         connection = NetworkManager::primaryConnection();
+     }
+ 
++    // VPN kill switches (e.g. Proton VPN's "pvpn-killswitch") give a dummy device the
++    // lowest-metric default route, which makes it NetworkManager's primary connection.
++    // Show the physical uplink instead of falling through to the disconnected icon.
++    if (isOnDummyDevice(connection)) {
++        connection = physicalUplinkConnection();
++        if (!connection) {
++            setDisconnectedIcon();
++            return;
++        }
++    }
++
+     /* Fallback: If we still don't have an active connection with default route or the default route goes through a connection
+                  of generic type (some type of VPNs) we need to go through all other active connections and pick the one with
+                  highest probability of being the main one (order is: vpn, wired, wireless, gsm, cdma, bluetooth) */
+

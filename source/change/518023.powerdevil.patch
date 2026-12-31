@@ -1,0 +1,81 @@
+From 984204aa90c5b59de61648a340f702195d5130c1 Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Sat, 21 Nov 2026 01:00:18 +0000
+Subject: [PATCH] daemon: Wait a few seconds before warning about a battery drop
+
+A dying battery can make UPower report 0% for an instant, which showed
+the critical battery warning and started hibernating. Only warn if the
+drop lasts five seconds, and drop the pending check on plugging in.
+
+BUG: 518023
+---
+diff --git a/daemon/powerdevilcore.cpp b/daemon/powerdevilcore.cpp
+index 620ce44e1bedf29e8570712982d944528027827d..6c8cd5b0db4594344cf8d3922c7b597b8739067b 100644
+--- a/daemon/powerdevilcore.cpp
++++ b/daemon/powerdevilcore.cpp
+@@ -69,6 +69,7 @@ Core::Core(QObject *parent)
+     , m_criticalBatteryTimer(new QTimer(this))
+     , m_criticalBatteryCountdownTimer(new QTimer(this))
+     , m_unpluggedProfileTimer(new QTimer(this))
++    , m_batteryDropTimer(new QTimer(this))
+     , m_activityConsumer(new KActivities::Consumer(this))
+     , m_pendingWakeupEvent(true)
+ {
+@@ -235,6 +236,20 @@ void Core::onControllersReady()
+         loadProfile();
+     });
+ 
++    // Batteries can briefly report a bogus low level (e.g. a dying one reading 0%), so only warn if it lasts
++    m_batteryDropTimer->setSingleShot(true);
++    m_batteryDropTimer->setInterval(5000);
++    connect(m_batteryDropTimer, &QTimer::timeout, this, [this] {
++        const int currentPercent = currentChargePercent();
++        if (currentPercent < m_percentBeforeBatteryDrop) {
++            // When battery drains while still plugged in, warn nevertheless.
++            if (emitBatteryChargePercentNotification(currentPercent, m_percentBeforeBatteryDrop, QString(), ChargeNotificationFlag::NotifyWhenAcPluggedIn)) {
++                // Only refresh status if a notification has actually been emitted
++                loadProfile();
++            }
++        }
++    });
++
+     // wait until the notification system is set up before firing notifications
+     // to avoid them showing ontop of ksplash...
+     if (QDBusConnection::sessionBus().interface()->isServiceRegistered(QStringLiteral("org.freedesktop.Notifications"))) {
+@@ -900,6 +915,8 @@ void Core::onAcAdapterStateChanged(BatteryController::AcAdapterState state)
+     }
+ 
+     if (state == BatteryController::Plugged) {
++        m_batteryDropTimer->stop();
++
+         // If the AC Adapter has been plugged in, let's clear some other notifications that will no longer be relevant
+         if (m_lowBatteryNotification) {
+             m_lowBatteryNotification->close();
+@@ -990,10 +1007,9 @@ void Core::onBatteryChargePercentChanged(int percent, const QString &udi)
+     m_batteriesPercent[udi] = percent;
+ 
+     if (currentPercent < previousPercent) {
+-        // When battery drains while still plugged in, warn nevertheless.
+-        if (emitBatteryChargePercentNotification(currentPercent, previousPercent, udi, ChargeNotificationFlag::NotifyWhenAcPluggedIn)) {
+-            // Only refresh status if a notification has actually been emitted
+-            loadProfile();
++        if (!m_batteryDropTimer->isActive()) {
++            m_percentBeforeBatteryDrop = previousPercent;
++            m_batteryDropTimer->start();
+         }
+     } else if (currentPercent > previousPercent) {
+         updateBatteryNotifications(currentPercent);
+diff --git a/daemon/powerdevilcore.h b/daemon/powerdevilcore.h
+index cf1e7f72490c14d7f082842321ad614796e116c5..f0e230d1e440bce100b32a198c95b88bf6093794 100644
+--- a/daemon/powerdevilcore.h
++++ b/daemon/powerdevilcore.h
+@@ -205,6 +205,8 @@ private:
+     QTimer *const m_criticalBatteryCountdownTimer;
+     QTimer *const m_unpluggedProfileTimer;
+     QPointer<KNotification> m_criticalBatteryNotification;
++    QTimer *const m_batteryDropTimer;
++    int m_percentBeforeBatteryDrop = 0;
+     QPointer<KNotification> m_powerCordPluggedInNotification;
+     QPointer<KNotification> m_powerCordUnpluggedNotification;
+     QPointer<KNotification> m_overheatingNotification;
+

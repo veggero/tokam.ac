@@ -1,0 +1,109 @@
+From 697661116f2b9ab8be51fb4322d2dd1405156baf Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Thu, 24 Dec 2026 16:28:38 +0000
+Subject: [PATCH] shell/panelview: animate length changes of panels that fit their content
+
+A panel set to fit its content jumped to its new length when a task or
+widget appeared. Its window now keeps the larger length and resizes only
+once, while the new length is animated inside it like floatingness.
+
+BUG: 506137
+---
+diff --git a/shell/panelview.cpp b/shell/panelview.cpp
+index 766885dc35c5524381296cddeb10dc940bde2d55..12d50f4ddea515fcf9c4f0f07b3cfac4db6619d2 100644
+--- a/shell/panelview.cpp
++++ b/shell/panelview.cpp
+@@ -316,8 +316,22 @@ void PanelView::setLength(int value)
+         return;
+     }
+ 
++    const auto lengthOf = [this](const QSize &size) {
++        return formFactor() == Plasma::Types::Vertical ? size.height() : size.width();
++    };
++    const int oldLength = m_lengthAnimation.state() == QAbstractAnimation::Running ? m_lengthAnimation.currentValue().toInt() : lengthOf(preferredSize());
++    m_lengthAnimation.stop();
++
+     m_contentLength = value;
+ 
++    // Panels that fit their content animate to the new length inside their window, which keeps the larger length until the end
++    const int newLength = lengthOf(preferredSize());
++    if (m_lengthMode == PanelView::LengthMode::FitContent && m_lengthAnimation.targetObject() && oldLength > 0 && newLength != oldLength) {
++        m_lengthAnimation.setStartValue(oldLength);
++        m_lengthAnimation.setEndValue(newLength);
++        m_lengthAnimation.start();
++    }
++
+     positionAndResizePanel();
+ }
+ 
+@@ -860,6 +874,14 @@ QSize PanelView::preferredSize() const
+                 QSize(std::max(totalThickness(), std::min(m_screenToFollow->size().width(), m_contentLength + m_leftFloatingPadding + m_rightFloatingPadding)),
+                       totalThickness());
+         }
++        if (m_lengthAnimation.state() == QAbstractAnimation::Running) {
++            const int animationStart = m_lengthAnimation.startValue().toInt();
++            if (formFactor() == Plasma::Types::Vertical) {
++                targetSize.setHeight(std::max(targetSize.height(), animationStart));
++            } else {
++                targetSize.setWidth(std::max(targetSize.width(), animationStart));
++            }
++        }
+     } else {
+         // PanelView::LengthMode::Custom
+         if (formFactor() == Plasma::Types::Vertical) {
+@@ -1105,6 +1127,11 @@ void PanelView::resizeEvent(QResizeEvent *ev)
+ 
+     PlasmaQuick::ContainmentView::resizeEvent(ev);
+ 
++    // The window now has the length the panel was animated to
++    if (m_lengthAnimation.targetObject() && m_lengthAnimation.state() != QAbstractAnimation::Running) {
++        m_lengthAnimation.targetObject()->setProperty("animatedLength", 0);
++    }
++
+     // The mask follows the window size, which only changes once the compositor applies a new thickness or length
+     updateMask();
+ }
+@@ -1671,6 +1698,22 @@ void PanelView::handleQmlStatusChange(QQmlComponent::Status status)
+             connect(&m_floatingnessAnimation, &QPropertyAnimation::finished, rootObject, [this]() {
+                 updateMask();
+             });
++            if (rootObject->metaObject()->indexOfProperty("animatedLength") >= 0) {
++                // Length animation of panels that fit their content
++                m_lengthAnimation.setDuration(m_floatingnessAnimation.duration());
++                m_lengthAnimation.setEasingCurve(QEasingCurve::OutCubic);
++                m_lengthAnimation.setPropertyName(QByteArrayLiteral("animatedLength"));
++                connect(&m_lengthAnimation, &QPropertyAnimation::finished, this, &PanelView::positionAndResizePanel);
++                // Nothing is animated until the panel is first shown: before that its applets are still being laid out
++                connect(
++                    this,
++                    &QQuickWindow::frameSwapped,
++                    rootObject,
++                    [this, rootObject]() {
++                        m_lengthAnimation.setTargetObject(rootObject);
++                    },
++                    Qt::SingleShotConnection);
++            }
+             connect(rootObject, SIGNAL(minPanelHeightChanged()), this, SLOT(updatePadding()));
+             connect(rootObject, SIGNAL(minPanelWidthChanged()), this, SLOT(updatePadding()));
+             connect(rootObject, SIGNAL(leftShadowMarginChanged()), this, SLOT(updateShadows()));
+@@ -1891,6 +1934,7 @@ void PanelView::updateFloating()
+ void PanelView::updateFloatingAnimationDuration()
+ {
+     m_floatingnessAnimation.setDuration(rootObject()->property("floatingnessAnimationDuration").toInt());
++    m_lengthAnimation.setDuration(m_floatingnessAnimation.duration());
+ }
+ 
+ #include "moc_panelview.cpp"
+diff --git a/shell/panelview.h b/shell/panelview.h
+index 46483a4a079e6e704bdfcab92cfb19c522e663c6..fabee9ae78f9cf6235b2a80d21b7d7f8a1900d1c 100644
+--- a/shell/panelview.h
++++ b/shell/panelview.h
+@@ -373,6 +373,7 @@ private:
+     int m_rightPadding = 0;
+     double m_floatingness = 0.0;
+     QPropertyAnimation m_floatingnessAnimation;
++    QPropertyAnimation m_lengthAnimation;
+     int m_bottomFloatingPadding = 0;
+     int m_topFloatingPadding = 0;
+     int m_leftFloatingPadding = 0;
+

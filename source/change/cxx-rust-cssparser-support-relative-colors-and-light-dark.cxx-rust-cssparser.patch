@@ -1,0 +1,565 @@
+From 6bbec8e7f3862a17ba5df12055be3dbc95bd1295 Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Mon, 21 Dec 2026 22:33:13 +0000
+Subject: [PATCH] Support relative colors and light-dark()
+
+A style that derives its colors from a color scheme needs more than
+mixing two colors: "the hue of the accent color, but at this saturation
+and lightness" cannot be expressed with mix() or modify-color(), and
+neither can a value that only fits a light or a dark scheme.
+
+CSS has syntax for both, so use that: rgb(from <color> r g b / alpha) and
+hsl(from <color> h s l / alpha), and light-dark(<light>, <dark>). As the
+original color may only be known at runtime (custom-color()), they become
+two new operations of a modified color for the application to resolve.
+Channels are keywords, numbers, percentages or angles; there is no
+calc().
+
+Bump the version, since these are additions to the API.
+---
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index bab9608ce487991ab0b1e9514eebfe1179ac210e..6e6b93ede2f055e32be00e8cca4b37a04173b153 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -3,7 +3,7 @@
+ 
+ cmake_minimum_required(VERSION 3.27)
+ 
+-project(cxx-rust-cssparser VERSION 1.2.0)
++project(cxx-rust-cssparser VERSION 1.3.0)
+ 
+ set(KF_DEP_VERSION 6.10.0)
+ 
+diff --git a/cpp/Color.cpp b/cpp/Color.cpp
+index 5e9db6c1aafd247fc6a5def40f9e94e237d22c25..49e3def857ee3ba408b2017541bb7be26ceee0a0 100644
+--- a/cpp/Color.cpp
++++ b/cpp/Color.cpp
+@@ -133,6 +133,42 @@ SetOperationData SetOperationData::fromRust(const rust::SetColorOperationValues
+     return result;
+ }
+ 
++RelativeOperationData::RelativeOperationData()
++{
++}
++
++RelativeOperationData::RelativeOperationData(ColorSpace space, const Channels &channels)
++    : m_colorSpace(space)
++    , m_channels(channels)
++{
++}
++
++std::string RelativeOperationData::toString() const
++{
++    std::string channels;
++    for (const auto &channel : m_channels) {
++        if (!channels.empty()) {
++            channels += ", ";
++        }
++        if (std::holds_alternative<uint8_t>(channel)) {
++            channels += std::format("channel {}", std::get<uint8_t>(channel));
++        } else {
++            channels += std::format("{}", std::get<float>(channel));
++        }
++    }
++    return std::format("RelativeOperationData(space: {}, channels: {})", m_colorSpace == ColorSpace::Hsl ? "hsl" : "rgb", channels);
++}
++
++RelativeOperationData RelativeOperationData::fromRust(const rust::RelativeColorOperationValues &rustData)
++{
++    auto result = RelativeOperationData{};
++    result.m_colorSpace = rustData.space == rust::RelativeColorSpace::Hsl ? ColorSpace::Hsl : ColorSpace::Rgb;
++    std::ranges::transform(rustData.channels, result.m_channels.begin(), [](const auto &channel) {
++        return channel.channel < 0 ? Channel(channel.value) : Channel(uint8_t(channel.channel));
++    });
++    return result;
++}
++
+ ModifiedColorData::ModifiedColorData()
+ {
+ }
+@@ -162,6 +198,14 @@ std::string ModifiedColorData::toString() const
+         const auto data = std::get<MixOperationData>(m_data).toString();
+         return std::vformat("ModifiedColor(color: {}, operation: mix, data: {})", std::make_format_args(color, data));
+     }
++    case Operation::Relative: {
++        const auto data = std::get<RelativeOperationData>(m_data).toString();
++        return std::vformat("ModifiedColor(color: {}, operation: relative, data: {})", std::make_format_args(color, data));
++    }
++    case Operation::LightDark: {
++        const auto dark = std::get<std::shared_ptr<Color>>(m_data)->toString();
++        return std::vformat("ModifiedColor(color: {}, operation: light-dark, data: {})", std::make_format_args(color, dark));
++    }
+     default:
+         return "ModifiedColor(unknown operation)"s;
+     }
+@@ -180,6 +224,10 @@ inline ModifiedColorData::Operation convertOperation(rust::ColorOperationType ty
+         return ModifiedColorData::Operation::Set;
+     case rust::ColorOperationType::Mix:
+         return ModifiedColorData::Operation::Mix;
++    case rust::ColorOperationType::Relative:
++        return ModifiedColorData::Operation::Relative;
++    case rust::ColorOperationType::LightDark:
++        return ModifiedColorData::Operation::LightDark;
+     }
+ 
+     assert(false && "Mismatch between ModifiedColor operations in C++ and Rust, update C++ code!");
+@@ -196,6 +244,7 @@ ModifiedColorData ModifiedColorData::fromRust(const rust::ModifiedColor &rustDat
+     case rust::ColorOperationType::Add:
+     case rust::ColorOperationType::Subtract:
+     case rust::ColorOperationType::Multiply:
++    case rust::ColorOperationType::LightDark:
+         result.m_data = std::make_shared<Color>(Color::fromRust(rustData.color_value()));
+         break;
+     case rust::ColorOperationType::Set: {
+@@ -213,6 +262,9 @@ ModifiedColorData ModifiedColorData::fromRust(const rust::ModifiedColor &rustDat
+         result.m_data = MixOperationData{std::make_shared<Color>(Color::fromRust(mixData.other)), mixData.amount};
+         break;
+     }
++    case rust::ColorOperationType::Relative:
++        result.m_data = RelativeOperationData::fromRust(rustData.relative_values());
++        break;
+     }
+ 
+     return result;
+diff --git a/cpp/Color.h b/cpp/Color.h
+index 13f6e71504201577109af1397671f41d92f40975..6116df82b57adcfcfc2d0a73f7b5815b18ef6438 100644
+--- a/cpp/Color.h
++++ b/cpp/Color.h
+@@ -3,6 +3,7 @@
+ 
+ #pragma once
+ 
++#include <array>
+ #include <cstdint>
+ #include <memory>
+ #include <optional>
+@@ -31,6 +32,7 @@ struct Rgba;
+ struct CustomColor;
+ struct SetColorOperationValues;
+ struct MixColorOperationValues;
++struct RelativeColorOperationValues;
+ struct ModifiedColor;
+ struct Color;
+ }
+@@ -189,6 +191,52 @@ private:
+     std::optional<uint8_t> m_a;
+ };
+ 
++/*!
++ * \class cssparser::Color::RelativeOperationData
++ *
++ * \brief The data required for a relative color, like "hsl(from <color> h 50% l / 0.5)".
++ */
++class CSSPARSER_EXPORT RelativeOperationData
++{
++public:
++    enum class ColorSpace : uint8_t {
++        Rgb,
++        Hsl,
++    };
++
++    /*!
++     * The value of a single channel of the resulting color.
++     *
++     * This is either the index of the channel of the original color to use,
++     * with 3 being alpha, or a fixed value. Values use the units of the channel
++     * keywords of CSS: 0 to 255 for red, green and blue, degrees for hue, 0 to
++     * 100 for saturation and lightness and 0 to 1 for alpha.
++     */
++    using Channel = std::variant<uint8_t, float>;
++    using Channels = std::array<Channel, 4>;
++
++    RelativeOperationData();
++    RelativeOperationData(ColorSpace space, const Channels &channels);
++
++    inline ColorSpace colorSpace() const
++    {
++        return m_colorSpace;
++    }
++
++    inline Channels channels() const
++    {
++        return m_channels;
++    }
++
++    std::string toString() const;
++
++    static RelativeOperationData fromRust(const rust::RelativeColorOperationValues &rustData);
++
++private:
++    ColorSpace m_colorSpace = ColorSpace::Rgb;
++    Channels m_channels;
++};
++
+ /*!
+  * \class cssparser::Color::ModifiedColorData
+  *
+@@ -204,6 +252,10 @@ public:
+         Subtract,
+         Multiply,
+         Mix,
++        /// A relative color, using RelativeOperationData.
++        Relative,
++        /// The color to use for a dark color scheme, while color() is the one for a light color scheme.
++        LightDark,
+     };
+ 
+     ModifiedColorData();
+@@ -239,7 +291,7 @@ public:
+ private:
+     Operation m_operation = Operation::Unknown;
+     std::shared_ptr<Color> m_color;
+-    std::variant<std::nullopt_t, std::shared_ptr<Color>, MixOperationData, SetOperationData> m_data = std::nullopt;
++    std::variant<std::nullopt_t, std::shared_ptr<Color>, MixOperationData, SetOperationData, RelativeOperationData> m_data = std::nullopt;
+ };
+ 
+ /*!
+diff --git a/rust/src/details/property/function.rs b/rust/src/details/property/function.rs
+index a9446d04e02d3934b61d8d3159fc85c8963de53a..49ce7dd1f43c0ce52ff2696e8873774a784c4cfc 100644
+--- a/rust/src/details/property/function.rs
++++ b/rust/src/details/property/function.rs
+@@ -5,12 +5,12 @@ use std::sync::{RwLock, OnceLock};
+ use std::collections::hash_map::HashMap;
+ 
+ use crate::property::PropertyDefinitions;
+-use crate::value::{Value, ValueData, Color, ColorOperation, Dimension};
++use crate::value::{Value, ValueData, Color, ColorOperation, Dimension, RelativeColorChannel, RelativeColorSpace, Unit};
+ 
+ use crate::details::{parse_error, ParseError, ParseErrorKind, SourceLocation};
+ 
+ use super::syntax::{ParsedPropertySyntax, parse_syntax};
+-use super::value::parse_values;
++use super::value::{parse_value_component, parse_values};
+ 
+ pub type PropertyFunctionResult<'i> = Result<Vec<Value>, cssparser::ParseError<'i, ParseError>>;
+ pub type PropertyFunction = for<'a, 'i, 't> fn(
+@@ -26,6 +26,13 @@ fn property_functions() -> &'static RwLock<HashMap<String, PropertyFunction>> {
+         map.insert(String::from("mix"), mix);
+         map.insert(String::from("custom-color"), custom_color);
+         map.insert(String::from("modify-color"), modify_color);
++        map.insert(String::from("light-dark"), light_dark);
++        // Absolute colors are handled by cssparser_color, so these are only
++        // called for functions which it could not parse.
++        map.insert(String::from("rgb"), relative_rgb);
++        map.insert(String::from("rgba"), relative_rgb);
++        map.insert(String::from("hsl"), relative_hsl);
++        map.insert(String::from("hsla"), relative_hsl);
+         RwLock::new(map)
+     })
+ }
+@@ -148,3 +155,95 @@ fn modify_color<'i, 't>(
+ 
+     Ok(vec![Value::from(result)])
+ }
++
++// Parse `light-dark(<color>, <color>)`
++fn light_dark<'i, 't>(
++    parser: &mut cssparser::Parser<'i, 't>,
++    definitions: &PropertyDefinitions,
++) -> PropertyFunctionResult<'i> {
++    let values = parse_arguments("<color>, <color>", parser, definitions)?;
++
++    let light: Color = values[0].clone().into();
++    let dark: Color = values[1].clone().into();
++
++    Ok(vec![Value::from(Color::modified(&light, ColorOperation::light_dark(&dark)))])
++}
++
++// Parse a single channel of a relative color, which is either the name of a
++// channel of the original color or a fixed value. 100% equals `reference`.
++fn relative_channel<'i, 't>(
++    parser: &mut cssparser::Parser<'i, 't>,
++    definitions: &PropertyDefinitions,
++    names: &[&str; 4],
++    reference: f32,
++) -> Result<RelativeColorChannel, cssparser::ParseError<'i, ParseError>> {
++    let values = parse_value_component(parser, definitions)?;
++
++    if let [value] = values.as_slice() {
++        match &value.data {
++            ValueData::String(name) => {
++                if name == "none" {
++                    return Ok(RelativeColorChannel::Value(0.0));
++                }
++                if let Some(index) = names.iter().position(|n| n == name) {
++                    return Ok(RelativeColorChannel::Channel(index as u8));
++                }
++            },
++            ValueData::Integer(integer) => return Ok(RelativeColorChannel::Value(*integer as f32)),
++            ValueData::Dimension(dimension) => {
++                match dimension.unit {
++                    Unit::Number => return Ok(RelativeColorChannel::Value(dimension.value)),
++                    Unit::Percent => return Ok(RelativeColorChannel::Value(dimension.value * reference)),
++                    Unit::Degrees => return Ok(RelativeColorChannel::Value(dimension.value)),
++                    Unit::Radians => return Ok(RelativeColorChannel::Value(dimension.value.to_degrees())),
++                    _ => (),
++                }
++            },
++            _ => (),
++        }
++    }
++
++    parse_error(parser, ParseErrorKind::InvalidPropertyValue, format!("Expected a number, a percentage or one of {}", names.join(", ")))
++}
++
++// Parse the part between the brackets of `rgb(from <color> <channel>{3} [/ <channel>]?)`
++fn relative_color<'i, 't>(
++    parser: &mut cssparser::Parser<'i, 't>,
++    definitions: &PropertyDefinitions,
++    space: RelativeColorSpace,
++    names: [&str; 4],
++    references: [f32; 4],
++) -> PropertyFunctionResult<'i> {
++    if parser.try_parse(|parser| parser.expect_ident_matching("from")).is_err() {
++        return parse_error(parser, ParseErrorKind::InvalidPropertyValue, String::from("Input could not be parsed as color"));
++    }
++
++    let color = match parse_value_component(parser, definitions)?.as_slice() {
++        [Value { data: ValueData::Color(color) }] => color.clone(),
++        _ => return parse_error(parser, ParseErrorKind::InvalidPropertyValue, String::from("Expected a color after from")),
++    };
++
++    let mut channels = [RelativeColorChannel::Channel(0), RelativeColorChannel::Channel(1), RelativeColorChannel::Channel(2), RelativeColorChannel::Channel(3)];
++    for i in 0..3 {
++        channels[i] = relative_channel(parser, definitions, &names, references[i])?;
++    }
++    if parser.try_parse(|parser| parser.expect_delim('/')).is_ok() {
++        channels[3] = relative_channel(parser, definitions, &names, references[3])?;
++    }
++
++    Ok(vec![Value::from(Color::modified(&color, ColorOperation::relative(space, channels)))])
++}
++
++fn relative_rgb<'i, 't>(
++    parser: &mut cssparser::Parser<'i, 't>,
++    definitions: &PropertyDefinitions,
++) -> PropertyFunctionResult<'i> {
++    relative_color(parser, definitions, RelativeColorSpace::Rgb, ["r", "g", "b", "alpha"], [255.0, 255.0, 255.0, 1.0])
++}
++
++fn relative_hsl<'i, 't>(
++    parser: &mut cssparser::Parser<'i, 't>,
++    definitions: &PropertyDefinitions,
++) -> PropertyFunctionResult<'i> {
++    relative_color(parser, definitions, RelativeColorSpace::Hsl, ["h", "s", "l", "alpha"], [360.0, 100.0, 100.0, 1.0])
++}
+diff --git a/rust/src/details/property/value.rs b/rust/src/details/property/value.rs
+index 830cd659cb07c0481534e872387265fbbec56f84..5c059d3c899d45e865b3f93a71be7a1606cc2530 100644
+--- a/rust/src/details/property/value.rs
++++ b/rust/src/details/property/value.rs
+@@ -121,7 +121,7 @@ fn parse_function<'i, 't>(
+     }
+ }
+ 
+-fn parse_value_component<'i, 't>(
++pub(super) fn parse_value_component<'i, 't>(
+     parser: &mut cssparser::Parser<'i, 't>,
+     definitions: &PropertyDefinitions,
+ ) -> Result<Vec<Value>, cssparser::ParseError<'i, ParseError>> {
+diff --git a/rust/src/ffi.rs b/rust/src/ffi.rs
+index baa00fb16080f29db15e3c9ac19d9923f431bc14..6389c6dd98218ea6fd376443eabcfd18b4c18127 100644
+--- a/rust/src/ffi.rs
++++ b/rust/src/ffi.rs
+@@ -59,6 +59,25 @@ mod ffi {
+         Subtract,
+         Multiply,
+         Mix,
++        Relative,
++        LightDark,
++    }
++
++    pub enum RelativeColorSpace {
++        Rgb,
++        Hsl,
++    }
++
++    // If channel is not negative, it is the index of the channel of the
++    // original color to use. Otherwise value should be used.
++    pub struct RelativeColorChannel {
++        channel: i8,
++        value: f32,
++    }
++
++    pub struct RelativeColorOperationValues {
++        space: RelativeColorSpace,
++        channels: [RelativeColorChannel; 4],
+     }
+ 
+     // This uses -1 to indicate the value should not be set, which is why this
+@@ -142,6 +161,7 @@ mod ffi {
+         fn color_value(self: &ModifiedColor) -> Result<Box<Color>>;
+         fn set_values(self: &ModifiedColor) -> Result<SetColorOperationValues>;
+         fn mix_values(self: &ModifiedColor) -> Result<MixColorOperationValues>;
++        fn relative_values(self: &ModifiedColor) -> Result<RelativeColorOperationValues>;
+ 
+         type ColorOperation;
+ 
+@@ -270,8 +290,24 @@ convert_enum!(value::ColorOperation, ffi::ColorOperationType, {
+     value::ColorOperation::Subtract { other: _ } => Subtract,
+     value::ColorOperation::Multiply { other: _ } => Multiply,
+     value::ColorOperation::Mix { other: _, amount: _ } => Mix,
++    value::ColorOperation::Relative { space: _, channels: _ } => Relative,
++    value::ColorOperation::LightDark { dark: _ } => LightDark,
+ });
+ 
++convert_enum!(value::RelativeColorSpace, ffi::RelativeColorSpace, {
++    value::RelativeColorSpace::Rgb => Rgb,
++    value::RelativeColorSpace::Hsl => Hsl,
++});
++
++impl From<value::RelativeColorChannel> for ffi::RelativeColorChannel {
++    fn from(value: value::RelativeColorChannel) -> Self {
++        match value {
++            value::RelativeColorChannel::Channel(channel) => ffi::RelativeColorChannel { channel: channel as i8, value: 0.0 },
++            value::RelativeColorChannel::Value(value) => ffi::RelativeColorChannel { channel: -1, value },
++        }
++    }
++}
++
+ impl From<&value::Dimension> for ffi::Dimension {
+     fn from(value: &value::Dimension) -> Self {
+         ffi::Dimension{
+@@ -297,6 +333,7 @@ impl ffi::ModifiedColor {
+             value::ColorOperation::Add { other } => Ok(other.clone()),
+             value::ColorOperation::Subtract { other } => Ok(other.clone()),
+             value::ColorOperation::Multiply { other } => Ok(other.clone()),
++            value::ColorOperation::LightDark { dark } => Ok(dark.clone()),
+             _ => Err(ValueConversionError { message: String::from("Modified color does not have a color value") })
+         }
+     }
+@@ -324,6 +361,17 @@ impl ffi::ModifiedColor {
+             Err(ValueConversionError { message: String::from("Not an add color operation") })
+         }
+     }
++
++    fn relative_values(&self) -> Result<ffi::RelativeColorOperationValues, ffi::ValueConversionError> {
++        if let value::ColorOperation::Relative { space, channels } = self.operation.as_ref() {
++            Ok(ffi::RelativeColorOperationValues {
++                space: (*space).into(),
++                channels: channels.map(|channel| channel.into()),
++            })
++        } else {
++            Err(ValueConversionError { message: String::from("Not a relative color operation") })
++        }
++    }
+ }
+ 
+ impl ffi::StyleSheetError {
+diff --git a/rust/src/tests/propertyfunction.rs b/rust/src/tests/propertyfunction.rs
+index 0d4de264b03f552936a840f2dffd3f011026a2ee..33b239e1cc3a5f113a6b8bdaaed778ee6fecd713 100644
+--- a/rust/src/tests/propertyfunction.rs
++++ b/rust/src/tests/propertyfunction.rs
+@@ -3,7 +3,7 @@
+ 
+ use crate::details::property::function::property_function;
+ use crate::property::PropertyDefinitions;
+-use crate::value::{Color, ColorOperation, Value};
++use crate::value::{Color, ColorOperation, RelativeColorChannel::{Channel, Value as Fixed}, RelativeColorSpace, Value};
+ 
+ fn check_value(input: &str, expected: Vec<Value>) {
+     let mut parser_input = cssparser::ParserInput::new(input);
+@@ -62,4 +62,41 @@ test_cases! {
+         check_value "modify-color(black set-alpha 0.5)", vec![
+             Value::from(Color::modified(&Color::rgba(0, 0, 0, 255), ColorOperation::set(None, None, None, Some(127))))
+         ];
++
++    light_dark:
++        check_value "light-dark(white, black)", vec![
++            Value::from(Color::modified(&Color::rgba(255, 255, 255, 255), ColorOperation::light_dark(&Color::rgba(0, 0, 0, 255))))
++        ];
++
++    relative_hsl:
++        check_value "hsl(from red h 80% 56 / 0.5)", vec![
++            Value::from(Color::modified(&Color::rgba(255, 0, 0, 255), ColorOperation::relative(
++                RelativeColorSpace::Hsl,
++                [Channel(0), Fixed(80.0), Fixed(56.0), Fixed(0.5)]
++            )))
++        ];
++
++    relative_hsl_angle:
++        check_value "hsl(from red 120deg s l)", vec![
++            Value::from(Color::modified(&Color::rgba(255, 0, 0, 255), ColorOperation::relative(
++                RelativeColorSpace::Hsl,
++                [Fixed(120.0), Channel(1), Channel(2), Channel(3)]
++            )))
++        ];
++
++    relative_rgb:
++        check_value "rgb(from custom-color('test', 'color') r 100% none / alpha)", vec![
++            Value::from(Color::modified(&Color::custom(String::from("test"), vec![String::from("color")]), ColorOperation::relative(
++                RelativeColorSpace::Rgb,
++                [Channel(0), Fixed(255.0), Fixed(0.0), Channel(3)]
++            )))
++        ];
++
++    relative_nested:
++        check_value "rgb(from light-dark(white, black) b g r / 12.5%)", vec![
++            Value::from(Color::modified(
++                &Color::modified(&Color::rgba(255, 255, 255, 255), ColorOperation::light_dark(&Color::rgba(0, 0, 0, 255))),
++                ColorOperation::relative(RelativeColorSpace::Rgb, [Channel(2), Channel(1), Channel(0), Fixed(0.125)])
++            ))
++        ];
+ }
+diff --git a/rust/src/value.rs b/rust/src/value.rs
+index f48d5299b43eff92f3bd7e9109339bad3aab6167..1c2c78c49819678d65a390a714527f9e4203e360 100644
+--- a/rust/src/value.rs
++++ b/rust/src/value.rs
+@@ -3,6 +3,24 @@
+ 
+ use crate::details::identifier::Identifier;
+ 
++/// The color space the channels of a relative color are in.
++#[derive(Debug, Clone, Copy, PartialEq)]
++pub enum RelativeColorSpace {
++    Rgb,
++    Hsl,
++}
++
++/// The value of a single channel of a relative color.
++#[derive(Debug, Clone, Copy, PartialEq)]
++pub enum RelativeColorChannel {
++    /// Use the value of a channel of the original color, where 3 is the alpha.
++    Channel(u8),
++    /// Use a fixed value. The unit is the same as what the channel keywords
++    /// represent: 0 to 255 for red, green and blue, degrees for hue, 0 to 100
++    /// for saturation and lightness and 0 to 1 for alpha.
++    Value(f32),
++}
++
+ #[derive(Debug, Clone, PartialEq)]
+ pub enum ColorOperation {
+     Set { r: Option<u8>, g: Option<u8>, b: Option<u8>, a: Option<u8> },
+@@ -10,6 +28,8 @@ pub enum ColorOperation {
+     Subtract { other: Box<Color> },
+     Multiply { other: Box<Color> },
+     Mix { other: Box<Color>, amount: f32 },
++    Relative { space: RelativeColorSpace, channels: [RelativeColorChannel; 4] },
++    LightDark { dark: Box<Color> },
+ }
+ 
+ impl ColorOperation {
+@@ -33,6 +53,14 @@ impl ColorOperation {
+         ColorOperation::Mix { other: Box::new(color.clone()), amount }
+     }
+ 
++    pub fn relative(space: RelativeColorSpace, channels: [RelativeColorChannel; 4]) -> ColorOperation {
++        ColorOperation::Relative { space, channels }
++    }
++
++    pub fn light_dark(dark: &Color) -> ColorOperation {
++        ColorOperation::LightDark { dark: Box::new(dark.clone()) }
++    }
++
+     pub fn display_string(&self, color: &Color) -> String {
+         return match self {
+             Self::Set { r, g, b, a } => {
+@@ -51,6 +79,8 @@ impl ColorOperation {
+             Self::Subtract { other } => format!("{} - {}", color, other),
+             Self::Multiply { other } => format!("{} * {}", color, other),
+             Self::Mix { other, amount } => format!("Mix {} {} {}", color, other, amount),
++            Self::Relative { space, channels } => format!("Relative {:?} {} {:?}", space, color, channels),
++            Self::LightDark { dark } => format!("Light {} Dark {}", color, dark),
+         }
+     }
+ }
+

@@ -1,0 +1,93 @@
+From 6600f6cfdc4f38ba32684b01772e2574c9d65d53 Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Wed, 09 Dec 2026 20:24:52 +0000
+Subject: [PATCH] keyboard_layout: Keep a window's layout when it is shown again
+
+With the per-window policy, the layout was forgotten as soon as a window
+closed, so Plasma's applet popups, which hide and show the same surface,
+reopened with the default layout. Remember it for the surface instead.
+
+BUG: 520413
+---
+diff --git a/src/keyboard_layout_switching.cpp b/src/keyboard_layout_switching.cpp
+index 166d09876f9ba0bb1890aeaf9e18c32cc3e55dcf..b648d42f5a7903e979b032a8cf49675a177fffe7 100644
+--- a/src/keyboard_layout_switching.cpp
++++ b/src/keyboard_layout_switching.cpp
+@@ -9,6 +9,7 @@
+ #include "keyboard_layout_switching.h"
+ #include "keyboard_layout.h"
+ #include "virtualdesktops.h"
++#include "wayland/surface.h"
+ #include "window.h"
+ #include "workspace.h"
+ #include "xkb.h"
+@@ -190,7 +191,12 @@ WindowPolicy::WindowPolicy(KWin::Xkb *xkb, KWin::KeyboardLayout *layout)
+         if (window->isDesktop() || window->isDock()) {
+             return;
+         }
+-        setLayout(getLayout(m_layouts, window));
++        auto it = m_layouts.constFind(window);
++        if (it != m_layouts.constEnd()) {
++            setLayout(it.value());
++        } else {
++            setLayout(getLayout(m_surfaceLayouts, window->surface()));
++        }
+     });
+ }
+ 
+@@ -201,6 +207,23 @@ WindowPolicy::~WindowPolicy()
+ void WindowPolicy::clearCache()
+ {
+     m_layouts.clear();
++    m_surfaceLayouts.clear();
++}
++
++void WindowPolicy::windowClosed(Window *window)
++{
++    const uint layout = m_layouts.take(window);
++    SurfaceInterface *surface = window->surface();
++    if (!surface) {
++        return;
++    }
++    // a hidden window can be shown again with the same surface, e.g. Plasma's applet popups
++    if (!m_surfaceLayouts.contains(surface)) {
++        connect(surface, &QObject::destroyed, this, [this, surface]() {
++            m_surfaceLayouts.remove(surface);
++        });
++    }
++    m_surfaceLayouts.insert(surface, layout);
+ }
+ 
+ void WindowPolicy::layoutChanged(uint index)
+@@ -218,7 +241,7 @@ void WindowPolicy::layoutChanged(uint index)
+     if (it == m_layouts.end()) {
+         m_layouts.insert(window, index);
+         connect(window, &Window::closed, this, [this, window]() {
+-            m_layouts.remove(window);
++            windowClosed(window);
+         });
+     } else {
+         if (it.value() == index) {
+diff --git a/src/keyboard_layout_switching.h b/src/keyboard_layout_switching.h
+index 8b0b4cd2162509e73f0226b943894e38be9dc53e..d708f8867bb77dc48b77f77de0010bb505841a3a 100644
+--- a/src/keyboard_layout_switching.h
++++ b/src/keyboard_layout_switching.h
+@@ -17,6 +17,7 @@ namespace KWin
+ {
+ 
+ class Window;
++class SurfaceInterface;
+ class KeyboardLayout;
+ class Xkb;
+ class VirtualDesktop;
+@@ -118,7 +119,9 @@ protected:
+     void layoutChanged(uint index) override;
+ 
+ private:
++    void windowClosed(Window *window);
+     QHash<Window *, quint32> m_layouts;
++    QHash<SurfaceInterface *, quint32> m_surfaceLayouts;
+ };
+ 
+ class ApplicationPolicy : public Policy
+

@@ -1,0 +1,221 @@
+From 4fcc5f2c9ed4944eedd7f03e46b3f411c0dcb167 Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Thu, 26 Nov 2026 17:07:21 +0000
+Subject: [PATCH] plugins: add global shortcuts to rotate drawing tablets
+
+Changing a drawing tablet's orientation meant opening the Drawing Tablet
+settings page every time. This adds a plugin with two global shortcuts,
+with no default keys, that rotate every tablet by 90° and show an OSD.
+
+BUG: 431499
+---
+diff --git a/src/plugins/CMakeLists.txt b/src/plugins/CMakeLists.txt
+index 24f5e3ff13fe809b3654ad6aeac06e566a74600b..e1d1cb47810c43f54e14fc4500e93b29019deaa3 100644
+--- a/src/plugins/CMakeLists.txt
++++ b/src/plugins/CMakeLists.txt
+@@ -104,6 +104,7 @@ add_subdirectory(startupfeedback)
+ add_subdirectory(stickykeys)
+ add_subdirectory(synchronizeskipswitcher)
+ add_subdirectory(systembell)
++add_subdirectory(tabletshortcuts)
+ add_subdirectory(thumbnailaside)
+ add_subdirectory(tileseditor)
+ add_subdirectory(touchpadshortcuts)
+diff --git a/src/plugins/tabletshortcuts/CMakeLists.txt b/src/plugins/tabletshortcuts/CMakeLists.txt
+new file mode 100644
+index 0000000000000000000000000000000000000000..3cce2c38450b18a497a1ba069cc40dc33ef01354
+--- /dev/null
++++ b/src/plugins/tabletshortcuts/CMakeLists.txt
+@@ -0,0 +1,14 @@
++# SPDX-FileCopyrightText: 2026 Niccolò Venerandi <niccolo@venerandi.com>
++# SPDX-License-Identifier: BSD-3-Clause
++
++kcoreaddons_add_plugin(TabletShortcutsPlugin INSTALL_NAMESPACE "kwin/plugins")
++
++target_compile_definitions(TabletShortcutsPlugin PRIVATE
++    -DTRANSLATION_DOMAIN=\"kwin\"
++)
++
++target_sources(TabletShortcutsPlugin PRIVATE
++    main.cpp
++    tabletshortcuts.cpp
++)
++target_link_libraries(TabletShortcutsPlugin PRIVATE kwin KF6::GlobalAccel KF6::I18n)
+diff --git a/src/plugins/tabletshortcuts/main.cpp b/src/plugins/tabletshortcuts/main.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..85757d34e48f95405f9b20e532ded60725b77cd2
+--- /dev/null
++++ b/src/plugins/tabletshortcuts/main.cpp
+@@ -0,0 +1,25 @@
++/*
++    SPDX-FileCopyrightText: 2026 Niccolò Venerandi <niccolo@venerandi.com>
++
++    SPDX-License-Identifier: GPL-2.0-only OR GPL-3.0-only OR LicenseRef-KDE-Accepted-GPL
++*/
++
++#include "main.h"
++#include "plugin.h"
++
++#include "tabletshortcuts.h"
++
++class KWIN_EXPORT TabletShortcutsFactory : public KWin::PluginFactory
++{
++    Q_OBJECT
++    Q_PLUGIN_METADATA(IID PluginFactory_iid FILE "metadata.json")
++    Q_INTERFACES(KWin::PluginFactory)
++
++public:
++    std::unique_ptr<KWin::Plugin> create() const override
++    {
++        return std::make_unique<KWin::TabletShortcuts>();
++    }
++};
++
++#include "main.moc"
+diff --git a/src/plugins/tabletshortcuts/metadata.json b/src/plugins/tabletshortcuts/metadata.json
+new file mode 100644
+index 0000000000000000000000000000000000000000..aa304f409356754018729028b2794d442d9a913b
+--- /dev/null
++++ b/src/plugins/tabletshortcuts/metadata.json
+@@ -0,0 +1,5 @@
++{
++    "KPlugin": {
++        "EnabledByDefault": true
++    }
++}
+diff --git a/src/plugins/tabletshortcuts/tabletshortcuts.cpp b/src/plugins/tabletshortcuts/tabletshortcuts.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..e3cf14502141d7b17f604b4c598a4d1bff2d9ba1
+--- /dev/null
++++ b/src/plugins/tabletshortcuts/tabletshortcuts.cpp
+@@ -0,0 +1,98 @@
++/*
++    SPDX-FileCopyrightText: 2026 Niccolò Venerandi <niccolo@venerandi.com>
++
++    SPDX-License-Identifier: GPL-2.0-only OR GPL-3.0-only OR LicenseRef-KDE-Accepted-GPL
++*/
++
++#include "tabletshortcuts.h"
++
++#include "backends/libinput/device.h"
++#include "input.h"
++
++#include <KGlobalAccel>
++#include <KLocalizedString>
++
++#include <QAction>
++#include <QDBusConnection>
++#include <QDBusMessage>
++#include <QDBusPendingCall>
++
++namespace KWin
++{
++
++// Clockwise order, matching the rotations applied by LibInput::Device
++static const Qt::ScreenOrientation s_orientations[] = {
++    Qt::PrimaryOrientation,
++    Qt::PortraitOrientation,
++    Qt::InvertedLandscapeOrientation,
++    Qt::InvertedPortraitOrientation,
++};
++
++static QString orientationName(Qt::ScreenOrientation orientation)
++{
++    switch (orientation) {
++    case Qt::PortraitOrientation:
++        return i18nc("@info:OSD drawing tablet orientation", "Portrait");
++    case Qt::InvertedLandscapeOrientation:
++        return i18nc("@info:OSD drawing tablet orientation", "Inverted Landscape");
++    case Qt::InvertedPortraitOrientation:
++        return i18nc("@info:OSD drawing tablet orientation", "Inverted Portrait");
++    default:
++        return i18nc("@info:OSD drawing tablet orientation", "Landscape");
++    }
++}
++
++TabletShortcuts::TabletShortcuts()
++{
++    QAction *clockwiseAction = new QAction(this);
++    clockwiseAction->setProperty("componentName", QStringLiteral("kwin"));
++    clockwiseAction->setObjectName(QStringLiteral("Rotate Tablet Clockwise"));
++    clockwiseAction->setText(i18nc("@action:inmenu", "Rotate Drawing Tablet Clockwise"));
++    KGlobalAccel::setGlobalShortcut(clockwiseAction, QList<QKeySequence>());
++    connect(clockwiseAction, &QAction::triggered, this, [this]() {
++        rotate(true);
++    });
++
++    QAction *counterclockwiseAction = new QAction(this);
++    counterclockwiseAction->setProperty("componentName", QStringLiteral("kwin"));
++    counterclockwiseAction->setObjectName(QStringLiteral("Rotate Tablet Counterclockwise"));
++    counterclockwiseAction->setText(i18nc("@action:inmenu", "Rotate Drawing Tablet Counterclockwise"));
++    KGlobalAccel::setGlobalShortcut(counterclockwiseAction, QList<QKeySequence>());
++    connect(counterclockwiseAction, &QAction::triggered, this, [this]() {
++        rotate(false);
++    });
++}
++
++void TabletShortcuts::rotate(bool clockwise)
++{
++    std::optional<Qt::ScreenOrientation> newOrientation;
++    const auto devices = input()->devices();
++    for (InputDevice *inputDevice : devices) {
++        auto device = qobject_cast<LibInput::Device *>(inputDevice);
++        if (!device || !device->isTabletTool() || !device->supportsCalibrationMatrix()) {
++            continue;
++        }
++
++        const auto current = std::ranges::find(s_orientations, device->orientation());
++        const int index = current == std::end(s_orientations) ? 0 : std::distance(std::begin(s_orientations), current);
++        const int count = std::size(s_orientations);
++        const Qt::ScreenOrientation orientation = s_orientations[(index + (clockwise ? 1 : count - 1)) % count];
++        device->setOrientation(orientation);
++        if (!newOrientation) {
++            newOrientation = orientation;
++        }
++    }
++
++    if (newOrientation) {
++        QDBusMessage message = QDBusMessage::createMethodCall(QStringLiteral("org.kde.plasmashell"),
++                                                              QStringLiteral("/org/kde/osdService"),
++                                                              QStringLiteral("org.kde.osdService"),
++                                                              QStringLiteral("showText"));
++        message.setArguments({QStringLiteral("input-tablet"), i18nc("@info:OSD", "Drawing tablet orientation: %1", orientationName(*newOrientation))});
++        QDBusConnection::sessionBus().asyncCall(message);
++    }
++}
++
++}
++
++#include "moc_tabletshortcuts.cpp"
+diff --git a/src/plugins/tabletshortcuts/tabletshortcuts.h b/src/plugins/tabletshortcuts/tabletshortcuts.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..91ed5a1305b8a455ea25af5e187a67809caffc65
+--- /dev/null
++++ b/src/plugins/tabletshortcuts/tabletshortcuts.h
+@@ -0,0 +1,25 @@
++/*
++    SPDX-FileCopyrightText: 2026 Niccolò Venerandi <niccolo@venerandi.com>
++
++    SPDX-License-Identifier: GPL-2.0-only OR GPL-3.0-only OR LicenseRef-KDE-Accepted-GPL
++*/
++
++#pragma once
++
++#include "plugin.h"
++
++namespace KWin
++{
++
++class TabletShortcuts : public KWin::Plugin
++{
++    Q_OBJECT
++
++public:
++    explicit TabletShortcuts();
++
++private:
++    void rotate(bool clockwise);
++};
++
++}
+

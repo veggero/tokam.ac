@@ -1,0 +1,74 @@
+From f3ac65f71d3f871345dbcce321388126090f344a Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Thu, 24 Dec 2026 16:56:53 +0000
+Subject: [PATCH] xembedsniproxy: send crossing events around clicks on Wayland
+
+Xwayland doesn't send EnterNotify for our pointer warp while the real
+pointer is over a Wayland surface, so GTK2 tray icons ignored the click
+as it never entered them. Send a synthetic EnterNotify and LeaveNotify.
+
+BUG: 489286
+---
+diff --git a/xembed-sni-proxy/sniproxy.cpp b/xembed-sni-proxy/sniproxy.cpp
+index aa45368c69adeca02a5087461ff1bf1534d8e89f..1c13a8c1ff1a1535043f32ad305eeda466884ad2 100644
+--- a/xembed-sni-proxy/sniproxy.cpp
++++ b/xembed-sni-proxy/sniproxy.cpp
+@@ -598,12 +598,36 @@ void SNIProxy::sendClick(uint8_t mouseButton, int x, int y)
+ 
+     setActiveForInput(true);
+ 
+-    if (qgetenv("XDG_SESSION_TYPE") == "wayland") {
++    const bool isWayland = qgetenv("XDG_SESSION_TYPE") == "wayland";
++    if (isWayland) {
+         xcb_warp_pointer(c, XCB_NONE, m_windowId, 0, 0, 0, 0, clickPoint.x(), clickPoint.y());
+     }
+ 
++    // Xwayland doesn't send crossing events for the warp while the real pointer is over a Wayland surface,
++    // and GTK2 drops clicks on a window it didn't see the pointer enter, so send them ourselves
++    auto sendCrossingEvent = [&](uint8_t type, uint32_t eventMask) {
++        xcb_enter_notify_event_t event;
++        memset(&event, 0x00, sizeof(event));
++        event.response_type = type;
++        event.detail = XCB_NOTIFY_DETAIL_NONLINEAR;
++        event.time = XCB_CURRENT_TIME;
++        event.root = DefaultRootWindow(m_x11Interface->display());
++        event.event = m_windowId;
++        event.root_x = x;
++        event.root_y = y;
++        event.event_x = static_cast<int16_t>(clickPoint.x());
++        event.event_y = static_cast<int16_t>(clickPoint.y());
++        event.mode = XCB_NOTIFY_MODE_NORMAL;
++        event.same_screen_focus = 1 << 1; // same_screen
++        xcb_send_event(c, false, m_windowId, eventMask, (char *)&event);
++    };
++
+     // mouse down
+     if (m_injectMode == Direct) {
++        if (isWayland) {
++            sendCrossingEvent(XCB_ENTER_NOTIFY, XCB_EVENT_MASK_ENTER_WINDOW);
++        }
++
+         auto *event = new xcb_button_press_event_t;
+         memset(event, 0x00, sizeof(xcb_button_press_event_t));
+         event->response_type = XCB_BUTTON_PRESS;
+@@ -644,6 +668,10 @@ void SNIProxy::sendClick(uint8_t mouseButton, int x, int y)
+ 
+         xcb_send_event(c, false, m_windowId, XCB_EVENT_MASK_BUTTON_RELEASE, (char *)event);
+         delete event;
++
++        if (isWayland) {
++            sendCrossingEvent(XCB_LEAVE_NOTIFY, XCB_EVENT_MASK_LEAVE_WINDOW);
++        }
+     } else {
+         sendXTestReleased(m_x11Interface->display(), mouseButton);
+     }
+@@ -654,7 +682,7 @@ void SNIProxy::sendClick(uint8_t mouseButton, int x, int y)
+         // delayed because on xwayland with the new libei path it will go to XWayland
+         // then kwin, then back to X
+         // we need to delay slightly until that happens
+-        if (qgetenv("XDG_SESSION_TYPE") == QByteArrayLiteral("wayland")) {
++        if (isWayland) {
+             m_deactivateTimer.start();
+         } else {
+             setActiveForInput(false);
+

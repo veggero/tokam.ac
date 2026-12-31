@@ -1,0 +1,144 @@
+From 3702e0dfcfb32681aaadef4e5664dbf5a2273ec0 Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Wed, 23 Dec 2026 00:35:48 +0000
+Subject: [PATCH] KStyleExtensions: Add textColor()
+
+Views and buttons that let the style draw their background, but not their text, have to
+guess what can be read on it. They use the text color of the palette, or the one for
+selected text, but which of them is right depends on the background that the style has
+for that state.
+
+Add a function that asks for the style hint "SH_Text_Color". Styles that do not know it
+get the color that is used now.
+---
+diff --git a/autotests/kstyleextensionstest.cpp b/autotests/kstyleextensionstest.cpp
+index ceb31c39513eadc6c8b7e6e1f147c1124b139ff2..118db1d32218a73a9f8e2df40c902248a13545aa 100644
+--- a/autotests/kstyleextensionstest.cpp
++++ b/autotests/kstyleextensionstest.cpp
+@@ -11,15 +11,16 @@
+ 
+ #include <KStyleExtensions>
+ 
+-class MarginStyle : public QProxyStyle
++class TestStyle : public QProxyStyle
+ {
+     Q_OBJECT
+     Q_CLASSINFO("X-KDE-CustomElements", "true")
+ 
+ public:
+     static constexpr int element = 0xff001234;
++    static constexpr int textColorHint = 0xff001235;
+ 
+-    MarginStyle()
++    TestStyle()
+         : QProxyStyle(QStringLiteral("fusion"))
+     {
+     }
+@@ -27,7 +28,12 @@ public:
+     int styleHint(StyleHint hint, const QStyleOption *option, const QWidget *widget, QStyleHintReturn *returnData) const override
+     {
+         if (int(hint) == int(0xff000001)) {
+-            return widget && widget->objectName() == QLatin1String("SE_WidgetContents") ? element : 0;
++            const QString name = widget ? widget->objectName() : QString();
++            return name == QLatin1String("SE_WidgetContents") ? element : name == QLatin1String("SH_Text_Color") ? textColorHint : 0;
++        }
++        if (int(hint) == textColorHint) {
++            // There is only a color for text that is selected
++            return option->state & State_Selected ? int(qRgba(1, 2, 3, 128)) : 0;
+         }
+         return QProxyStyle::styleHint(hint, option, widget, returnData);
+     }
+@@ -49,7 +55,7 @@ private Q_SLOTS:
+     void testContentsMargins()
+     {
+         const QMargins defaultMargins(5, 6, 7, 8);
+-        MarginStyle style;
++        TestStyle style;
+         QProxyStyle otherStyle(QStringLiteral("fusion"));
+         QWidget widget;
+         widget.setObjectName(QStringLiteral("name"));
+@@ -70,6 +76,27 @@ private Q_SLOTS:
+         widget.setLayoutDirection(Qt::RightToLeft);
+         QCOMPARE(KStyleExtensions::contentsMargins(&widget), QMargins(3, 2, 1, 4));
+     }
++
++    void testTextColor()
++    {
++        TestStyle style;
++        QProxyStyle otherStyle(QStringLiteral("fusion"));
++        QWidget widget;
++        QStyleOptionViewItem option;
++        option.initFrom(&widget);
++        option.state |= QStyle::State_Selected;
++
++        widget.setStyle(&otherStyle);
++        QVERIFY(!KStyleExtensions::textColor(option, &widget).isValid());
++        QCOMPARE(KStyleExtensions::textColor(option, &widget, Qt::red), QColor(Qt::red));
++
++        widget.setStyle(&style);
++        QCOMPARE(KStyleExtensions::textColor(option, &widget, Qt::red), QColor(1, 2, 3, 128));
++
++        option.state &= ~QStyle::State_Selected;
++        QVERIFY(!KStyleExtensions::textColor(option, &widget).isValid());
++        QCOMPARE(KStyleExtensions::textColor(option, &widget, Qt::red), QColor(Qt::red));
++    }
+ };
+ 
+ QTEST_MAIN(KStyleExtensionsTest)
+diff --git a/src/kstyleextensions.cpp b/src/kstyleextensions.cpp
+index e23a50b2c1bd8b3336fe266d53457c16450d6bcc..c2313543c168d21d1f0daa475e185a202fdc3f6f 100644
+--- a/src/kstyleextensions.cpp
++++ b/src/kstyleextensions.cpp
+@@ -105,4 +105,11 @@ QMargins contentsMargins(const QWidget *widget, const QMargins &defaultMargins)
+                     option.rect.right() - contents.right(),
+                     option.rect.bottom() - contents.bottom());
+ }
++
++QColor textColor(const QStyleOption &option, const QWidget *widget, const QColor &defaultColor)
++{
++    const auto hint = customStyleHint(QStringLiteral("SH_Text_Color"), widget);
++    const auto color = hint ? static_cast<QRgb>(widget->style()->styleHint(hint, &option, widget)) : 0;
++    return color ? QColor::fromRgba(color) : defaultColor;
++}
+ }
+diff --git a/src/kstyleextensions.h b/src/kstyleextensions.h
+index e1145b2e54093923fbb6d872b7dc7355e687e14a..0965364b536643a91b8f7fb2f60c10219b54e738 100644
+--- a/src/kstyleextensions.h
++++ b/src/kstyleextensions.h
+@@ -8,10 +8,13 @@
+ #ifndef KSTYLEEXTENSIONS_H
+ #define KSTYLEEXTENSIONS_H
+ 
++#include <QColor>
+ #include <QMargins>
+ #include <QStyle>
+ #include <kwidgetsaddons_export.h>
+ 
++class QStyleOption;
++
+ /*!
+  * \namespace KStyleExtensions
+  * \inmodule KWidgetsAddons
+@@ -140,6 +143,21 @@ KWIDGETSADDONS_EXPORT QStyle::SubElement customSubElement(const QString &element
+  * \since 6.34
+  */
+ KWIDGETSADDONS_EXPORT QMargins contentsMargins(const QWidget *widget, const QMargins &defaultMargins = QMargins());
++/*!
++ * Returns the color that the style has for text on top of what \a option describes,
++ * or \a defaultColor if the style doesn't support this.
++ *
++ * This is for widgets and delegates that let the style draw the background, but draw the
++ * text on their own. The palette doesn't tell which of its colors can be read on that
++ * background. If \a option is a QStyleOptionViewItem this is about the item, otherwise it
++ * is about \a widget with the state of \a option.
++ *
++ * Styles support it with the style hint "SH_Text_Color", which is a QRgb, or 0 if the style
++ * has no color for this.
++ *
++ * \since 6.34
++ */
++KWIDGETSADDONS_EXPORT QColor textColor(const QStyleOption &option, const QWidget *widget, const QColor &defaultColor = QColor());
+ }
+ 
+ #endif // KSTYLEEXTENSIONS_H
+

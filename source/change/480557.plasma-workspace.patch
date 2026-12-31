@@ -1,0 +1,119 @@
+From e37a01809b5a8857f0b364008785d0327c5abf3a Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Sat, 21 Nov 2026 12:06:35 +0000
+Subject: [PATCH] wallpapers/image: download remote images dropped on the desktop
+
+Choosing "Set Image" after dropping an image from a web browser did
+nothing, because the image wallpaper only accepted local files. Remote
+images are now downloaded into the user's wallpapers folder and set.
+
+BUG: 480557
+---
+diff --git a/wallpapers/image/imagepackage/contents/ui/main.qml b/wallpapers/image/imagepackage/contents/ui/main.qml
+index d32e4dcc58dbc784b21b841e13fcdd43cc508226..561b238f305bcf53fa883872157bf58d0079c562 100644
+--- a/wallpapers/image/imagepackage/contents/ui/main.qml
++++ b/wallpapers/image/imagepackage/contents/ui/main.qml
+@@ -114,6 +114,10 @@ WallpaperItem {
+             // Not using root.configuration.Image to avoid binding loop warnings
+             configMap: root.configuration
+             usedInConfig: false
++            onUsersWallpaperDownloaded: path => {
++                root.configuration.Image = path;
++                root.configuration.writeConfig();
++            }
+             //the oneliner of difference between image and slideshow wallpapers
+             renderingMode: (root.pluginName === "org.kde.image") ? Wallpaper.ImageBackend.SingleImage : Wallpaper.ImageBackend.SlideShow
+             dynamicMode: root.configuration.DynamicMode
+diff --git a/wallpapers/image/plugin/imagebackend.cpp b/wallpapers/image/plugin/imagebackend.cpp
+index f8124fa363d5f35ba698d3a1215fd646cda3e0de..0fe90335ae20af4b736c9e0bad9c16ae93a4fef9 100644
+--- a/wallpapers/image/plugin/imagebackend.cpp
++++ b/wallpapers/image/plugin/imagebackend.cpp
+@@ -24,7 +24,9 @@
+ #include <QStandardPaths>
+ 
+ #include <KConfigGroup>
++#include <KFileUtils>
+ #include <KGlobalAccel>
++#include <KIO/StoredTransferJob>
+ #include <KLocalizedString>
+ #include <KSharedConfig>
+ #include <algorithm>
+@@ -428,6 +430,11 @@ void ImageBackend::setConfigMap(QQmlPropertyMap *configMap)
+ QString ImageBackend::addUsersWallpaper(const QUrl &url)
+ {
+     Q_ASSERT(m_mode == SingleImage);
++    if (url.isValid() && !url.isLocalFile()) {
++        downloadUsersWallpaper(url);
++        return {};
++    }
++
+     ensureWallpaperModel(); // The model is not created by default when used in desktop
+     auto results = m_model->addBackground(url);
+ 
+@@ -446,6 +453,45 @@ QString ImageBackend::addUsersWallpaper(const QUrl &url)
+     return results.at(0);
+ }
+ 
++void ImageBackend::downloadUsersWallpaper(const QUrl &url)
++{
++    auto job = KIO::storedGet(url, KIO::NoReload, KIO::HideProgressInfo);
++    connect(job, &KJob::result, this, [this, job, url] {
++        if (job->error()) {
++            return;
++        }
++
++        const QByteArray data = job->data();
++        const QMimeType mimeType = QMimeDatabase().mimeTypeForData(data);
++        if (!mimeType.name().startsWith(QLatin1String("image/"))) {
++            return;
++        }
++
++        QString fileName = url.fileName();
++        if (fileName.isEmpty()) {
++            fileName = QStringLiteral("wallpaper");
++        }
++        if (!isAcceptableSuffix(QFileInfo(fileName).suffix())) {
++            fileName += QLatin1Char('.') + mimeType.preferredSuffix();
++        }
++
++        const QString folder = QStandardPaths::writableLocation(QStandardPaths::GenericDataLocation) + QStringLiteral("/wallpapers/");
++        if (QFileInfo::exists(folder + fileName)) {
++            fileName = KFileUtils::suggestName(QUrl::fromLocalFile(folder), fileName);
++        }
++
++        QFile file(folder + fileName);
++        if (!QDir().mkpath(folder) || !file.open(QIODevice::WriteOnly) || file.write(data) != data.size()) {
++            return;
++        }
++        file.close();
++
++        if (const QString result = addUsersWallpaper(QUrl::fromLocalFile(file.fileName())); !result.isEmpty()) {
++            Q_EMIT usersWallpaperDownloaded(result);
++        }
++    });
++}
++
+ bool ImageBackend::folderExists(const QUrl &url) const
+ {
+     if (!url.isValid()) {
+diff --git a/wallpapers/image/plugin/imagebackend.h b/wallpapers/image/plugin/imagebackend.h
+index 46d3c369607b5600ecf457bb185220c6bf9744c8..888b45d64bed1aed1eed0384159233be2e96ed81 100644
+--- a/wallpapers/image/plugin/imagebackend.h
++++ b/wallpapers/image/plugin/imagebackend.h
+@@ -184,6 +184,7 @@ Q_SIGNALS:
+     void configMapChanged();
+     void loadingChanged(bool loading);
+     void lastFolderChanged();
++    void usersWallpaperDownloaded(const QString &path);
+ 
+ protected Q_SLOTS:
+     void startSlideshow();
+@@ -191,6 +192,7 @@ protected Q_SLOTS:
+ 
+ private:
+     void ensureWallpaperModel();
++    void downloadUsersWallpaper(const QUrl &url);
+     void ensureSlideshowModel();
+ 
+     void saveCurrentWallpaper();
+

@@ -1,0 +1,152 @@
+From b6c2ea67bda62835d656d378e0018fbf46ec8a23 Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Tue, 22 Dec 2026 16:14:13 +0000
+Subject: [PATCH] Let decorations replace their shadow gradually
+
+If the shadow of the active window differs from the one of the other windows, a
+decoration can only animate between them by painting a new shadow for each step.
+That is a lot of work for something that is on the screen for a few milliseconds:
+every step has to be blurred, and uploaded by the window manager.
+
+Let the decoration name the shadow that is being replaced. It fades out while the
+shadowOpacity() rises, so the window manager can keep both of them and only change
+their opacities.
+---
+diff --git a/autotests/decorationtest.cpp b/autotests/decorationtest.cpp
+index 07d8301aa2be7194bff6631ce101080e6627bec6..070a5dbf02c7ba97ab55e78a0e7b32342d2965ee 100644
+--- a/autotests/decorationtest.cpp
++++ b/autotests/decorationtest.cpp
+@@ -26,6 +26,7 @@ private Q_SLOTS:
+     void testPointerPosition();
+     void testBackgroundFilter();
+     void testVeil();
++    void testPreviousShadow();
+ };
+ 
+ #ifdef _MSC_VER
+@@ -228,5 +229,23 @@ void DecorationTest::testVeil()
+     QCOMPARE(veilChangedSpy.count(), 2);
+ }
+ 
++void DecorationTest::testPreviousShadow()
++{
++    MockBridge bridge;
++    MockDecoration deco(&bridge);
++    QVERIFY(!deco.previousShadow());
++
++    QSignalSpy previousShadowChangedSpy(&deco, &KDecoration3::Decoration::previousShadowChanged);
++    const auto shadow = std::make_shared<KDecoration3::DecorationShadow>();
++    deco.setPreviousShadow(shadow);
++    QCOMPARE(previousShadowChangedSpy.count(), 1);
++    QCOMPARE(deco.previousShadow(), shadow);
++    deco.setPreviousShadow(shadow);
++    QCOMPARE(previousShadowChangedSpy.count(), 1);
++    deco.setPreviousShadow(nullptr);
++    QCOMPARE(previousShadowChangedSpy.count(), 2);
++    QVERIFY(!deco.previousShadow());
++}
++
+ QTEST_MAIN(DecorationTest)
+ #include "decorationtest.moc"
+diff --git a/autotests/mockdecoration.h b/autotests/mockdecoration.h
+index fc631daa53fae62ed6088be9ec04cdf4f48aec02..402a7eab58e3dfbd53f20216577323f6f1c05c1f 100644
+--- a/autotests/mockdecoration.h
++++ b/autotests/mockdecoration.h
+@@ -20,6 +20,7 @@ public:
+     void setOpaque(bool set);
+     using Decoration::setBackgroundFilter;
+     using Decoration::setBorders;
++    using Decoration::setPreviousShadow;
+     using Decoration::setVeil;
+     void setBorders(const QMargins &m);
+     using Decoration::setTitleBar;
+diff --git a/src/decoration.cpp b/src/decoration.cpp
+index 37421f19f49980c56cf9a6d119a54b5ae946b715..3a713d62f4238cea99e6511eb5ad06749a97d253 100644
+--- a/src/decoration.cpp
++++ b/src/decoration.cpp
+@@ -466,6 +466,14 @@ void Decoration::setShadowOpacity(qreal opacity)
+     }
+ }
+ 
++void Decoration::setPreviousShadow(const std::shared_ptr<DecorationShadow> &shadow)
++{
++    if (d->previousShadow != shadow) {
++        d->previousShadow = shadow;
++        Q_EMIT previousShadowChanged();
++    }
++}
++
+ QRegion Decoration::blurRegion() const
+ {
+     return d->blurRegion;
+@@ -519,6 +527,11 @@ qreal Decoration::shadowOpacity() const
+     return d->shadowOpacity;
+ }
+ 
++std::shared_ptr<DecorationShadow> Decoration::previousShadow() const
++{
++    return d->previousShadow;
++}
++
+ bool Decoration::isOpaque() const
+ {
+     return d->opaque;
+diff --git a/src/decoration.h b/src/decoration.h
+index 293957d2d91fc39efa81f82bd24b22ba894ef0d5..4857cc1dfe4087d9479f21f9cf894de8ea17f33f 100644
+--- a/src/decoration.h
++++ b/src/decoration.h
+@@ -323,6 +323,14 @@ public:
+      */
+     qreal shadowOpacity() const;
+ 
++    /**
++     * The shadow that shadow() gradually replaces, for example while the window becomes active,
++     * or @c nullptr if nothing is replaced at the moment. What the shadowOpacity() lacks to 1.0
++     * is its opacity.
++     * @since 6.9
++     */
++    std::shared_ptr<DecorationShadow> previousShadow() const;
++
+     /**
+      * The decoration's geometry in local coordinates.
+      *
+@@ -496,6 +504,10 @@ Q_SIGNALS:
+     void opaqueChanged(bool);
+     void shadowChanged(const std::shared_ptr<DecorationShadow> &shadow);
+     void shadowOpacityChanged();
++    /**
++     * @since 6.9
++     */
++    void previousShadowChanged();
+     void damaged(const QRegion &region);
+     void currentStateChanged(std::shared_ptr<DecorationState> state);
+     void nextStateChanged(std::shared_ptr<DecorationState> state);
+@@ -538,6 +550,15 @@ protected:
+     void setOpaque(bool opaque);
+     void setShadow(const std::shared_ptr<DecorationShadow> &shadow);
+     void setShadowOpacity(qreal opacity);
++    /**
++     * Sets the @a shadow that the shadow() replaces gradually. While the shadowOpacity() rises from
++     * 0.0 to 1.0, the previous shadow fades out, so that neither of the two shadows has to be
++     * painted or uploaded again. Afterwards, there should be no previous shadow.
++     * @see setShadow()
++     * @see setShadowOpacity()
++     * @since 6.9
++     */
++    void setPreviousShadow(const std::shared_ptr<DecorationShadow> &shadow);
+     void setBorderRadius(const BorderRadius &radius);
+     void setBorderOutline(const BorderOutline &outline);
+ 
+diff --git a/src/decoration_p.h b/src/decoration_p.h
+index 85446b8748daa04d670444efa2f3845cd844d501..dd59ae13ab463aeca1edda2f3dfa67af4a03d744 100644
+--- a/src/decoration_p.h
++++ b/src/decoration_p.h
+@@ -54,6 +54,7 @@ public:
+     Style style = Style::Titled;
+     std::shared_ptr<DecorationShadow> shadow;
+     qreal shadowOpacity = 1.0;
++    std::shared_ptr<DecorationShadow> previousShadow;
+     std::shared_ptr<DecorationState> next;
+     std::shared_ptr<DecorationState> current;
+ 
+

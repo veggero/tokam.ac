@@ -1,0 +1,82 @@
+From b985bec7783a43d08cde0e63b957f3a33031dbae Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Thu, 24 Dec 2026 22:06:55 +0000
+Subject: [PATCH] notificationinhibition: inhibit again when the server restarts
+
+Screen sharing sent its notification inhibition only once, so after
+plasmashell restarted or crashed the new server didn't know about it
+and notifications popped up again. Now it's sent again when it returns.
+
+BUG: 509755
+---
+diff --git a/src/notificationinhibition.cpp b/src/notificationinhibition.cpp
+index 5c7daf80609a137c9749f08bb54a225f8af3d598..42bd10779a91d55b884080b10f358b4ba1060751 100644
+--- a/src/notificationinhibition.cpp
++++ b/src/notificationinhibition.cpp
+@@ -12,6 +12,7 @@
+ #include <QDBusPendingCall>
+ #include <QDBusPendingCallWatcher>
+ #include <QDBusPendingReply>
++#include <QDBusServiceWatcher>
+ #include <QPointer>
+ 
+ static const auto s_notificationService = QStringLiteral("org.freedesktop.Notifications");
+@@ -20,15 +21,29 @@ static const auto s_notificationInterface = QStringLiteral("org.freedesktop.Noti
+ 
+ NotificationInhibition::NotificationInhibition(const QString &appId, const QString &reason, QObject *parent)
+     : QObject(parent)
++    , m_appId(appId)
++    , m_reason(reason)
++{
++    // The inhibition is lost when the notification server restarts, send it again to the new one
++    auto serviceWatcher = new QDBusServiceWatcher(s_notificationService, QDBusConnection::sessionBus(), QDBusServiceWatcher::WatchForRegistration, this);
++    connect(serviceWatcher, &QDBusServiceWatcher::serviceRegistered, this, [this] {
++        m_cookie = 0;
++        inhibit();
++    });
++
++    inhibit();
++}
++
++void NotificationInhibition::inhibit()
+ {
+     QDBusMessage msg = QDBusMessage::createMethodCall(s_notificationService, s_notificationPath, s_notificationInterface, QStringLiteral("Inhibit"));
+-    msg.setArguments({appId, reason, QVariantMap()});
++    msg.setArguments({m_appId, m_reason, QVariantMap()});
+ 
+     QPointer<NotificationInhibition> guardedThis(this);
+ 
+     QDBusPendingCall pendingCall = QDBusConnection::sessionBus().asyncCall(msg);
+     QDBusPendingCallWatcher *watcher = new QDBusPendingCallWatcher(pendingCall);
+-    connect(watcher, &QDBusPendingCallWatcher::finished, [guardedThis, appId, reason](QDBusPendingCallWatcher *watcher) {
++    connect(watcher, &QDBusPendingCallWatcher::finished, [guardedThis, appId = m_appId, reason = m_reason](QDBusPendingCallWatcher *watcher) {
+         QDBusPendingReply<uint> reply = *watcher;
+         watcher->deleteLater();
+ 
+@@ -39,8 +54,8 @@ NotificationInhibition::NotificationInhibition(const QString &appId, const QStri
+ 
+         const auto cookie = reply.value();
+ 
+-        // In case the inhibition was revoked again before the async DBus reply arrived
+-        if (guardedThis) {
++        // In case the inhibition was revoked again, or already sent again, before the async DBus reply arrived
++        if (guardedThis && !guardedThis->m_cookie) {
+             qCDebug(XdgDesktopPortalKdeNotificationInhibition) << "Inhibiting notifications for" << appId << "with reason" << reason << "and cookie" << cookie;
+             guardedThis->m_cookie = cookie;
+         } else {
+diff --git a/src/notificationinhibition.h b/src/notificationinhibition.h
+index d0d84b4bc75d9840eed97676f0b4acb2c7f5621e..44337070ce3b66f87f0341f67fd8f336aec2e080 100644
+--- a/src/notificationinhibition.h
++++ b/src/notificationinhibition.h
+@@ -17,7 +17,10 @@ public:
+     ~NotificationInhibition() override;
+ 
+ private:
++    void inhibit();
+     static void uninhibit(uint cookie);
++    QString m_appId;
++    QString m_reason;
+     uint m_cookie = 0;
+ };
+ 
+

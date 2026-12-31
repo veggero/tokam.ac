@@ -1,0 +1,143 @@
+From fdefb61d292345e3778c1c9fb9b2ceae310a7611 Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Sat, 21 Nov 2026 14:08:16 +0000
+Subject: [PATCH] libtaskmanager: match windows to the desktop file of their systemd unit
+
+Apps started through a wrapper script, like many Flatpaks, showed a
+generic icon and pinned a broken launcher. Match the window by its app
+unit when only it, its children, shells and Flatpak's sandbox run there.
+
+BUG: 403666
+---
+diff --git a/libtaskmanager/tasktools.cpp b/libtaskmanager/tasktools.cpp
+index ef6f8e47c27eb847aeb3c94f7c2139b2c6edc23a..d43ebaf2b97bfd077e7c353589eefc2844dc7be4 100644
+--- a/libtaskmanager/tasktools.cpp
++++ b/libtaskmanager/tasktools.cpp
+@@ -220,6 +220,11 @@ KService::Ptr serviceFromMetadata(const QString &appId, quint32 pid, const QStri
+         return services.first();
+     }
+ 
++    services = servicesFromCGroup(pid);
++    if (!services.isEmpty()) {
++        return services.first();
++    }
++
+     // Ok, absolute *last* chance, try matching via pid
+     services = servicesFromPid(pid);
+ 
+@@ -273,6 +278,97 @@ KService::List servicesFromEnvironment(quint32 pid)
+     return {};
+ }
+ 
++KService::List servicesFromCGroup(quint32 pid)
++{
++    if (pid == 0) {
++        return {};
++    }
++
++    QFile cgroupFile(QStringLiteral("/proc/%1/cgroup").arg(QString::number(pid)));
++    if (!cgroupFile.open(QIODevice::ReadOnly | QIODevice::Text)) {
++        return {};
++    }
++
++    QString cgroup;
++    for (const QByteArray &line : cgroupFile.readAll().split('\n')) {
++        if (line.startsWith("0::")) {
++            cgroup = QString::fromUtf8(line.sliced(3));
++            break;
++        }
++    }
++
++    // Apps launched from a desktop file run in a unit named after it, like
++    // app-<id>@<random>.service or app-<launcher>-<id>-<random>.scope.
++    // See https://systemd.io/DESKTOP_ENVIRONMENTS/
++    const QString unit = cgroup.section(u'/', -1);
++    if (!unit.startsWith(QLatin1String("app-"))) {
++        return {};
++    }
++
++    QString appId;
++    if (unit.endsWith(QLatin1String(".service"))) {
++        appId = unit.chopped(strlen(".service")).section(u'@', 0, 0);
++    } else if (unit.endsWith(QLatin1String(".scope"))) {
++        appId = unit.chopped(strlen(".scope")).section(u'-', 0, -2);
++    } else {
++        return {};
++    }
++
++    // Drop "app-" and the optional launcher, '-' in the id itself is escaped
++    // except in Flatpak's app-flatpak-<id>-<random>.scope.
++    if (appId.startsWith(QLatin1String("app-flatpak-"))) {
++        appId = appId.sliced(strlen("app-flatpak-"));
++    } else {
++        appId = appId.section(u'-', -1);
++    }
++    appId = QString::fromUtf8(QByteArray::fromPercentEncoding(appId.toUtf8().replace("\\x", "%")));
++
++    const KService::Ptr service = KService::serviceByStorageId(appId + QLatin1String(".desktop"));
++    if (!service) {
++        return {};
++    }
++
++    // Only trust the unit when the window's process and its children are the only things
++    // running in it besides shells and Flatpak's sandbox helpers, i.e. the app was started
++    // through a wrapper script. Other windows can belong to apps started by the launched
++    // app, e.g. games started by Steam.
++    QFile procsFile(QStringLiteral("/sys/fs/cgroup%1/cgroup.procs").arg(cgroup));
++    if (!procsFile.open(QIODevice::ReadOnly | QIODevice::Text)) {
++        return {};
++    }
++
++    auto isChildOfWindow = [pid](quint32 otherPid) {
++        while (otherPid > 1) {
++            QFile statFile(QStringLiteral("/proc/%1/stat").arg(QString::number(otherPid)));
++            if (!statFile.open(QIODevice::ReadOnly)) {
++                return false;
++            }
++            // The parent pid is the second field after the parenthesized command name.
++            const QByteArray stat = statFile.readAll();
++            otherPid = stat.sliced(stat.lastIndexOf(')') + 1).simplified().split(' ').value(1).toUInt();
++            if (otherPid == pid) {
++                return true;
++            }
++        }
++        return false;
++    };
++
++    const QStringList helpers = {u"sh"_s, u"bash"_s, u"dash"_s, u"zsh"_s, u"bwrap"_s, u"xdg-dbus-proxy"_s};
++    for (const QByteArray &line : procsFile.readAll().split('\n')) {
++        const quint32 otherPid = line.toUInt();
++        if (otherPid == 0 || otherPid == pid || isChildOfWindow(otherPid)) {
++            continue;
++        }
++
++        const QString exe = QFileInfo(QStringLiteral("/proc/%1/exe").arg(QString::number(otherPid))).symLinkTarget();
++        if (!helpers.contains(QFileInfo(exe).fileName())) {
++            return {};
++        }
++    }
++
++    return {service};
++}
++
+ KService::List servicesFromPid(quint32 pid)
+ {
+     auto proc = KProcessList::processInfo(pid);
+diff --git a/libtaskmanager/tasktools.h b/libtaskmanager/tasktools.h
+index bece83a4e77275b9faa2cd23fd712ac2f8b32aca..f19a584bafd736d10314bd886637ab642ee2725f 100644
+--- a/libtaskmanager/tasktools.h
++++ b/libtaskmanager/tasktools.h
+@@ -83,6 +83,12 @@ serviceFromMetadata(const QString &appId, quint32 pid, const QString &xWindowsWM
+ */
+ KService::List servicesFromEnvironment(quint32 pid);
+ 
++/**
++ * Tries to map a given application to a desktop file
++ * by looking at the systemd unit it was launched in.
++ */
++KService::List servicesFromCGroup(quint32 pid);
++
+ /**
+  * Returns a list of (usually application) KService instances for the
+  * given process command line and process name, by mangling the command
+

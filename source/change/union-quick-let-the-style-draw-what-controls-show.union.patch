@@ -1,0 +1,1765 @@
+From 2ca099c087009678222bda77716cdf29f79f6973 Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Tue, 22 Dec 2026 20:17:15 +0000
+Subject: [PATCH] Quick: Let the style draw what controls show
+
+Controls did not show all of what a style describes: the icon of combo
+boxes, the arrows of trees, the colors of text fields and that the end of
+the range of a spin box is reached. They have hints for tool buttons with
+a text and for buttons of which only one can be checked, and switches the
+display attribute.
+
+Applications can have elements of a type that only they know.
+Element.additionalHints adds hints for these, and Element.hasRules tells
+whether the style knows them.
+
+Tab bars keep the order of their tabs, and the header of a table reaches
+the end of the view.
+---
+diff --git a/autotests/output/quick/CMakeLists.txt b/autotests/output/quick/CMakeLists.txt
+index 82b71a4cfee7bdf63370d548bb6bf3752a084223..6ede6c0b1274a36c6d5cc0940d7b1f99ac67ea4a 100644
+--- a/autotests/output/quick/CMakeLists.txt
++++ b/autotests/output/quick/CMakeLists.txt
+@@ -65,6 +65,17 @@ if (BUILD_INPUT_CSS)
+     target_compile_definitions(TestQuickPopup PRIVATE CSS_DEFAULTS_PATH="${CMAKE_SOURCE_DIR}/src/input/css/defaults")
+     add_dependencies(TestQuickPopup UnionQuickImplplugin UnionQuickStyleplugin)
+ 
++    ecm_add_test(TestQuickPlatform.cpp
++        ENVIRONMENT "UNION_DISABLE_STYLE_CACHE=1" "QML_IMPORT_PATH=${CMAKE_BINARY_DIR}/bin"
++        LINK_LIBRARIES Qt6::Test Qt6::Quick Union::Union union-input-css-loader
++    )
++    target_include_directories(TestQuickPlatform PRIVATE ${CMAKE_SOURCE_DIR}/autotests/output ${CMAKE_SOURCE_DIR}/autotests/output/TestPlatform)
++    target_compile_definitions(TestQuickPlatform PRIVATE
++        CSS_DEFAULTS_PATH="${CMAKE_SOURCE_DIR}/src/input/css/defaults"
++        TEST_PLATFORM_PATH="$<TARGET_FILE_DIR:union-platform-test>/.."
++    )
++    add_dependencies(TestQuickPlatform union-platform-test UnionQuickImplplugin UnionQuickStyleplugin)
++
+     ecm_add_test(TestQuickPositioner.cpp
+         ENVIRONMENT "UNION_DISABLE_STYLE_CACHE=1" "QML_IMPORT_PATH=${CMAKE_BINARY_DIR}/bin"
+         LINK_LIBRARIES Qt6::Test Qt6::Quick UnionQuickImpl union-input-css-loader
+diff --git a/autotests/output/quick/TestControls.cpp b/autotests/output/quick/TestControls.cpp
+index e4f1950aef96cb4120502d48880c32b659e5a4a3..a23c871823f61ff3eee09d5ae00bd988c30b736d 100644
+--- a/autotests/output/quick/TestControls.cpp
++++ b/autotests/output/quick/TestControls.cpp
+@@ -6,16 +6,19 @@
+ 
+ #include <QQmlComponent>
+ #include <QQmlEngine>
++#include <QQmlProperty>
+ #include <QQuickItem>
+ #include <QQuickWindow>
+ #include <QStandardItemModel>
+ 
++#include <algorithm>
+ #include <cmath>
+ #include <memory>
+ 
+ #include <Style.h>
+ #include <StyleLoader.h>
+ #include <StyleRegistry.h>
++#include <StyleRule.h>
+ 
+ #include "QuickElement.h"
+ 
+@@ -35,6 +38,7 @@ class TestControls : public QObject
+     Q_OBJECT
+ 
+     QQmlEngine m_engine;
++    std::shared_ptr<Union::Style> m_style;
+ 
+ private Q_SLOTS:
+     void initTestCase()
+@@ -44,8 +48,8 @@ private Q_SLOTS:
+ 
+         Union::StyleRegistry::instance()->load();
+ 
+-        auto testStyle = Union::Style::create(std::filesystem::path("test"), std::make_unique<TestStyleLoader>());
+-        Union::StyleRegistry::instance()->addStyle(testStyle);
++        m_style = Union::Style::create(std::filesystem::path("test"), std::make_unique<TestStyleLoader>());
++        Union::StyleRegistry::instance()->addStyle(m_style);
+     }
+ 
+     void testFeedbackHints_data()
+@@ -91,6 +95,54 @@ private Q_SLOTS:
+         }
+     }
+ 
++    void testExclusiveHint_data()
++    {
++        QTest::addColumn<QByteArray>("code");
++        QTest::addColumn<bool>("exclusive");
++
++        QTest::addRow("toggle") << "ToolButton { checkable: true }"_ba << false;
++        QTest::addRow("automatic") << "ToolButton { checkable: true; autoExclusive: true }"_ba << true;
++        QTest::addRow("not checkable") << "ToolButton { autoExclusive: true }"_ba << false;
++        QTest::addRow("group") << "Button { checkable: true; ButtonGroup.group: ButtonGroup {} }"_ba << true;
++        QTest::addRow("group of toggles") << "Button { checkable: true; ButtonGroup.group: ButtonGroup { exclusive: false } }"_ba << false;
++        QTest::addRow("action") << "ToolButton { action: Action { checkable: true } }"_ba << false;
++        QTest::addRow("group of actions") << "ToolButton { action: Action { checkable: true; ActionGroup.group: ActionGroup {} } }"_ba << true;
++        QTest::addRow("group of a button with an action") << "RoundButton { action: Action { checkable: true } ButtonGroup.group: ButtonGroup {} }"_ba << true;
++        QTest::addRow("menu item") << "MenuItem { action: Action { checkable: true; ActionGroup.group: ActionGroup {} } }"_ba << true;
++    }
++
++    void testExclusiveHint()
++    {
++        QFETCH(QByteArray, code);
++        QFETCH(bool, exclusive);
++
++        QQmlComponent component(&m_engine);
++        component.setData("import QtQuick.Templates\nimport org.kde.union\n" + code, QUrl{});
++
++        std::unique_ptr<QObject> instance{component.create()};
++        QVERIFY2(instance, qPrintable(component.errorString()));
++
++        auto element = qobject_cast<Union::Quick::QuickElement *>(qmlAttachedPropertiesObject<Union::Quick::QuickElement>(instance.get()));
++        QVERIFY(element);
++        QCOMPARE(element->activeHints().contains(u"exclusive"_s), exclusive);
++    }
++
++    void testPlaceholderColor()
++    {
++        QQmlComponent component(&m_engine);
++        component.setData("import org.kde.union\nTextField { placeholderText: \"placeholder\"; placeholderTextColor: \"#ff0000\" }", QUrl{});
++
++        std::unique_ptr<QObject> instance{component.create()};
++        QVERIFY2(instance, qPrintable(component.errorString()));
++
++        const auto items = qobject_cast<QQuickItem *>(instance.get())->childItems();
++        const auto placeholder = std::ranges::find(items, u"placeholder"_s, [](auto item) {
++            return item->property("text").toString();
++        });
++        QVERIFY(placeholder != items.end());
++        QCOMPARE((*placeholder)->property("color").value<QColor>(), QColor(Qt::red));
++    }
++
+     void testPositionedChildren()
+     {
+         QQmlComponent component(&m_engine);
+@@ -185,12 +237,275 @@ private Q_SLOTS:
+         QCOMPARE(spy.count(), 1);
+     }
+ 
++    void testIcon_data()
++    {
++        QTest::addColumn<QString>("control");
++        const auto controls = {
++            u"Button"_s,
++            u"CheckBox"_s,
++            u"CheckDelegate"_s,
++            u"DelayButton"_s,
++            u"ItemDelegate"_s,
++            u"MenuItem"_s,
++            u"RadioButton"_s,
++            u"RadioDelegate"_s,
++            u"RoundButton"_s,
++            u"SwipeDelegate"_s,
++            u"Switch"_s,
++            u"SwitchDelegate"_s,
++            u"TabButton"_s,
++            u"ToolButton"_s,
++        };
++        for (const auto &control : controls) {
++            QTest::addRow("%s", qPrintable(control)) << control;
++        }
++    }
++
++    // What an application sets takes precedence over the style.
++    void testIcon()
++    {
++        QFETCH(QString, control);
++
++        const auto test = [this, &control](const QString &properties) {
++            QQmlComponent component(&m_engine);
++            component.setData(u"import QtQuick\nimport QtQuick.Templates as T\nimport org.kde.union\n%1 { %2 }\n"_s.arg(control, properties).toUtf8(), QUrl{});
++            std::unique_ptr<QObject> instance{component.create()};
++            QVERIFY2(instance, qPrintable(component.errorString()));
++            QCOMPARE(QQmlProperty(instance.get(), u"icon.width"_s, &m_engine).read().toInt(), 40);
++            QCOMPARE(QQmlProperty(instance.get(), u"icon.height"_s, &m_engine).read().toInt(), 41);
++            QCOMPARE(QQmlProperty(instance.get(), u"icon.color"_s, &m_engine).read().value<QColor>(), QColor(Qt::red));
++        };
++        test(u"icon.width: 40; icon.height: 41; icon.color: 'red'"_s);
++        test(u"action: T.Action { icon.width: 40; icon.height: 41; icon.color: 'red' }"_s);
++    }
++
++    void testTreeViewDelegate()
++    {
++        QQmlComponent component(&m_engine);
++        component.setData(
++            "import QtQuick\n"
++            "import org.kde.union\n"
++            "Row {\n"
++            "    component Delegate: TreeViewDelegate {\n"
++            "        model: ({ display: 'text' })\n"
++            "        row: 0\n"
++            "        treeView: null\n"
++            "        isTreeNode: true\n"
++            "        expanded: false\n"
++            "        editing: false\n"
++            "        current: false\n"
++            "        selected: false\n"
++            "        indentation: 10\n"
++            "    }\n"
++            "    Delegate { depth: 1; hasChildren: true }\n"
++            "    Delegate { depth: 1; hasChildren: false }\n"
++            "}\n",
++            QUrl{});
++        std::unique_ptr<QObject> instance{component.create()};
++        QVERIFY2(instance, qPrintable(component.errorString()));
++
++        const auto subElement = [](QQuickItem *parent, const QString &name) -> QQuickItem * {
++            const auto items = parent->childItems();
++            const auto item = std::ranges::find_if(items, [&name](QQuickItem *item) {
++                const auto element = qobject_cast<Union::Quick::QuickElement *>(qmlAttachedPropertiesObject<Union::Quick::QuickElement>(item));
++                return element->subElement() == name;
++            });
++            return item != items.end() ? *item : nullptr;
++        };
++        const auto delegates = qobject_cast<QQuickItem *>(instance.get())->childItems();
++        QCOMPARE(delegates.size(), 2);
++        for (const auto delegate : delegates) {
++            const auto branch = subElement(delegate, u"Branch"_s);
++            QVERIFY(branch);
++            branch->setImplicitWidth(20);
++        }
++        // Where there is nothing to expand, that space is empty.
++        QCOMPARE(subElement(delegates.first(), u"Indentation"_s)->implicitWidth(), 10.0);
++        QCOMPARE(subElement(delegates.last(), u"Indentation"_s)->implicitWidth(), 10.0 + 20.0);
++    }
++
++    void testSpinBoxIndicators_data()
++    {
++        QTest::addColumn<QString>("control");
++        QTest::addRow("SpinBox") << u"SpinBox"_s;
++        QTest::addRow("DoubleSpinBox") << u"DoubleSpinBox"_s;
++    }
++
++    void testSpinBoxIndicators()
++    {
++        QFETCH(QString, control);
++        QQmlComponent component(&m_engine);
++        component.setData("import org.kde.union as Union\nUnion." + control.toLatin1() + " { from: 0; to: 1; value: 1 }\n", QUrl{});
++        std::unique_ptr<QObject> instance{component.create()};
++        QVERIFY2(instance, qPrintable(component.errorString()));
++
++        const auto isDisabled = [&](const char *button) {
++            const auto indicator = instance->property(button).value<QObject *>()->property("indicator").value<QObject *>();
++            const auto element = qobject_cast<Union::Quick::QuickElement *>(qmlAttachedPropertiesObject<Union::Quick::QuickElement>(indicator, false));
++            return element->element()->states().testFlag(Union::Element::State::Disabled);
++        };
++        QVERIFY(isDisabled("up"));
++        QVERIFY(!isDisabled("down"));
++        instance->setProperty("value", 0);
++        QVERIFY(!isDisabled("up"));
++        QVERIFY(isDisabled("down"));
++    }
++
++    void testAdditionalHints()
++    {
++        QQmlComponent component(&m_engine);
++        component.setData(
++            "import QtQuick\n"
++            "import org.kde.union.impl as Union\n"
++            "\n"
++            "Item {\n"
++            "    property list<string> names: ['first', 'second']\n"
++            "\n"
++            "    Union.Element.type: 'Test'\n"
++            "    Union.Element.hints: Union.ElementHint { name: 'always' }\n"
++            "    Union.Element.additionalHints: names\n"
++            "}\n",
++            QUrl{});
++
++        std::unique_ptr<QObject> instance{component.create()};
++        QVERIFY2(instance, qPrintable(component.errorString()));
++
++        auto element = qobject_cast<Union::Quick::QuickElement *>(qmlAttachedPropertiesObject<Union::Quick::QuickElement>(instance.get()));
++        QVERIFY(element);
++
++        const auto activeHints = [element]() {
++            auto hints = element->activeHints();
++            hints.sort();
++            return hints;
++        };
++
++        QTRY_COMPARE(activeHints(), (QStringList{u"always"_s, u"first"_s, u"second"_s}));
++
++        QVERIFY(instance->setProperty("names", QStringList{u"second"_s}));
++        QTRY_COMPARE(activeHints(), (QStringList{u"always"_s, u"second"_s}));
++
++        QVERIFY(instance->setProperty("names", QStringList{}));
++        QTRY_COMPARE(activeHints(), (QStringList{u"always"_s}));
++    }
++
++    void testContainsPointer()
++    {
+         const Union::Gradient gradient{
+             .type = Union::Gradient::Type::Radial,
+             .isAtPointer = true,
+             .stops = {{Union::Color::rgba(0, 0, 0, 20), {}}, {Union::Color::rgba(0, 0, 0, 0), {}}},
+         };
++        auto background = std::make_unique<Union::Properties::BackgroundPropertyGroup>();
+         background->setImages(Union::ImageLayerList{{gradient}});
++        auto properties = std::make_unique<Union::Properties::StylePropertyGroup>();
++        properties->setBackground(std::move(background));
++        auto rule = Union::StyleRule::create();
++        rule->setSelectors({Union::Selector::create<Union::SelectorType::Type>(Union::Identifier(u"Lit"_s))});
++        rule->setProperties(std::move(properties));
++        m_style->insert(rule);
++
++        QQuickWindow window;
++        window.resize(200, 100);
++
++        QQmlComponent component(&m_engine);
++        component.setData(
++            "import QtQuick\n"
++            "import org.kde.union.impl as Union\n"
++            "Item {\n"
++            "    Union.StyledRectangle {\n"
++            "        objectName: 'rectangle'\n"
++            "        width: 100\n"
++            "        height: 100\n"
++            "        Union.Element.type: 'Lit'\n"
++            "    }\n"
++            // This keeps the hover events for itself.
++            "    MouseArea {\n"
++            "        width: 100\n"
++            "        height: 100\n"
++            "        hoverEnabled: true\n"
++            "    }\n"
++            "}\n",
++            QUrl{});
++
++        std::unique_ptr<QObject> instance{component.create()};
++        QVERIFY2(instance, qPrintable(component.errorString()));
++        qobject_cast<QQuickItem *>(instance.get())->setParentItem(window.contentItem());
++
++        window.show();
++        QVERIFY(QTest::qWaitForWindowExposed(&window));
++
++        auto rectangle = instance->findChild<QQuickItem *>(u"rectangle"_s);
++        QVERIFY(rectangle);
++
++        QTest::mouseMove(&window, {50, 50});
++        QTRY_COMPARE(rectangle->property("containsPointer").toBool(), true);
++
++        // Still close enough for the light, but not above it anymore.
++        QTest::mouseMove(&window, {110, 50});
++        QTRY_COMPARE(rectangle->property("containsPointer").toBool(), false);
++    }
++
++    void testTabBarContentItem()
++    {
++        QQmlComponent component(&m_engine);
++        component.setData(
++            "import QtQuick\n"
++            "import org.kde.union as Union\n"
++            "Union.TabBar {\n"
++            "    id: control\n"
++            "    contentItem: ListView {\n"
++            "        id: view\n"
++            "        model: control.contentModel\n"
++            "        currentIndex: control.currentIndex\n"
++            "    }\n"
++            "    Union.TabButton { objectName: 'first' }\n"
++            "    Union.TabButton { objectName: 'second' }\n"
++            "}\n",
++            QUrl{});
++
++        std::unique_ptr<QObject> instance{component.create()};
++        QVERIFY2(instance, qPrintable(component.errorString()));
++
++        QCOMPARE(instance->property("currentIndex").toInt(), 0);
++        QCOMPARE(instance->property("currentItem").value<QQuickItem *>()->objectName(), u"first"_s);
++    }
++
++    // Each tab is as wide as its contents, unless the tabs should share the width.
++    void testTabBarExpanding()
++    {
++        QQmlComponent component(&m_engine);
++        component.setData(
++            "import org.kde.union\n"
++            "TabBar {\n"
++            "    width: 400\n"
++            "    TabButton { text: 'One' }\n"
++            "    TabButton { text: 'One with a longer text' }\n"
++            "}\n",
++            QUrl{});
++
++        for (const bool expanding : {false, true}) {
++            const std::unique_ptr<QObject> instance{component.createWithInitialProperties({{u"expanding"_s, expanding}})};
++            QVERIFY2(instance, qPrintable(component.errorString()));
++            const auto tab = [&instance](int index) {
++                QQuickItem *item = nullptr;
++                QMetaObject::invokeMethod(instance.get(), "itemAt", qReturnArg(item), index);
++                return item;
++            };
++            const auto first = tab(0);
++            const auto second = tab(1);
++            QVERIFY(first && second);
++            QCOMPARE_LT(first->implicitWidth(), second->implicitWidth());
++
++            if (expanding) {
++                QTRY_COMPARE(first->width(), second->width());
++                QCOMPARE(first->width() + instance->property("spacing").toReal() + second->width(), instance->property("availableWidth").toReal());
++            } else {
++                QTRY_COMPARE(first->width(), first->implicitWidth());
++                QCOMPARE(second->width(), second->implicitWidth());
++            }
++        }
++    }
++
+     void testContentWithoutRoom_data()
+     {
+         QTest::addColumn<qreal>("width");
+diff --git a/autotests/output/quick/TestQuickElement.cpp b/autotests/output/quick/TestQuickElement.cpp
+index 3274f222419527295652db0cb7188d0e9f732cf7..99bd52c71aac3ccdafb888d58d1815a177d81145 100644
+--- a/autotests/output/quick/TestQuickElement.cpp
++++ b/autotests/output/quick/TestQuickElement.cpp
+@@ -64,6 +64,35 @@ private Q_SLOTS:
+         StyleRegistry::instance()->addStyle(testStyle);
+     }
+ 
++    void testHasRules()
++    {
++        QQmlEngine engine;
++        QQmlComponent component(&engine);
++        component.setData(R"(
++            import QtQuick
++            import org.kde.union.impl as Union
++
++            Item {
++                id: root
++                property string type: "box"
++                readonly property bool hasRules: Union.Element.hasRules
++                property list<bool> values
++                onHasRulesChanged: values.push(hasRules)
++                Component.onCompleted: values.push(hasRules)
++                Union.Element.type: type
++            }
++        )", {});
++        const std::unique_ptr<QObject> root(component.create());
++        QVERIFY2(root, qPrintable(component.errorString()));
++        QVERIFY(!root->property("values").value<QList<bool>>().contains(false));
++        QVERIFY(root->property("hasRules").toBool());
++
++        root->setProperty("type", u"circle"_s);
++        QTRY_VERIFY(!root->property("hasRules").toBool());
++        root->setProperty("type", u"box"_s);
++        QTRY_VERIFY(root->property("hasRules").toBool());
++    }
++
+     // An item without an element of its own moves to another parent, together with the elements inside of it.
+     void testAncestorChangesParent()
+     {
+diff --git a/autotests/output/quick/TestQuickPlatform.cpp b/autotests/output/quick/TestQuickPlatform.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..9fb3cd4d59bed1f3de644f512f92e8f2f69fc7d8
+--- /dev/null
++++ b/autotests/output/quick/TestQuickPlatform.cpp
+@@ -0,0 +1,106 @@
++// SPDX-License-Identifier: LGPL-2.1-only OR LGPL-3.0-only OR LicenseRef-KDE-Accepted-LGPL
++// SPDX-FileCopyrightText: 2026 Niccolò Venerandi <niccolo@venerandi.com>
++
++#include <memory>
++
++#include <QQmlComponent>
++#include <QQmlEngine>
++#include <QQuickItem>
++#include <QQuickWindow>
++#include <QSGRendererInterface>
++#include <QtTest>
++
++#include "TestPlatform.h"
++#include "TestStyle.h"
++
++using namespace Qt::StringLiterals;
++
++/*
++ * Tests what controls and windows tell the platform, and what they ask it for.
++ */
++class TestQuickPlatform : public QObject
++{
++    Q_OBJECT
++
++private:
++    std::unique_ptr<QObject> create(const QByteArray &code)
++    {
++        QQmlComponent component{&m_engine};
++        component.setData("import QtQuick\nimport org.kde.union\nimport org.kde.union.impl as Union\n" + code, QUrl{});
++        std::unique_ptr<QObject> result{component.create()};
++        if (!result) {
++            qWarning() << component.errorString();
++        }
++        return result;
++    }
++
++    QQmlEngine m_engine;
++    TestPlatform *m_platform = nullptr;
++
++private Q_SLOTS:
++    void initTestCase()
++    {
++        QCoreApplication::addLibraryPath(QStringLiteral(TEST_PLATFORM_PATH));
++        qputenv("UNION_FORCE_PLATFORM", "test");
++        QVERIFY(useStyle(QFINDTESTDATA("TestQuickPlatformData/test")));
++        m_platform = static_cast<TestPlatform *>(Union::StyleRegistry::instance()->platform().get());
++        QVERIFY(m_platform->inherits("TestPlatform"));
++    }
++
++    void testIconAccentColor()
++    {
++        const auto instance = create(
++            "Window {\n"
++            "    property alias icon: icon\n"
++            "    width: 100; height: 100\n"
++            "    Union.Icon { id: icon; name: 'direct'; width: 16; height: 16; accentColor: 'blue' }\n"
++            "    MenuItem { y: 50; text: 'Item'; icon.name: 'from-style' }\n"
++            "}\n");
++        QVERIFY(instance);
++        const auto window = qobject_cast<QQuickWindow *>(instance.get());
++        window->show();
++        QVERIFY(QTest::qWaitForWindowExposed(window));
++        QTRY_COMPARE(m_platform->iconAccentColors.value(u"direct"_s), QColor(Qt::blue));
++        QTRY_COMPARE(m_platform->iconAccentColors.value(u"from-style"_s), QColor(Qt::green));
++
++        // It needs another icon if only that color changes.
++        const auto icon = instance->property("icon").value<QObject *>();
++        icon->setProperty("accentColor", QColor{Qt::red});
++        QTRY_COMPARE(m_platform->iconAccentColors.value(u"direct"_s), QColor(Qt::red));
++    }
++
++    // The line below the title bar is a part of the window if nothing else is there. The
++    // window can be visible before it is known that it has a title bar.
++    void testDecorationBorders()
++    {
++        const auto instance = create("ApplicationWindow { width: 100; height: 100 }");
++        QVERIFY(instance);
++        const auto window = qobject_cast<QQuickWindow *>(instance.get());
++        window->show();
++        QVERIFY(QTest::qWaitForWindowExposed(window));
++        const auto color = [window](int y) {
++            const auto image = window->grabWindow();
++            return image.pixelColor(image.width() / 2, y * image.devicePixelRatio());
++        };
++        if (window->rendererInterface()->graphicsApi() == QSGRendererInterface::Software) {
++            QSKIP("The software renderer does not draw custom nodes");
++        }
++        QTRY_COMPARE(color(50), QColor(Qt::blue));
++        QCOMPARE(color(0), QColor(Qt::blue));
++
++        const auto setBorders = [&](const QMarginsF &borders) {
++            m_platform->borders = borders;
++            Union::DecorationBordersChangedEvent event;
++            QCoreApplication::sendEvent(window, &event);
++        };
++        setBorders(QMarginsF{0, 30, 0, 0});
++        QTRY_COMPARE(color(0), QColor(Qt::red));
++        QCOMPARE(color(1), QColor(Qt::blue));
++        setBorders(QMarginsF{});
++        QTRY_COMPARE(color(0), QColor(Qt::blue));
++    }
++};
++
++QTEST_MAIN(TestQuickPlatform)
++
++#include "TestQuickPlatform.moc"
+diff --git a/autotests/output/quick/TestQuickPlatformData/test/contents/css/style.css b/autotests/output/quick/TestQuickPlatformData/test/contents/css/style.css
+new file mode 100644
+index 0000000000000000000000000000000000000000..ac1a531ecdb91d8233dcd123f5d3f8686625b6f0
+--- /dev/null
++++ b/autotests/output/quick/TestQuickPlatformData/test/contents/css/style.css
+@@ -0,0 +1,19 @@
++/*
++ * SPDX-License-Identifier: BSD-2-Clause
++ * SPDX-FileCopyrightText: 2026 Niccolò Venerandi <niccolo@venerandi.com>
++ */
++
++window {
++    background-color: #ffffff;
++}
++
++windowbody {
++    background-color: #0000ff;
++    border-top: 1px solid #ff0000;
++}
++
++menuitem::part(icon) {
++    width: 16px;
++    height: 16px;
++    icon-accent-color: #00ff00;
++}
+diff --git a/autotests/output/quick/TestQuickPositioner.cpp b/autotests/output/quick/TestQuickPositioner.cpp
+index e9b4f1fd3bcf840a9212911960e4b4aca86c7789..81f3690a635aaeabd1536d7def46d3d199875832 100644
+--- a/autotests/output/quick/TestQuickPositioner.cpp
++++ b/autotests/output/quick/TestQuickPositioner.cpp
+@@ -1,6 +1,8 @@
+ // SPDX-License-Identifier: LGPL-2.1-only OR LGPL-3.0-only OR LicenseRef-KDE-Accepted-LGPL
+ // SPDX-FileCopyrightText: 2026 Niccolò Venerandi <niccolo@venerandi.com>
+ 
++#include <algorithm>
++
+ #include <QQmlComponent>
+ #include <QQmlEngine>
+ #include <QQmlExpression>
+@@ -61,6 +63,44 @@ private Q_SLOTS:
+         qInstallMessageHandler(s_messageHandler);
+     }
+ 
++    // Check boxes are in one column, icons in the next, labels after both.
++    void testMenuColumns()
++    {
++        const auto instance = create(
++            "Window { width: 400; height: 400; visible: true\n"
++            "property alias menu: menu\n"
++            "Menu { id: menu\n"
++            "MenuItem { checkable: true; text: 'Without icon' }\n"
++            "MenuItem { checkable: true; icon.name: 'folder'; text: 'With icon' }\n"
++            "MenuItem { icon.name: 'folder'; text: 'Not checkable' } } }");
++        QVERIFY(instance);
++        const auto window = qobject_cast<QQuickWindow *>(instance.get());
++        QVERIFY(QTest::qWaitForWindowExposed(window));
++        const auto menu = instance->property("menu").value<QObject *>();
++        QMetaObject::invokeMethod(menu, "open");
++        QTRY_VERIFY(menu->property("opened").toBool());
++
++        const auto item = [menu](int index) {
++            QQuickItem *result = nullptr;
++            QMetaObject::invokeMethod(menu, "itemAt", Q_RETURN_ARG(QQuickItem *, result), Q_ARG(int, index));
++            return result;
++        };
++        const auto x = [](QQuickItem *control, const char *name) {
++            const auto part = control->property(name).value<QQuickItem *>();
++            return part->mapToItem(control, QPointF{}).x();
++        };
++        const auto textX = [](QQuickItem *control) {
++            const auto children = control->property("contentItem").value<QQuickItem *>()->childItems();
++            const auto text = std::ranges::find_if(children, [](QQuickItem *child) {
++                return child->inherits("QQuickText");
++            });
++            return (*text)->mapToItem(control, QPointF{}).x();
++        };
++        QTRY_COMPARE(x(item(0), "indicator"), x(item(1), "indicator"));
++        QCOMPARE(textX(item(0)), textX(item(1)));
++        QCOMPARE(textX(item(1)), textX(item(2)));
++    }
++
+     // The size of a window depends on the implicit sizes of what is in it, before it has a frame.
+     void testImplicitSize_data()
+     {
+@@ -175,6 +215,39 @@ private Q_SLOTS:
+         item->setVisible(true);
+         QCOMPARE(item->implicitWidth(), 50.0);
+     }
++
++    // Text that needs more lines than there is space for stays inside of the control.
++    void testLongText()
++    {
++        const auto instance = create(
++            "ItemDelegate { width: 80; height: 80; display: ItemDelegate.TextUnderIcon; icon.name: 'folder'; icon.width: 32; icon.height: 32\n"
++            "text: 'A name that needs a lot more than a single line' }");
++        QVERIFY(instance);
++        const auto control = static_cast<QQuickItem *>(instance.get());
++        QQuickWindow window;
++        window.resize(400, 300);
++        control->setParentItem(window.contentItem());
++        window.show();
++        QVERIFY(QTest::qWaitForWindowExposed(&window));
++
++        const auto contents = control->property("contentItem").value<QQuickItem *>()->childItems();
++        const auto text = std::ranges::find_if(contents, [](QQuickItem *item) {
++            return item->inherits("QQuickText");
++        });
++        QVERIFY(text != contents.end());
++        const auto bottom = [&]() {
++            return (*text)->mapToItem(control, QPointF{0.0, (*text)->height()}).y();
++        };
++        QTRY_VERIFY((*text)->property("truncated").toBool());
++        QCOMPARE_LE((*text)->property("contentHeight").toReal(), (*text)->height());
++        QCOMPARE_LE(bottom(), control->height());
++        QCOMPARE_GT((*text)->property("lineCount").toInt(), 1);
++
++        // All of it is there again with more space.
++        control->setHeight(300);
++        QTRY_VERIFY(!(*text)->property("truncated").toBool());
++        QCOMPARE_LE(bottom(), control->height());
++    }
+ };
+ 
+ QTEST_MAIN(TestQuickPositioner)
+diff --git a/autotests/output/quick/TestQuickWindowSurface.cpp b/autotests/output/quick/TestQuickWindowSurface.cpp
+index 14f59dc04705d27db47cea5335c895ea8a9032b9..c2e091b0b6668442727ccab45c511acbef706fa7 100644
+--- a/autotests/output/quick/TestQuickWindowSurface.cpp
++++ b/autotests/output/quick/TestQuickWindowSurface.cpp
+@@ -361,6 +361,41 @@ private Q_SLOTS:
+         QVERIFY(!isMaximized(u"WindowStrip"_s));
+     }
+ 
++    void testBarLeavesWindow()
++    {
++        const auto instance = create(
++            "Window {\n"
++            "    property alias page: page\n"
++            "    width: 400\n"
++            "    height: 300\n"
++            "    Item {\n"
++            "        id: page\n"
++            "        anchors.fill: parent\n"
++            "        ToolBar {\n"
++            "            width: 400\n"
++            "            height: 40\n"
++            "        }\n"
++            "    }\n"
++            "}\n");
++        const auto quickWindow = qobject_cast<QQuickWindow *>(instance.get());
++        QVERIFY(quickWindow);
++        quickWindow->show();
++        QVERIFY(QTest::qWaitForWindowExposed(quickWindow));
++
++        QTRY_VERIFY(WindowSurface::forWindow(quickWindow));
++        const auto surface = WindowSurface::forWindow(quickWindow);
++        QTRY_COMPARE(rects(surface, u"WindowHeader"_s), (QList<QRectF>{QRectF{0, 0, 400, 40}}));
++
++        // Like a StackView does with the item that it replaces.
++        const auto page = instance->property("page").value<QQuickItem *>();
++        const auto parent = page->parentItem();
++        page->setParentItem(nullptr);
++        QTRY_VERIFY(rects(surface, u"WindowHeader"_s).isEmpty());
++
++        page->setParentItem(parent);
++        QTRY_COMPARE(rects(surface, u"WindowHeader"_s), (QList<QRectF>{QRectF{0, 0, 400, 40}}));
++    }
++
+     void testDrawer_data()
+     {
+         QTest::addColumn<bool>("modal");
+diff --git a/src/PropertiesTypes.h b/src/PropertiesTypes.h
+index 511144a0a3b6bd17dcf2701ce42d88a1054a31d3..14a631a684d8c22bbe3cf5bf223a05de61dfd655 100644
+--- a/src/PropertiesTypes.h
++++ b/src/PropertiesTypes.h
+@@ -124,12 +124,14 @@ Q_ENUM_NS(TextWrapMode)
+ 
+ /*!
+  * \enum Union::Properties::TextElide
++ *
++ * QML uses the values as they are.
+  */
+ enum class TextElide {
+-    None,
+-    Left,
+-    Middle,
+-    Right
++    None = Qt::ElideNone,
++    Left = Qt::ElideLeft,
++    Middle = Qt::ElideMiddle,
++    Right = Qt::ElideRight,
+ };
+ Q_ENUM_NS(TextElide)
+ 
+diff --git a/src/output/qtquick/plugin/QuickElement.cpp b/src/output/qtquick/plugin/QuickElement.cpp
+index 1fbd58350476d8046108a269cc0aa327ec0ed7cb..156a0275312b20c3c243daa23aa922f8f71893ed 100644
+--- a/src/output/qtquick/plugin/QuickElement.cpp
++++ b/src/output/qtquick/plugin/QuickElement.cpp
+@@ -352,6 +352,11 @@ void QuickElement::setType(const QString &newType)
+     m_element->setType(newType);
+ }
+ 
++bool QuickElement::hasRules() const
++{
++    return !m_style || m_style->hasRulesForType(m_element->type());
++}
++
+ QString QuickElement::subElement() const
+ {
+     return m_element->subElement();
+@@ -394,6 +399,22 @@ QObject *QuickElement::hint(const QString &name) const
+     return itr != m_hints.end() ? *itr : nullptr;
+ }
+ 
++QStringList QuickElement::additionalHints() const
++{
++    return m_additionalHints;
++}
++
++void QuickElement::setAdditionalHints(const QStringList &newAdditionalHints)
++{
++    if (newAdditionalHints == m_additionalHints) {
++        return;
++    }
++
++    m_additionalHints = newAdditionalHints;
++    updateHints();
++    Q_EMIT additionalHintsChanged();
++}
++
+ QStringList QuickElement::activeHints() const
+ {
+     auto view = m_element->hints() | std::views::transform(&Identifier::operator QString);
+@@ -610,6 +631,9 @@ void QuickElement::updateHints()
+             activeHints.removeAll(Identifier{hint->name()});
+         }
+     }
++    for (const auto &name : std::as_const(m_additionalHints)) {
++        activeHints.append(Identifier{name});
++    }
+     m_element->setHints(activeHints);
+ }
+ 
+diff --git a/src/output/qtquick/plugin/QuickElement.h b/src/output/qtquick/plugin/QuickElement.h
+index 2072afed9663840f9cec34e9a284d49bfc471f5c..f52cb6918e5f3a25af7f13f9f94f443c81886f17 100644
+--- a/src/output/qtquick/plugin/QuickElement.h
++++ b/src/output/qtquick/plugin/QuickElement.h
+@@ -360,6 +360,21 @@ public:
+     void setType(const QString &newType);
+     Q_SIGNAL void typeChanged();
+ 
++    /*!
++     * \qmlattachedproperty bool Element::hasRules
++     *
++     * Whether the style has any rules for elements of this type.
++     *
++     * If it does not, it depends on the element what to do. A control stays
++     * without a look. An application that introduces an element of its own can
++     * draw it by itself, as it can't expect every style to know about it.
++     *
++     * This is true as long as the element is not complete, so that nothing gets
++     * created that is not needed in the end.
++     */
++    Q_PROPERTY(bool hasRules READ hasRules NOTIFY updated)
++    bool hasRules() const;
++
+     /*!
+      * \qmlattachedproperty string Element::subElement
+      *
+@@ -408,6 +423,19 @@ public:
+     QQmlListProperty<ElementHint> hints();
+     Q_SIGNAL void hintsChanged();
+ 
++    /*!
++     * \qmlattachedproperty list<string> Element::additionalHints
++     *
++     * The names of hints that should be set in addition to those in hints.
++     *
++     * This is useful for generic types, where the hints depend on whoever uses
++     * them. If the hints are known in advance, use \property hints instead.
++     */
++    Q_PROPERTY(QStringList additionalHints READ additionalHints WRITE setAdditionalHints NOTIFY additionalHintsChanged)
++    QStringList additionalHints() const;
++    void setAdditionalHints(const QStringList &newAdditionalHints);
++    Q_SIGNAL void additionalHintsChanged();
++
+     /*!
+      * \qmlattachedproperty list<string> Element::activeHints
+      *
+@@ -525,6 +553,7 @@ private:
+     std::unique_ptr<StatesGroup> m_statesGroup;
+ 
+     QList<ElementHint *> m_hints;
++    QStringList m_additionalHints;
+     QList<ElementAttribute *> m_attributes;
+ 
+     std::unique_ptr<Union::ElementQuery> m_query;
+diff --git a/src/output/qtquick/plugin/StyledRectangle.cpp b/src/output/qtquick/plugin/StyledRectangle.cpp
+index 7cd4844f002c27a0e6a75dfffed871a9fb0b0b9a..0a30c34be28655ceae022d54857023ed8425a869 100644
+--- a/src/output/qtquick/plugin/StyledRectangle.cpp
++++ b/src/output/qtquick/plugin/StyledRectangle.cpp
+@@ -248,6 +248,21 @@ void StyledRectangle::setWindowFrame(bool newWindowFrame)
+     Q_EMIT windowFrameChanged();
+ }
+ 
++bool StyledRectangle::containsPointer() const
++{
++    return m_containsPointer;
++}
++
++void StyledRectangle::setContainsPointer(bool newContainsPointer)
++{
++    if (newContainsPointer == m_containsPointer) {
++        return;
++    }
++
++    m_containsPointer = newContainsPointer;
++    Q_EMIT containsPointerChanged();
++}
++
+ void StyledRectangle::componentComplete()
+ {
+     QQuickItem::componentComplete();
+@@ -499,6 +514,7 @@ void StyledRectangle::updateLightRegistration()
+         }
+         m_light = light;
+         m_pointerEffect = PointerEffect{};
++        setContainsPointer(false);
+         if (m_light) {
+             m_light->add(this);
+         }
+@@ -539,6 +555,7 @@ bool StyledRectangle::isLit() const
+ bool StyledRectangle::setPointer(const std::optional<PointerState> &pointer, std::chrono::milliseconds enterTime, std::chrono::milliseconds now)
+ {
+     const auto place = pointer ? pointer->place : PointerEffect::Place::Outside;
++    setContainsPointer(place != PointerEffect::Place::Outside);
+     if (!m_style) {
+         return false;
+     }
+diff --git a/src/output/qtquick/plugin/StyledRectangle.h b/src/output/qtquick/plugin/StyledRectangle.h
+index 0ccc269deea63d2a0f65c5dc079584226fc06b3e..e74f8ef65f8cc730df3cb44fb2308628980fdea6 100644
+--- a/src/output/qtquick/plugin/StyledRectangle.h
++++ b/src/output/qtquick/plugin/StyledRectangle.h
+@@ -124,6 +124,21 @@ public:
+     void setWindowFrame(bool newWindowFrame);
+     Q_SIGNAL void windowFrameChanged();
+ 
++    /*!
++     * \qmlproperty bool StyledRectangle::containsPointer
++     *
++     * Whether the pointer is above this element.
++     *
++     * Unlike the hovered state of items that handle the pointer, it does not
++     * matter whether there are other items on top of this one, which makes it
++     * useful for things like the highlight of a view.
++     *
++     * This is only updated for elements with images that depend on the pointer.
++     */
++    Q_PROPERTY(bool containsPointer READ containsPointer NOTIFY containsPointerChanged)
++    bool containsPointer() const;
++    Q_SIGNAL void containsPointerChanged();
++
+     /*!
+      * The rectangle that everything this item paints is in, including what is
+      * outside of the item itself, like shadows.
+@@ -163,6 +178,7 @@ protected:
+     QSGNode *updatePaintNode(QSGNode *node, QQuickItem::UpdatePaintNodeData *data) override;
+ 
+ private:
++    void setContainsPointer(bool newContainsPointer);
+     void updateImplicitSize();
+     void updateLightRegistration();
+     void updateContents();
+@@ -187,6 +203,7 @@ private:
+     std::unique_ptr<PopupWindowSurface> m_popupWindow;
+     std::unique_ptr<WindowShadow> m_windowShadow;
+     bool m_windowFrame = false;
++    bool m_containsPointer = false;
+     bool m_windowShadowChanged = true;
+ 
+     bool m_hasScale = false;
+diff --git a/src/output/qtquick/plugin/properties/FontPropertyGroupQuick.cpp b/src/output/qtquick/plugin/properties/FontPropertyGroupQuick.cpp
+index f380e6bb6f21e630e18ffea0ff9ad92bb863f08e..2d3bbf0b5a89849139115c3eb974df9eb3d81522 100644
+--- a/src/output/qtquick/plugin/properties/FontPropertyGroupQuick.cpp
++++ b/src/output/qtquick/plugin/properties/FontPropertyGroupQuick.cpp
+@@ -174,6 +174,11 @@ QJSValue FontPropertyGroupQuick::wordSpacing() const
+     return QJSValue(QJSValue::UndefinedValue);
+ }
+ 
++bool FontPropertyGroupQuick::hasAnyValue() const
++{
++    return m_state && m_state->hasAnyValue();
++}
++
+ QFont FontPropertyGroupQuick::toQFont() const
+ {
+     if (!m_state) {
+diff --git a/src/output/qtquick/plugin/properties/FontPropertyGroupQuick.h b/src/output/qtquick/plugin/properties/FontPropertyGroupQuick.h
+index 0e148072f07f84f4634223ebad0d9d2b9f42d8bf..1cf5313ec78bdbdaec458fb8ee00e203c560b8ef 100644
+--- a/src/output/qtquick/plugin/properties/FontPropertyGroupQuick.h
++++ b/src/output/qtquick/plugin/properties/FontPropertyGroupQuick.h
+@@ -128,6 +128,10 @@ public:
+     Q_PROPERTY(QFont qFont READ toQFont NOTIFY updated)
+     QFont toQFont() const;
+ 
++    /*! Whether the style sets any of the properties of the font. */
++    Q_PROPERTY(bool hasAnyValue READ hasAnyValue NOTIFY updated)
++    bool hasAnyValue() const;
++
+ private:
+     QuickStyle *m_style = nullptr;
+ 
+diff --git a/src/output/qtquick/private/CMakeLists.txt b/src/output/qtquick/private/CMakeLists.txt
+index 525fa3d1c430def82428b7daab8dbb844c016aff..f360b817a0b839eac17acba58fad8d223475490f 100644
+--- a/src/output/qtquick/private/CMakeLists.txt
++++ b/src/output/qtquick/private/CMakeLists.txt
+@@ -11,6 +11,7 @@ ecm_target_qml_sources(UnionQuickPrivate SOURCES
+     BarBackground.qml
+     DefaultContentItem.qml
+     DisplayAttribute.qml
++    ExclusiveHint.qml
+     IconHelper.qml
+     PlaceholderText.qml
+     SpinBoxHelper.qml
+diff --git a/src/output/qtquick/private/DefaultContentItem.qml b/src/output/qtquick/private/DefaultContentItem.qml
+index 63160cdc475ce850e46e93f18b08475341c6bb63..ba8c189c26af9b0e24ebc9e43e607659cf060b40 100644
+--- a/src/output/qtquick/private/DefaultContentItem.qml
++++ b/src/output/qtquick/private/DefaultContentItem.qml
+@@ -10,6 +10,8 @@ Item {
+     id: root
+ 
+     required property T.Control control
++    // Space before the label where an icon would be, if there is none, so that labels line up.
++    property real indent: 0
+ 
+     Union.PositionedItem.positionChildren: true
+     Union.Mnemonics.enabled: root.control.enabled && root.control.visible
+@@ -21,21 +23,26 @@ Item {
+ 
+         Union.Element.subElement: "Icon"
+ 
+-        Union.PositionedItem.minimumWidth: root.control.icon.width
+-        Union.PositionedItem.minimumHeight: root.control.icon.height
++        readonly property bool hasIcon: name || source.toString()
++
++        Union.PositionedItem.minimumWidth: hasIcon ? root.control.icon.width : root.indent - root.control.spacing
++        Union.PositionedItem.minimumHeight: hasIcon ? root.control.icon.height : 0
+ 
+         control: root.control
+-        visible: (name || source.toString()) && (Union.Style.properties.display.visible ?? true)
++        visible: (hasIcon || root.indent > 0) && (Union.Style.properties.display.visible ?? true)
+         opacity: Union.Style.properties.display.opacity ?? 1.0
+     }
+ 
+     Text {
+         Union.Element.subElement: "Text"
+ 
++        // It can have fewer lines if there is not enough space, but not half of one.
++        Union.PositionedItem.minimumHeight: contentHeight / Math.max(lineCount, 1)
++
+         text: root.Union.Mnemonics.richTextLabel ?? (root.control.text ?? "")
+         font: root.control.font
+         color: Union.Style.properties.display.color ?? "black"
+-        elide: wrapMode == Text.NoWrap && Union.Style.properties.text.elide ? Union.Style.properties.text.elide : Text.ElideNone
++        elide: Union.Style.properties.text.elide ?? Text.ElideNone
+         wrapMode: Union.Style.properties.text.wrapMode ?? Text.NoWrap
+ 
+         visible: text.length > 0 && (Union.Style.properties.display.visible ?? true)
+diff --git a/src/output/qtquick/private/ExclusiveHint.qml b/src/output/qtquick/private/ExclusiveHint.qml
+new file mode 100644
+index 0000000000000000000000000000000000000000..267cfaac28465274c5fd5c8c1b9cc6d5ffd47096
+--- /dev/null
++++ b/src/output/qtquick/private/ExclusiveHint.qml
+@@ -0,0 +1,22 @@
++// SPDX-License-Identifier: LGPL-3.0-only OR GPL-2.0-only OR GPL-3.0-only
++// SPDX-FileCopyrightText: 2026 Niccolò Venerandi <niccolo@venerandi.com>
++
++import QtQuick
++import QtQuick.Templates as T
++
++import org.kde.union.impl as Union
++
++/*
++ * The hint for buttons and menu items that are one of several choices, of which
++ * only one can be checked.
++ *
++ * Buttons don't know about the group if it is only the group that lists them in
++ * its "buttons" property.
++ */
++Union.ElementHint {
++    property T.AbstractButton control
++
++    name: "exclusive"
++    when: control.checkable
++        && (control.autoExclusive || ((control.action?.T.ActionGroup.group ?? control.T.ButtonGroup.group)?.exclusive ?? false))
++}
+diff --git a/src/output/qtquick/private/IconHelper.qml b/src/output/qtquick/private/IconHelper.qml
+index 56e4e866cf79870c956a4878d438bbfe86e1cdf1..49d7c63235ed256492a05bacae72a1877b20ed84 100644
+--- a/src/output/qtquick/private/IconHelper.qml
++++ b/src/output/qtquick/private/IconHelper.qml
+@@ -1,22 +1,25 @@
+ // SPDX-License-Identifier: LGPL-3.0-only OR GPL-2.0-only OR GPL-3.0-only
+ // SPDX-FileCopyrightText: 2026 Arjen Hiemstra <ahiemstra@heimr.nl>
+ 
+-import QtQml
++import QtQuick
+ import QtQuick.Templates as T
+ 
+ import org.kde.union.impl as Union
+ 
++/*
++ * The values for the icon of a control. The control needs to bind its icon to
++ * these, so that an application that uses the control can still set its own.
++ */
+ QtObject {
++    id: root
++
+     required property T.Control control
+-    onControlChanged: {
+-        if (control) {
+-            control.icon.width = Qt.binding(() => Union.Style.properties.layout.width ?? 0)
+-            control.icon.height = Qt.binding(() => Union.Style.properties.layout.width ?? 0)
+-            // QTBUG-151707: updating icon.width/height can freeze the inherited color.
+-            // Read the Action color directly until we require a Qt version with the fix
+-            control.icon.color = Qt.binding(() => control.action?.icon.color.a > 0 ? control.action.icon.color : Union.Style.properties.display.color ?? "transparent")
+-        }
+-    }
++
++    readonly property real width: control.action?.icon.width > 0 ? control.action.icon.width : (Union.Style.properties.layout.width ?? 0)
++    readonly property real height: control.action?.icon.height > 0 ? control.action.icon.height : (Union.Style.properties.layout.height ?? 0)
++    // QTBUG-151707: updating icon.width/height can freeze the inherited color.
++    // Read the Action color directly until we require a Qt version with the fix
++    readonly property color color: control.action?.icon.color.a > 0 ? control.action.icon.color : (Union.Style.properties.display.color ?? "transparent")
+ 
+     Union.Element.subElement: "Icon"
+ }
+diff --git a/src/output/qtquick/private/PlaceholderText.qml b/src/output/qtquick/private/PlaceholderText.qml
+index 2ee4b2470f966d9e564e231b93764e08412eb854..170d41fc1029a4160d2b8d000bc50418497f9fbc 100644
+--- a/src/output/qtquick/private/PlaceholderText.qml
++++ b/src/output/qtquick/private/PlaceholderText.qml
+@@ -9,6 +9,9 @@ import org.kde.union.impl as Union
+ Text {
+     required property var control
+ 
++    // For the property of the control, as applications can set that or use it for something next to the text
++    readonly property color styleColor: Union.Style.properties.display.color ?? control.palette.placeholderText
++
+     Union.Element.subElement: "Placeholder"
+ 
+     x: control.leftPadding
+@@ -20,8 +23,9 @@ Text {
+     horizontalAlignment: Union.Style.properties.text.horizontalAlignment ?? control.horizontalAlignment
+     verticalAlignment: Union.Style.properties.text.verticalAlignment ?? control.verticalAlignment
+ 
+-    font: Union.Style.properties.text.font.qFont ?? control.font
+-    color: Union.Style.properties.display.color ?? control.palette.placeholderText
++    // The text that replaces this has the font of the control, which may not be the one of the style
++    font: Union.Style.properties.text.font.hasAnyValue ? Union.Style.properties.text.font.qFont : control.font
++    color: control.placeholderTextColor
+     elide: wrapMode == Text.NoWrap ? (Union.Style.properties.text.elide ?? Text.ElideRight) : Text.ElideNone
+     wrapMode: Union.Style.properties.text.wrapMode ?? Text.NoWrap
+ 
+diff --git a/src/output/qtquick/style/Button.qml b/src/output/qtquick/style/Button.qml
+index e91a8fb9744b0a911fd9769745c5d1cedecf5b05..b115114afab807c0c233ed5c347e0bb2dbac5452 100644
+--- a/src/output/qtquick/style/Button.qml
++++ b/src/output/qtquick/style/Button.qml
+@@ -25,6 +25,7 @@ T.Button {
+     Union.Element.hints: [
+         Union.ElementHint { name: "with-icon"; when: control.icon.name || control.icon.source.toString() },
+         Union.ElementHint { name: "flat"; when: control.flat },
++        P.ExclusiveHint { control: control },
+         // Match logic used in qqc2-desktop-style
+         // TODO: The text condition here is wrong, but matches current behaviour.
+         // It should be a style decision when the menu indicator is shown.
+@@ -64,7 +65,12 @@ T.Button {
+ 
+     Union.Positioner.positionItems: [contentItem, indicator]
+ 
+-    P.IconHelper { control: control }
++    icon {
++        width: iconHelper.width
++        height: iconHelper.height
++        color: iconHelper.color
++    }
++    P.IconHelper { id: iconHelper; control: control }
+ 
+     contentItem: P.DefaultContentItem { control: control }
+ 
+diff --git a/src/output/qtquick/style/CheckBox.qml b/src/output/qtquick/style/CheckBox.qml
+index 1124f393dbd8ec8d24e66787e33b2193fe68c6db..5fa7160f52f5c57b0ef4fc08734c17256e92b266 100644
+--- a/src/output/qtquick/style/CheckBox.qml
++++ b/src/output/qtquick/style/CheckBox.qml
+@@ -56,7 +56,12 @@ T.CheckBox {
+ 
+     indicator: Union.DefaultIndicator { }
+ 
+-    P.IconHelper { control: control }
++    icon {
++        width: iconHelper.width
++        height: iconHelper.height
++        color: iconHelper.color
++    }
++    P.IconHelper { id: iconHelper; control: control }
+ 
+     contentItem: P.DefaultContentItem {
+         control: control
+diff --git a/src/output/qtquick/style/CheckDelegate.qml b/src/output/qtquick/style/CheckDelegate.qml
+index 70fb9ab574f5685ae40646c988e5bb03320c866a..14ff4b545a2d07cf1f829a6d2076041e44a3a32f 100644
+--- a/src/output/qtquick/style/CheckDelegate.qml
++++ b/src/output/qtquick/style/CheckDelegate.qml
+@@ -68,5 +68,10 @@ T.CheckDelegate {
+ 
+     background: Union.StyledRectangle {}
+ 
+-    P.IconHelper { control: control }
++    icon {
++        width: iconHelper.width
++        height: iconHelper.height
++        color: iconHelper.color
++    }
++    P.IconHelper { id: iconHelper; control: control }
+ }
+diff --git a/src/output/qtquick/style/ComboBox.qml b/src/output/qtquick/style/ComboBox.qml
+index 6f11c5d223b995304ac623939ab45c130dd1b5a9..3f5c239c26e7e83cb9cd5aa3b8cf0a39c96c845a 100644
+--- a/src/output/qtquick/style/ComboBox.qml
++++ b/src/output/qtquick/style/ComboBox.qml
+@@ -117,11 +117,12 @@ T.ComboBox {
+ 
+         Union.Element.subElement: "Icon"
+ 
+-        implicitWidth: Union.Style.properties.icon.width ?? 0
+-        implicitHeight: Union.Style.properties.icon.height ?? 0
++        implicitWidth: Union.Style.properties.layout.width ?? 0
++        implicitHeight: Union.Style.properties.layout.height ?? 0
+         name: control.Union.StyleHints.iconName
+         source: control.Union.StyleHints.iconSource
+-        color: Union.Style.properties.icon.color
++        color: Union.Style.properties.display.color
++        accentColor: Union.Style.properties.icon.accentColor
+ 
+         visible: (name || source.toString()) && (Union.Style.properties.display.visible ?? true)
+         opacity: Union.Style.properties.display.opacity ?? 1.0
+diff --git a/src/output/qtquick/style/DelayButton.qml b/src/output/qtquick/style/DelayButton.qml
+index fb639be61dd54600259c56d0d32d302fee9bd7fd..dac12b9c70c9cef92f1b03612c65c8b726ebe993 100644
+--- a/src/output/qtquick/style/DelayButton.qml
++++ b/src/output/qtquick/style/DelayButton.qml
+@@ -58,7 +58,12 @@ T.DelayButton {
+ 
+     Union.Positioner.positionItems: [contentItem, indicator]
+ 
+-    P.IconHelper { control: control }
++    icon {
++        width: iconHelper.width
++        height: iconHelper.height
++        color: iconHelper.color
++    }
++    P.IconHelper { id: iconHelper; control: control }
+ 
+     contentItem: P.DefaultContentItem { control: control }
+ 
+diff --git a/src/output/qtquick/style/DoubleSpinBox.qml b/src/output/qtquick/style/DoubleSpinBox.qml
+index 0b179b563154840578bfd8515804ddb7b11ce495..df44b09e49e6359e348062e73054ba60ccfaa656 100644
+--- a/src/output/qtquick/style/DoubleSpinBox.qml
++++ b/src/output/qtquick/style/DoubleSpinBox.qml
+@@ -89,7 +89,7 @@ T.DoubleSpinBox {
+         Union.Element.states {
+             hovered: control.up.hovered
+             pressed: control.up.pressed
+-            enabled: upIndicator.enabled
++            enabled: control.up.indicator.enabled
+         }
+         Union.Element.hints: Union.ElementHint { name: "increase" }
+     }
+@@ -99,7 +99,7 @@ T.DoubleSpinBox {
+         Union.Element.states {
+             hovered: control.down.hovered
+             pressed: control.down.pressed
+-            enabled: enabled
++            enabled: control.down.indicator.enabled
+         }
+         Union.Element.hints: Union.ElementHint { name: "decrease" }
+     }
+diff --git a/src/output/qtquick/style/HorizontalHeaderView.qml b/src/output/qtquick/style/HorizontalHeaderView.qml
+index 0b62f715830bd1ba948acc856de8aab32a5f431a..69701f4cca3a5b30ee05d4738c484bb11890ba30 100644
+--- a/src/output/qtquick/style/HorizontalHeaderView.qml
++++ b/src/output/qtquick/style/HorizontalHeaderView.qml
+@@ -23,4 +23,20 @@ T.HorizontalHeaderView {
+     implicitHeight: Math.max(1, contentHeight)
+ 
+     delegate: HorizontalHeaderViewDelegate {}
++
++    // The columns can end before the view does.
++    Union.StyledRectangle {
++        Union.Element.type: "HeaderViewDelegate"
++        Union.Element.states.enabled: control.enabled
++        Union.Element.hints: [
++            Union.ElementHint { name: "horizontal" },
++            Union.ElementHint { name: "empty" }
++        ]
++
++        parent: control
++        x: Math.max(0, control.contentWidth - control.contentX)
++        width: Math.max(0, control.width - x)
++        height: control.height
++        visible: width > 0
++    }
+ }
+diff --git a/src/output/qtquick/style/HorizontalHeaderViewDelegate.qml b/src/output/qtquick/style/HorizontalHeaderViewDelegate.qml
+index 4e73e04331d836854bbf46c854bfc82cb3499273..217092cfafa63bd0f5e34da6e60e6a477fbbfd41 100644
+--- a/src/output/qtquick/style/HorizontalHeaderViewDelegate.qml
++++ b/src/output/qtquick/style/HorizontalHeaderViewDelegate.qml
+@@ -65,7 +65,12 @@ T.HeaderViewDelegate {
+ 
+     text: control.model[control.headerView.textRole]
+ 
+-    P.IconHelper { control: control }
++    icon {
++        width: iconHelper.width
++        height: iconHelper.height
++        color: iconHelper.color
++    }
++    P.IconHelper { id: iconHelper; control: control }
+ 
+     contentItem: P.DefaultContentItem { control: control }
+ 
+diff --git a/src/output/qtquick/style/ItemDelegate.qml b/src/output/qtquick/style/ItemDelegate.qml
+index c8341ca8e6bfd1ace5621464add129fadb4d50a3..f1ea0260a3256117ec07fe34e8ee7aa0f07c6b51 100644
+--- a/src/output/qtquick/style/ItemDelegate.qml
++++ b/src/output/qtquick/style/ItemDelegate.qml
+@@ -62,7 +62,12 @@ T.ItemDelegate {
+ 
+     font: Union.Style.properties.text.font.qFont
+ 
+-    P.IconHelper { control: control }
++    icon {
++        width: iconHelper.width
++        height: iconHelper.height
++        color: iconHelper.color
++    }
++    P.IconHelper { id: iconHelper; control: control }
+ 
+     contentItem: P.DefaultContentItem { control: control }
+ 
+diff --git a/src/output/qtquick/style/MenuItem.qml b/src/output/qtquick/style/MenuItem.qml
+index a3f64c419c6af47cc1b278154479e047fb619032..2a0b8ab5e6fc0390276689310534d26bbf7a71d3 100644
+--- a/src/output/qtquick/style/MenuItem.qml
++++ b/src/output/qtquick/style/MenuItem.qml
+@@ -28,20 +28,7 @@ T.MenuItem {
+         Union.ElementHint { name: "with-shortcut"; when: control.action && control.action.shortcut !== undefined },
+         Union.ElementHint { name: "with-submenu"; when: control.subMenu !== null },
+         Union.ElementHint { name: "checkable"; when: control.checkable },
+-        Union.ElementHint {
+-            name: "exclusive";
+-            when: {
+-                if (control.autoExclusive) {
+-                    return true
+-                } else if (control.action) {
+-                    let group = control.action.T.ActionGroup.group
+-                    return group?.exclusive ?? false
+-                } else {
+-                    let group = control.T.ButtonGroup.group
+-                    return group?.exclusive ?? false
+-                }
+-            }
+-        }
++        P.ExclusiveHint { control: control }
+     ]
+     Union.Mnemonics.enabled: control.enabled && control.visible
+     Union.Mnemonics.controlType: Union.Mnemonics.MenuItem
+@@ -65,7 +52,9 @@ T.MenuItem {
+     opacity: Union.Style.properties.display.opacity ?? 1
+     scale: Union.Style.properties.display.scale ?? 1
+ 
+-    leftPadding: Union.Style.properties.layout.padding.left + (textPadding - implicitTextPadding)
++    // Labels of all items start at the same place. The check box of an item without an icon stays in the column of check
++    // boxes, so its gap is after the box.
++    leftPadding: Union.Style.properties.layout.padding.left + (checkable ? 0 : textPadding - implicitTextPadding)
+     rightPadding: Union.Style.properties.layout.padding.right
+     topPadding: Union.Style.properties.layout.padding.top
+     bottomPadding: Union.Style.properties.layout.padding.bottom
+@@ -79,7 +68,12 @@ T.MenuItem {
+ 
+     font: Union.Style.properties.text.font.qFont
+ 
+-    P.IconHelper { control: control }
++    icon {
++        width: iconHelper.width
++        height: iconHelper.height
++        color: iconHelper.color
++    }
++    P.IconHelper { id: iconHelper; control: control }
+ 
+     implicitTextPadding: {
+         let result = 0;
+@@ -101,7 +95,10 @@ T.MenuItem {
+         return result;
+     }
+ 
+-    contentItem: P.DefaultContentItem { control: control }
++    contentItem: P.DefaultContentItem {
++        control: control
++        indent: control.checkable ? control.textPadding - control.implicitTextPadding : 0
++    }
+ 
+     indicator: Union.DefaultIndicator { }
+ 
+diff --git a/src/output/qtquick/style/RadioButton.qml b/src/output/qtquick/style/RadioButton.qml
+index 64a406bdd4ebee02e6db55ded9c326c1cb19c77f..31e321eb3c8a03bd21dc80d0360dc9f2dc78ab27 100644
+--- a/src/output/qtquick/style/RadioButton.qml
++++ b/src/output/qtquick/style/RadioButton.qml
+@@ -50,7 +50,12 @@ T.RadioButton {
+ 
+     font: Union.Style.properties.text.font.qFont
+ 
+-    P.IconHelper { control: control }
++    icon {
++        width: iconHelper.width
++        height: iconHelper.height
++        color: iconHelper.color
++    }
++    P.IconHelper { id: iconHelper; control: control }
+ 
+     Union.Positioner.positionItems: [contentItem, indicator]
+ 
+diff --git a/src/output/qtquick/style/RadioDelegate.qml b/src/output/qtquick/style/RadioDelegate.qml
+index 4e3401c75dec388a4b59ce71b2e58ee68ca408b5..a3d80ec50ff0a1ad70fa0792d442897cabba7329 100644
+--- a/src/output/qtquick/style/RadioDelegate.qml
++++ b/src/output/qtquick/style/RadioDelegate.qml
+@@ -58,7 +58,12 @@ T.RadioDelegate {
+ 
+     Union.Positioner.positionItems: [contentItem, indicator]
+ 
+-    P.IconHelper { control: control }
++    icon {
++        width: iconHelper.width
++        height: iconHelper.height
++        color: iconHelper.color
++    }
++    P.IconHelper { id: iconHelper; control: control }
+ 
+     contentItem: P.DefaultContentItem { control: control }
+ 
+diff --git a/src/output/qtquick/style/RoundButton.qml b/src/output/qtquick/style/RoundButton.qml
+index 981b0be5817d58e2ebe671b3d53d594a58d2e669..d272a5dc08418004d488c1398f780e04df8c6cff 100644
+--- a/src/output/qtquick/style/RoundButton.qml
++++ b/src/output/qtquick/style/RoundButton.qml
+@@ -24,6 +24,7 @@ T.RoundButton {
+     }
+     Union.Element.hints: [
+         Union.ElementHint { name: "flat"; when: control.flat },
++        P.ExclusiveHint { control: control },
+         Union.ElementHint { name: "changed"; when: false },
+     ]
+     Union.Element.attributes: P.DisplayAttribute { control: control }
+@@ -52,7 +53,12 @@ T.RoundButton {
+ 
+     spacing: Union.Style.properties.layout.spacing
+ 
+-    P.IconHelper { control: control }
++    icon {
++        width: iconHelper.width
++        height: iconHelper.height
++        color: iconHelper.color
++    }
++    P.IconHelper { id: iconHelper; control: control }
+ 
+     Union.Positioner.positionItems: [contentItem]
+ 
+diff --git a/src/output/qtquick/style/SearchField.qml b/src/output/qtquick/style/SearchField.qml
+index 0a8617b27d7892296c5a2e23a6b002fe01b0bf35..54c9b11fec93089c6d1fa9ddbb60a2549a1fa29f 100644
+--- a/src/output/qtquick/style/SearchField.qml
++++ b/src/output/qtquick/style/SearchField.qml
+@@ -89,12 +89,14 @@ T.SearchField {
+         placeholderText: control.placeholderText
+         selectByMouse: control.selectTextByMouse
+         color: Union.Style.properties.display.color ?? control.palette.text
++        placeholderTextColor: placeholder.styleColor
+         selectionColor: control.palette.highlight
+         selectedTextColor: control.palette.highlightedText
+         horizontalAlignment: Union.Style.properties.text.horizontalAlignment ?? Qt.AlignLeft
+         verticalAlignment: Union.Style.properties.text.verticalAlignment ?? Qt.AlignVCenter
+ 
+         P.PlaceholderText {
++            id: placeholder
+             control: parent
+         }
+     }
+diff --git a/src/output/qtquick/style/SpinBox.qml b/src/output/qtquick/style/SpinBox.qml
+index e9eb9d1162c21eec9398ec1571d3ae7885ee5ae6..37a3532f2bebfe1a7b5964992eceda355060a204 100644
+--- a/src/output/qtquick/style/SpinBox.qml
++++ b/src/output/qtquick/style/SpinBox.qml
+@@ -87,7 +87,7 @@ T.SpinBox {
+         Union.Element.states {
+             hovered: control.up.hovered
+             pressed: control.up.pressed
+-            enabled: enabled
++            enabled: control.up.indicator.enabled
+         }
+         Union.Element.hints: Union.ElementHint { name: "increase" }
+     }
+@@ -97,7 +97,7 @@ T.SpinBox {
+         Union.Element.states {
+             hovered: control.down.hovered
+             pressed: control.down.pressed
+-            enabled: enabled
++            enabled: control.down.indicator.enabled
+         }
+         Union.Element.hints: Union.ElementHint { name: "decrease" }
+     }
+diff --git a/src/output/qtquick/style/SwipeDelegate.qml b/src/output/qtquick/style/SwipeDelegate.qml
+index 213257f60ada6cd814833680234d36b3a100e4e3..5789dff005d541adb6fc2118d4880cb10b684f06 100644
+--- a/src/output/qtquick/style/SwipeDelegate.qml
++++ b/src/output/qtquick/style/SwipeDelegate.qml
+@@ -59,7 +59,12 @@ T.SwipeDelegate {
+ 
+     Union.Positioner.positionItems: [contentItem]
+ 
+-    P.IconHelper { control: control }
++    icon {
++        width: iconHelper.width
++        height: iconHelper.height
++        color: iconHelper.color
++    }
++    P.IconHelper { id: iconHelper; control: control }
+ 
+     contentItem: P.DefaultContentItem { control: control }
+ 
+diff --git a/src/output/qtquick/style/Switch.qml b/src/output/qtquick/style/Switch.qml
+index 0d9606c5ee1b78d55cad7a220ea7e482b46773bb..1cd0c9d01a06bcee054a6812bfab18c0a1bd8e32 100644
+--- a/src/output/qtquick/style/Switch.qml
++++ b/src/output/qtquick/style/Switch.qml
+@@ -20,6 +20,7 @@ T.Switch {
+         checked: control.checked
+         enabled: control.enabled
+     }
++    Union.Element.attributes: P.DisplayAttribute { control: control }
+ 
+     hoverEnabled: Application.styleHints.useHoverEffects
+ 
+@@ -43,7 +44,12 @@ T.Switch {
+ 
+     spacing: Union.Style.properties.layout.spacing
+ 
+-    P.IconHelper { control: control }
++    icon {
++        width: iconHelper.width
++        height: iconHelper.height
++        color: iconHelper.color
++    }
++    P.IconHelper { id: iconHelper; control: control }
+ 
+     Union.Positioner.positionItems: [indicator, contentItem]
+ 
+diff --git a/src/output/qtquick/style/SwitchDelegate.qml b/src/output/qtquick/style/SwitchDelegate.qml
+index 43801d6aca4a11344d82ce05b402e1a3cad5bd9f..aa6a4831c391332b212587e192b5faf11aa6f776 100644
+--- a/src/output/qtquick/style/SwitchDelegate.qml
++++ b/src/output/qtquick/style/SwitchDelegate.qml
+@@ -56,7 +56,12 @@ T.SwitchDelegate {
+ 
+     spacing: Union.Style.properties.layout.spacing
+ 
+-    P.IconHelper { control: control }
++    icon {
++        width: iconHelper.width
++        height: iconHelper.height
++        color: iconHelper.color
++    }
++    P.IconHelper { id: iconHelper; control: control }
+ 
+     Union.Positioner.positionItems: [indicator, contentItem]
+ 
+diff --git a/src/output/qtquick/style/TabBar.qml b/src/output/qtquick/style/TabBar.qml
+index 8c130c662475d52d3062b1808d6c68a01e2dfae1..92cb8c4677c612b962fc8423696828acdc0bdef7 100644
+--- a/src/output/qtquick/style/TabBar.qml
++++ b/src/output/qtquick/style/TabBar.qml
+@@ -11,6 +11,9 @@ import org.kde.union.impl as Union
+ T.TabBar {
+     id: control
+ 
++    // Whether the tabs share the width of the tab bar instead of being as wide as their contents, like QTabBar::expanding
++    property bool expanding: false
++
+     Union.Element.type: "TabBar"
+     Union.Element.states {
+         hovered: control.hovered
+@@ -69,10 +72,10 @@ T.TabBar {
+         highlightResizeDuration: 0
+ 
+         // Some styles use list view highlights, some don't
++        // Do not use an ID anywhere in contentItem: it would always be created then, even if something else is set as
++        // contentItem. Tabs move to the end when this happens after some of them have been added.
+         highlight: Union.TabHighlight {
+             control: control
+-            id: highlight
+-                enabled: highlight.enabled
+         }
+     }
+ 
+diff --git a/src/output/qtquick/style/TabButton.qml b/src/output/qtquick/style/TabButton.qml
+index 4d5ebb6f05c71e2cab20cffb32cf3050bd580be8..4c06a2a24141df0a801c246bec3a8d970f3f708b 100644
+--- a/src/output/qtquick/style/TabButton.qml
++++ b/src/output/qtquick/style/TabButton.qml
+@@ -43,10 +43,10 @@ T.TabButton {
+     implicitHeight: Math.max(implicitBackgroundHeight + topInset + bottomInset,
+                              Union.Positioner.implicitHeight)
+ 
+-    // TabBar divides the space between buttons equally, which leads to
+-    // weirdness when relying on implicit sizes. So explicitly set the width
+-    // to tabbar doesn't try to divide up things.
+-    width: implicitWidth
++    // TabBar divides the space equally between buttons without a width, which
++    // leads to weirdness when relying on implicit sizes. So explicitly set the
++    // width unless the tab bar should divide up things.
++    width: control.T.TabBar.tabBar?.expanding ? undefined : implicitWidth
+ 
+     hoverEnabled: Application.styleHints.useHoverEffects
+ 
+@@ -67,7 +67,12 @@ T.TabButton {
+ 
+     spacing: Union.Style.properties.layout.spacing
+ 
+-    P.IconHelper { control: control }
++    icon {
++        width: iconHelper.width
++        height: iconHelper.height
++        color: iconHelper.color
++    }
++    P.IconHelper { id: iconHelper; control: control }
+ 
+     Union.Positioner.positionItems: [contentItem]
+ 
+diff --git a/src/output/qtquick/style/TableViewDelegate.qml b/src/output/qtquick/style/TableViewDelegate.qml
+index cfb776898604a487714e937d39b6c6135976c8ec..d28a807351f21065dcf170eb479a71dc96e3d324 100644
+--- a/src/output/qtquick/style/TableViewDelegate.qml
++++ b/src/output/qtquick/style/TableViewDelegate.qml
+@@ -62,7 +62,7 @@ T.TableViewDelegate {
+         horizontalAlignment: Union.Style.properties.text.horizontalAlignment ?? Text.AlignLeft
+         verticalAlignment: Union.Style.properties.text.verticalAlignment ?? Text.AlignVCenter
+ 
+-        elide: wrapMode == Text.NoWrap && Union.Style.properties.text.elide ? Union.Style.properties.text.elide : Text.ElideNone
++        elide: Union.Style.properties.text.elide ?? Text.ElideNone
+         wrapMode: Union.Style.properties.text.wrapMode ?? Text.NoWrap
+ 
+         visible: !control.editing
+diff --git a/src/output/qtquick/style/TextArea.qml b/src/output/qtquick/style/TextArea.qml
+index 5aa67cfa67cbdfc9e6434ba1a730c7aedd66c534..ff3d5c16d62515b3d083464f749594bbf8cc1de2 100644
+--- a/src/output/qtquick/style/TextArea.qml
++++ b/src/output/qtquick/style/TextArea.qml
+@@ -50,7 +50,8 @@ T.TextArea {
+     bottomInset: Union.Style.properties.layout.inset.bottom
+ 
+     font: Union.Style.properties.text.font.qFont ?? Application.font
+-    color: Union.Style.properties.text.color ?? palette.text
++    color: Union.Style.properties.display.color ?? palette.text
++    placeholderTextColor: placeholder.styleColor
+ 
+     selectionColor: control.palette.highlight
+     selectedTextColor: control.palette.highlightedText
+diff --git a/src/output/qtquick/style/TextField.qml b/src/output/qtquick/style/TextField.qml
+index a8ca5f8981799d4a4b3ba43c9a739060e0a7ff1b..6dd4963e9a5c72d2d917a857fecde32b6373ae82 100644
+--- a/src/output/qtquick/style/TextField.qml
++++ b/src/output/qtquick/style/TextField.qml
+@@ -49,7 +49,8 @@ T.TextField {
+     bottomInset: Union.Style.properties.layout.inset.bottom
+ 
+     font: Union.Style.properties.text.font.qFont ?? Application.font
+-    color: Union.Style.properties.text.color ?? palette.text
++    color: Union.Style.properties.display.color ?? palette.text
++    placeholderTextColor: placeholder.styleColor
+ 
+     selectionColor: control.palette.highlight
+     selectedTextColor: control.palette.highlightedText
+diff --git a/src/output/qtquick/style/ToolButton.qml b/src/output/qtquick/style/ToolButton.qml
+index 66c03bb5c1773b89bb454f59a031678d6b72d1b6..a7d97a05f2334180ee5c190a43983f120592338f 100644
+--- a/src/output/qtquick/style/ToolButton.qml
++++ b/src/output/qtquick/style/ToolButton.qml
+@@ -18,17 +18,19 @@ T.ToolButton {
+         hovered: control.hovered
+         activeFocus: control.activeFocus
+         visualFocus: control.visualFocus
+-        pressed: control.pressed
++        pressed: control.down
+         checked: control.checked
+         enabled: control.enabled
+         highlighted: control.highlighted
+     }
+     Union.Element.hints: [
+         Union.ElementHint { name: "raised"; when: !control.flat },
++        P.ExclusiveHint { control: control },
+         // Match logic used in qqc2-desktop-style
+         // TODO: The text condition here is wrong, but matches current behaviour.
+         // It should be a style decision when the menu indicator is shown.
+         Union.ElementHint { name: "with-menu"; when: control.Accessible.role === Accessible.ButtonMenu && control.text !== "" },
++        Union.ElementHint { name: "with-text"; when: control.text !== "" && control.display !== T.AbstractButton.IconOnly },
+         Union.ElementHint { name: "changed"; when: false },
+     ]
+     Union.Element.attributes: Union.ElementAttribute {
+@@ -69,7 +71,12 @@ T.ToolButton {
+ 
+     font: Union.Style.properties.text.font.qFont
+ 
+-    P.IconHelper { control: control }
++    icon {
++        width: iconHelper.width
++        height: iconHelper.height
++        color: iconHelper.color
++    }
++    P.IconHelper { id: iconHelper; control: control }
+ 
+     flat: true
+ 
+diff --git a/src/output/qtquick/style/TreeViewDelegate.qml b/src/output/qtquick/style/TreeViewDelegate.qml
+index a0006e13203935f73f9aef80270e4bf95f6f9500..aff500aa1e7ebbb1cb9b26c2210c57c52540e30c 100644
+--- a/src/output/qtquick/style/TreeViewDelegate.qml
++++ b/src/output/qtquick/style/TreeViewDelegate.qml
+@@ -74,21 +74,28 @@ T.TreeViewDelegate {
+ 
+     text: model.display ?? ""
+ 
++    icon {
+         name: model.decoration ?? ""
+-    P.IconHelper { control: control }
++        width: iconHelper.width
++        height: iconHelper.height
++        color: iconHelper.color
++    }
++    P.IconHelper { id: iconHelper; control: control }
+ 
+     Item {
+         id: indentItem
+ 
+         Union.Element.subElement: "Indentation"
+ 
+-        implicitWidth: control.depth * control.indentation
++        // The texts of all items at the same depth start at the same position,
++        // also if only some of them can be expanded.
++        implicitWidth: control.depth * control.indentation + (control.hasChildren ? 0 : control.indicator.implicitWidth)
+         implicitHeight: 1
+         visible: control.isTreeNode && implicitWidth > 0
+     }
+ 
+     indicator: Union.DefaultIndicator {
+-        Union.Element.type: "Branch"
++        Union.Element.subElement: "Branch"
+         visible: control.isTreeNode && control.hasChildren && (Union.Style.properties.display.visible ?? true)
+     }
+ 
+diff --git a/src/output/qtquick/style/VerticalHeaderViewDelegate.qml b/src/output/qtquick/style/VerticalHeaderViewDelegate.qml
+index 7edce2ce4a0cd581ae4989dd73822ac35a0ea629..c1d63d988600ec7d543e2c3f68eb0604fd185922 100644
+--- a/src/output/qtquick/style/VerticalHeaderViewDelegate.qml
++++ b/src/output/qtquick/style/VerticalHeaderViewDelegate.qml
+@@ -65,7 +65,12 @@ T.HeaderViewDelegate {
+ 
+     text: control.model[control.headerView.textRole]
+ 
+-    P.IconHelper { control: control }
++    icon {
++        width: iconHelper.width
++        height: iconHelper.height
++        color: iconHelper.color
++    }
++    P.IconHelper { id: iconHelper; control: control }
+ 
+     contentItem: P.DefaultContentItem { control: control }
+ 
+diff --git a/src/properties/StylePropertyGroup.cpp b/src/properties/StylePropertyGroup.cpp
+index 2789a817d6c201d2a3b5ae7fdf23bc64615fd5bd..3cfc0029389b32329ec9e7248a4268c2e58935e5 100644
+--- a/src/properties/StylePropertyGroup.cpp
++++ b/src/properties/StylePropertyGroup.cpp
+@@ -426,7 +426,7 @@ std::unique_ptr<StylePropertyGroup> StylePropertyGroup::empty()
+ 
+ QString StylePropertyGroup::dataModelHash()
+ {
+-    return u"7805be8172093cdcb010b2b06c8c2466a575bc29f9078bd1771f2ceb25f08653"_s;
++    return u"486e7ad1d12dddf2f7fbcdba73200bde6dc2a0bd56d5ad2bfdd274e726b0248c"_s;
+ }
+ 
+ bool Union::Properties::operator==(const StylePropertyGroup &left, const StylePropertyGroup &right)
+diff --git a/tools/propertygenerator/properties.yml b/tools/propertygenerator/properties.yml
+index 1bed546f323a707423b896f6f97dbb1819a530b1..b7c9dfb1d944d1bfd0f7f93ebf6264028d814bbb 100644
+--- a/tools/propertygenerator/properties.yml
++++ b/tools/propertygenerator/properties.yml
+@@ -518,8 +518,17 @@ children:
+                                 Q_PROPERTY(QFont qFont READ toQFont NOTIFY updated)
+                                 QFont toQFont() const;
+ 
++                                /*! Whether the style sets any of the properties of the font. */
++                                Q_PROPERTY(bool hasAnyValue READ hasAnyValue NOTIFY updated)
++                                bool hasAnyValue() const;
++
+                     "qml_group.cpp.j2":
+                         global: |4
++                            bool {{ type }}Quick::hasAnyValue() const
++                            {
++                                return m_state && m_state->hasAnyValue();
++                            }
++
+                             QFont {{ type }}Quick::toQFont() const
+                             {
+                                 if (!m_state) {
+

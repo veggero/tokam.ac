@@ -1,0 +1,102 @@
+From a092c6623e27d72babb29998233c4872473cc6c2 Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Sat, 26 Dec 2026 15:37:10 +0000
+Subject: [PATCH] kded: find vaults again after the home directory was renamed
+
+Vault and mount point paths are saved as absolute paths, so renaming the
+user made every vault disappear. When a saved path is under a home that
+no longer exists, it is now moved to the current home and saved again.
+
+BUG: 446051
+---
+diff --git a/kded/engine/types.cpp b/kded/engine/types.cpp
+index 3c9e226a3b8bc7dc43d06847497b021d1f9cd51e..c8596bd702227b356428b616c78421ce9835bd87 100644
+--- a/kded/engine/types.cpp
++++ b/kded/engine/types.cpp
+@@ -6,6 +6,7 @@
+ 
+ #include "types.h"
+ 
++#include <QDir>
+ #include <QFileInfo>
+ 
+ namespace PlasmaVault
+@@ -49,4 +50,22 @@ QString MountPoint::data() const
+     return normalizePath(m_mountPoint);
+ }
+ 
++QString relocateFromOldHome(const QString &path)
++{
++    const QString home = QDir::homePath();
++    const QString homesDir = QFileInfo(home).path() + QLatin1Char('/');
++
++    if (!path.startsWith(homesDir)) {
++        return path;
++    }
++
++    const QString oldHome = path.left(path.indexOf(QLatin1Char('/'), homesDir.length()));
++
++    if (oldHome == home || QFileInfo::exists(oldHome)) {
++        return path;
++    }
++
++    return home + path.mid(oldHome.length());
++}
++
+ } // namespace PlasmaVault
+diff --git a/kded/engine/types.h b/kded/engine/types.h
+index 15e519d0789d9b8e29ee5ef0eaf359da3739518c..81f7d39fe7276d168cff90aa0ebf33a523a58f27 100644
+--- a/kded/engine/types.h
++++ b/kded/engine/types.h
+@@ -49,6 +49,10 @@ private:
+     QString m_mountPoint;
+ };
+ 
++// Maps a path under a home directory that no longer exists, like the one
++// of a renamed user, to the same path under the current home directory
++QString relocateFromOldHome(const QString &path);
++
+ } // namespace PlasmaVault
+ 
+ #endif // include guard
+diff --git a/kded/engine/vault.cpp b/kded/engine/vault.cpp
+index 7c21307717bf3301407a5655f6d90a795d67034e..24f43a4fa901491d672386eb2b7ef0d161b7e289 100644
+--- a/kded/engine/vault.cpp
++++ b/kded/engine/vault.cpp
+@@ -282,7 +282,7 @@ public:
+         vaultData.isOfflineOnly = vaultConfig.readEntry(CFG_OFFLINEONLY, isOfflineOnly);
+ 
+         const QString configuredMountPoint = vaultConfig.readEntry(CFG_MOUNT_POINT, mountPoint.data());
+-        vaultData.mountPoint = MountPoint(configuredMountPoint);
++        vaultData.mountPoint = MountPoint(relocateFromOldHome(configuredMountPoint));
+         const QString actualMountPoint = vaultData.mountPoint.data();
+         vaultConfig.writeEntry(CFG_MOUNT_POINT, actualMountPoint);
+ 
+@@ -693,11 +693,24 @@ Device Vault::device() const
+ QList<Device> Vault::availableDevices()
+ {
+     const auto config = KSharedConfig::openConfig(PLASMAVAULT_CONFIG_FILE);
+-    const KConfigGroup general(config, "EncryptedDevices");
++    KConfigGroup general(config, "EncryptedDevices");
+ 
+     QList<Device> results;
+     for (const auto& item: general.keyList()) {
+-        results << Device(item);
++        const QString path = relocateFromOldHome(item);
++
++        if (path != item) {
++            KConfigGroup oldVaultConfig(config, item);
++            KConfigGroup vaultConfig(config, path);
++            oldVaultConfig.copyTo(&vaultConfig);
++            oldVaultConfig.deleteGroup();
++
++            general.writeEntry(path, general.readEntry(item, false));
++            general.deleteEntry(item);
++            config->sync();
++        }
++
++        results << Device(path);
+     }
+     return results;
+ }
+

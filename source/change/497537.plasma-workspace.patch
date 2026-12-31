@@ -1,0 +1,156 @@
+From 89b1c92c1a1cc2900c865abdc8a9acda3fb604d5 Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Tue, 24 Nov 2026 18:03:28 +0000
+Subject: [PATCH] wallpapers/image: add a Previous Wallpaper Image action to slideshows
+
+Slideshow wallpapers could only move forward from the desktop context
+menu, so a replaced wallpaper could not be brought back. Add a matching
+action and global shortcut, and ignore both on single-image wallpapers.
+
+BUG: 497537
+---
+diff --git a/wallpapers/image/imagepackage/contents/ui/main.qml b/wallpapers/image/imagepackage/contents/ui/main.qml
+index 7258592779d5a82f4ce12da7b98cd1928505fba6..221bb96088bfa76142d486e9f1cc49d4503c3384 100644
+--- a/wallpapers/image/imagepackage/contents/ui/main.qml
++++ b/wallpapers/image/imagepackage/contents/ui/main.qml
+@@ -51,7 +51,7 @@ WallpaperItem {
+ 
+     clip: true
+ 
+-    contextualActions: root.pluginName === "org.kde.slideshow" ? [openWallpaperAction, imageWallpaper.nextSlideAction] : []
++    contextualActions: root.pluginName === "org.kde.slideshow" ? [openWallpaperAction, imageWallpaper.previousSlideAction, imageWallpaper.nextSlideAction] : []
+ 
+     PlasmaCore.Action {
+         id: openWallpaperAction
+diff --git a/wallpapers/image/plugin/imagebackend.cpp b/wallpapers/image/plugin/imagebackend.cpp
+index e51b3962bcddbd1548680e0cac17f738a3c9648e..c4b600fb4658a35d46e10d4b5ddafa0638cbdd35 100644
+--- a/wallpapers/image/plugin/imagebackend.cpp
++++ b/wallpapers/image/plugin/imagebackend.cpp
+@@ -41,7 +41,7 @@ using namespace Qt::StringLiterals;
+ namespace
+ {
+ Q_GLOBAL_STATIC(QList<ImageBackend *>, s_backends)
+-// How many slides the user skipped with "Next Wallpaper Image" in synchronized slideshows
++// How many slides the user skipped with "Next/Previous Wallpaper Image" in synchronized slideshows
+ qint64 s_synchronizedSkip = 0;
+ }
+ 
+@@ -49,6 +49,8 @@ ImageBackend::ImageBackend(QObject *parent)
+     : QObject(parent)
+     , m_targetSize(qGuiApp->primaryScreen()->size() * qGuiApp->primaryScreen()->devicePixelRatio())
+     , m_nextSlideAction(new QAction(QIcon::fromTheme(QStringLiteral("user-desktop")), i18nd("plasma_wallpaper_org.kde.image", "Next Wallpaper Image"), this))
++    , m_previousSlideAction(
++          new QAction(QIcon::fromTheme(QStringLiteral("user-desktop")), i18nd("plasma_wallpaper_org.kde.image", "Previous Wallpaper Image"), this))
+ {
+     const QString slideActionId = QStringLiteral("Slideshow Wallpaper Next Image");
+     m_nextSlideAction->setObjectName(slideActionId);
+@@ -70,6 +72,26 @@ ImageBackend::ImageBackend(QObject *parent)
+         }
+     });
+ 
++    const QString previousSlideActionId = QStringLiteral("Slideshow Wallpaper Previous Image");
++    m_previousSlideAction->setObjectName(previousSlideActionId);
++    m_previousSlideAction->setProperty("componentName", QStringLiteral("plasmashell"));
++    m_previousSlideAction->setProperty("componentDisplayName", QStringLiteral("plasmashell"));
++    KGlobalAccel::self()->setGlobalShortcut(m_previousSlideAction, QKeySequence());
++    m_previousSlideAction->setShortcut(KGlobalAccel::self()->globalShortcut(QStringLiteral("plasmashell"), previousSlideActionId).value(0));
++    connect(m_previousSlideAction, &QAction::triggered, this, [this] {
++        if (!isSynchronizedSlideshow()) {
++            previousSlide();
++            return;
++        }
++        // Synchronized slideshows derive the image from the time slot, so step all of them back one slot
++        --s_synchronizedSkip;
++        for (ImageBackend *backend : std::as_const(*s_backends)) {
++            if (backend->isSynchronizedSlideshow()) {
++                backend->nextSlide();
++            }
++        }
++    });
++
+     m_timer.setSingleShot(true);
+     m_timer.setTimerType(Qt::PreciseTimer);
+     connect(&m_timer, &QTimer::timeout, this, &ImageBackend::nextSlide);
+@@ -625,6 +647,10 @@ QUrl ImageBackend::makeWallpaperUrl(const QString &url, const QStringList &selec
+ 
+ void ImageBackend::nextSlide()
+ {
++    if (m_mode != SlideShow || !m_slideFilterModel) {
++        return;
++    }
++
+     const int rowCount = m_slideFilterModel->rowCount();
+ 
+     if (!m_ready || m_usedInConfig || rowCount == 0) {
+@@ -669,6 +695,30 @@ void ImageBackend::nextSlide()
+     scheduleNextSlide();
+ }
+ 
++void ImageBackend::previousSlide()
++{
++    if (m_mode != SlideShow || !m_slideFilterModel) {
++        return;
++    }
++
++    const int rowCount = m_slideFilterModel->rowCount();
++
++    if (!m_ready || m_usedInConfig || rowCount == 0) {
++        return;
++    }
++    if (m_currentSlide <= 0 || m_currentSlide >= rowCount) {
++        m_currentSlide = rowCount - 1;
++    } else {
++        m_currentSlide -= 1;
++    }
++    const QModelIndex index = m_slideFilterModel->index(m_currentSlide, 0);
++    m_image = makeWallpaperUrl(index.data(ImageRoles::SourceRole).toUrl(), index.data(ImageRoles::SelectorsRole).toStringList());
++    Q_EMIT imageChanged();
++
++    saveCurrentWallpaper();
++    scheduleNextSlide();
++}
++
+ void ImageBackend::scheduleNextSlide()
+ {
+     if (m_delay > 0) {
+@@ -779,4 +829,9 @@ QAction *ImageBackend::nextSlideAction() const
+     return m_nextSlideAction;
+ }
+ 
++QAction *ImageBackend::previousSlideAction() const
++{
++    return m_previousSlideAction;
++}
++
+ #include "moc_imagebackend.cpp"
+diff --git a/wallpapers/image/plugin/imagebackend.h b/wallpapers/image/plugin/imagebackend.h
+index f45f92161e500effb193e473d3b8805909e69f4a..ad6988edc1d89091b704f83a666559b5f96bb814 100644
+--- a/wallpapers/image/plugin/imagebackend.h
++++ b/wallpapers/image/plugin/imagebackend.h
+@@ -99,6 +99,7 @@ class ImageBackend : public QObject, public QQmlParserStatus
+     Q_PROPERTY(bool loading READ loading NOTIFY loadingChanged)
+ 
+     Q_PROPERTY(QAction *nextSlideAction READ nextSlideAction CONSTANT)
++    Q_PROPERTY(QAction *previousSlideAction READ previousSlideAction CONSTANT)
+ 
+ public:
+     enum RenderingMode {
+@@ -170,9 +171,11 @@ public:
+     bool loading() const;
+ 
+     QAction *nextSlideAction() const;
++    QAction *previousSlideAction() const;
+ 
+ public Q_SLOTS:
+     void nextSlide();
++    void previousSlide();
+     void slotSlideModelDataChanged(const QModelIndex &topLeft, const QModelIndex &bottomRight, const QList<int> &roles);
+ 
+ Q_SIGNALS:
+@@ -237,4 +240,5 @@ private:
+     SlideFilterModel *m_slideFilterModel = nullptr;
+ 
+     QAction *m_nextSlideAction;
++    QAction *m_previousSlideAction;
+ };
+

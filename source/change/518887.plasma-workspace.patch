@@ -1,0 +1,114 @@
+From 9d1f3aec01a1634387ef8151f85edfbb575ab982 Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Sat, 21 Nov 2026 19:40:26 +0000
+Subject: [PATCH] shell/scripting: add writeTemporaryConfig for session-only changes
+
+Every config change made from a script was saved to disk, so a widget or
+wallpaper couldn't be changed just for the current session. The new
+writeTemporaryConfig() applies the value right away without saving it.
+
+BUG: 518887
+---
+diff --git a/shell/scripting/applet.cpp b/shell/scripting/applet.cpp
+index a9e7b76ac83afab2897219adea8156ec31ed9d37..be6aecbb5608bd561289e2b049d2851f3a0d57be 100644
+--- a/shell/scripting/applet.cpp
++++ b/shell/scripting/applet.cpp
+@@ -10,6 +10,7 @@
+ #include <QAction>
+ #include <QQmlPropertyMap>
+ 
++#include <KConfigPropertyMap>
+ #include <kconfigloader.h>
+ #include <kservice.h>
+ 
+@@ -99,9 +100,25 @@ QVariant Applet::readConfig(const QString &key, const QJSValue &def) const
+ }
+ 
+ void Applet::writeConfig(const QString &key, const QJSValue &value)
++{
++    writeConfig(key, value, KConfigBase::Normal);
++}
++
++void Applet::writeTemporaryConfig(const QString &key, const QJSValue &value)
++{
++    writeConfig(key, value, KConfigBase::WriteConfigFlags());
++}
++
++void Applet::writeConfig(const QString &key, const QJSValue &value, KConfigBase::WriteConfigFlags flags)
+ {
+     if (d->configGroup.isValid()) {
+-        d->configGroup.writeEntry(key, value.toVariant());
++        const bool persistent = flags & KConfigBase::Persistent;
++        if (!persistent) {
++            // write out pending changes first, or they would carry the temporary value to disk
++            d->configGroup.config()->sync();
++        }
++
++        d->configGroup.writeEntry(key, value.toVariant(), flags);
+ 
+         if (d->inWallpaperConfig) {
+             // hacky, but only way to make the wallpaper react immediately
+@@ -114,17 +131,37 @@ void Applet::writeConfig(const QString &key, const QJSValue &value)
+             // check if it can be written in the applets' configScheme
+             if (KConfigSkeletonItem *item = configScheme->findItemByName(key)) {
+                 item->setProperty(d->configGroup.readEntry(key, item->property()));
+-                configScheme->blockSignals(true);
+-                configScheme->save();
+-                // why read? read will update KConfigSkeletonItem::mLoadedValue,
+-                // allowing a write operation to be performed next time
+-                configScheme->read();
+-                configScheme->blockSignals(false);
+-                Q_EMIT configScheme->configChanged();
++                if (persistent) {
++                    configScheme->blockSignals(true);
++                    configScheme->save();
++                    // why read? read will update KConfigSkeletonItem::mLoadedValue,
++                    // allowing a write operation to be performed next time
++                    configScheme->read();
++                    configScheme->blockSignals(false);
++                    Q_EMIT configScheme->configChanged();
++                } else {
++                    // configChanged() would reload the configuration from disk, so only update this value,
++                    // and mark it as loaded so that saving the configuration later doesn't write it out
++                    item->configGroup(configScheme->config()).writeEntry(item->key(), item->property(), flags);
++                    item->readConfig(configScheme->config());
++                    applet()->configuration()->insert(item->key(), item->property());
++                }
+             }
+         }
+ 
+-        d->configDirty = true;
++        d->configDirty = d->configDirty || persistent;
++
++        if (!persistent && d->inWallpaperConfig) {
++            if (auto *wallpaperGraphicsObject = applet()->property("wallpaperGraphicsObject").value<QObject *>()) {
++                // mark the value as loaded, so saving the wallpaper settings later doesn't write it out
++                const auto loaders = wallpaperGraphicsObject->findChildren<KCoreConfigSkeleton *>(Qt::FindDirectChildrenOnly);
++                for (KCoreConfigSkeleton *loader : loaders) {
++                    if (KConfigSkeletonItem *item = loader->findItem(key)) {
++                        item->readConfig(loader->config());
++                    }
++                }
++            }
++        }
+     }
+ }
+ 
+diff --git a/shell/scripting/applet.h b/shell/scripting/applet.h
+index fa3030fb7929d2d39fecb0725064c30d1f2e3fa5..2e1763e01eaca8c88145a8bbcc0eea4d09062014 100644
+--- a/shell/scripting/applet.h
++++ b/shell/scripting/applet.h
+@@ -51,9 +51,12 @@ protected:
+ public Q_SLOTS:
+     virtual QVariant readConfig(const QString &key, const QJSValue &def = QString()) const;
+     virtual void writeConfig(const QString &key, const QJSValue &value);
++    void writeTemporaryConfig(const QString &key, const QJSValue &value);
+     virtual void reloadConfig();
+ 
+ private:
++    void writeConfig(const QString &key, const QJSValue &value, KConfigBase::WriteConfigFlags flags);
++
+     class Private;
+     Private *const d;
+ };
+

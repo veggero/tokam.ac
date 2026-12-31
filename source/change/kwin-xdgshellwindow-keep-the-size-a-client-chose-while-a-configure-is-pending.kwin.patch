@@ -1,0 +1,180 @@
+From a8535d076b07246c297a66ac270a7c8282a9735c Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Tue, 22 Dec 2026 14:28:57 +0000
+Subject: [PATCH] xdgshellwindow: Keep the size a client chose while a configure is pending
+
+
+---
+diff --git a/autotests/integration/xdgshellwindow_test.cpp b/autotests/integration/xdgshellwindow_test.cpp
+index c2ad9120f245cc63153cbc7aabb00b4f71e30a0f..785308fcc8f283e83630e915eff8a10a1ed4052f 100644
+--- a/autotests/integration/xdgshellwindow_test.cpp
++++ b/autotests/integration/xdgshellwindow_test.cpp
+@@ -15,6 +15,7 @@
+ #include "decorations/settings.h"
+ #include "pointer_input.h"
+ #include "virtualdesktops.h"
++#include "wayland-client/viewporter.h"
+ #include "wayland/clientconnection.h"
+ #include "wayland/display.h"
+ #include "wayland/surface.h"
+@@ -102,6 +103,9 @@ private Q_SLOTS:
+     void testXdgPopupRepositionBeforeInitialCommit();
+     void testPointerInputTransform();
+     void testReentrantSetFrameGeometry();
++    void testSpontaneousResizeWhileInactivePending();
++    void testSpontaneousResizeWhileResizePending_data();
++    void testSpontaneousResizeWhileResizePending();
+     void testDoubleMaximize();
+     void testDoubleFullscreenSeparatedByCommit();
+     void testMaximizeAndChangeDecorationModeAfterInitialCommit();
+@@ -1598,6 +1602,88 @@ void TestXdgShellWindow::testReentrantSetFrameGeometry()
+     QVERIFY(Test::waitForWindowClosed(window));
+ }
+ 
++static bool acknowledgeConfigure(const Test::XdgToplevelWindow &window)
++{
++    QSignalSpy surfaceConfigureRequestedSpy(window.m_toplevel->xdgSurface(), &Test::XdgSurface::configureRequested);
++    if (!surfaceConfigureRequestedSpy.wait()) {
++        return false;
++    }
++    window.m_toplevel->xdgSurface()->ack_configure(surfaceConfigureRequestedSpy.last().at(0).value<quint32>());
++    window.m_surface->commit(KWayland::Client::Surface::CommitFlag::None);
++    return true;
++}
++
++void TestXdgShellWindow::testSpontaneousResizeWhileInactivePending()
++{
++    // This test verifies that a window keeps the size that the client has chosen, if a configure event
++    // that doesn't ask for another size is pending at that time.
++
++    Test::XdgToplevelWindow window;
++    QVERIFY(window.show(QSize(100, 50)));
++    QVERIFY(window.m_window->isActive());
++    QVERIFY(acknowledgeConfigure(window));
++
++    QSignalSpy toplevelConfigureRequestedSpy(window.m_toplevel.get(), &Test::XdgToplevel::configureRequested);
++    const auto isActivated = [&toplevelConfigureRequestedSpy]() {
++        return toplevelConfigureRequestedSpy.last().at(1).value<Test::XdgToplevel::States>().testFlag(Test::XdgToplevel::State::Activated);
++    };
++
++    // Another window gets activated, but the client hasn't acknowledged that yet when it changes its size.
++    Test::XdgToplevelWindow other;
++    QVERIFY(other.show(QSize(100, 50)));
++    QVERIFY(other.m_window->isActive());
++    QTRY_VERIFY(!toplevelConfigureRequestedSpy.isEmpty());
++    QVERIFY(!isActivated());
++
++    QSignalSpy frameGeometryChangedSpy(window.m_window, &Window::frameGeometryChanged);
++    window.m_viewport->setDestination(QSize(200, 80));
++    window.commit();
++    QVERIFY(frameGeometryChangedSpy.wait());
++    QCOMPARE(window.m_window->size(), QSizeF(200, 80));
++    QCOMPARE(window.m_window->moveResizeGeometry(), window.m_window->frameGeometry());
++
++    toplevelConfigureRequestedSpy.clear();
++    workspace()->activateWindow(window.m_window);
++    QVERIFY(toplevelConfigureRequestedSpy.wait());
++    QVERIFY(isActivated());
++    QCOMPARE(toplevelConfigureRequestedSpy.last().at(0).toSize(), QSize(200, 80));
++}
++
++void TestXdgShellWindow::testSpontaneousResizeWhileResizePending_data()
++{
++    QTest::addColumn<bool>("maximize");
++
++    QTest::addRow("resize") << false;
++    QTest::addRow("maximize") << true;
++}
++
++void TestXdgShellWindow::testSpontaneousResizeWhileResizePending()
++{
++    // This test verifies that a size that KWin has asked for isn't forgotten if the client commits
++    // another one before it has acknowledged the configure event.
++
++    Test::XdgToplevelWindow window;
++    QVERIFY(window.show(QSize(100, 50)));
++    QVERIFY(acknowledgeConfigure(window));
++
++    QFETCH(bool, maximize);
++    if (maximize) {
++        window.m_window->maximize(MaximizeFull);
++    } else {
++        window.m_window->moveResize(RectF(0, 0, 300, 200));
++    }
++    const RectF requestedGeometry = window.m_window->moveResizeGeometry();
++    QVERIFY(requestedGeometry.size() != QSizeF(100, 50));
++    QVERIFY(window.waitSurfaceConfigure());
++
++    QSignalSpy frameGeometryChangedSpy(window.m_window, &Window::frameGeometryChanged);
++    window.m_viewport->setDestination(QSize(200, 80));
++    window.commit();
++    QVERIFY(frameGeometryChangedSpy.wait());
++    QCOMPARE(window.m_window->size(), QSizeF(200, 80));
++    QCOMPARE(window.m_window->moveResizeGeometry(), requestedGeometry);
++}
++
+ void TestXdgShellWindow::testDoubleMaximize()
+ {
+     // This test verifies that the case where a window issues two set_maximized() requests
+diff --git a/src/xdgshellwindow.cpp b/src/xdgshellwindow.cpp
+index 87dd98fc4c4414910ca58c880e622d178f2a1789..b64f3173276e5da044c97286b3e0af0d606b0099 100644
+--- a/src/xdgshellwindow.cpp
++++ b/src/xdgshellwindow.cpp
+@@ -40,6 +40,8 @@
+ #include <KDecoration3/DecoratedWindow>
+ #include <KDecoration3/Decoration>
+ 
++#include <algorithm>
++
+ namespace KWin
+ {
+ 
+@@ -620,6 +622,18 @@ XdgSurfaceConfigure *XdgToplevelWindow::sendRoleConfigure()
+     return configureEvent;
+ }
+ 
++bool XdgToplevelWindow::isResizeRequested() const
++{
++    if (isInteractiveResize() || isRequestedFullScreen() || requestedMaximizeMode() != MaximizeRestore || requestedTile()) {
++        return true;
++    }
++
++    const QSizeF currentSize = m_frameGeometry.size();
++    return moveResizeGeometry().size() != currentSize || std::ranges::any_of(m_configureEvents, [&currentSize](const XdgSurfaceConfigure *configureEvent) {
++        return configureEvent->bounds.size() != currentSize;
++    });
++}
++
+ void XdgToplevelWindow::handleRoleCommit()
+ {
+     if (auto configureEvent = static_cast<XdgToplevelConfigure *>(lastAcknowledgedConfigure())) {
+@@ -666,7 +680,11 @@ void XdgToplevelWindow::handleRoleCommit()
+         }
+     }
+ 
+-    if (!m_configureTimer->isActive() && m_configureEvents.isEmpty()) {
++    // If the client has changed its size on its own, the next configure event must not ask for the old
++    // size again just because a configure event for something else, e.g. the activated state, is pending.
++    const bool spontaneousResize = oldWindowGeometry.size() != m_windowGeometry.size()
++        && (!lastAcknowledgedConfigure() || lastAcknowledgedConfigure()->bounds.size() == m_frameGeometry.size());
++    if ((!m_configureTimer->isActive() && m_configureEvents.isEmpty()) || (spontaneousResize && !isResizeRequested())) {
+         setMoveResizeGeometry(frameGeometry);
+     }
+ 
+diff --git a/src/xdgshellwindow.h b/src/xdgshellwindow.h
+index cf80d1510212a17b231853f6bda4a62ab71d0709..f7711b5a20c21b108b5240de4d44c8404b36f040 100644
+--- a/src/xdgshellwindow.h
++++ b/src/xdgshellwindow.h
+@@ -194,6 +194,11 @@ protected:
+     void doSetPreferredColorDescription() override;
+ 
+ private:
++    /**
++     * Returns @c true if the size of the window is up to KWin, or if KWin has asked the client for
++     * another size and the client hasn't committed it yet.
++     */
++    bool isResizeRequested() const;
+     void handleWindowTitleChanged();
+     void handleAppIdChanged();
+     void handleWindowMenuRequested(SeatInterface *seat, const QPointF &surfacePos, quint32 serial);
+

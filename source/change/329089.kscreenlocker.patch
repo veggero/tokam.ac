@@ -1,0 +1,569 @@
+From 23f29652aa70c8a974c798128c83bacc42806913 Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Sat, 28 Nov 2026 11:58:11 +0000
+Subject: [PATCH] ksld: don't lock automatically while connected to a trusted network
+
+At home there is often no need for the screen to lock after a while, but
+there was no way to say so. The Screen Locking page can now list Wi-Fi
+and wired networks on which the idle timeout doesn't lock the screen.
+
+BUG: 329089
+---
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index b0949b67e59163fa046ccc88f53e8ef546a27b79..ab5accc3c7348d1335a1a3e5f2475f942589b639 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -140,12 +140,14 @@ set(ksld_SRCS
+    ksldapp.cpp
+    logind.cpp
+    powermanagement_inhibition.cpp
++   trustednetwork_inhibition.cpp
+    emergencywindow.h
+    globalaccel.h
+    interface.h
+    ksldapp.h
+    logind.h
+    powermanagement_inhibition.h
++   trustednetwork_inhibition.h
+ )
+ 
+ ecm_qt_declare_logging_category(ksld_SRCS
+diff --git a/kcm/kcm.cpp b/kcm/kcm.cpp
+index 6a14dbc809718b85dc93959d42eb81b0e4ac029e..64b439375e33fa7226f71921a376bedd099aae61 100644
+--- a/kcm/kcm.cpp
++++ b/kcm/kcm.cpp
+@@ -17,8 +17,21 @@ SPDX-License-Identifier: GPL-2.0-or-later
+ #include <KLocalizedString>
+ #include <KPluginFactory>
+ 
++#include <QDBusArgument>
++#include <QDBusConnection>
++#include <QDBusMessage>
++#include <QDBusMetaType>
++#include <QDBusObjectPath>
++#include <QDBusPendingCallWatcher>
++#include <QDBusPendingReply>
++#include <QDBusVariant>
+ #include <QList>
+ 
++using NMVariantMapMap = QMap<QString, QVariantMap>;
++Q_DECLARE_METATYPE(NMVariantMapMap)
++
++static const QString s_nmService = QStringLiteral("org.freedesktop.NetworkManager");
++
+ K_PLUGIN_FACTORY_WITH_JSON(ScreenLockerKcmFactory, "kcm_screenlocker.json", registerPlugin<ScreenLockerKcm>(); registerPlugin<KScreenLockerData>();)
+ 
+ ScreenLockerKcm::ScreenLockerKcm(QObject *parent, const KPluginMetaData &data)
+@@ -44,6 +57,98 @@ ScreenLockerKcm::ScreenLockerKcm(QObject *parent, const KPluginMetaData &data)
+             m_appearanceSettings,
+             &AppearanceSettings::loadWallpaperConfig);
+     connect(m_appearanceSettings, &AppearanceSettings::currentWallpaperChanged, this, &ScreenLockerKcm::currentWallpaperChanged);
++
++    loadNetworks();
++}
++
++void ScreenLockerKcm::loadNetworks()
++{
++    qDBusRegisterMetaType<NMVariantMapMap>();
++
++    auto getProperty = [](const QString &path, const QString &interface, const QString &property) {
++        QDBusMessage message = QDBusMessage::createMethodCall(s_nmService, path, QStringLiteral("org.freedesktop.DBus.Properties"), QStringLiteral("Get"));
++        message << interface << property;
++        return QDBusConnection::systemBus().asyncCall(message);
++    };
++
++    auto activeWatcher =
++        new QDBusPendingCallWatcher(getProperty(QStringLiteral("/org/freedesktop/NetworkManager"), s_nmService, QStringLiteral("ActiveConnections")), this);
++    connect(activeWatcher, &QDBusPendingCallWatcher::finished, this, [this, getProperty](QDBusPendingCallWatcher *self) {
++        self->deleteLater();
++        QDBusPendingReply<QDBusVariant> reply = *self;
++        if (!reply.isValid()) {
++            return;
++        }
++        QList<QDBusObjectPath> paths;
++        reply.value().variant().value<QDBusArgument>() >> paths;
++        for (const QDBusObjectPath &path : std::as_const(paths)) {
++            auto uuidWatcher = new QDBusPendingCallWatcher(
++                getProperty(path.path(), QStringLiteral("org.freedesktop.NetworkManager.Connection.Active"), QStringLiteral("Uuid")),
++                this);
++            connect(uuidWatcher, &QDBusPendingCallWatcher::finished, this, [this](QDBusPendingCallWatcher *self) {
++                self->deleteLater();
++                QDBusPendingReply<QDBusVariant> reply = *self;
++                if (reply.isValid()) {
++                    m_connectedNetworks.insert(reply.value().variant().toString());
++                    Q_EMIT networksChanged();
++                }
++            });
++        }
++    });
++
++    QDBusMessage listMessage = QDBusMessage::createMethodCall(s_nmService,
++                                                              QStringLiteral("/org/freedesktop/NetworkManager/Settings"),
++                                                              QStringLiteral("org.freedesktop.NetworkManager.Settings"),
++                                                              QStringLiteral("ListConnections"));
++    auto listWatcher = new QDBusPendingCallWatcher(QDBusConnection::systemBus().asyncCall(listMessage), this);
++    connect(listWatcher, &QDBusPendingCallWatcher::finished, this, [this](QDBusPendingCallWatcher *self) {
++        self->deleteLater();
++        QDBusPendingReply<QList<QDBusObjectPath>> reply = *self;
++        if (!reply.isValid()) {
++            return;
++        }
++        for (const QDBusObjectPath &path : reply.value()) {
++            QDBusMessage message = QDBusMessage::createMethodCall(s_nmService,
++                                                                  path.path(),
++                                                                  QStringLiteral("org.freedesktop.NetworkManager.Settings.Connection"),
++                                                                  QStringLiteral("GetSettings"));
++            auto settingsWatcher = new QDBusPendingCallWatcher(QDBusConnection::systemBus().asyncCall(message), this);
++            connect(settingsWatcher, &QDBusPendingCallWatcher::finished, this, [this](QDBusPendingCallWatcher *self) {
++                self->deleteLater();
++                QDBusPendingReply<NMVariantMapMap> reply = *self;
++                if (!reply.isValid()) {
++                    return;
++                }
++                const QVariantMap connection = reply.value().value(QStringLiteral("connection"));
++                const QString type = connection.value(QStringLiteral("type")).toString();
++                if (type == QLatin1String("802-11-wireless") || type == QLatin1String("802-3-ethernet")) {
++                    m_networkNames.insert(connection.value(QStringLiteral("uuid")).toString(), connection.value(QStringLiteral("id")).toString());
++                    Q_EMIT networksChanged();
++                }
++            });
++        }
++    });
++}
++
++QVariantList ScreenLockerKcm::networks() const
++{
++    QVariantList networks;
++    for (auto it = m_networkNames.cbegin(); it != m_networkNames.cend(); ++it) {
++        networks.append(QVariantMap{
++            {QStringLiteral("uuid"), it.key()},
++            {QStringLiteral("name"), it.value()},
++            {QStringLiteral("connected"), m_connectedNetworks.contains(it.key())},
++        });
++    }
++    std::sort(networks.begin(), networks.end(), [](const QVariant &a, const QVariant &b) {
++        const QVariantMap left = a.toMap();
++        const QVariantMap right = b.toMap();
++        if (left[QStringLiteral("connected")] != right[QStringLiteral("connected")]) {
++            return left[QStringLiteral("connected")].toBool();
++        }
++        return left[QStringLiteral("name")].toString().localeAwareCompare(right[QStringLiteral("name")].toString()) < 0;
++    });
++    return networks;
+ }
+ 
+ void ScreenLockerKcm::load()
+diff --git a/kcm/kcm.h b/kcm/kcm.h
+index aa2a91bb3ce10a3f3ab7c3a5a86cf41f6e330b6a..2e6a318dc76017b096e8aed49eed6975e4fb5f78 100644
+--- a/kcm/kcm.h
++++ b/kcm/kcm.h
+@@ -11,6 +11,9 @@ SPDX-License-Identifier: GPL-2.0-or-later
+ #include <KConfigPropertyMap>
+ #include <KQuickManagedConfigModule>
+ 
++#include <QHash>
++#include <QSet>
++
+ #include "kscreensaversettings.h"
+ #include "wallpaper_integration.h"
+ 
+@@ -35,6 +38,7 @@ public:
+     Q_PROPERTY(ScreenLocker::WallpaperIntegration *wallpaperIntegration READ wallpaperIntegration NOTIFY currentWallpaperChanged)
+     Q_PROPERTY(QString currentWallpaper READ currentWallpaper NOTIFY currentWallpaperChanged)
+     Q_PROPERTY(bool isDefaultsAppearance READ isDefaultsAppearance NOTIFY isDefaultsAppearanceChanged)
++    Q_PROPERTY(QVariantList networks READ networks NOTIFY networksChanged)
+ 
+     Q_INVOKABLE QList<WallpaperInfo> availableWallpaperPlugins()
+     {
+@@ -47,6 +51,7 @@ public:
+     ScreenLocker::WallpaperIntegration *wallpaperIntegration() const;
+     QString currentWallpaper() const;
+     bool isDefaultsAppearance() const;
++    QVariantList networks() const;
+ 
+ public Q_SLOTS:
+     void load() override;
+@@ -65,6 +70,8 @@ Q_SIGNALS:
+ 
+     void isDefaultsAppearanceChanged();
+ 
++    void networksChanged();
++
+     /**
+      * Emitted when the load function is called.
+      */
+@@ -76,8 +83,11 @@ private:
+ 
+     KConfigPropertyMap *wallpaperConfiguration() const;
+     KConfigPropertyMap *shellConfiguration() const;
++    void loadNetworks();
+ 
+     AppearanceSettings *m_appearanceSettings;
+     QString m_currentWallpaper;
+     bool m_forceUpdateState = false;
++    QHash<QString, QString> m_networkNames;
++    QSet<QString> m_connectedNetworks;
+ };
+diff --git a/kcm/ui/main.qml b/kcm/ui/main.qml
+index aa828e713f6ca24b07ed5783edfddd46e78717ec..1f56eb7d29f06c12e7ee4f064523763105dbd2d5 100644
+--- a/kcm/ui/main.qml
++++ b/kcm/ui/main.qml
+@@ -9,6 +9,7 @@ pragma ComponentBehavior: Bound
+ 
+ import QtQuick
+ import QtQuick.Controls as QQC2
++import QtQuick.Layouts
+ 
+ import org.kde.kcmutils as KCM
+ import org.kde.kirigami as Kirigami
+@@ -99,6 +100,79 @@ KCM.SimpleKCM {
+                 }
+             }
+ 
++            Kirigami.FormEntry {
++                id: trustedNetworksEntry
++                title: i18nc("@label Part of a sentence: Lock screen automatically: after 5 minutes, except when connected to: <networks>", "Except when connected to:")
++                visible: kcm.networks.length > 0 || kcm.settings.trustedNetworks.length > 0
++                contentItem: ColumnLayout {
++                    Kirigami.FormData.buddyFor: trustedNetworksRepeater.count > 0 ? trustedNetworksRepeater.itemAt(0) : addNetworkButton
++
++                    Repeater {
++                        id: trustedNetworksRepeater
++                        model: kcm.settings.trustedNetworks
++
++                        RowLayout {
++                            id: trustedNetworkRow
++                            required property string modelData
++                            Layout.fillWidth: true
++
++                            QQC2.Label {
++                                text: kcm.networks.find(network => network.uuid === trustedNetworkRow.modelData)?.name
++                                    ?? i18nc("@item A trusted network that is no longer saved", "Unknown network")
++                                Layout.fillWidth: true
++                                Layout.maximumWidth: Kirigami.Units.gridUnit * 15
++                                elide: Text.ElideRight
++                            }
++
++                            QQC2.ToolButton {
++                                icon.name: "list-remove-symbolic"
++                                text: i18nc("@action:button", "Remove")
++                                display: QQC2.AbstractButton.IconOnly
++                                QQC2.ToolTip.text: text
++                                QQC2.ToolTip.visible: hovered
++                                QQC2.ToolTip.delay: Kirigami.Units.toolTipDelay
++                                onClicked: kcm.settings.trustedNetworks = kcm.settings.trustedNetworks.filter(uuid => uuid !== trustedNetworkRow.modelData)
++                            }
++                        }
++                    }
++
++                    QQC2.Button {
++                        id: addNetworkButton
++                        readonly property var addableNetworks: kcm.networks.filter(network => !kcm.settings.trustedNetworks.includes(network.uuid))
++                        icon.name: "list-add-symbolic"
++                        text: i18nc("@action:button", "Add Network…")
++                        enabled: addableNetworks.length > 0
++                        onClicked: networkMenu.popup(addNetworkButton, 0, addNetworkButton.height)
++
++                        QQC2.Menu {
++                            id: networkMenu
++
++                            Instantiator {
++                                model: addNetworkButton.addableNetworks
++                                delegate: QQC2.MenuItem {
++                                    required property var modelData
++                                    text: modelData.connected ? i18nc("@item:inmenu %1 is a network name", "%1 (connected)", modelData.name) : modelData.name
++                                    onTriggered: {
++                                        // Adding the network removes this item from the menu, so do it once the menu has closed
++                                        const uuid = modelData.uuid;
++                                        Qt.callLater(() => kcm.settings.trustedNetworks = [...kcm.settings.trustedNetworks, uuid]);
++                                    }
++                                }
++                                onObjectAdded: (index, object) => networkMenu.insertItem(index, object)
++                                onObjectRemoved: (index, object) => networkMenu.removeItem(object)
++                            }
++                        }
++                    }
++
++                    KCM.SettingStateBinding {
++                        target: trustedNetworksEntry
++                        extraEnabledConditions: kcm.settings.autolock
++                        configObject: kcm.settings
++                        settingName: "TrustedNetworks"
++                    }
++                }
++            }
++
+             Kirigami.FormEntry {
+                 id: resumeEntry
+                 contentItem: QQC2.CheckBox {
+diff --git a/ksldapp.cpp b/ksldapp.cpp
+index cb3a8640b01bd7a91c4eec3d568749c7c67857e1..b99eb24f1fe7e6df1efbc77e1683868023ecae93 100644
+--- a/ksldapp.cpp
++++ b/ksldapp.cpp
+@@ -13,6 +13,7 @@ SPDX-License-Identifier: GPL-2.0-or-later
+ #include "kscreensaversettings.h"
+ #include "logind.h"
+ #include "powermanagement_inhibition.h"
++#include "trustednetwork_inhibition.h"
+ 
+ #include "kscreenlocker_logging.h"
+ #include <config-kscreenlocker.h>
+@@ -69,6 +70,7 @@ KSldApp::KSldApp(QObject *parent)
+     , m_logind(nullptr)
+     , m_greeterEnv(QProcessEnvironment::systemEnvironment())
+     , m_powerManagementInhibition(new PowerManagementInhibition(this))
++    , m_trustedNetworkInhibition(new TrustedNetworkInhibition(this))
+ {
+ }
+ 
+@@ -123,6 +125,7 @@ void KSldApp::initialize()
+     }
+ 
+     connect(m_powerManagementInhibition, &PowerManagementInhibition::inhibitedChanged, this, &KSldApp::updateIdleTimeout);
++    connect(m_trustedNetworkInhibition, &TrustedNetworkInhibition::inhibitedChanged, this, &KSldApp::updateIdleTimeout);
+ 
+     // idle support
+     auto idleTimeSignal = static_cast<void (KIdleTime::*)(int, int)>(&KIdleTime::timeoutReached);
+@@ -137,6 +140,7 @@ void KSldApp::initialize()
+         if (isInhibited()) {
+             // either we got a direct inhibit request thru our outdated o.f.Screensaver iface ...
+             // ... or the newer one at o.f.PowerManagement.Inhibit
++            // ... or we are connected to a trusted network
+             // there is at least one process blocking the auto lock of screen locker
+             return;
+         }
+@@ -298,6 +302,7 @@ void KSldApp::configure()
+         KIdleTime::instance()->removeIdleTimeout(m_idleId);
+         m_idleId = 0;
+     }
++    m_trustedNetworkInhibition->setTrustedNetworks(KScreenSaverSettings::trustedNetworks());
+     updateIdleTimeout();
+     if (KScreenSaverSettings::lock()) {
+         // lockGrace is stored in seconds
+@@ -362,7 +367,7 @@ void KSldApp::doUnlock()
+ 
+ bool KSldApp::isInhibited() const
+ {
+-    return m_inhibitCounter || m_powerManagementInhibition->isInhibited();
++    return m_inhibitCounter || m_powerManagementInhibition->isInhibited() || m_trustedNetworkInhibition->isInhibited();
+ }
+ 
+ void KSldApp::setWaylandFd(int fd)
+diff --git a/ksldapp.h b/ksldapp.h
+index a3fa0284404ef8ba49befe5505ab0ed1b8c285e2..db5572c77bc16a0213b7285bbbc9237c4b58d2be 100644
+--- a/ksldapp.h
++++ b/ksldapp.h
+@@ -19,6 +19,7 @@ class LogindIntegration;
+ class QTimer;
+ class KSldTest;
+ class PowerManagementInhibition;
++class TrustedNetworkInhibition;
+ 
+ namespace ScreenLocker
+ {
+@@ -381,6 +382,11 @@ private:
+      */
+     PowerManagementInhibition *m_powerManagementInhibition;
+ 
++    /**
++     * @brief Inhibits the automatic lock while connected to a trusted network.
++     */
++    TrustedNetworkInhibition *m_trustedNetworkInhibition;
++
+     /**
+      * Whether the lock screen should require a password to unlock.
+      *
+diff --git a/settings/kscreenlockersettings.kcfg b/settings/kscreenlockersettings.kcfg
+index fdb4398555d74936d78711f6feb3f92cd7dc8f2f..7357cbbd3e988b935bf775bff81f02c857e02fc4 100644
+--- a/settings/kscreenlockersettings.kcfg
++++ b/settings/kscreenlockersettings.kcfg
+@@ -33,6 +33,11 @@
+     <entry key="LockOnResume" type="Bool">
+         <default>true</default>
+     </entry>
++    <entry key="TrustedNetworks" type="StringList">
++      <default></default>
++      <label>Networks that prevent the automatic lock</label>
++      <whatsthis>UUIDs of the NetworkManager connections during which the screen is not locked automatically.</whatsthis>
++    </entry>
+     <entry key="LockOnStart" type="Bool">
+       <default>false</default>
+       <label>Defines if the session is locked on startup</label>
+diff --git a/trustednetwork_inhibition.cpp b/trustednetwork_inhibition.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..cdaf92525b659c9afd0aa0a343394dfc9e439148
+--- /dev/null
++++ b/trustednetwork_inhibition.cpp
+@@ -0,0 +1,121 @@
++/*
++    SPDX-FileCopyrightText: 2026 Niccolò Venerandi <niccolo@venerandi.com>
++
++SPDX-License-Identifier: GPL-2.0-or-later
++*/
++#include "trustednetwork_inhibition.h"
++
++#include <QDBusArgument>
++#include <QDBusConnection>
++#include <QDBusMessage>
++#include <QDBusObjectPath>
++#include <QDBusPendingCallWatcher>
++#include <QDBusPendingReply>
++#include <QDBusServiceWatcher>
++#include <QDBusVariant>
++
++#include <memory>
++
++static const QString s_nmService = QStringLiteral("org.freedesktop.NetworkManager");
++static const QString s_nmPath = QStringLiteral("/org/freedesktop/NetworkManager");
++static const QString s_nmActiveConnectionInterface = QStringLiteral("org.freedesktop.NetworkManager.Connection.Active");
++static const QString s_propertiesInterface = QStringLiteral("org.freedesktop.DBus.Properties");
++
++static QDBusPendingCall getProperty(const QString &path, const QString &interface, const QString &property)
++{
++    QDBusMessage message = QDBusMessage::createMethodCall(s_nmService, path, s_propertiesInterface, QStringLiteral("Get"));
++    message << interface << property;
++    return QDBusConnection::systemBus().asyncCall(message);
++}
++
++TrustedNetworkInhibition::TrustedNetworkInhibition(QObject *parent)
++    : QObject(parent)
++    , m_networkManagerWatcher(new QDBusServiceWatcher(s_nmService,
++                                                      QDBusConnection::systemBus(),
++                                                      QDBusServiceWatcher::WatchForUnregistration | QDBusServiceWatcher::WatchForRegistration,
++                                                      this))
++{
++    connect(m_networkManagerWatcher, &QDBusServiceWatcher::serviceRegistered, this, &TrustedNetworkInhibition::update);
++    connect(m_networkManagerWatcher, &QDBusServiceWatcher::serviceUnregistered, this, &TrustedNetworkInhibition::update);
++
++    QDBusConnection::systemBus().connect(s_nmService,
++                                         s_nmPath,
++                                         s_propertiesInterface,
++                                         QStringLiteral("PropertiesChanged"),
++                                         this,
++                                         SLOT(propertiesChanged(QString, QVariantMap, QStringList)));
++}
++
++TrustedNetworkInhibition::~TrustedNetworkInhibition() = default;
++
++void TrustedNetworkInhibition::setTrustedNetworks(const QStringList &uuids)
++{
++    if (m_trustedNetworks == uuids) {
++        return;
++    }
++    m_trustedNetworks = uuids;
++    update();
++}
++
++void TrustedNetworkInhibition::propertiesChanged(const QString &interface, const QVariantMap &changedProperties, const QStringList &invalidatedProperties)
++{
++    Q_UNUSED(interface)
++    if (changedProperties.contains(QStringLiteral("ActiveConnections")) || invalidatedProperties.contains(QStringLiteral("ActiveConnections"))) {
++        update();
++    }
++}
++
++void TrustedNetworkInhibition::update()
++{
++    const uint serial = ++m_updateSerial;
++    if (m_trustedNetworks.isEmpty()) {
++        setInhibited(false);
++        return;
++    }
++
++    auto watcher = new QDBusPendingCallWatcher(getProperty(s_nmPath, s_nmService, QStringLiteral("ActiveConnections")), this);
++    connect(watcher, &QDBusPendingCallWatcher::finished, this, [this, serial](QDBusPendingCallWatcher *self) {
++        self->deleteLater();
++        if (serial != m_updateSerial) {
++            return;
++        }
++        QDBusPendingReply<QDBusVariant> reply = *self;
++        QList<QDBusObjectPath> activeConnections;
++        if (reply.isValid()) {
++            reply.value().variant().value<QDBusArgument>() >> activeConnections;
++        }
++        if (activeConnections.isEmpty()) {
++            setInhibited(false);
++            return;
++        }
++
++        auto pending = std::make_shared<qsizetype>(activeConnections.size());
++        for (const QDBusObjectPath &path : std::as_const(activeConnections)) {
++            auto uuidWatcher = new QDBusPendingCallWatcher(getProperty(path.path(), s_nmActiveConnectionInterface, QStringLiteral("Uuid")), this);
++            connect(uuidWatcher, &QDBusPendingCallWatcher::finished, this, [this, serial, pending](QDBusPendingCallWatcher *self) {
++                self->deleteLater();
++                if (serial != m_updateSerial) {
++                    return;
++                }
++                QDBusPendingReply<QDBusVariant> reply = *self;
++                if (reply.isValid() && m_trustedNetworks.contains(reply.value().variant().toString())) {
++                    // stop the other replies from changing the result
++                    ++m_updateSerial;
++                    setInhibited(true);
++                } else if (--*pending == 0) {
++                    setInhibited(false);
++                }
++            });
++        }
++    });
++}
++
++void TrustedNetworkInhibition::setInhibited(bool inhibited)
++{
++    if (m_inhibited != inhibited) {
++        m_inhibited = inhibited;
++        Q_EMIT inhibitedChanged();
++    }
++}
++
++#include "moc_trustednetwork_inhibition.cpp"
+diff --git a/trustednetwork_inhibition.h b/trustednetwork_inhibition.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..6405eab59265d21c96f5cd23458749361eb51da8
+--- /dev/null
++++ b/trustednetwork_inhibition.h
+@@ -0,0 +1,44 @@
++/*
++    SPDX-FileCopyrightText: 2026 Niccolò Venerandi <niccolo@venerandi.com>
++
++SPDX-License-Identifier: GPL-2.0-or-later
++*/
++#pragma once
++
++#include <QObject>
++#include <QStringList>
++
++class QDBusServiceWatcher;
++
++/**
++ * Inhibits the automatic lock while NetworkManager has an active connection
++ * whose UUID is in the list of trusted networks.
++ */
++class TrustedNetworkInhibition : public QObject
++{
++    Q_OBJECT
++public:
++    explicit TrustedNetworkInhibition(QObject *parent = nullptr);
++    ~TrustedNetworkInhibition() override;
++
++    void setTrustedNetworks(const QStringList &uuids);
++
++    bool isInhibited() const
++    {
++        return m_inhibited;
++    }
++
++    Q_SIGNAL void inhibitedChanged();
++
++private Q_SLOTS:
++    void propertiesChanged(const QString &interface, const QVariantMap &changedProperties, const QStringList &invalidatedProperties);
++
++private:
++    void update();
++    void setInhibited(bool inhibited);
++
++    QDBusServiceWatcher *m_networkManagerWatcher;
++    QStringList m_trustedNetworks;
++    bool m_inhibited = false;
++    uint m_updateSerial = 0;
++};
+

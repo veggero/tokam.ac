@@ -1,0 +1,368 @@
+From f8e29669b9af0913ec702b8d0b253c3f27dbcbdb Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Tue, 22 Dec 2026 17:17:27 +0000
+Subject: [PATCH] decorations: Support cross-fading shadows
+
+
+---
+diff --git a/autotests/integration/decoration_input_test.cpp b/autotests/integration/decoration_input_test.cpp
+index 995f127a84198c9342c4ee960a12d258195b0e5c..fb98d1470c68c10533901f2c28c36383a5f36313 100644
+--- a/autotests/integration/decoration_input_test.cpp
++++ b/autotests/integration/decoration_input_test.cpp
+@@ -12,6 +12,9 @@
+ #include "cursor.h"
+ #include "internalwindow.h"
+ #include "pointer_input.h"
++#include "scene/shadowitem.h"
++#include "scene/windowitem.h"
++#include "shadow.h"
+ #include "touch_input.h"
+ #include "wayland_server.h"
+ #include "window.h"
+@@ -30,6 +33,7 @@
+ #include <KDecoration3/DecoratedWindow>
+ #include <KDecoration3/Decoration>
+ #include <KDecoration3/DecorationSettings>
++#include <KDecoration3/DecorationShadow>
+ 
+ #include <QSignalSpy>
+ 
+@@ -65,6 +69,7 @@ private Q_SLOTS:
+     void testModifierScrollOpacity();
+     void testTouchEvents();
+     void testTooltipDoesntEatKeyEvents();
++    void testPreviousShadow();
+     void testPointerPosition();
+ 
+ private:
+@@ -767,6 +772,83 @@ void DecorationInputTest::testTooltipDoesntEatKeyEvents()
+     Test::waitForWindowClosed(internal);
+ }
+ 
++/**
++ * Makes the functions accessible that are only meant for the decoration itself.
++ */
++class DecorationAccess : public KDecoration3::Decoration
++{
++public:
++    using KDecoration3::Decoration::setBackgroundFilter;
++    using KDecoration3::Decoration::setPreviousShadow;
++    using KDecoration3::Decoration::setShadow;
++    using KDecoration3::Decoration::setShadowOpacity;
++    using KDecoration3::Decoration::setVeil;
++};
++
++void DecorationInputTest::testPreviousShadow()
++{
++    // This test verifies that a decoration can replace its shadow gradually, and that nothing is created
++    // again while only the opacities change.
++    const auto createShadow = [](const QColor &color) {
++        QImage image(65, 65, QImage::Format_ARGB32_Premultiplied);
++        image.fill(color);
++        auto ret = std::make_shared<KDecoration3::DecorationShadow>();
++        ret->setPadding(QMarginsF(32, 32, 32, 32));
++        ret->setInnerShadowRect(QRectF(32, 32, 1, 1));
++        ret->setShadow(image);
++        return ret;
++    };
++    const auto inactive = createShadow(QColor(0, 0, 0, 50));
++    const auto active = createShadow(QColor(0, 0, 0, 100));
++
++    const auto [window, surface, shellSurface, decoration] = showWindow();
++    QVERIFY(window);
++    const auto setShadow = [window = window](const std::shared_ptr<KDecoration3::DecorationShadow> &shadow, qreal opacity) {
++        (window->decoration()->*&DecorationAccess::setShadow)(shadow);
++        (window->decoration()->*&DecorationAccess::setShadowOpacity)(opacity);
++    };
++    const auto setPreviousShadow = [window = window](const std::shared_ptr<KDecoration3::DecorationShadow> &shadow) {
++        (window->decoration()->*&DecorationAccess::setPreviousShadow)(shadow);
++    };
++    setShadow(inactive, 1);
++    QCOMPARE(window->shadow()->decorationShadow().lock(), inactive);
++    QVERIFY(!window->previousShadow());
++
++    setPreviousShadow(inactive);
++    setShadow(active, 0);
++    Shadow *shadow = window->shadow();
++    Shadow *previousShadow = window->previousShadow();
++    ShadowItem *shadowItem = window->windowItem()->shadowItem();
++    QVERIFY(previousShadow);
++    QCOMPARE(shadow->decorationShadow().lock(), active);
++    QCOMPARE(shadow->opacity(), 0);
++    QCOMPARE(previousShadow->decorationShadow().lock(), inactive);
++    QCOMPARE(previousShadow->opacity(), 1);
++
++    QSignalSpy shadowChangedSpy(window, &Window::shadowChanged);
++    QSignalSpy previousShadowChangedSpy(window, &Window::previousShadowChanged);
++    QSignalSpy textureChangedSpy(shadow, &Shadow::textureChanged);
++    QSignalSpy previousTextureChangedSpy(previousShadow, &Shadow::textureChanged);
++    for (qreal progress : {0.25, 0.5, 1.0}) {
++        setShadow(active, progress);
++        QCOMPARE(window->shadow(), shadow);
++        QCOMPARE(window->previousShadow(), previousShadow);
++        QCOMPARE(window->windowItem()->shadowItem(), shadowItem);
++        QCOMPARE(shadow->opacity(), progress);
++        QCOMPARE(shadowItem->opacity(), progress);
++        QCOMPARE(previousShadow->opacity(), 1 - progress);
++    }
++    QCOMPARE(shadowChangedSpy.count(), 0);
++    QCOMPARE(previousShadowChangedSpy.count(), 0);
++    QCOMPARE(textureChangedSpy.count(), 0);
++    QCOMPARE(previousTextureChangedSpy.count(), 0);
++
++    setPreviousShadow(nullptr);
++    QCOMPARE(previousShadowChangedSpy.count(), 1);
++    QVERIFY(!window->previousShadow());
++    QCOMPARE(window->shadow(), shadow);
++}
++
+ void DecorationInputTest::testPointerPosition()
+ {
+     // this test verifies that decorations know the position of the pointer on the entire window
+diff --git a/src/scene/windowitem.cpp b/src/scene/windowitem.cpp
+index a530063dbcb2cc5a78d422fa1d83a6436e1f51b0..c7baa5df4eb51569be08151a8f2df3f62a4e31aa 100644
+--- a/src/scene/windowitem.cpp
++++ b/src/scene/windowitem.cpp
+@@ -34,6 +34,8 @@ WindowItem::WindowItem(Window *window, Item *parent)
+ 
+     connect(window, &Window::shadowChanged, this, &WindowItem::updateShadowItem);
+     updateShadowItem();
++    connect(window, &Window::previousShadowChanged, this, &WindowItem::updatePreviousShadowItem);
++    updatePreviousShadowItem();
+ 
+     connect(window, &Window::frameGeometryChanged, this, &WindowItem::updateGeometry);
+     updateGeometry();
+@@ -254,6 +256,17 @@ void WindowItem::updateBorderRadius()
+     m_windowContainer->setBorderRadius(m_window->borderRadius());
+ }
+ 
++void WindowItem::updatePreviousShadowItem()
++{
++    Shadow *shadow = m_window->previousShadow();
++    if (shadow) {
++        m_previousShadowItem = std::make_unique<ShadowItem>(shadow, m_window, this);
++        m_previousShadowItem->stackBefore(m_shadowItem ? static_cast<Item *>(m_shadowItem.get()) : m_windowContainer.get());
++    } else {
++        m_previousShadowItem.reset();
++    }
++}
++
+ void WindowItem::updateShadowItem()
+ {
+     Shadow *shadow = m_window->shadow();
+diff --git a/src/scene/windowitem.h b/src/scene/windowitem.h
+index 506e343babe0c9e9cf7000bfcd1ffba9ab9faee9..a38ea2f4a549cdb115f1f3b0620faf5630093af5 100644
+--- a/src/scene/windowitem.h
++++ b/src/scene/windowitem.h
+@@ -71,6 +71,7 @@ protected:
+ private Q_SLOTS:
+     void updateDecorationItem();
+     void updateShadowItem();
++    void updatePreviousShadowItem();
+     void updateSurfacePosition();
+     void updateBorderRadius();
+     void updateGeometry();
+@@ -88,6 +89,7 @@ private:
+     std::unique_ptr<SurfaceItem> m_surfaceItem;
+     std::unique_ptr<DecorationItem> m_decorationItem;
+     std::unique_ptr<ShadowItem> m_shadowItem;
++    std::unique_ptr<ShadowItem> m_previousShadowItem;
+     std::unique_ptr<EffectWindow> m_effectWindow;
+     std::optional<int> m_elevation;
+     int m_forceVisibleByHiddenCount = 0;
+diff --git a/src/shadow.cpp b/src/shadow.cpp
+index e8bcbd8c7234982b6cb8bfff28f9152f5127382e..68191f3d10435486aa2cf3d2de412544213b7bd1 100644
+--- a/src/shadow.cpp
++++ b/src/shadow.cpp
+@@ -29,8 +29,9 @@ Q_DECLARE_METATYPE(QMargins)
+ namespace KWin
+ {
+ 
+-Shadow::Shadow(Window *window)
++Shadow::Shadow(Window *window, Role role)
+     : m_window(window)
++    , m_role(role)
+     , m_cachedSize(window->size())
+     , m_decorationShadow(nullptr)
+ {
+@@ -106,6 +107,18 @@ std::unique_ptr<Shadow> Shadow::createShadowFromDecoration(Window *window)
+     return shadow;
+ }
+ 
++std::unique_ptr<Shadow> Shadow::createPreviousShadow(Window *window)
++{
++    if (!window->decoration()) {
++        return nullptr;
++    }
++    auto shadow = std::make_unique<Shadow>(window, Role::Previous);
++    if (!shadow->init(window->decoration())) {
++        return nullptr;
++    }
++    return shadow;
++}
++
+ std::unique_ptr<Shadow> Shadow::createShadowFromWayland(Window *window)
+ {
+     auto surface = window->surface();
+@@ -188,7 +201,8 @@ bool Shadow::init(const QList<uint32_t> &data)
+ 
+ bool Shadow::init(KDecoration3::Decoration *decoration)
+ {
+-    if (auto shadow = decoration->shadow(); m_decorationShadow != shadow) {
++    const auto shadow = m_role == Role::Previous ? decoration->previousShadow() : decoration->shadow();
++    if (m_decorationShadow != shadow) {
+         if (m_decorationShadow) {
+             // disconnect previous connections
+             disconnect(m_decorationShadow.get(), &KDecoration3::DecorationShadow::innerShadowRectChanged, m_window, &Window::updateShadow);
+@@ -213,14 +227,19 @@ bool Shadow::init(KDecoration3::Decoration *decoration)
+         return false;
+     }
+ 
+-    if (m_opacity != decoration->shadowOpacity()) {
+-        m_opacity = decoration->shadowOpacity();
+-        Q_EMIT opacityChanged();
+-    }
++    setOpacity(m_role == Role::Previous ? 1.0 - decoration->shadowOpacity() : decoration->shadowOpacity());
+ 
+     return true;
+ }
+ 
++void Shadow::setOpacity(qreal opacity)
++{
++    if (m_opacity != opacity) {
++        m_opacity = opacity;
++        Q_EMIT opacityChanged();
++    }
++}
++
+ static QImage shadowTileForBuffer(GraphicsBuffer *buffer, qreal scale)
+ {
+     if (buffer) {
+diff --git a/src/shadow.h b/src/shadow.h
+index 087759439248aed270c6b62056e8b15d71fdadcd..09610f1cb69a08715cc120a0deffe8082e322ddb 100644
+--- a/src/shadow.h
++++ b/src/shadow.h
+@@ -50,7 +50,13 @@ class KWIN_EXPORT Shadow : public QObject
+     Q_OBJECT
+ 
+ public:
+-    explicit Shadow(Window *window);
++    enum class Role {
++        Current,
++        /// The shadow that is replaced by the current one, see KDecoration3::Decoration::previousShadow().
++        Previous,
++    };
++
++    explicit Shadow(Window *window, Role role = Role::Current);
+     ~Shadow() override;
+ 
+     /**
+@@ -75,6 +81,10 @@ public:
+      * @return Created Shadow or @c NULL in case there is no shadow defined.
+      */
+     static std::unique_ptr<Shadow> createShadow(Window *window);
++    /**
++     * Creates the shadow that the shadow of the decoration of the @a window replaces gradually, if any.
++     */
++    static std::unique_ptr<Shadow> createPreviousShadow(Window *window);
+ 
+     Window *window() const;
+ 
+@@ -123,6 +133,7 @@ public:
+     {
+         return m_opacity;
+     }
++    void setOpacity(qreal opacity);
+ 
+ Q_SIGNALS:
+     void offsetChanged();
+@@ -143,6 +154,7 @@ private:
+     bool init(const QPointer<ShadowInterface> &shadow);
+     bool init(const QWindow *window);
+     Window *m_window;
++    const Role m_role;
+     // shadow elements
+     QImage m_shadowElements[ShadowElementsCount];
+     // shadow offsets
+diff --git a/src/window.cpp b/src/window.cpp
+index d2126cf3f6cb150da7bb8d7fd512e698407b3fc5..665502e0fd1e4d836c701e761990f495f6d57b22 100644
+--- a/src/window.cpp
++++ b/src/window.cpp
+@@ -238,6 +238,17 @@ Shadow *Window::shadow() const
+     return m_shadow.get();
+ }
+ 
++Shadow *Window::previousShadow() const
++{
++    return m_previousShadow.get();
++}
++
++void Window::updatePreviousShadow()
++{
++    m_previousShadow = Shadow::createPreviousShadow(this);
++    Q_EMIT previousShadowChanged();
++}
++
+ void Window::updateShadow()
+ {
+     if (m_shadow) {
+@@ -2693,8 +2704,16 @@ void Window::setDecoration(std::shared_ptr<KDecoration3::Decoration> decoration)
+             }
+         });
+         connect(decoration.get(), &KDecoration3::Decoration::shadowOpacityChanged, this, [this]() {
++            if (!isDeleted() && m_shadow && m_shadow->hasDecorationShadow()) {
++                m_shadow->setOpacity(this->decoration()->shadowOpacity());
++            }
++            if (!isDeleted() && m_previousShadow) {
++                m_previousShadow->setOpacity(1.0 - this->decoration()->shadowOpacity());
++            }
++        });
++        connect(decoration.get(), &KDecoration3::Decoration::previousShadowChanged, this, [this]() {
+             if (!isDeleted()) {
+-                updateShadow();
++                updatePreviousShadow();
+             }
+         });
+         connect(decoration.get(), &KDecoration3::Decoration::bordersChanged, this, [this]() {
+@@ -2721,6 +2740,7 @@ void Window::setDecoration(std::shared_ptr<KDecoration3::Decoration> decoration)
+     m_decoration.decoration = decoration;
+     updateDecorationInputShape();
+     updateDecorationBorderRadius();
++    updatePreviousShadow();
+     Q_EMIT decorationChanged();
+ }
+ 
+diff --git a/src/window.h b/src/window.h
+index 60fc4f6c8e138a0dfe1ad49fd5f9601ee8199501..a2487b2754387ac0945d257eb9217b5893407b38 100644
+--- a/src/window.h
++++ b/src/window.h
+@@ -1055,6 +1055,10 @@ public:
+      * Returns the Shadow associated with this Window or \c null if it has no shadow.
+      */
+     Shadow *shadow() const;
++    /*!
++     * Returns the shadow of the decoration that shadow() replaces gradually, or \c null if nothing is replaced.
++     */
++    Shadow *previousShadow() const;
+     /*!
+      * Updates the Shadow associated with this Window from X11 Property.
+      * Call this method when the Property changes or Compositing is started.
+@@ -1640,6 +1644,7 @@ Q_SIGNALS:
+      * \since 5.15
+      */
+     void shadowChanged();
++    void previousShadowChanged();
+ 
+     /*!
+      * This signal is emitted when the Window's buffer geometry changes.
+@@ -2011,7 +2016,9 @@ protected:
+     int m_refCount = 1;
+     QUuid m_internalId;
+     std::unique_ptr<WindowItem> m_windowItem;
++    void updatePreviousShadow();
+     std::unique_ptr<Shadow> m_shadow;
++    std::unique_ptr<Shadow> m_previousShadow;
+     QString resource_name;
+     QString resource_class;
+     ClientMachine *m_clientMachine;
+

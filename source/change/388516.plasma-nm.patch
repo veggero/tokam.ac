@@ -1,0 +1,392 @@
+From 11ac815965d5495b5b35945387d56fd63e5fdb2a Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Thu, 24 Dec 2026 21:54:55 +0000
+Subject: [PATCH] openvpn: Add an option to store the first part of a password
+
+Passwords made of a fixed part and a one-time code from a token had to
+be typed in full on every connection. A new storage option keeps the
+first part and the prompt fills it in with the cursor after it.
+
+BUG: 388516
+---
+diff --git a/kded/passworddialog.cpp b/kded/passworddialog.cpp
+index deee1a76b2c9a7868825eceb68d33dfc68c26e4a..a0652ddba8b8c0df5ede8b213fe1ec1a9e0ca582 100644
+--- a/kded/passworddialog.cpp
++++ b/kded/passworddialog.cpp
+@@ -19,6 +19,7 @@
+ #include <KLocalizedString>
+ 
+ #include <QIcon>
++#include <QLineEdit>
+ #include <QPushButton>
+ 
+ using namespace NetworkManager;
+@@ -112,6 +113,9 @@ void PasswordDialog::initializeUi()
+         UiUtils::iconAndTitleForConnectionSettingsType(m_connectionSettings->connectionType(), connectionLabel);
+         setFocusProxy(m_ui->password);
+         setWindowTitle(i18nc("@title:dialog The placeholder is the type of connection, e.g. 'Wi-Fi'", "%1 Password", connectionLabel));
++
++        // Workaround to force m_ui->password to get focus.
++        focusNextChild();
+     } else {
+         NetworkManager::VpnSetting::Ptr vpnSetting = m_connectionSettings->setting(Setting::Vpn).dynamicCast<VpnSetting>();
+         if (!vpnSetting) {
+@@ -127,7 +131,7 @@ void PasswordDialog::initializeUi()
+                 VpnUiPlugin *vpnUiPlugin = result.plugin;
+                 const QString shortName = serviceType.section('.', -1);
+                 NMStringMap data = vpnSetting->data();
+-                m_vpnWidget = vpnUiPlugin->askUser(vpnSetting, m_hints, this);
++                m_vpnWidget = vpnUiPlugin->askUser(vpnSetting, m_hints, m_ui->vpnWidget);
+                 auto layout = new QVBoxLayout();
+                 layout->setContentsMargins(0, 0, 0, 0);
+                 layout->addWidget(m_vpnWidget);
+@@ -145,7 +149,12 @@ void PasswordDialog::initializeUi()
+                 }
+ 
+                 setFocusProxy(m_vpnWidget);
+-                m_vpnWidget->setFocus(Qt::OtherFocusReason);
++                // Keep the field the VPN widget focused, otherwise focus its first one
++                m_vpnWidgetChoseFocus = m_vpnWidget->focusWidget() != nullptr;
++                if (!m_vpnWidgetChoseFocus) {
++                    m_vpnWidget->setFocus(Qt::OtherFocusReason);
++                    focusNextChild();
++                }
+             } else {
+                 qCWarning(PLASMA_NM_KDED_LOG) << "Could not load VPN UI plugin" << result.errorText;
+                 m_hasError = true;
+@@ -154,9 +163,18 @@ void PasswordDialog::initializeUi()
+             }
+         }
+     }
++}
+ 
+-    // Workaround to force m_ui->password to get focus.
+-    focusNextChild();
++void PasswordDialog::setVisible(bool visible)
++{
++    QDialog::setVisible(visible);
++
++    // QDialog focuses the field as if it was tabbed into, which selects its text,
++    // so keep the cursor after what the VPN widget filled in for the field it chose
++    auto lineEdit = qobject_cast<QLineEdit *>(focusWidget());
++    if (visible && m_vpnWidgetChoseFocus && lineEdit) {
++        lineEdit->deselect();
++    }
+ }
+ 
+ bool PasswordDialog::hasError() const
+diff --git a/kded/passworddialog.h b/kded/passworddialog.h
+index 964feaab5d01eb443dcfa2932644548c3d38d03e..6b708ab51b0c8e97c7908cbd6f17967bc5d721a4 100644
+--- a/kded/passworddialog.h
++++ b/kded/passworddialog.h
+@@ -37,6 +37,8 @@ public:
+ 
+     NMVariantMapMap secrets() const;
+ 
++    void setVisible(bool visible) override;
++
+ private:
+     void initializeUi();
+ 
+@@ -49,6 +51,7 @@ private:
+     NetworkManager::SecretAgent::Error m_error;
+     NetworkManager::SecretAgent::GetSecretsFlags m_flags;
+     SettingWidget *m_vpnWidget = nullptr;
++    bool m_vpnWidgetChoseFocus = false;
+     QStringList m_hints;
+ };
+ 
+diff --git a/kded/secretagent.cpp b/kded/secretagent.cpp
+index b8c738fd8d77c28afdff7cbefcf5baebbad53092..3e9aa6c575d69b4379159b4d919c74e817b53893 100644
+--- a/kded/secretagent.cpp
++++ b/kded/secretagent.cpp
+@@ -19,9 +19,11 @@
+ 
+ #include "configuration.h"
+ 
++#include <NetworkManagerQt/ActiveConnection>
+ #include <NetworkManagerQt/ConnectionSettings>
+ #include <NetworkManagerQt/GenericTypes>
+ #include <NetworkManagerQt/GsmSetting>
++#include <NetworkManagerQt/Manager>
+ #include <NetworkManagerQt/Security8021xSetting>
+ #include <NetworkManagerQt/Settings>
+ #include <NetworkManagerQt/VpnSetting>
+@@ -442,6 +444,21 @@ bool SecretAgent::processGetSecrets(QSharedPointer<SecretsRequest> request)
+         }
+     }
+ 
++    if (isVpn && !allowInteraction && isActivating(connectionSettings->uuid())) {
++        // A stored secret that is also flagged as not saved is only the first part of the password,
++        // so leave it out and let NetworkManager ask again with the dialog, where it gets filled in
++        auto vpnSetting = setting.staticCast<NetworkManager::VpnSetting>();
++        const NMStringMap data = vpnSetting->data();
++        NMStringMap secrets = vpnSetting->secrets();
++        for (const QString &key : vpnSetting->secrets().keys()) {
++            const auto flags = static_cast<NetworkManager::Setting::SecretFlags>(data.value(key + QLatin1String("-flags")).toInt());
++            if (flags.testFlag(NetworkManager::Setting::AgentOwned) && flags.testFlag(NetworkManager::Setting::NotSaved)) {
++                secrets.remove(key);
++            }
++        }
++        vpnSetting->setSecrets(secrets);
++    }
++
+     if (!Configuration::self().showPasswordDialog()) {
+         sendError(SecretAgent::NoSecrets, QStringLiteral("Cannot authenticate"), request->message);
+         Q_EMIT secretsError(request->connection_path.path(),
+@@ -610,6 +627,14 @@ bool SecretAgent::processDeleteSecrets(QSharedPointer<SecretsRequest> request)
+     return true;
+ }
+ 
++bool SecretAgent::isActivating(const QString &uuid) const
++{
++    const auto activeConnections = NetworkManager::activeConnections();
++    return std::any_of(activeConnections.cbegin(), activeConnections.cend(), [&uuid](const NetworkManager::ActiveConnection::Ptr &active) {
++        return active->uuid() == uuid && active->state() == NetworkManager::ActiveConnection::Activating;
++    });
++}
++
+ bool SecretAgent::useSecureStorage() const
+ {
+     return QKeychain::isAvailable();
+diff --git a/kded/secretagent.h b/kded/secretagent.h
+index 4227799ff509b8e7eb95cc119217e824666b999c..6d6422089d31b99d5099839f17bc24783cb5bfce 100644
+--- a/kded/secretagent.h
++++ b/kded/secretagent.h
+@@ -101,6 +101,7 @@ private:
+      * @brief useSecureStorage checks whether encrypted secret storage is available.
+      */
+     bool useSecureStorage() const;
++    bool isActivating(const QString &uuid) const;
+ 
+     /**
+      * @brief hasSecrets verifies if the desired connection has secrets to store
+diff --git a/libs/editor/connectioneditorbase.cpp b/libs/editor/connectioneditorbase.cpp
+index 21c64ac6528733cb6f762116f1b8454656494238..785a58232a22b4b4e59b073d395c53ff886f03a2 100644
+--- a/libs/editor/connectioneditorbase.cpp
++++ b/libs/editor/connectioneditorbase.cpp
+@@ -468,7 +468,8 @@ void ConnectionEditorBase::initialize()
+                     for (const QString &key : vpnSetting->data().keys()) {
+                         if (key.endsWith(QStringLiteral("-flags"))) {
+                             NetworkManager::Setting::SecretFlagType secretFlag = (NetworkManager::Setting::SecretFlagType)vpnSetting->data().value(key).toInt();
+-                            if (secretFlag == NetworkManager::Setting::None || secretFlag == NetworkManager::Setting::AgentOwned) {
++                            // Agent-owned secrets can also be flagged as not saved, when only their first part is stored
++                            if (secretFlag == NetworkManager::Setting::None || (secretFlag & NetworkManager::Setting::AgentOwned)) {
+                                 requestSecrets = true;
+                             }
+                         }
+diff --git a/libs/editor/settings/wireguardinterfacewidget.cpp b/libs/editor/settings/wireguardinterfacewidget.cpp
+index a321d731c2fba7a81d9f4dd7b8b0337276f1a623..2437a49f0dadd2a49e017ce53c0ba2c1016ba734 100644
+--- a/libs/editor/settings/wireguardinterfacewidget.cpp
++++ b/libs/editor/settings/wireguardinterfacewidget.cpp
+@@ -281,6 +281,7 @@ QVariantMap WireGuardInterfaceWidget::setting() const
+         break;
+     // Always Ask is not a valid option for the private key so set it to AgentOwned instead
+     case PasswordField::AlwaysAsk:
++    case PasswordField::StoreFirstPartAndAsk:
+         wgSetting.setPrivateKeyFlags(NetworkManager::Setting::AgentOwned);
+         break;
+     case PasswordField::NotRequired:
+diff --git a/libs/editor/settings/wireguardpeerwidget.cpp b/libs/editor/settings/wireguardpeerwidget.cpp
+index d6edef274a993e992a8df37aab9c5a12301f1c15..6188d3d336fbfa2298985820bf70a0ff56b4a111 100644
+--- a/libs/editor/settings/wireguardpeerwidget.cpp
++++ b/libs/editor/settings/wireguardpeerwidget.cpp
+@@ -249,6 +249,7 @@ void WireGuardPeerWidget::saveKeyFlags()
+         break;
+     // Always Ask is not a valid option for the preshared key so set it to AgentOwned instead
+     case PasswordField::AlwaysAsk:
++    case PasswordField::StoreFirstPartAndAsk:
+         d->peerData[PNM_WG_PEER_KEY_PRESHARED_KEY_FLAGS] = NetworkManager::Setting::AgentOwned;
+         break;
+     case PasswordField::NotRequired:
+diff --git a/libs/editor/widgets/passwordfield.cpp b/libs/editor/widgets/passwordfield.cpp
+index 654f2a8b952e8a81086d86dc8aacf5b0f993de52..cd98eaaf25251622fcbbaed655df37be88c1f13d 100644
+--- a/libs/editor/widgets/passwordfield.cpp
++++ b/libs/editor/widgets/passwordfield.cpp
+@@ -35,6 +35,7 @@ PasswordField::PasswordField(QWidget *parent, Qt::WindowFlags f)
+     }
+ 
+     m_layout->addWidget(m_passwordField);
++    setFocusProxy(m_passwordField);
+ 
+     m_passwordOptionsMenu->setSizeAdjustPolicy(QComboBox::AdjustToContentsOnFirstShow);
+ 
+@@ -113,6 +114,23 @@ void PasswordField::setPasswordNotRequiredEnabled(bool enable)
+     }
+ }
+ 
++void PasswordField::setPasswordFirstPartSavedEnabled(bool enable)
++{
++    if (enable) {
++        const int index = m_passwordOptionsMenu->findData(StoreFirstPartAndAsk);
++        if (index == -1) {
++            m_passwordOptionsMenu->addItem(QIcon::fromTheme(QStringLiteral("dialog-messages")),
++                                           i18n("Store the first part and ask for the rest every time"),
++                                           StoreFirstPartAndAsk);
++        }
++    } else {
++        const int index = m_passwordOptionsMenu->findData(StoreFirstPartAndAsk);
++        if (index != -1) {
++            m_passwordOptionsMenu->removeItem(index);
++        }
++    }
++}
++
+ void PasswordField::setText(const QString &text)
+ {
+     m_passwordField->setText(text);
+diff --git a/libs/editor/widgets/passwordfield.h b/libs/editor/widgets/passwordfield.h
+index 3f8ee1d2100cc976a1be644784082af959f1fead..aa5d1061df06ac81b249e4750da0715a42e99560 100644
+--- a/libs/editor/widgets/passwordfield.h
++++ b/libs/editor/widgets/passwordfield.h
+@@ -24,6 +24,7 @@ public:
+         StoreForAllUsers,
+         AlwaysAsk,
+         NotRequired,
++        StoreFirstPartAndAsk,
+     };
+ 
+     explicit PasswordField(QWidget *parent = nullptr, Qt::WindowFlags f = Qt::WindowFlags());
+@@ -33,6 +34,7 @@ public:
+     void setPasswordOptionsEnabled(bool enable);
+     void setPasswordNotSavedEnabled(bool enable);
+     void setPasswordNotRequiredEnabled(bool enable);
++    void setPasswordFirstPartSavedEnabled(bool enable);
+ 
+     PasswordOption passwordOption() const;
+     void setPasswordOption(PasswordOption option);
+diff --git a/vpn/l2tp/l2tpipsecwidget.cpp b/vpn/l2tp/l2tpipsecwidget.cpp
+index bcc92dfd62f63da6cabadab3f05b5ace6e24292c..dc36db5384a19ce2e094b4d84a33fadd72dfc336 100644
+--- a/vpn/l2tp/l2tpipsecwidget.cpp
++++ b/vpn/l2tp/l2tpipsecwidget.cpp
+@@ -217,6 +217,7 @@ NMStringMap L2tpIpsecWidget::setting() const
+                 result.insert(NM_L2TP_KEY_IPSEC_PSK "-flags", QString::number(NetworkManager::Setting::AgentOwned));
+                 break;
+             case PasswordField::AlwaysAsk:
++            case PasswordField::StoreFirstPartAndAsk:
+                 result.insert(NM_L2TP_KEY_IPSEC_PSK "-flags", QString::number(NetworkManager::Setting::NotSaved));
+                 break;
+             case PasswordField::NotRequired:
+@@ -239,6 +240,7 @@ NMStringMap L2tpIpsecWidget::setting() const
+                 result.insert(NM_L2TP_KEY_MACHINE_CERTPASS "-flags", QString::number(NetworkManager::Setting::AgentOwned));
+                 break;
+             case PasswordField::AlwaysAsk:
++            case PasswordField::StoreFirstPartAndAsk:
+                 result.insert(NM_L2TP_KEY_MACHINE_CERTPASS "-flags", QString::number(NetworkManager::Setting::NotSaved));
+                 break;
+             case PasswordField::NotRequired:
+diff --git a/vpn/l2tp/l2tpwidget.cpp b/vpn/l2tp/l2tpwidget.cpp
+index 88d5011fee435a5c5221132f9ddd47826542511e..4296ea21b549caf733d5655a898d01113bc0b2cb 100644
+--- a/vpn/l2tp/l2tpwidget.cpp
++++ b/vpn/l2tp/l2tpwidget.cpp
+@@ -211,6 +211,7 @@ QVariantMap L2tpWidget::setting() const
+             data.insert(NM_L2TP_KEY_USER_CERTPASS "-flags", QString::number(NetworkManager::Setting::AgentOwned));
+             break;
+         case PasswordField::AlwaysAsk:
++        case PasswordField::StoreFirstPartAndAsk:
+             data.insert(NM_L2TP_KEY_USER_CERTPASS "-flags", QString::number(NetworkManager::Setting::NotSaved));
+             break;
+         case PasswordField::NotRequired:
+diff --git a/vpn/openvpn/openvpnadvancedwidget.cpp b/vpn/openvpn/openvpnadvancedwidget.cpp
+index 4a39e2b53f2ac722f8f7e737c2f21c43a6a70f14..bde1be3354956d2084a1415c90fa89092911964a 100644
+--- a/vpn/openvpn/openvpnadvancedwidget.cpp
++++ b/vpn/openvpn/openvpnadvancedwidget.cpp
+@@ -911,6 +911,7 @@ void OpenVpnAdvancedWidget::handleOnePasswordType(const PasswordField *passwordF
+         data.insert(key, QString::number(NetworkManager::Setting::AgentOwned));
+         break;
+     case PasswordField::AlwaysAsk:
++    case PasswordField::StoreFirstPartAndAsk:
+         data.insert(key, QString::number(NetworkManager::Setting::NotSaved));
+         break;
+     case PasswordField::NotRequired:
+diff --git a/vpn/openvpn/openvpnauth.cpp b/vpn/openvpn/openvpnauth.cpp
+index a954eebf168de48504de67fa2cfeb06ccf3e0446..7e1abafdb2fbb0f9240a6786357cf3d1f62a7166 100644
+--- a/vpn/openvpn/openvpnauth.cpp
++++ b/vpn/openvpn/openvpnauth.cpp
+@@ -126,7 +126,12 @@ void OpenVpnAuthWidget::readSecrets()
+ 
+     for (int i = 0; i < d->layout->rowCount(); i++) {
+         auto le = qobject_cast<PasswordField *>(d->layout->itemAt(i, QFormLayout::FieldRole)->widget());
+-        if (le && le->text().isEmpty()) {
++        if (!le) {
++            continue;
++        }
++        // A field that is asked every time but filled in only holds the first part of the password
++        const auto flags = (NetworkManager::Setting::SecretFlags)dataMap.value(le->property("nm_secrets_key").toString() + QLatin1String("-flags")).toInt();
++        if (le->text().isEmpty() || flags.testFlag(NetworkManager::Setting::NotSaved)) {
+             le->setFocus(Qt::OtherFocusReason);
+             break;
+         }
+diff --git a/vpn/openvpn/openvpnwidget.cpp b/vpn/openvpn/openvpnwidget.cpp
+index 9cce04968a8ac47a74b8796a7487a715418e53cd..903e524932ca4d609218f69cc848fd9bbf2db59d 100644
+--- a/vpn/openvpn/openvpnwidget.cpp
++++ b/vpn/openvpn/openvpnwidget.cpp
+@@ -58,10 +58,12 @@ OpenVpnSettingWidget::OpenVpnSettingWidget(const NetworkManager::VpnSetting::Ptr
+     d->ui.x509KeyPassword->setPasswordNotRequiredEnabled(true);
+     d->ui.passPassword->setPasswordOptionsEnabled(true);
+     d->ui.passPassword->setPasswordNotRequiredEnabled(true);
++    d->ui.passPassword->setPasswordFirstPartSavedEnabled(true);
+     d->ui.x509PassKeyPassword->setPasswordOptionsEnabled(true);
+     d->ui.x509PassKeyPassword->setPasswordNotRequiredEnabled(true);
+     d->ui.x509PassPassword->setPasswordOptionsEnabled(true);
+     d->ui.x509PassPassword->setPasswordNotRequiredEnabled(true);
++    d->ui.x509PassPassword->setPasswordFirstPartSavedEnabled(true);
+ 
+     // use requesters' urlSelected signals to set other requester's startDirs to save clicking
+     // around the filesystem
+@@ -298,6 +300,8 @@ void OpenVpnSettingWidget::fillOnePasswordCombo(PasswordField *passwordField, Ne
+ {
+     if (type.testFlag(NetworkManager::Setting::None)) {
+         passwordField->setPasswordOption(PasswordField::StoreForAllUsers);
++    } else if (type.testFlag(NetworkManager::Setting::AgentOwned) && type.testFlag(NetworkManager::Setting::NotSaved)) {
++        passwordField->setPasswordOption(PasswordField::StoreFirstPartAndAsk);
+     } else if (type.testFlag(NetworkManager::Setting::AgentOwned)) {
+         passwordField->setPasswordOption(PasswordField::StoreForUser);
+     } else if (type.testFlag(NetworkManager::Setting::NotSaved)) {
+@@ -323,6 +327,9 @@ void OpenVpnSettingWidget::handleOnePasswordType(const PasswordField *passwordFi
+     case PasswordField::NotRequired:
+         data.insert(key, QString::number(NetworkManager::Setting::NotRequired));
+         break;
++    case PasswordField::StoreFirstPartAndAsk:
++        data.insert(key, QString::number(NetworkManager::Setting::AgentOwned | NetworkManager::Setting::NotSaved));
++        break;
+     }
+ }
+ 
+diff --git a/vpn/pptp/pptpwidget.cpp b/vpn/pptp/pptpwidget.cpp
+index 83e4297abfc44fbb3e39f01b3b47d0f9ce55307c..635dfa7c0b9eedbc120f003e054e78f97d60399f 100644
+--- a/vpn/pptp/pptpwidget.cpp
++++ b/vpn/pptp/pptpwidget.cpp
+@@ -293,6 +293,7 @@ void PptpSettingWidget::handleOnePasswordType(const PasswordField *passwordField
+         data.insert(key, QString::number(NetworkManager::Setting::AgentOwned));
+         break;
+     case PasswordField::AlwaysAsk:
++    case PasswordField::StoreFirstPartAndAsk:
+         data.insert(key, QString::number(NetworkManager::Setting::NotSaved));
+         break;
+     case PasswordField::NotRequired:
+diff --git a/vpn/ssh/sshwidget.cpp b/vpn/ssh/sshwidget.cpp
+index de3f5cc65627e1539e7ced07df85804fe89e3d81..61ebe285bc756a21f072616a856b471c0767ccdf 100644
+--- a/vpn/ssh/sshwidget.cpp
++++ b/vpn/ssh/sshwidget.cpp
+@@ -363,6 +363,7 @@ void SshSettingWidget::handleOnePasswordType(const PasswordField *passwordField,
+         data.insert(key, QString::number(NetworkManager::Setting::AgentOwned));
+         break;
+     case PasswordField::AlwaysAsk:
++    case PasswordField::StoreFirstPartAndAsk:
+         data.insert(key, QString::number(NetworkManager::Setting::NotSaved));
+         break;
+     case PasswordField::NotRequired:
+diff --git a/vpn/sstp/sstpwidget.cpp b/vpn/sstp/sstpwidget.cpp
+index ea0fe7d06c2a10182d6620dc84ab30354e364995..8aedc882b1f80f687324fcf21d024f2b9fcea0e7 100644
+--- a/vpn/sstp/sstpwidget.cpp
++++ b/vpn/sstp/sstpwidget.cpp
+@@ -358,6 +358,7 @@ void SstpSettingWidget::handleOnePasswordType(const PasswordField *passwordField
+         data.insert(key, QString::number(NetworkManager::Setting::AgentOwned));
+         break;
+     case PasswordField::AlwaysAsk:
++    case PasswordField::StoreFirstPartAndAsk:
+         data.insert(key, QString::number(NetworkManager::Setting::NotSaved));
+         break;
+     case PasswordField::NotRequired:
+

@@ -1,0 +1,358 @@
+From bc7c0072fafbc7fdf6374f49823e12292049daa4 Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Tue, 24 Nov 2026 18:22:07 +0000
+Subject: [PATCH] externalbrightness: apply observed brightness changes after setup
+
+KWin only used a brightness device's observed brightness when it got
+assigned, so backlight changes made with brightnessctl never reached the
+setting. Later changes now update it, undoing EDR headroom and dimming.
+
+BUG: 495381
+---
+diff --git a/autotests/integration/CMakeLists.txt b/autotests/integration/CMakeLists.txt
+index c12f363cf32e694bd5f5c8cda420968efc89991a..07a95d8283c5d70eeb889334ff01de465a2fb9bc 100644
+--- a/autotests/integration/CMakeLists.txt
++++ b/autotests/integration/CMakeLists.txt
+@@ -43,6 +43,7 @@ qt6_generate_wayland_protocol_client_sources(KWinIntegrationTestFramework
+ 
+         ${PLASMA_WAYLAND_PROTOCOLS_DIR}/fake-input.xml
+         ${PLASMA_WAYLAND_PROTOCOLS_DIR}/appmenu.xml
++        ${PLASMA_WAYLAND_PROTOCOLS_DIR}/kde-external-brightness-v1.xml
+         ${PLASMA_WAYLAND_PROTOCOLS_DIR}/kde-output-device-v2.xml
+         ${PLASMA_WAYLAND_PROTOCOLS_DIR}/kde-output-management-v2.xml
+         ${PLASMA_WAYLAND_PROTOCOLS_DIR}/kde-screen-edge-v1.xml
+diff --git a/autotests/integration/kwin_wayland_test.h b/autotests/integration/kwin_wayland_test.h
+index e9690adcb400f3596c5993c38a9476166eeecda3..e2704e6623d521e2c1cd31da155a837bdce6bf74 100644
+--- a/autotests/integration/kwin_wayland_test.h
++++ b/autotests/integration/kwin_wayland_test.h
+@@ -36,6 +36,7 @@
+ #include "qwayland-fractional-scale-v1.h"
+ #include "qwayland-idle-inhibit-unstable-v1.h"
+ #include "qwayland-input-method-unstable-v1.h"
++#include "qwayland-kde-external-brightness-v1.h"
+ #include "qwayland-kde-output-device-v2.h"
+ #include "qwayland-kde-output-management-v2.h"
+ #include "qwayland-kde-screen-edge-v1.h"
+@@ -844,6 +845,7 @@ enum class AdditionalWaylandInterface : uint64_t {
+     CommitTiming = 1ull << 35,
+     PointerWarp = 1ull << 36,
+     XdgToplevelTagV1 = 1ull << 37,
++    ExternalBrightnessV1 = 1ull << 38,
+ };
+ Q_DECLARE_FLAGS(AdditionalWaylandInterfaces, AdditionalWaylandInterface)
+ 
+@@ -1279,6 +1281,20 @@ public:
+     ~AppMenuManager() override;
+ };
+ 
++class ExternalBrightnessV1 : public QtWayland::kde_external_brightness_v1
++{
++public:
++    explicit ExternalBrightnessV1(::wl_registry *registry, uint32_t id, int version);
++    ~ExternalBrightnessV1() override;
++};
++
++class ExternalBrightnessDeviceV1 : public QtWayland::kde_external_brightness_device_v1
++{
++public:
++    explicit ExternalBrightnessDeviceV1(::kde_external_brightness_device_v1 *device);
++    ~ExternalBrightnessDeviceV1() override;
++};
++
+ struct Connection
+ {
+     static std::unique_ptr<Connection> setup(AdditionalWaylandInterfaces interfaces = AdditionalWaylandInterfaces());
+@@ -1340,6 +1356,7 @@ struct Connection
+     std::unique_ptr<CommitTimingManager> commitTiming;
+     std::unique_ptr<PointerWarpV1> pointerWarp;
+     std::unique_ptr<WaylandClient::SinglePixelBufferManager> singlePixel;
++    std::unique_ptr<ExternalBrightnessV1> externalBrightness;
+ };
+ 
+ void keyboardKeyPressed(quint32 key, quint32 time);
+diff --git a/autotests/integration/outputchanges_test.cpp b/autotests/integration/outputchanges_test.cpp
+index fb707e9c42ba30917aeff0aa8efe8c181397ecf8..29a839b473d996c7078493cc3c85adf6ac3c6c0d 100644
+--- a/autotests/integration/outputchanges_test.cpp
++++ b/autotests/integration/outputchanges_test.cpp
+@@ -158,6 +158,8 @@ private Q_SLOTS:
+     void testMirrorNormalDisplay();
+ 
+     void testAutoBrightness();
++    void testObservedBrightness_data();
++    void testObservedBrightness();
+     void testPerOutputDesktopsOutputToggle();
+     void testTemporaryDpmsHotplug();
+     void testDpmsWakeDuringSleep();
+@@ -2476,6 +2478,51 @@ void OutputChangesTest::testAutoBrightness()
+     COMPARE_RANGE(curve.sample(101), 0.4, laxEta);
+ }
+ 
++void OutputChangesTest::testObservedBrightness_data()
++{
++    QTest::addColumn<bool>("internal");
++    QTest::addColumn<double>("expectedBrightness");
++
++    QTest::addRow("external") << false << 0.7;
++    // internal displays never go to a hardware brightness of 0
++    QTest::addRow("internal") << true << 69 / 99.0;
++}
++
++void OutputChangesTest::testObservedBrightness()
++{
++    // This test verifies that brightness changes observed by a brightness device after it was set up,
++    // like ones made with the buttons of a monitor, are applied to its output
++    QFETCH(bool, internal);
++    QFETCH(double, expectedBrightness);
++
++    const QByteArray edid = readEdid(QFINDTESTDATA("data/same serial number/edid.bin"));
++    Test::setOutputConfig({
++        Test::OutputInfo{
++            .geometry = Rect(0, 0, 1280, 1024),
++            .internal = internal,
++            .edid = edid,
++        },
++    });
++    BackendOutput *output = kwinApp()->outputBackend()->outputs().front();
++
++    auto connection = Test::Connection::setup(Test::AdditionalWaylandInterface::ExternalBrightnessV1);
++    QVERIFY(connection->externalBrightness);
++    Test::ExternalBrightnessDeviceV1 device(connection->externalBrightness->create_brightness_control());
++    device.set_internal(internal ? 1 : 0);
++    device.set_edid(QString::fromLatin1(edid.toBase64()));
++    device.set_uses_ddc_ci(internal ? 0 : 1);
++    device.set_max_brightness(100);
++    device.set_observed_brightness(50);
++    device.commit();
++    QVERIFY(connection->sync());
++    QVERIFY(output->brightnessDevice());
++
++    device.set_observed_brightness(70);
++    device.commit();
++    QVERIFY(connection->sync());
++    QCOMPARE(output->brightnessSetting(), expectedBrightness);
++}
++
+ void OutputChangesTest::testPerOutputDesktopsOutputToggle()
+ {
+     // This test verifies per-output desktops work with output hotplugging/unplugging.
+diff --git a/autotests/integration/test_helpers.cpp b/autotests/integration/test_helpers.cpp
+index 5f2b0776d5c45d8d85e4c1c78a99e06191800736..63ff59042b0c5464e968c0a20268aaa383d28621 100644
+--- a/autotests/integration/test_helpers.cpp
++++ b/autotests/integration/test_helpers.cpp
+@@ -615,6 +615,9 @@ std::unique_ptr<Connection> Connection::setup(int socket, AdditionalWaylandInter
+         if (interface == wp_single_pixel_buffer_manager_v1_interface.name) {
+             c->singlePixel = std::make_unique<WaylandClient::SinglePixelBufferManager>(*c->registry, name, version);
+         }
++        if ((flags & AdditionalWaylandInterface::ExternalBrightnessV1) && interface == kde_external_brightness_v1_interface.name) {
++            c->externalBrightness = std::make_unique<ExternalBrightnessV1>(*c->registry, name, version);
++        }
+     });
+ 
+     QSignalSpy allAnnounced(registry, &KWayland::Client::Registry::interfacesAnnounced);
+@@ -766,6 +769,7 @@ Connection::~Connection()
+     commitTiming.reset();
+     pointerWarp.reset();
+     singlePixel.reset();
++    externalBrightness.reset();
+ 
+     delete queue; // Must be destroyed last
+     queue = nullptr;
+@@ -2783,6 +2787,26 @@ AppMenuManager::~AppMenuManager()
+     release();
+ }
+ 
++ExternalBrightnessV1::ExternalBrightnessV1(::wl_registry *registry, uint32_t id, int version)
++    : QtWayland::kde_external_brightness_v1(registry, id, version)
++{
++}
++
++ExternalBrightnessV1::~ExternalBrightnessV1()
++{
++    destroy();
++}
++
++ExternalBrightnessDeviceV1::ExternalBrightnessDeviceV1(::kde_external_brightness_device_v1 *device)
++    : QtWayland::kde_external_brightness_device_v1(device)
++{
++}
++
++ExternalBrightnessDeviceV1::~ExternalBrightnessDeviceV1()
++{
++    destroy();
++}
++
+ void keyboardKeyPressed(quint32 key, quint32 time)
+ {
+     auto virtualKeyboard = static_cast<WaylandTestApplication *>(kwinApp())->virtualKeyboard();
+diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
+index 01b43bb8019fa9f8ed71cf07cbc3f1e42f7dc8ae..f299a312f6d80a9aabee1af7d1db072961c13a99 100644
+--- a/src/CMakeLists.txt
++++ b/src/CMakeLists.txt
+@@ -64,6 +64,7 @@ target_sources(kwin PRIVATE
+     client_machine.cpp
+     compositor.cpp
+     core/backendoutput.cpp
++    core/brightnessdevice.cpp
+     core/colorlut3d.cpp
+     core/colorpipeline.cpp
+     core/colorpipelinestage.cpp
+diff --git a/src/backends/virtual/virtual_output.cpp b/src/backends/virtual/virtual_output.cpp
+index 73296f1e5b8925628881c407a94dd9ba6a548c08..ebaefca98ddf57623d739947a65cfa55dffd5d89 100644
+--- a/src/backends/virtual/virtual_output.cpp
++++ b/src/backends/virtual/virtual_output.cpp
+@@ -130,6 +130,8 @@ void VirtualOutput::applyChanges(const OutputConfiguration &config)
+     }
+ 
+     next.dpmsMode = props->dpmsMode.value_or(next.dpmsMode);
++    next.brightnessSetting = props->brightness.value_or(next.brightnessSetting);
++    next.brightnessDevice = props->brightnessDevice.value_or(next.brightnessDevice);
+     next.uuid = props->uuid.value_or(next.uuid);
+ 
+     setState(next);
+diff --git a/src/core/brightnessdevice.cpp b/src/core/brightnessdevice.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..0bc6137a75fb7dea9d425fc637a60052b63f831f
+--- /dev/null
++++ b/src/core/brightnessdevice.cpp
+@@ -0,0 +1,11 @@
++/*
++    KWin - the KDE window manager
++    This file is part of the KDE project.
++
++    SPDX-FileCopyrightText: 2024 Xaver Hugl <xaver.hugl@gmail.com>
++
++    SPDX-License-Identifier: GPL-2.0-or-later
++*/
++#include "brightnessdevice.h"
++
++#include "moc_brightnessdevice.cpp"
+diff --git a/src/core/brightnessdevice.h b/src/core/brightnessdevice.h
+index 71a566634d6026b9ae20d495c3515e8bc6b78e71..95dcb75632f13abdb1e39ad083187e5e8bd3de4a 100644
+--- a/src/core/brightnessdevice.h
++++ b/src/core/brightnessdevice.h
+@@ -9,6 +9,7 @@
+ #pragma once
+ 
+ #include <QByteArray>
++#include <QObject>
+ #include <optional>
+ 
+ namespace KWin
+@@ -16,8 +17,10 @@ namespace KWin
+ 
+ class LogicalOutput;
+ 
+-class BrightnessDevice
++class BrightnessDevice : public QObject
+ {
++    Q_OBJECT
++
+ public:
+     virtual ~BrightnessDevice() = default;
+ 
+@@ -28,6 +31,9 @@ public:
+     virtual QByteArray edidBeginning() const = 0;
+     virtual bool usesDdcCi() const = 0;
+     virtual int brightnessSteps() const = 0;
++
++Q_SIGNALS:
++    void observedBrightnessChanged(BrightnessDevice *device);
+ };
+ 
+ }
+diff --git a/src/wayland/externalbrightness_v1.cpp b/src/wayland/externalbrightness_v1.cpp
+index 1cc9971b122d43ed4ce5e1a61babb21fe246af8d..b15dd4515a07f60cab5d421f250a097f675650a4 100644
+--- a/src/wayland/externalbrightness_v1.cpp
++++ b/src/wayland/externalbrightness_v1.cpp
+@@ -118,7 +118,10 @@ void ExternalBrightnessDeviceV1::kde_external_brightness_device_v1_set_max_brigh
+ 
+ void ExternalBrightnessDeviceV1::kde_external_brightness_device_v1_set_observed_brightness(Resource *resource, uint32_t value)
+ {
+-    m_observedBrightness = value;
++    if (m_observedBrightness != value) {
++        m_observedBrightness = value;
++        m_observedBrightnessChanged = true;
++    }
+ }
+ 
+ void ExternalBrightnessDeviceV1::kde_external_brightness_device_v1_commit(Resource *resource)
+@@ -128,7 +131,10 @@ void ExternalBrightnessDeviceV1::kde_external_brightness_device_v1_commit(Resour
+         if (m_global) {
+             m_global->addDevice(this);
+         }
++    } else if (m_observedBrightnessChanged) {
++        Q_EMIT observedBrightnessChanged(this);
+     }
++    m_observedBrightnessChanged = false;
+ }
+ 
+ }
+diff --git a/src/wayland/externalbrightness_v1.h b/src/wayland/externalbrightness_v1.h
+index c64196ce84bec84d86154191a3649863e5301f67..49028f9b30477ef68f5e10f9c65c46b604c919b2 100644
+--- a/src/wayland/externalbrightness_v1.h
++++ b/src/wayland/externalbrightness_v1.h
+@@ -71,6 +71,7 @@ private:
+     bool m_internal = false;
+     bool m_usesDdcCi = false;
+     bool m_done = false;
++    bool m_observedBrightnessChanged = false;
+ };
+ 
+ }
+diff --git a/src/workspace.cpp b/src/workspace.cpp
+index 2efb92cb75d06bd5576ee74c36f719475240e060..a395e5acfe51a7b11a577800b28cbfb6e4507a3b 100644
+--- a/src/workspace.cpp
++++ b/src/workspace.cpp
+@@ -1650,6 +1650,7 @@ void Workspace::assignBrightnessDevices(OutputConfiguration &outputConfig)
+     QList<BackendOutput *> candidates = m_backendOutputs;
+     const auto devices = waylandServer()->externalBrightness()->devices();
+     for (BrightnessDevice *device : devices) {
++        connect(device, &BrightnessDevice::observedBrightnessChanged, this, &Workspace::applyObservedBrightness, Qt::UniqueConnection);
+         // assign the device to the most fitting output
+         const auto it = std::ranges::find_if(candidates, [device, &outputConfig](BackendOutput *output) {
+             if (output->isInternal() != device->isInternal()) {
+@@ -1690,6 +1691,31 @@ void Workspace::assignBrightnessDevices(OutputConfiguration &outputConfig)
+     }
+ }
+ 
++void Workspace::applyObservedBrightness(BrightnessDevice *device)
++{
++    const auto outputs = kwinApp()->outputBackend()->outputs();
++    const auto it = std::ranges::find(outputs, device, &BackendOutput::brightnessDevice);
++    const std::optional<double> brightness = device->observedBrightness();
++    if (it == outputs.end() || (*it)->highDynamicRange() || !brightness) {
++        return;
++    }
++    // undo the artificial HDR headroom and dimming that DrmOutput::updateBrightness applies to the hardware brightness
++    constexpr double minLuminance = 0.04;
++    double setting = (*brightness + minLuminance) / (*it)->artificialHdrHeadroom() - minLuminance;
++    if (!device->usesDdcCi() && (*it)->currentDimming() > 0) {
++        setting /= (*it)->currentDimming();
++    }
++    setting = std::clamp(setting, 0.0, 1.0);
++    OutputConfiguration cfg;
++    const auto changeset = cfg.changeSet(*it);
++    changeset->brightness = setting;
++    changeset->currentHardwareBrightness = setting;
++    const auto result = applyOutputConfiguration(cfg);
++    if (!result) {
++        qCWarning(KWIN_CORE, "Applying observed brightness of %s failed: %s", qPrintable((*it)->name()), qPrintable(result.error().message));
++    }
++}
++
+ void Workspace::slotDesktopAdded(VirtualDesktop *desktop)
+ {
+     for (auto &[output, manager] : m_tileManagers) {
+diff --git a/src/workspace.h b/src/workspace.h
+index a92699c51c9c1a59a088b7d7e003315a3555f642..a55d16ddb99efdb5c0ab7bf5d1318309b48c7302 100644
+--- a/src/workspace.h
++++ b/src/workspace.h
+@@ -651,6 +651,7 @@ private:
+     void updateOutputConfiguration();
+     void updateOutputs();
+     void assignBrightnessDevices(OutputConfiguration &outputConfig);
++    void applyObservedBrightness(BrightnessDevice *device);
+     void updateOutputOrder();
+     void maybeUpdateDpmsState();
+     std::chrono::milliseconds dpmsAnimationTime();
+

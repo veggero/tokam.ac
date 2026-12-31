@@ -1,0 +1,509 @@
+From 816e50c27aed41cae9d2df595606990752f7a5bb Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Wed, 25 Nov 2026 21:46:18 +0000
+Subject: [PATCH] kded: Allow changing the password of EncFS and gocryptfs vaults
+
+There was no way to change a vault's password other than recreating it.
+Add a Password tab to the vault configuration dialog for the backends
+that support it, with a notice that the data itself is not re-encrypted.
+
+BUG: 445841
+---
+diff --git a/kded/CMakeLists.txt b/kded/CMakeLists.txt
+index b13dac8d6aa911cdbb7423d9708d99838c2443d4..459cc5a58b2c89f1370748bc5fb3eddf7562607f 100644
+--- a/kded/CMakeLists.txt
++++ b/kded/CMakeLists.txt
+@@ -47,6 +47,8 @@ target_sources(kded_plasmavault PRIVATE
+     ui/noticewidget.h
+     ui/offlineonlywidget.cpp
+     ui/offlineonlywidget.h
++    ui/passwordchangewidget.cpp
++    ui/passwordchangewidget.h
+     ui/passwordchooserwidget.cpp
+     ui/passwordchooserwidget.h
+     ui/vaultconfigurationdialog.cpp
+@@ -73,6 +75,7 @@ ki18n_wrap_ui(kded_plasmavault
+     ui/namechooserwidget.ui
+     ui/noticewidget.ui
+     ui/offlineonlywidget.ui
++    ui/passwordchangewidget.ui
+     ui/passwordchooserwidget.ui
+     ui/vaultconfigurationdialog.ui
+     ui/vaultcreationwizard.ui
+diff --git a/kded/engine/backend_p.cpp b/kded/engine/backend_p.cpp
+index e9ab5c0935cc9c8977442dfc6022f0f9511dc7d7..a5fbc4b366227e3586c53fbb92e71778e60d2577 100644
+--- a/kded/engine/backend_p.cpp
++++ b/kded/engine/backend_p.cpp
+@@ -36,6 +36,14 @@ Backend::Ptr Backend::instance(const QString &backend)
+                                                 /* unknown backend */ nullptr;
+ }
+ 
++FutureResult<> Backend::changePassword(const Device &device, const Vault::Payload &payload)
++{
++    Q_UNUSED(device);
++    Q_UNUSED(payload);
++
++    return errorResult(Error::BackendError, i18n("This vault does not support changing its password"));
++}
++
+ QString Backend::formatMessageLine(const QString &command, const std::pair<bool, QString> &result) const
+ {
+     const auto valid = result.first;
+diff --git a/kded/engine/backend_p.h b/kded/engine/backend_p.h
+index 0842c3cb7ff89f99f023f7bc6039cbf7dc767f20..cf83b7e24c2f788c8598e560288da21b238364ab 100644
+--- a/kded/engine/backend_p.h
++++ b/kded/engine/backend_p.h
+@@ -41,6 +41,8 @@ public:
+ 
+     virtual FutureResult<> dismantle(const Device &device, const MountPoint &mountPoint, const Vault::Payload &payload) = 0;
+ 
++    virtual FutureResult<> changePassword(const Device &device, const Vault::Payload &payload);
++
+     virtual FutureResult<> validateBackend() = 0;
+ 
+     virtual QString name() const = 0;
+diff --git a/kded/engine/backends/encfs/encfsbackend.cpp b/kded/engine/backends/encfs/encfsbackend.cpp
+index ac50aa220d1fe5a4e84b24d3b0662fb40f762963..9f962ef93b85d63c7972bcf292d9bf9bc80f0644 100644
+--- a/kded/engine/backends/encfs/encfsbackend.cpp
++++ b/kded/engine/backends/encfs/encfsbackend.cpp
+@@ -68,6 +68,31 @@ FutureResult<> EncFsBackend::mount(const Device &device, const MountPoint &mount
+     return result;
+ }
+ 
++FutureResult<> EncFsBackend::changePassword(const Device &device, const Vault::Payload &payload)
++{
++    auto process = encfsctl({
++        "autopasswd", // read the current and the new password from stdin
++        device.data(),
++    });
++
++    auto result = makeFuture(process, [](QProcess *process) {
++        if (process->exitStatus() == QProcess::NormalExit && process->exitCode() == 0) {
++            return Result<>::success();
++        }
++
++        // encfsctl uses the same exit code for every failure, a wrong current password being the usual one
++        return Result<>::error(Error::CommandError,
++                               i18n("The current password may be incorrect."),
++                               process->readAllStandardOutput(),
++                               process->readAllStandardError());
++    });
++
++    process->write(payload[KEY_PASSWORD].toString().toUtf8() + "\n");
++    process->write(payload[KEY_NEW_PASSWORD].toString().toUtf8() + "\n");
++
++    return result;
++}
++
+ FutureResult<> EncFsBackend::validateBackend()
+ {
+     using namespace AsynQt::operators;
+diff --git a/kded/engine/backends/encfs/encfsbackend.h b/kded/engine/backends/encfs/encfsbackend.h
+index 04054a309fe13f14aa0f5793de835417197078e1..456e2b9cf5aa6957e92c1a3c02b8044db8a35280 100644
+--- a/kded/engine/backends/encfs/encfsbackend.h
++++ b/kded/engine/backends/encfs/encfsbackend.h
+@@ -23,6 +23,8 @@ public:
+ 
+     FutureResult<> validateBackend() override;
+ 
++    FutureResult<> changePassword(const Device &device, const Vault::Payload &payload) override;
++
+     QString name() const override
+     {
+         return QStringLiteral("encfs");
+diff --git a/kded/engine/backends/gocryptfs/gocryptfsbackend.cpp b/kded/engine/backends/gocryptfs/gocryptfsbackend.cpp
+index 52a793e1003643f052bbfa6a01a488b1c75f8d47..f5a61720744590c678b5c3643278b1f8a2222927 100644
+--- a/kded/engine/backends/gocryptfs/gocryptfsbackend.cpp
++++ b/kded/engine/backends/gocryptfs/gocryptfsbackend.cpp
+@@ -138,6 +138,40 @@ FutureResult<> GocryptfsBackend::mount(const Device &device, const MountPoint &m
+     }
+ }
+ 
++FutureResult<> GocryptfsBackend::changePassword(const Device &device, const Vault::Payload &payload)
++{
++    auto passwdProcess = process("gocryptfs", {"-passwd", device.data()}, {});
++
++    auto result = makeFuture(passwdProcess, [](QProcess *process) {
++        auto const exitCode = static_cast<ExitCode>(process->exitCode());
++
++        switch (exitCode) {
++        case ExitCode::Success:
++            return Result<>::success();
++
++        case ExitCode::WrongPassword:
++            return Result<>::error(Error::BackendError, i18n("The current password is incorrect."));
++
++        case ExitCode::CannotWriteConfig:
++            return Result<>::error(Error::BackendError, i18n("Cannot write gocryptfs.conf inside cipher directory, check your permissions."));
++
++        default:
++            return Result<>::error(Error::CommandError,
++                                   i18n("Unable to perform the operation (error code %1).", QString::number((int)exitCode)),
++                                   process->readAllStandardOutput(),
++                                   process->readAllStandardError());
++        }
++    });
++
++    // Write the current password, then the new one twice (insert and confirm)
++    passwdProcess->write(payload[KEY_PASSWORD].toString().toUtf8() + "\n");
++    for (int i = 0; i < 2; ++i) {
++        passwdProcess->write(payload[KEY_NEW_PASSWORD].toString().toUtf8() + "\n");
++    }
++
++    return result;
++}
++
+ FutureResult<> GocryptfsBackend::validateBackend()
+ {
+     using namespace AsynQt::operators;
+diff --git a/kded/engine/backends/gocryptfs/gocryptfsbackend.h b/kded/engine/backends/gocryptfs/gocryptfsbackend.h
+index 2e8f8b74a65d4e8fb81e38b9f08ca231fc693820..72748b4a3f76085fc3cd7262ed6020eebe96cba8 100644
+--- a/kded/engine/backends/gocryptfs/gocryptfsbackend.h
++++ b/kded/engine/backends/gocryptfs/gocryptfsbackend.h
+@@ -23,6 +23,8 @@ public:
+ 
+     FutureResult<> validateBackend() override;
+ 
++    FutureResult<> changePassword(const Device &device, const Vault::Payload &payload) override;
++
+     QString name() const override
+     {
+         return QStringLiteral("gocryptfs");
+diff --git a/kded/engine/vault.cpp b/kded/engine/vault.cpp
+index da5377eb8c7c7c9e4bb825139b0cca48585342d4..7c21307717bf3301407a5655f6d90a795d67034e 100644
+--- a/kded/engine/vault.cpp
++++ b/kded/engine/vault.cpp
+@@ -654,7 +654,20 @@ FutureResult<> Vault::dismantle(const Payload &payload)
+                         d->data->backend->dismantle(d->device, d->data->mountPoint, payload));
+ }
+ 
++FutureResult<> Vault::changePassword(const Payload &payload)
++{
++    // We can not change the password of something that has not been
++    // registered with us before
++    if (!d->data) {
++        return errorResult(Error::BackendError, i18n("The vault is unknown; cannot change its password."));
++    }
+ 
++    if (isOpened()) {
++        return errorResult(Error::BackendError, i18n("The vault needs to be locked to change its password."));
++    }
++
++    return d->data->backend->changePassword(d->device, payload);
++}
+ 
+ VaultInfo::Status Vault::status() const
+ {
+diff --git a/kded/engine/vault.h b/kded/engine/vault.h
+index 6c7a746bac8eb4070599aac1b24fd1c3013f3786..f32d127ee3d982752dd31d90a32825e4c6d5fe87 100644
+--- a/kded/engine/vault.h
++++ b/kded/engine/vault.h
+@@ -24,6 +24,7 @@ namespace PlasmaVault
+ #define KEY_NAME "vault-name"
+ #define KEY_BACKEND "vault-backend"
+ #define KEY_PASSWORD "vault-password"
++#define KEY_NEW_PASSWORD "vault-new-password"
+ #define KEY_DEVICE "vault-device"
+ #define KEY_MOUNT_POINT "vault-mount-point"
+ 
+@@ -69,6 +70,8 @@ public:
+ 
+     FutureResult<> dismantle(const Payload &payload);
+ 
++    FutureResult<> changePassword(const Payload &payload);
++
+     VaultInfo info() const;
+ 
+     // TODO: Replace this with shared_ptr and enable_shared_from_this?
+diff --git a/kded/ui/passwordchangewidget.cpp b/kded/ui/passwordchangewidget.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..ab5e58a235ec2b5c82b60adb0be2eddd664c9fce
+--- /dev/null
++++ b/kded/ui/passwordchangewidget.cpp
+@@ -0,0 +1,63 @@
++/*
++ *   SPDX-FileCopyrightText: 2026 Niccolò Venerandi <niccolo@venerandi.com>
++ *
++ *   SPDX-License-Identifier: GPL-2.0-only OR GPL-3.0-only OR LicenseRef-KDE-Accepted-GPL
++ */
++
++#include "passwordchangewidget.h"
++
++#include "ui_passwordchangewidget.h"
++
++#include <QFormLayout>
++
++class PasswordChangeWidget::Private
++{
++public:
++    Ui::PasswordChangeWidget ui;
++};
++
++PasswordChangeWidget::PasswordChangeWidget()
++    : DialogDsl::DialogModule(true)
++    , d(new Private())
++{
++    d->ui.setupUi(this);
++
++    // Share KNewPasswordWidget's form so all three password fields line up
++    d->ui.editNewPassword->layout()->setContentsMargins({});
++    if (auto form = d->ui.editNewPassword->findChild<QFormLayout *>()) {
++        form->insertRow(0, d->ui.labelCurrentPassword, d->ui.editCurrentPassword);
++    }
++
++    const auto updateIsValid = [this] {
++        const bool hasCurrentPassword = !d->ui.editCurrentPassword->password().isEmpty();
++        const bool hasNewPassword = !d->ui.editNewPassword->password().isEmpty();
++        const auto status = d->ui.editNewPassword->passwordStatus();
++
++        if (hasNewPassword) {
++            setIsValid(hasCurrentPassword && (status == KNewPasswordWidget::StrongPassword || status == KNewPasswordWidget::WeakPassword));
++        } else {
++            // Leaving everything empty keeps the current password
++            setIsValid(!hasCurrentPassword && status != KNewPasswordWidget::PasswordNotVerified);
++        }
++    };
++
++    connect(d->ui.editCurrentPassword, &KPasswordLineEdit::passwordChanged, this, updateIsValid);
++    connect(d->ui.editNewPassword, &KNewPasswordWidget::passwordStatusChanged, this, updateIsValid);
++}
++
++PasswordChangeWidget::~PasswordChangeWidget()
++{
++}
++
++PlasmaVault::Vault::Payload PasswordChangeWidget::fields() const
++{
++    const auto newPassword = d->ui.editNewPassword->password();
++
++    if (newPassword.isEmpty()) {
++        return {};
++    }
++
++    return {{KEY_PASSWORD, d->ui.editCurrentPassword->password()}, {KEY_NEW_PASSWORD, newPassword}};
++}
++
++#include "moc_passwordchangewidget.cpp"
+diff --git a/kded/ui/passwordchangewidget.h b/kded/ui/passwordchangewidget.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..ae825f6620eeb7a85491aca23616b81aef4b2797
+--- /dev/null
++++ b/kded/ui/passwordchangewidget.h
+@@ -0,0 +1,34 @@
++/*
++ *   SPDX-FileCopyrightText: 2026 Niccolò Venerandi <niccolo@venerandi.com>
++ *
++ *   SPDX-License-Identifier: GPL-2.0-only OR GPL-3.0-only OR LicenseRef-KDE-Accepted-GPL
++ */
++
++#ifndef PLASMAVAULT_KDED_UI_PASSWORD_CHANGE_WIDGET_H
++#define PLASMAVAULT_KDED_UI_PASSWORD_CHANGE_WIDGET_H
++
++#include "dialogdsl.h"
++
++class PasswordChangeWidget : public DialogDsl::DialogModule
++{
++    Q_OBJECT
++
++public:
++    PasswordChangeWidget();
++    ~PasswordChangeWidget() override;
++
++    PlasmaVault::Vault::Payload fields() const override;
++
++private:
++    class Private;
++    QScopedPointer<Private> d;
++};
++
++inline DialogDsl::ModuleFactory passwordChange()
++{
++    return [=] {
++        return new PasswordChangeWidget();
++    };
++}
++
++#endif // include guard
+diff --git a/kded/ui/passwordchangewidget.ui b/kded/ui/passwordchangewidget.ui
+new file mode 100644
+index 0000000000000000000000000000000000000000..ef2f9ba133892c2b438ef3fd857c70a20177ff0e
+--- /dev/null
++++ b/kded/ui/passwordchangewidget.ui
+@@ -0,0 +1,74 @@
++<?xml version="1.0" encoding="UTF-8"?>
++<!--
++SPDX-FileCopyrightText: 2026 Niccolò Venerandi <niccolo@venerandi.com>
++
++SPDX-License-Identifier: GPL-2.0-only OR GPL-3.0-only OR LicenseRef-KDE-Accepted-GPL
++-->
++<ui version="4.0">
++ <class>PasswordChangeWidget</class>
++ <widget class="QWidget" name="PasswordChangeWidget">
++  <property name="geometry">
++   <rect>
++    <x>0</x>
++    <y>0</y>
++    <width>653</width>
++    <height>300</height>
++   </rect>
++  </property>
++  <layout class="QVBoxLayout" name="verticalLayout">
++   <item>
++    <widget class="QLabel" name="labelNotice">
++     <property name="text">
++      <string>Changing the password does not re-encrypt the data in the vault. Anyone who has a copy of its encrypted files from before the change and knows the old password can still unlock them, as well as any files added later if they get hold of those too. If the old password has been compromised, create a new vault and move your files into it instead.</string>
++     </property>
++     <property name="wordWrap">
++      <bool>true</bool>
++     </property>
++    </widget>
++   </item>
++   <item>
++    <widget class="QLabel" name="labelCurrentPassword">
++     <property name="text">
++      <string>Current password:</string>
++     </property>
++     <property name="buddy">
++      <cstring>editCurrentPassword</cstring>
++     </property>
++    </widget>
++   </item>
++   <item>
++    <widget class="KPasswordLineEdit" name="editCurrentPassword"/>
++   </item>
++   <item>
++    <widget class="KNewPasswordWidget" name="editNewPassword"/>
++   </item>
++   <item>
++    <spacer name="verticalSpacer">
++     <property name="orientation">
++      <enum>Qt::Vertical</enum>
++     </property>
++     <property name="sizeHint" stdset="0">
++      <size>
++       <width>20</width>
++       <height>40</height>
++      </size>
++     </property>
++    </spacer>
++   </item>
++  </layout>
++ </widget>
++ <customwidgets>
++  <customwidget>
++   <class>KPasswordLineEdit</class>
++   <extends>QWidget</extends>
++   <header>kpasswordlineedit.h</header>
++  </customwidget>
++  <customwidget>
++   <class>KNewPasswordWidget</class>
++   <extends>QWidget</extends>
++   <header>knewpasswordwidget.h</header>
++  </customwidget>
++ </customwidgets>
++ <resources/>
++ <connections/>
++</ui>
+diff --git a/kded/ui/vaultconfigurationdialog.cpp b/kded/ui/vaultconfigurationdialog.cpp
+index 7f22112c91ae5ed066ad802d397c6961b6a37b83..dcfd5de5ea56d927b083b971d59c05ecf1a6c2bd 100644
+--- a/kded/ui/vaultconfigurationdialog.cpp
++++ b/kded/ui/vaultconfigurationdialog.cpp
+@@ -26,6 +26,7 @@ using namespace DialogDsl::operators;
+ #include "namechooserwidget.h"
+ #include "noticewidget.h"
+ #include "offlineonlywidget.h"
++#include "passwordchangewidget.h"
+ #include "passwordchooserwidget.h"
+ #include "vaultdeletionwidget.h"
+ 
+@@ -72,6 +73,9 @@ public:
+ 
+         // Loading the backends
+         auto modules = logic[Key(vault->backend().toLatin1())];
++        if (vault->backend() == QLatin1String("encfs") || vault->backend() == QLatin1String("gocryptfs")) {
++            modules.insert(1, i18n("Password") / step{passwordChange()});
++        }
+ 
+         Vault::Payload payload{
+             {KEY_DEVICE, QVariant(vault->device().data())},
+@@ -111,27 +115,45 @@ public:
+         ui.container->setEnabled(configurationEnabled);
+     }
+ 
+-    void saveConfiguration()
++    bool saveConfiguration()
+     {
+         Vault::Payload collectedPayload;
+-        qDebug() << "Getting the data";
+         for (const auto *module : currentModuleDialogs) {
+-            qDebug() << "Data: " << module->fields();
+             collectedPayload.insert(module->fields());
+         }
+ 
++        if (collectedPayload.contains(KEY_NEW_PASSWORD)) {
++            q->setCursor(Qt::WaitCursor);
++            q->setEnabled(false);
++            ui.message->hide();
++
++            const auto result = AsynQt::await(vault->changePassword(collectedPayload));
++
++            q->unsetCursor();
++            q->setEnabled(true);
++
++            if (!result) {
++                ui.message->setMessageType(KMessageWidget::Error);
++                ui.message->setText(i18n("Failed to change the password: %1", result.error().message()));
++                ui.message->animatedShow();
++                return false;
++            }
++        }
++
+         const auto name = collectedPayload[KEY_NAME].toString();
+         const PlasmaVault::MountPoint mountPoint(collectedPayload[KEY_MOUNT_POINT].toString());
+         const auto activities = collectedPayload[KEY_ACTIVITIES].toStringList();
+         const auto isOfflineOnly = collectedPayload[KEY_OFFLINEONLY].toBool();
+ 
+         if (name.isEmpty() || mountPoint.isEmpty())
+-            return;
++            return true;
+ 
+         vault->setName(name);
+         vault->setMountPoint(mountPoint);
+         vault->setActivities(activities);
+         vault->setIsOfflineOnly(isOfflineOnly);
++
++        return true;
+     }
+ };
+ 
+@@ -150,10 +172,13 @@ VaultConfigurationDialog::VaultConfigurationDialog(Vault *vault, QWidget *parent
+     connect(vault, &Vault::isOpenedChanged, this, [this](bool isOpened) {
+         d->setVaultOpened(isOpened);
+     });
++}
+ 
+-    connect(d->ui.buttons, &QDialogButtonBox::accepted, this, [this]() {
+-        d->saveConfiguration();
+-    });
++void VaultConfigurationDialog::accept()
++{
++    if (d->saveConfiguration()) {
++        QDialog::accept();
++    }
+ }
+ 
+ VaultConfigurationDialog::~VaultConfigurationDialog()
+diff --git a/kded/ui/vaultconfigurationdialog.h b/kded/ui/vaultconfigurationdialog.h
+index dcf7fb08b65b884e5b5397731824791f220a7ed8..b82165858f39ab642de0c6bf158e6513e1a5bc18 100644
+--- a/kded/ui/vaultconfigurationdialog.h
++++ b/kded/ui/vaultconfigurationdialog.h
+@@ -22,6 +22,8 @@ public:
+     VaultConfigurationDialog(PlasmaVault::Vault *vault, QWidget *parent = nullptr);
+     ~VaultConfigurationDialog() override;
+ 
++    void accept() override;
++
+ Q_SIGNALS:
+     void configurationChanged(PlasmaVault::Vault *vault);
+ 
+

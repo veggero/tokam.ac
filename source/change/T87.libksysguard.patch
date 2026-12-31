@@ -1,0 +1,194 @@
+From 4e9542b78a00bafdb73a3b8187dc932278101c80 Mon Sep 17 00:00:00 2001
+From: Ivan Chernovalov <rulesprog@gmail.com>
+Date: Mon, 28 Dec 2026 00:31:12 +0000
+Subject: [PATCH] processcore: Discard stale cgroup PID updates
+
+The PID reader can queue a result just before its cgroup disappears.
+The model is still alive when the callback runs, so it can call setPids()
+on a deleted group. The thread pool can also delete the runnable before
+the group tries to cancel it.
+
+Keep the callback with the group and check a weak reference on the model
+thread. A new request or removal of the group invalidates the old result.
+Use a promise to deliver the list without retaining a worker pointer.
+Remove the group's cached process list before freeing it.
+
+Follow-up to 7dc5af97d699.
+---
+diff --git a/processcore/cgroup.cpp b/processcore/cgroup.cpp
+index 953620b4583304e478a19481ed492b3029db2215..252e3525d24b88a416a49bf18005ef75f9816407 100644
+--- a/processcore/cgroup.cpp
++++ b/processcore/cgroup.cpp
+@@ -10,7 +10,8 @@
+ #include <QDebug>
+ #include <QDir>
+ #include <QFile>
+-#include <QPointer>
++#include <QFuture>
++#include <QPromise>
+ #include <QRegularExpression>
+ #include <QRegularExpressionMatch>
+ #include <QStandardPaths>
+@@ -19,6 +20,7 @@
+ 
+ #include "process.h"
+ 
++#include <memory>
+ #include <ranges>
+ 
+ using namespace KSysGuard;
+@@ -33,14 +35,14 @@ public:
+     {
+     }
+ 
+-    class ReadPidsRunnable;
++    using PidCallback = std::function<void(QList<pid_t>)>;
+ 
+     const QString processGroupId;
+     const QString appId;
+     const KService::Ptr service;
+     QList<pid_t> pids;
+ 
+-    ReadPidsRunnable *runnable = nullptr;
++    std::shared_ptr<PidCallback> pendingPids;
+ 
+     static QString appIdFromCGroup(const QString &cgroup);
+     static KService::Ptr serviceFromAppId(const QString &cgroup, const QString &appId);
+@@ -49,52 +51,6 @@ public:
+     static QString unescapeName(const QString &cgroupId);
+ };
+ 
+-class CGroupPrivate::ReadPidsRunnable : public QRunnable
+-{
+-public:
+-    ReadPidsRunnable(QObject *context, const QString &path, std::function<void(QList<pid_t>)> callback)
+-        : m_context(context)
+-        , m_path(path)
+-        , m_callback(callback)
+-    {
+-    }
+-
+-    void cancel()
+-    {
+-        m_cancelled = true;
+-    }
+-
+-    void run() override
+-    {
+-        if (m_cancelled) {
+-            return;
+-        }
+-
+-        QFile pidFile(m_path);
+-        if (!pidFile.open(QFile::ReadOnly | QIODevice::Text)) {
+-            return;
+-        }
+-        QTextStream stream(&pidFile);
+-
+-        QList<pid_t> pids;
+-        QString line = stream.readLine();
+-        while (!line.isNull()) {
+-            pids.append(line.toLong());
+-            line = stream.readLine();
+-        }
+-        // Ensure we call the callback on the thread the context object lives on.
+-        if (m_context && !m_cancelled) {
+-            QMetaObject::invokeMethod(m_context, std::bind(m_callback, pids));
+-        }
+-    }
+-
+-private:
+-    QPointer<QObject> m_context;
+-    QString m_path;
+-    std::function<void(QList<pid_t>)> m_callback;
+-    std::atomic_bool m_cancelled = false;
+-};
+-
+ class CGroupSystemInformation
+ {
+ public:
+@@ -119,12 +75,7 @@ CGroup::CGroup(const QString &id)
+ {
+ }
+ 
+-CGroup::~CGroup()
+-{
+-    if (d->runnable) {
+-        d->runnable->cancel();
+-    }
+-}
++CGroup::~CGroup() = default;
+ 
+ QString KSysGuard::CGroup::id() const
+ {
+@@ -149,14 +100,39 @@ QList<pid_t> CGroup::pids() const
+ void CGroup::setPids(const QList<pid_t> &pids)
+ {
+     d->pids = pids;
+-    d->runnable = nullptr;
++    d->pendingPids.reset();
+ }
+ 
+ void CGroup::requestPids(QObject *context, std::function<void(QList<pid_t>)> callback)
+ {
+-    QString path = cgroupSysBasePath() + d->processGroupId + QLatin1String("/cgroup.procs");
+-    d->runnable = new CGroupPrivate::ReadPidsRunnable(context, path, callback);
+-    QThreadPool::globalInstance()->start(d->runnable);
++    // A group can disappear or be refreshed again after the worker finishes
++    // but before its result reaches the model thread.
++    d->pendingPids = std::make_shared<CGroupPrivate::PidCallback>(std::move(callback));
++    QPromise<QList<pid_t>> promise;
++    promise.future().then(context, [pending = std::weak_ptr(d->pendingPids)](QList<pid_t> pids) {
++        if (auto callback = pending.lock()) {
++            (*callback)(std::move(pids));
++        }
++    });
++
++    const QString path = cgroupSysBasePath() + d->processGroupId + QLatin1String("/cgroup.procs");
++    QThreadPool::globalInstance()->start([path, promise = std::move(promise)]() mutable {
++        promise.start();
++        QFile pidFile(path);
++        if (!pidFile.open(QFile::ReadOnly | QIODevice::Text)) {
++            return;
++        }
++
++        QTextStream stream(&pidFile);
++        QList<pid_t> pids;
++        QString line = stream.readLine();
++        while (!line.isNull()) {
++            pids.append(line.toLong());
++            line = stream.readLine();
++        }
++        promise.addResult(std::move(pids));
++        promise.finish();
++    });
+ }
+ 
+ QString CGroupPrivate::unescapeName(const QString &name)
+diff --git a/processcore/cgroup.h b/processcore/cgroup.h
+index 25edef22ba735cc45cb2819cbae13c4940969138..803e42c045a7e844fe57d480e3f56c8ffa2b271d 100644
+--- a/processcore/cgroup.h
++++ b/processcore/cgroup.h
+@@ -71,7 +71,8 @@ public:
+      * Request fetching the list of processes associated with this cgroup.
+      *
+      * This is done in a separate thread. Once it has completed, \p callback is
+-     * called with the list of pids of this cgroup.
++     * called with the list of pids on the context thread. Destroying the
++     * cgroup or the context, or starting a new request, drops a pending result.
+      *
+      * It is the callers responsibility to call setPids in response.
+      *
+diff --git a/processcore/cgroup_data_model.cpp b/processcore/cgroup_data_model.cpp
+index c6f59cd6114b64d978da3712196956030c08c368..b278f84d748bd2f840ff4e23fa69cdf536ac80f6 100644
+--- a/processcore/cgroup_data_model.cpp
++++ b/processcore/cgroup_data_model.cpp
+@@ -423,6 +423,7 @@ void CGroupDataModel::update()
+         }
+         d->m_cgroupMap.remove(c->id());
+         cgroupRemoved(c);
++        d->m_processMap.remove(c);
+         delete c;
+     }
+ }
+

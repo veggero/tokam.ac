@@ -1,0 +1,598 @@
+From 0fc61d4d1e28c8bd0740d43bd792cfd3e036f4ab Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Thu, 10 Dec 2026 19:13:13 +0000
+Subject: [PATCH] plasmaquick: let a containment have an item in each of its views
+
+A panel could only be shown on several screens by cloning it, because a
+containment and its applets had a single set of items. An additional
+ContainmentView now gets items of its own, deleted with the view.
+
+CCBUG: 446654
+CCBUG: 514303
+---
+diff --git a/src/plasmaquick/appletquickitem.cpp b/src/plasmaquick/appletquickitem.cpp
+index 91a6b2921fbc3b0077cfc098e6f915cecc7034cb..8a9368270d89badad390104df00e0051511f919f 100644
+--- a/src/plasmaquick/appletquickitem.cpp
++++ b/src/plasmaquick/appletquickitem.cpp
+@@ -27,7 +27,7 @@ using namespace Qt::StringLiterals;
+ namespace PlasmaQuick
+ {
+ 
+-QHash<Plasma::Applet *, AppletQuickItem *> AppletQuickItemPrivate::s_itemsForApplet = QHash<Plasma::Applet *, AppletQuickItem *>();
++QMultiHash<Plasma::Applet *, AppletQuickItem *> AppletQuickItemPrivate::s_itemsForApplet;
+ AppletQuickItemPrivate::PreloadPolicy AppletQuickItemPrivate::s_preloadPolicy = AppletQuickItemPrivate::Uninitialized;
+ 
+ AppletQuickItemPrivate::AppletQuickItemPrivate(AppletQuickItem *item)
+@@ -55,6 +55,16 @@ AppletQuickItemPrivate::AppletQuickItemPrivate(AppletQuickItem *item)
+     }
+ }
+ 
++AppletQuickItem *AppletQuickItemPrivate::existingItem(Plasma::Applet *applet, QWindow *view)
++{
++    for (auto it = s_itemsForApplet.constFind(applet); it != s_itemsForApplet.cend() && it.key() == applet; ++it) {
++        if (it.value()->view() == view) {
++            return it.value();
++        }
++    }
++    return nullptr;
++}
++
+ int AppletQuickItemPrivate::preloadWeight() const
+ {
+     int defaultWeight;
+@@ -509,7 +519,7 @@ AppletQuickItem::AppletQuickItem(QQuickItem *parent)
+ 
+ AppletQuickItem::~AppletQuickItem()
+ {
+-    AppletQuickItemPrivate::s_itemsForApplet.remove(d->applet);
++    AppletQuickItemPrivate::s_itemsForApplet.remove(d->applet, this);
+ 
+     // Here the order is important
+     delete d->compactRepresentationItem;
+@@ -520,18 +530,22 @@ AppletQuickItem::~AppletQuickItem()
+ 
+ bool AppletQuickItem::hasItemForApplet(Plasma::Applet *applet)
+ {
+-    return AppletQuickItemPrivate::s_itemsForApplet.contains(applet);
++    return AppletQuickItemPrivate::existingItem(applet, nullptr);
+ }
+ 
+ AppletQuickItem *AppletQuickItem::itemForApplet(Plasma::Applet *applet)
++{
++    return itemForApplet(applet, nullptr);
++}
++
++AppletQuickItem *AppletQuickItem::itemForApplet(Plasma::Applet *applet, QWindow *view)
+ {
+     if (!applet) {
+         return nullptr;
+     }
+ 
+-    auto it = AppletQuickItemPrivate::s_itemsForApplet.constFind(applet);
+-    if (it != AppletQuickItemPrivate::s_itemsForApplet.constEnd()) {
+-        return it.value();
++    if (AppletQuickItem *item = AppletQuickItemPrivate::existingItem(applet, view)) {
++        return item;
+     }
+ 
+     // Don't try to create applet items when the app is closing
+@@ -553,6 +567,10 @@ AppletQuickItem *AppletQuickItem::itemForApplet(Plasma::Applet *applet)
+     QQmlEngine::setContextForObject(i18nContext, appletContext);
+ 
+     AppletQuickItem *item = qobject_cast<AppletQuickItem *>(component.beginCreate(appletContext));
++    if (item) {
++        // Known before the item initializes, so it follows the right screen from the start
++        item->d->view = view;
++    }
+ 
+     if (pc && pc->isContainment()) {
+         item = qobject_cast<ContainmentItem *>(item);
+@@ -659,6 +677,7 @@ AppletQuickItem *AppletQuickItem::itemForApplet(Plasma::Applet *applet)
+ 
+         applet->setLaunchErrorMessage(reason);
+         if (item) {
++            item->d->view = view;
+             item->setProperty("errorInformation", errorData);
+         } else {
+             // In this case the error message loaded correctly, but was not a PlasmoidItem, bail out
+@@ -668,7 +687,7 @@ AppletQuickItem *AppletQuickItem::itemForApplet(Plasma::Applet *applet)
+         }
+     }
+ 
+-    AppletQuickItemPrivate::s_itemsForApplet[applet] = item;
++    AppletQuickItemPrivate::s_itemsForApplet.insert(applet, item);
+     component.completeCreate();
+ 
+     // A normal applet has UI ready as soon as is loaded, a containment, only when also the wallpaper is loaded
+@@ -696,11 +715,17 @@ AppletQuickItem *AppletQuickItem::itemForApplet(Plasma::Applet *applet)
+         if (thisApplet == applet) {
+             // appletDelete can also be emitted by a containment for one of its children
+             delete item;
+-            AppletQuickItemPrivate::s_itemsForApplet.remove(applet);
+         }
+     });
+ 
+-    applet->setProperty("_plasmoid", QVariant::fromValue(item));
++    if (view) {
++        QObject::connect(view, &QObject::destroyed, item, [item, applet]() {
++            AppletQuickItemPrivate::s_itemsForApplet.remove(applet, item);
++            item->deleteLater();
++        });
++    } else {
++        applet->setProperty("_plasmoid", QVariant::fromValue(item));
++    }
+     return item;
+ }
+ 
+@@ -709,6 +734,11 @@ Plasma::Applet *AppletQuickItem::applet() const
+     return d->applet;
+ }
+ 
++QWindow *AppletQuickItem::view() const
++{
++    return d->view;
++}
++
+ void AppletQuickItem::init()
+ {
+     if (!d->applet) {
+diff --git a/src/plasmaquick/appletquickitem.h b/src/plasmaquick/appletquickitem.h
+index f7f825da73ea11e8667582c6decbe324cf357285..8419c6ea86b79e88c877522a2f92b5872e134d20 100644
+--- a/src/plasmaquick/appletquickitem.h
++++ b/src/plasmaquick/appletquickitem.h
+@@ -23,6 +23,8 @@
+ // We mean it.
+ //
+ 
++class QWindow;
++
+ namespace Plasma
+ {
+ class Applet;
+@@ -184,6 +186,21 @@ public:
+     static bool hasItemForApplet(Plasma::Applet *applet);
+     static AppletQuickItem *itemForApplet(Plasma::Applet *applet);
+ 
++    /*!
++     * Returns the item of \a applet in \a view, creating it if needed.
++     *
++     * An additional view, which shows a containment that another view already shows
++     * (like a panel shown on all screens), has items of its own for the containment and its
++     * applets; they are deleted with the view. With a null \a view, this is the applet's own
++     * item, the same as itemForApplet(applet).
++     */
++    static AppletQuickItem *itemForApplet(Plasma::Applet *applet, QWindow *view);
++
++    /*!
++     * Returns the additional view this item belongs to, or null for the applet's own item.
++     */
++    QWindow *view() const;
++
+ Q_SIGNALS:
+     // Property signals
+     void switchWidthChanged(int width);
+diff --git a/src/plasmaquick/appletquickitem_p.h b/src/plasmaquick/appletquickitem_p.h
+index 66a7d204ae756e7885c1108e18a3ecbc632dc736..9a882654c2fe79afb5de3700c314b27a4d5ee22d 100644
+--- a/src/plasmaquick/appletquickitem_p.h
++++ b/src/plasmaquick/appletquickitem_p.h
+@@ -87,7 +87,9 @@ public:
+ 
+     AppletQuickItem *q;
+ 
+-    static QHash<Plasma::Applet *, AppletQuickItem *> s_itemsForApplet;
++    // Every item of an applet: its own one (null view) and the ones of additional views
++    static QMultiHash<Plasma::Applet *, AppletQuickItem *> s_itemsForApplet;
++    static AppletQuickItem *existingItem(Plasma::Applet *applet, QWindow *view);
+     static PreloadPolicy s_preloadPolicy;
+     int switchWidth;
+     int switchHeight;
+@@ -107,6 +109,7 @@ public:
+     QPointer<QObject> ownLayout;
+ 
+     Plasma::Applet *applet = nullptr;
++    QPointer<QWindow> view;
+ 
+     KPackage::Package coronaPackage;
+ 
+diff --git a/src/plasmaquick/containmentview.cpp b/src/plasmaquick/containmentview.cpp
+index f79e66940be6b585df54fb1118fe359cb55b7f61..7deeb8467e7e2ad2925d5bd14caa43a679af88f8 100644
+--- a/src/plasmaquick/containmentview.cpp
++++ b/src/plasmaquick/containmentview.cpp
+@@ -47,6 +47,7 @@ public:
+     QScreen *lastScreen;
+     QPointer<Plasma::Containment> containment;
+     QPointer<ConfigView> configContainmentView;
++    bool additional = false;
+     std::shared_ptr<QQmlEngine> engine;
+     std::unique_ptr<QQmlContext> qmlContext;
+     std::unique_ptr<QQuickItem> rootObject;
+@@ -83,7 +84,7 @@ void ContainmentViewPrivate::setContainment(Plasma::Containment *cont)
+         QObject::disconnect(containment, &Plasma::Containment::configureRequested, q, &ContainmentView::showConfigurationInterface);
+         QObject::disconnect(containment, SIGNAL(destroyedChanged(bool)), q, SLOT(updateDestroyed(bool)));
+ 
+-        QObject *oldGraphicObject = AppletQuickItem::itemForApplet(containment);
++        QObject *oldGraphicObject = q->containmentItem();
+         if (auto item = qobject_cast<QQuickItem *>(oldGraphicObject)) {
+             // TODO: delete the item when needed instead of just hiding, but there are quite a lot of cornercases to manage beforehand
+             item->setVisible(false);
+@@ -128,7 +129,7 @@ void ContainmentViewPrivate::setContainment(Plasma::Containment *cont)
+         return;
+     }
+ 
+-    QQuickItem *graphicObject = AppletQuickItem::itemForApplet(containment);
++    QQuickItem *graphicObject = q->containmentItem();
+ 
+     if (graphicObject) {
+         //         qDebug() << "using as graphic containment" << graphicObject << containment.data();
+@@ -249,7 +250,7 @@ void ContainmentView::destroy()
+     QWindow::destroy();
+ 
+     // TODO: do we need a version which does not create?
+-    QQuickItem *graphicObject = AppletQuickItem::itemForApplet(d->containment);
++    QQuickItem *graphicObject = containmentItem();
+     if (auto item = qobject_cast<QQuickItem *>(graphicObject)) {
+         item->setVisible(false);
+         item->setParentItem(nullptr); // First, remove the item from the view
+@@ -272,6 +273,21 @@ Plasma::Containment *ContainmentView::containment() const
+     return d->containment;
+ }
+ 
++void ContainmentView::setAdditionalView(bool additional)
++{
++    d->additional = additional;
++}
++
++bool ContainmentView::isAdditionalView() const
++{
++    return d->additional;
++}
++
++QQuickItem *ContainmentView::containmentItem() const
++{
++    return AppletQuickItem::itemForApplet(d->containment, d->additional ? d->q : nullptr);
++}
++
+ void ContainmentView::setLocation(Plasma::Types::Location location)
+ {
+     d->containment->setLocation(location);
+diff --git a/src/plasmaquick/containmentview.h b/src/plasmaquick/containmentview.h
+index 26184b20c0ddceed4f5415f9d29dfca2b37cebaf..8cc5f28c59f98d92081421c28546421e9fe7ccd3 100644
+--- a/src/plasmaquick/containmentview.h
++++ b/src/plasmaquick/containmentview.h
+@@ -66,6 +66,19 @@ public:
+      **/
+     Plasma::Containment *containment() const;
+ 
++    /*!
++     * Whether this view shows a containment that another view already shows, like a panel
++     * shown on all screens. An additional view has items of its own for the containment and
++     * its applets, which are deleted with the view. Set it before setContainment().
++     **/
++    void setAdditionalView(bool additional);
++    bool isAdditionalView() const;
++
++    /*!
++     * Returns the item of the containment in this view, creating it if needed.
++     **/
++    QQuickItem *containmentItem() const;
++
+     /*!
+      * Returns the location of this ContainmentView
+      **/
+diff --git a/src/plasmaquick/plasmoid/containmentitem.cpp b/src/plasmaquick/plasmoid/containmentitem.cpp
+index da50ba225e08ed2dc0e10107b1d102c6b34f3127..d5d9b5772c9a43d7a3650f2c4cc7d63a627f9d23 100644
+--- a/src/plasmaquick/plasmoid/containmentitem.cpp
++++ b/src/plasmaquick/plasmoid/containmentitem.cpp
+@@ -78,7 +78,7 @@ void ContainmentItem::init()
+     }
+ 
+     for (auto *applet : m_containment->applets()) {
+-        auto appletGraphicObject = AppletQuickItem::itemForApplet(applet);
++        auto appletGraphicObject = AppletQuickItem::itemForApplet(applet, view());
+         m_plasmoidItems.append(appletGraphicObject);
+         connect(appletGraphicObject, &QObject::destroyed, this, [this, appletGraphicObject]() {
+             m_plasmoidItems.removeAll(appletGraphicObject);
+@@ -132,7 +132,7 @@ PlasmaQuick::AppletQuickItem *ContainmentItem::itemFor(Plasma::Applet *applet) c
+         return nullptr;
+     }
+     if (applet->containment() == m_containment) {
+-        return AppletQuickItem::itemForApplet(applet);
++        return AppletQuickItem::itemForApplet(applet, view());
+     } else {
+         return nullptr;
+     }
+@@ -149,7 +149,7 @@ void ContainmentItem::setAppletArgs(Plasma::Applet *applet, const QString &mimet
+         return;
+     }
+ 
+-    PlasmoidItem *plasmoidItem = qobject_cast<PlasmoidItem *>(AppletQuickItem::itemForApplet(applet));
++    PlasmoidItem *plasmoidItem = qobject_cast<PlasmoidItem *>(AppletQuickItem::itemForApplet(applet, view()));
+ 
+     if (plasmoidItem) {
+         Q_EMIT plasmoidItem->externalData(mimetype, data);
+@@ -159,9 +159,11 @@ void ContainmentItem::setAppletArgs(Plasma::Applet *applet, const QString &mimet
+ QObject *ContainmentItem::containmentItemAt(int x, int y)
+ {
+     QObject *desktop = nullptr;
+-    const auto lst = m_containment->corona()->containments();
+-    for (Plasma::Containment *c : lst) {
+-        ContainmentItem *contInterface = qobject_cast<ContainmentItem *>(AppletQuickItem::itemForApplet(c));
++    // A containment shown in more than one view has an item in each
++    const auto &items = PlasmaQuick::AppletQuickItemPrivate::s_itemsForApplet;
++    for (auto it = items.cbegin(); it != items.cend(); ++it) {
++        auto *c = qobject_cast<Plasma::Containment *>(it.key());
++        ContainmentItem *contInterface = qobject_cast<ContainmentItem *>(it.value());
+ 
+         if (contInterface && contInterface->isVisible()) {
+             QWindow *w = contInterface->window();
+@@ -182,7 +184,7 @@ QObject *ContainmentItem::containmentItemAt(int x, int y)
+ 
+ QPointF ContainmentItem::mapFromApplet(Plasma::Applet *applet, int x, int y)
+ {
+-    PlasmoidItem *appletItem = qobject_cast<PlasmoidItem *>(AppletQuickItem::itemForApplet(applet));
++    PlasmoidItem *appletItem = qobject_cast<PlasmoidItem *>(AppletQuickItem::itemForApplet(applet, view()));
+     if (!appletItem || !appletItem->window() || !window()) {
+         return QPointF();
+     }
+@@ -196,7 +198,7 @@ QPointF ContainmentItem::mapFromApplet(Plasma::Applet *applet, int x, int y)
+ 
+ QPointF ContainmentItem::mapToApplet(Plasma::Applet *applet, int x, int y)
+ {
+-    PlasmoidItem *appletItem = qobject_cast<PlasmoidItem *>(AppletQuickItem::itemForApplet(applet));
++    PlasmoidItem *appletItem = qobject_cast<PlasmoidItem *>(AppletQuickItem::itemForApplet(applet, view()));
+     if (!appletItem || !appletItem->window() || !window()) {
+         return QPointF();
+     }
+@@ -694,7 +696,7 @@ void ContainmentItem::appletAddedForward(Plasma::Applet *applet, const QRectF &g
+     if (!applet) {
+         return;
+     }
+-    PlasmoidItem *appletGraphicObject = qobject_cast<PlasmoidItem *>(AppletQuickItem::itemForApplet(applet));
++    PlasmoidItem *appletGraphicObject = qobject_cast<PlasmoidItem *>(AppletQuickItem::itemForApplet(applet, view()));
+     m_plasmoidItems.append(appletGraphicObject);
+     connect(appletGraphicObject, &QObject::destroyed, this, [this, appletGraphicObject]() {
+         m_plasmoidItems.removeAll(appletGraphicObject);
+@@ -723,10 +725,7 @@ void ContainmentItem::appletAddedForward(Plasma::Applet *applet, const QRectF &g
+ 
+ void ContainmentItem::appletRemovedForward(Plasma::Applet *applet)
+ {
+-    if (!AppletQuickItem::hasItemForApplet(applet)) {
+-        return;
+-    }
+-    PlasmoidItem *appletGraphicObject = qobject_cast<PlasmoidItem *>(AppletQuickItem::itemForApplet(applet));
++    PlasmoidItem *appletGraphicObject = qobject_cast<PlasmoidItem *>(PlasmaQuick::AppletQuickItemPrivate::existingItem(applet, view()));
+     if (appletGraphicObject) {
+         m_plasmoidItems.removeAll(appletGraphicObject);
+         if (appletGraphicObject->parentItem()) {
+
+From 969be5d1a57d11bf6be378e002440b11ff27449d Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Thu, 10 Dec 2026 19:13:14 +0000
+Subject: [PATCH] PlasmoidItem: follow the screen of its own view
+
+An applet shown on more than one screen reported the containment's
+screen, so its popups could open on the wrong one. Each item now reports
+its own view's screen, and containmentItem gives its view's containment.
+
+CCBUG: 446654
+CCBUG: 514303
+---
+diff --git a/src/plasmaquick/plasmoid/plasmoiditem.cpp b/src/plasmaquick/plasmoid/plasmoiditem.cpp
+index 93dc81051a6e95df5050bc62e708d63cc7787475..dea976583fb0966dd504eed19fe85132c88ae7a9 100644
+--- a/src/plasmaquick/plasmoid/plasmoiditem.cpp
++++ b/src/plasmaquick/plasmoid/plasmoiditem.cpp
+@@ -7,12 +7,14 @@
+ 
+ #include "plasmoiditem.h"
+ #include "appletcontext_p.h"
++#include "appletquickitem_p.h"
+ 
+ #include <QAction>
+ #include <QActionGroup>
+ #include <QDir>
+ #include <QFile>
+ #include <QIcon>
++#include <QScreen>
+ #include <QTimer>
+ 
+ #include <KConfigLoader>
+@@ -68,6 +70,17 @@ void PlasmoidItem::init()
+ 
+         connect(applet->containment()->corona(), &Plasma::Corona::availableScreenRegionChanged, this, &ContainmentItem::availableScreenRegionChanged);
+         connect(applet->containment()->corona(), &Plasma::Corona::availableScreenRectChanged, this, &ContainmentItem::availableScreenRectChanged);
++
++        // An item of an additional view is on that view's screen
++        if (QWindow *view = this->view()) {
++            connect(view, &QWindow::screenChanged, this, &PlasmoidItem::screenChanged);
++            connect(view, &QWindow::screenChanged, this, &PlasmoidItem::screenGeometryChanged);
++            connect(applet->containment()->corona(), &Plasma::Corona::screenGeometryChanged, this, [this](uint id) {
++                if (int(id) == screen()) {
++                    Q_EMIT screenGeometryChanged();
++                }
++            });
++        }
+     }
+ 
+     connect(this, &PlasmoidItem::expandedChanged, this, [this](bool expanded) {
+@@ -229,6 +242,15 @@ void PlasmoidItem::setToolTipItem(QQuickItem *toolTipItem)
+ int PlasmoidItem::screen() const
+ {
+     if (Plasma::Containment *c = applet()->containment()) {
++        // An item of an additional view is on that view's screen
++        if (QWindow *view = this->view()) {
++            for (uint id = 0; view->screen() && id < c->corona()->numScreens(); ++id) {
++                if (c->corona()->screenGeometry(id) == view->screen()->geometry()) {
++                    return id;
++                }
++            }
++            return -1;
++        }
+         return c->screen();
+     }
+ 
+@@ -240,9 +262,18 @@ QRect PlasmoidItem::screenGeometry() const
+         return QRect();
+     }
+ 
++    if (QWindow *view = this->view()) {
++        return view->screen() ? view->screen()->geometry() : QRect();
++    }
++
+     return applet()->containment()->screenGeometry().toRect();
+ }
+ 
++PlasmaQuick::AppletQuickItem *PlasmoidItem::containmentItem() const
++{
++    return applet() ? PlasmaQuick::AppletQuickItemPrivate::existingItem(applet()->containment(), view()) : nullptr;
++}
++
+ QVariantList PlasmoidItem::availableScreenRegion() const
+ {
+     QVariantList regVal;
+@@ -387,7 +418,7 @@ bool PlasmoidItem::eventFilter(QObject *watched, QEvent *event)
+                 return false;
+             }
+ 
+-            ContainmentItem *ci = qobject_cast<ContainmentItem *>(AppletQuickItem::itemForApplet(c));
++            ContainmentItem *ci = qobject_cast<ContainmentItem *>(containmentItem());
+ 
+             if (!ci) {
+                 return false;
+diff --git a/src/plasmaquick/plasmoid/plasmoiditem.h b/src/plasmaquick/plasmoid/plasmoiditem.h
+index c19dbfa40c7b4e484f36abe526301ac83c7f6202..7ca3b1db76b673bc126c9a02dd4f3284d8513f95 100644
+--- a/src/plasmaquick/plasmoid/plasmoiditem.h
++++ b/src/plasmaquick/plasmoid/plasmoiditem.h
+@@ -87,6 +87,12 @@ class PLASMAQUICK_EXPORT PlasmoidItem : public PlasmaQuick::AppletQuickItem
+      */
+     Q_PROPERTY(QRect screenGeometry READ screenGeometry NOTIFY screenGeometryChanged)
+ 
++    /*!
++     * The item of the applet's containment that this item is in. A containment shown in more
++     * than one view, like a panel shown on all screens, has an item in each.
++     */
++    Q_PROPERTY(PlasmaQuick::AppletQuickItem *containmentItem READ containmentItem CONSTANT)
++
+     /*!
+      * \qmlproperty bool PlasmoidItem::hideOnWindowDeactivate
+      * Whether the dialog should be hidden when the dialog loses focus.
+@@ -141,6 +147,7 @@ public:
+ 
+     int screen() const;
+     QRect screenGeometry() const;
++    PlasmaQuick::AppletQuickItem *containmentItem() const;
+ 
+ Q_SIGNALS:
+     /*!
+
+From 7db141fd9ba8a9b8a1be10a43b167582d12d218f Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Thu, 10 Dec 2026 19:13:14 +0000
+Subject: [PATCH] Corona: add activeScreen() and open applets there
+
+An applet shown on more than one screen opened on every screen at once
+when activated, for example with its keyboard shortcut. It now opens
+only on the screen the user is working on, given by activeScreen().
+
+CCBUG: 446654
+CCBUG: 514303
+---
+diff --git a/src/plasma/corona.cpp b/src/plasma/corona.cpp
+index 39516c3e9e8be43e8ed913a28b3de66fd0946458..94c6265477635041eb985ea0965c3ed03854451c 100644
+--- a/src/plasma/corona.cpp
++++ b/src/plasma/corona.cpp
+@@ -244,6 +244,11 @@ QRect Corona::availableScreenRect(uint id) const
+     return screenGeometry(id);
+ }
+ 
++QScreen *Corona::activeScreen() const
++{
++    return nullptr;
++}
++
+ void Corona::loadDefaultLayout()
+ {
+     // Default implementation does nothing
+diff --git a/src/plasma/corona.h b/src/plasma/corona.h
+index 9979dd375fd4c49c2d8392470e4aeea2a06e668c..20532b9b23755b0a5aec5d08d82ab9c922a33fca 100644
+--- a/src/plasma/corona.h
++++ b/src/plasma/corona.h
+@@ -14,6 +14,7 @@
+ #include <plasma/plasma_export.h>
+ 
+ class QAction;
++class QScreen;
+ 
+ namespace Plasma
+ {
+@@ -208,6 +209,15 @@ public:
+      */
+     virtual QRect availableScreenRect(uint id) const;
+ 
++    /*!
++     * Returns the screen the user is working on, or null if unknown.
++     *
++     * An applet shown on more than one screen, like on a panel shown on all screens,
++     * opens there when it is activated, for example with its keyboard shortcut.
++     * The default implementation returns null.
++     */
++    virtual QScreen *activeScreen() const;
++
+     /*!
+      * This method is useful in order to retrieve the list of available
+      * screen edges for panel type containments.
+diff --git a/src/plasmaquick/plasmoid/plasmoiditem.cpp b/src/plasmaquick/plasmoid/plasmoiditem.cpp
+index dea976583fb0966dd504eed19fe85132c88ae7a9..e79821aa022d897316c68f74f0a493dcbfb62103 100644
+--- a/src/plasmaquick/plasmoid/plasmoiditem.cpp
++++ b/src/plasmaquick/plasmoid/plasmoiditem.cpp
+@@ -105,6 +105,10 @@ void PlasmoidItem::init()
+     geometryChange(QRectF(), QRectF(x(), y(), width(), height()));
+ 
+     connect(applet, &Plasma::Applet::activated, this, [=, this]() {
++        if (!isActivationTarget()) {
++            return;
++        }
++
+         // in case the applet doesn't want to get shrunk on reactivation,
+         // we always expand it again (only in order to conform with legacy behaviour)
+         bool activate = !(isExpanded() && isActivationTogglesExpanded());
+@@ -274,6 +278,26 @@ PlasmaQuick::AppletQuickItem *PlasmoidItem::containmentItem() const
+     return applet() ? PlasmaQuick::AppletQuickItemPrivate::existingItem(applet()->containment(), view()) : nullptr;
+ }
+ 
++bool PlasmoidItem::isActivationTarget() const
++{
++    const QList<PlasmaQuick::AppletQuickItem *> items = PlasmaQuick::AppletQuickItemPrivate::s_itemsForApplet.values(applet());
++    if (items.size() < 2) {
++        return true;
++    }
++
++    // Shown on more than one screen: open on the one the user is working on
++    Plasma::Corona *corona = applet()->containment() ? applet()->containment()->corona() : nullptr;
++    if (QScreen *activeScreen = corona ? corona->activeScreen() : nullptr) {
++        for (PlasmaQuick::AppletQuickItem *item : items) {
++            if (item->isVisible() && item->window() && item->window()->screen() == activeScreen) {
++                return item == this;
++            }
++        }
++    }
++
++    return !view();
++}
++
+ QVariantList PlasmoidItem::availableScreenRegion() const
+ {
+     QVariantList regVal;
+diff --git a/src/plasmaquick/plasmoid/plasmoiditem.h b/src/plasmaquick/plasmoid/plasmoiditem.h
+index 7ca3b1db76b673bc126c9a02dd4f3284d8513f95..d3b0e1d7bbb2343e82b310cbe3e62ae850b020b1 100644
+--- a/src/plasmaquick/plasmoid/plasmoiditem.h
++++ b/src/plasmaquick/plasmoid/plasmoiditem.h
+@@ -184,6 +184,8 @@ protected:
+ 
+ private:
+     void destroyedChanged(bool destroyed);
++    // Whether this item opens when the applet is activated, of all the applet's items
++    bool isActivationTarget() const;
+ 
+     // UI-specific members ------------------
+ 
+

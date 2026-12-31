@@ -1,0 +1,171 @@
+From 3165d77f52dc3235ef98c1f79cc9e5c413886e08 Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Sat, 21 Nov 2026 13:19:06 +0000
+Subject: [PATCH] applet: show an error when the Vaults service is unavailable
+
+When the plasmavault kded module couldn't be reached, the failed D-Bus
+call was ignored and the applet claimed no vaults were set up. Track
+whether the call failed and say the service is unavailable, with retry.
+
+BUG: 446437
+---
+diff --git a/plasma/package/contents/ui/main.qml b/plasma/package/contents/ui/main.qml
+index 8afdcdca0ecf8e2b49e82a3b2465a46bea728885..892270585c7a41068e25f93fdafe2874fe64af56 100644
+--- a/plasma/package/contents/ui/main.qml
++++ b/plasma/package/contents/ui/main.qml
+@@ -32,7 +32,7 @@ PlasmoidItem {
+     Plasmoid.busy: vaultsModelActions.isBusy
+ 
+     Plasmoid.icon: {
+-        let iconName = (vaultsModelActions.hasError ? "plasmavault_error" : "plasmavault");
++        let iconName = (vaultsModelActions.hasError || !vaultsModelActions.isServiceAvailable ? "plasmavault_error" : "plasmavault");
+ 
+         if (inPanel) {
+             return iconName += "-symbolic"
+@@ -105,15 +105,31 @@ PlasmoidItem {
+ 
+                     visible: vaultsList.count === 0
+ 
+-                    iconName: "plasmavault"
+-                    text: i18nd("plasmavault-kde", "No Vaults have been set up")
++                    iconName: root.vaultsModelActions.isServiceAvailable ? "plasmavault" : "plasmavault_error"
++                    text: root.vaultsModelActions.isServiceAvailable
++                        ? i18nd("plasmavault-kde", "No Vaults have been set up")
++                        : i18nd("plasmavault-kde", "Vaults are unavailable")
++                    explanation: root.vaultsModelActions.isServiceAvailable
++                        ? ""
++                        : i18nd("plasmavault-kde", "The Plasma Vault background service is not running.")
+ 
+-                    helpfulAction: QQC2.Action {
++                    helpfulAction: root.vaultsModelActions.isServiceAvailable ? createVaultAction : retryAction
++
++                    QQC2.Action {
++                        id: createVaultAction
+                         text: createAction.text
+                         icon.name: createAction.icon.name
+ 
+                         onTriggered: source => createAction.trigger()
+                     }
++
++                    QQC2.Action {
++                        id: retryAction
++                        text: i18nd("plasmavault-kde", "Try Again")
++                        icon.name: "view-refresh-symbolic"
++
++                        onTriggered: source => root.vaultsModelActions.refresh()
++                    }
+                 }
+             }
+         }
+diff --git a/plasma/vaultsmodel.cpp b/plasma/vaultsmodel.cpp
+index 0d3199cfcb028e7b21798ef3a3078168411de99e..e5ee4de0d7686b78d98b3ac1ba1979f6a863054a 100644
+--- a/plasma/vaultsmodel.cpp
++++ b/plasma/vaultsmodel.cpp
+@@ -30,6 +30,7 @@ VaultsModel::Private::Private(VaultsModel *parent)
+         // otherwise load the data
+         if (newOwner.isEmpty()) {
+             clearData();
++            setServiceAvailable(false);
+         } else {
+             loadData();
+         }
+@@ -51,8 +52,10 @@ void VaultsModel::Private::loadData()
+     connect(watcher, &QDBusPendingCallWatcher::finished, q, [this, reply, watcher] {
+         watcher->deleteLater();
+         if (reply.isError()) {
++            setServiceAvailable(false);
+             return;
+         }
++        setServiceAvailable(true);
+         const VaultInfoList &vaultList = reply.value();
+         const int oldSize = vaultKeys.size();
+         q->beginResetModel();
+@@ -100,6 +103,16 @@ void VaultsModel::Private::clearData()
+     q->endResetModel();
+ }
+ 
++void VaultsModel::Private::setServiceAvailable(bool available)
++{
++    if (serviceAvailable == available) {
++        return;
++    }
++
++    serviceAvailable = available;
++    Q_EMIT q->isServiceAvailableChanged(available);
++}
++
+ void VaultsModel::Private::onVaultAdded(const PlasmaVault::VaultInfo &vaultInfo)
+ {
+     const auto device = vaultInfo.device;
+@@ -294,6 +307,11 @@ void VaultsModel::refresh()
+ 
+ void VaultsModel::reloadDevices()
+ {
++    if (!d->serviceAvailable) {
++        refresh();
++        return;
++    }
++
+     d->service.updateStatus();
+ }
+ 
+@@ -375,6 +393,11 @@ bool VaultsModel::hasOpenVaults() const
+     return !d->openVaults.isEmpty();
+ }
+ 
++bool VaultsModel::isServiceAvailable() const
++{
++    return d->serviceAvailable;
++}
++
+ SortedVaultsModelProxy::SortedVaultsModelProxy(QObject *parent)
+     : QSortFilterProxyModel(parent)
+     , m_source(new VaultsModel(this))
+diff --git a/plasma/vaultsmodel.h b/plasma/vaultsmodel.h
+index ddcf990c4e5266a228da064b904efee1c42d7496..e7af37e0c462d4ddc41fee57f85931cc13d835f0 100644
+--- a/plasma/vaultsmodel.h
++++ b/plasma/vaultsmodel.h
+@@ -21,6 +21,7 @@ class VaultsModel : public QAbstractListModel
+     Q_PROPERTY(bool isBusy READ isBusy NOTIFY isBusyChanged)
+     Q_PROPERTY(bool hasError READ hasError NOTIFY hasErrorChanged)
+     Q_PROPERTY(bool hasOpenVaults READ hasOpenVaults NOTIFY hasOpenVaultsChanged)
++    Q_PROPERTY(bool isServiceAvailable READ isServiceAvailable NOTIFY isServiceAvailableChanged)
+     Q_PROPERTY(int count READ rowCount NOTIFY rowCountChanged)
+ 
+ public:
+@@ -80,11 +81,13 @@ public Q_SLOTS:
+     bool isBusy() const;
+     bool hasError() const;
+     bool hasOpenVaults() const;
++    bool isServiceAvailable() const;
+ 
+ Q_SIGNALS:
+     void isBusyChanged(bool isBusy);
+     void hasErrorChanged(bool hasError);
+     void hasOpenVaultsChanged(bool hasOpenVaults);
++    void isServiceAvailableChanged(bool isServiceAvailable);
+     void rowCountChanged(int count);
+ 
+ private:
+diff --git a/plasma/vaultsmodel_p.h b/plasma/vaultsmodel_p.h
+index 335f8e0cf3d73a61928ed957eb0ed49baf51ffd9..c3652f79824e88e1172d9183cf2a4536ead11a71 100644
+--- a/plasma/vaultsmodel_p.h
++++ b/plasma/vaultsmodel_p.h
+@@ -30,6 +30,7 @@ public Q_SLOTS:
+ 
+     void loadData();
+     void clearData();
++    void setServiceAvailable(bool available);
+ 
+ public:
+     org::kde::plasmavault service;
+@@ -39,6 +40,8 @@ public:
+     QSet<QString> errorVaults;
+     QSet<QString> openVaults;
+ 
++    bool serviceAvailable = true;
++
+     VaultsModel *const q;
+ };
+ 
+

@@ -1,0 +1,182 @@
+From 19d45c8f6fd302adffec375f72a5fe954c6747a3 Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Sat, 21 Nov 2026 03:32:59 +0000
+Subject: [PATCH] applets/notes: Apply formatting to the next typed text without a selection
+
+Without a selection, the formatting buttons changed the word under the
+cursor and could not be turned off after a space or in an empty note. Now
+they set the format for the text typed next, and only change a selection.
+
+BUG: 526478
+---
+diff --git a/applets/notes/documenthandler.cpp b/applets/notes/documenthandler.cpp
+index 4fccf88d7940f24f9137b473749e706ce4a86e65..8959ef64734b9b691643cc9597fcf26d81dde977 100644
+--- a/applets/notes/documenthandler.cpp
++++ b/applets/notes/documenthandler.cpp
+@@ -38,6 +38,8 @@ DocumentHandler::DocumentHandler()
+     , m_cursorPosition(-1)
+     , m_selectionStart(0)
+     , m_selectionEnd(0)
++    , m_nextFormatPosition(-1)
++    , m_nextFormatCharacterCount(0)
+ {
+ }
+ 
+@@ -162,11 +164,33 @@ void DocumentHandler::setCursorPosition(int position)
+         return;
+     }
+ 
++    applyPendingFormat(position);
+     m_cursorPosition = position;
+ 
+     reset();
+ }
+ 
++void DocumentHandler::applyPendingFormat(int position)
++{
++    if (m_nextFormatPosition < 0 || !m_doc) {
++        return;
++    }
++
++    // Only format what was just typed at the pending position, not text the cursor moved over
++    const int inserted = m_doc->characterCount() - m_nextFormatCharacterCount;
++    if (inserted > 0 && position == m_nextFormatPosition + inserted) {
++        QTextCursor cursor(m_doc);
++        cursor.setPosition(m_nextFormatPosition);
++        cursor.setPosition(position, QTextCursor::KeepAnchor);
++        cursor.joinPreviousEditBlock();
++        cursor.mergeCharFormat(m_nextFormat);
++        cursor.endEditBlock();
++    }
++
++    m_nextFormat = QTextCharFormat();
++    m_nextFormatPosition = -1;
++}
++
+ void DocumentHandler::reset()
+ {
+     Q_EMIT fontFamilyChanged();
+@@ -199,17 +223,29 @@ QTextCharFormat DocumentHandler::currentCharFormat() const
+     QTextCursor cursor = textCursor();
+     if (cursor.hasSelection()) {
+         cursor.setPosition(cursor.selectionStart() + 1);
++        return cursor.charFormat();
+     }
+-    return cursor.charFormat();
++    QTextCharFormat format = cursor.charFormat();
++    if (m_nextFormatPosition == m_cursorPosition) {
++        format.merge(m_nextFormat);
++    }
++    return format;
+ }
+ 
+-void DocumentHandler::mergeFormatOnWordOrSelection(const QTextCharFormat &format)
++void DocumentHandler::mergeFormatOnSelectionOrNextText(const QTextCharFormat &format)
+ {
+     QTextCursor cursor = textCursor();
+-    if (!cursor.hasSelection()) {
+-        cursor.select(QTextCursor::WordUnderCursor);
++    if (cursor.hasSelection()) {
++        cursor.mergeCharFormat(format);
++        return;
+     }
+-    cursor.mergeCharFormat(format);
++    // Without a selection, the format applies to what is typed next
++    if (m_nextFormatPosition != m_cursorPosition) {
++        m_nextFormat = QTextCharFormat();
++        m_nextFormatPosition = m_cursorPosition;
++    }
++    m_nextFormat.merge(format);
++    m_nextFormatCharacterCount = m_doc ? m_doc->characterCount() : 0;
+ }
+ 
+ void DocumentHandler::setSelectionStart(int position)
+@@ -282,7 +318,7 @@ void DocumentHandler::setBold(bool arg)
+ {
+     QTextCharFormat fmt;
+     fmt.setFontWeight(arg ? QFont::Bold : QFont::Normal);
+-    mergeFormatOnWordOrSelection(fmt);
++    mergeFormatOnSelectionOrNextText(fmt);
+     Q_EMIT boldChanged();
+ }
+ 
+@@ -290,7 +326,7 @@ void DocumentHandler::setItalic(bool arg)
+ {
+     QTextCharFormat fmt;
+     fmt.setFontItalic(arg);
+-    mergeFormatOnWordOrSelection(fmt);
++    mergeFormatOnSelectionOrNextText(fmt);
+     Q_EMIT italicChanged();
+ }
+ 
+@@ -298,7 +334,7 @@ void DocumentHandler::setUnderline(bool arg)
+ {
+     QTextCharFormat fmt;
+     fmt.setFontUnderline(arg);
+-    mergeFormatOnWordOrSelection(fmt);
++    mergeFormatOnSelectionOrNextText(fmt);
+     Q_EMIT underlineChanged();
+ }
+ 
+@@ -306,7 +342,7 @@ void DocumentHandler::setStrikeOut(bool arg)
+ {
+     QTextCharFormat fmt;
+     fmt.setFontStrikeOut(arg);
+-    mergeFormatOnWordOrSelection(fmt);
++    mergeFormatOnSelectionOrNextText(fmt);
+     Q_EMIT strikeOutChanged();
+ }
+ 
+@@ -328,7 +364,7 @@ void DocumentHandler::setFontSize(int arg)
+     }
+     QTextCharFormat format;
+     format.setFontPointSize(arg);
+-    mergeFormatOnWordOrSelection(format);
++    mergeFormatOnSelectionOrNextText(format);
+     // Also set the block char format, otherwise the old block font will stay and
+     // end up taking effect if the user deletes all the text.
+     cursor.mergeBlockCharFormat(format);
+@@ -371,7 +407,7 @@ void DocumentHandler::setTextColor(const QColor &c)
+     }
+     QTextCharFormat format;
+     format.setForeground(QBrush(c));
+-    mergeFormatOnWordOrSelection(format);
++    mergeFormatOnSelectionOrNextText(format);
+     Q_EMIT textColorChanged();
+ }
+ 
+@@ -393,7 +429,7 @@ void DocumentHandler::setFontFamily(const QString &arg)
+     }
+     QTextCharFormat format;
+     format.setFontFamilies({arg});
+-    mergeFormatOnWordOrSelection(format);
++    mergeFormatOnSelectionOrNextText(format);
+     cursor.mergeBlockCharFormat(format);
+     Q_EMIT fontFamilyChanged();
+ }
+diff --git a/applets/notes/documenthandler.h b/applets/notes/documenthandler.h
+index 144f66ed4d9ed4587be189693cd26b9b21592e21..b2ef7aa7af3eee63cdc3e715a15a44cbb553314c 100644
+--- a/applets/notes/documenthandler.h
++++ b/applets/notes/documenthandler.h
+@@ -146,7 +146,8 @@ private:
+     QTextCursor textCursor() const;
+     void insertPlainText(QTextCursor &cursor, const QString &text);
+     QTextCharFormat currentCharFormat() const;
+-    void mergeFormatOnWordOrSelection(const QTextCharFormat &format);
++    void mergeFormatOnSelectionOrNextText(const QTextCharFormat &format);
++    void applyPendingFormat(int position);
+     bool autoFormatBlock(QTextCursor &cursor);
+     bool autoFormatInline(QTextCursor &cursor, QChar typed);
+ 
+@@ -157,6 +158,10 @@ private:
+     int m_selectionStart;
+     int m_selectionEnd;
+ 
++    QTextCharFormat m_nextFormat;
++    int m_nextFormatPosition;
++    int m_nextFormatCharacterCount;
++
+     QFont m_font;
+     int m_fontSize;
+     QString m_text;
+

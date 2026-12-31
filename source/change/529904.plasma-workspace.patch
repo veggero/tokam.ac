@@ -1,0 +1,73 @@
+From f59eb416b3aee1f3d1fc4bb06ad2b03d6347796f Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Wed, 09 Dec 2026 13:54:50 +0000
+Subject: [PATCH] libkmpris: don't miss player changes sent during the initial fetch
+
+PropertiesChanged was only connected after the initial fetch, so a track
+set right after a player starts, like Elisa's queued one, never showed.
+Connect it right away and queue one refresh instead of disconnecting.
+
+BUG: 529904
+---
+diff --git a/libkmpris/playercontainer.cpp b/libkmpris/playercontainer.cpp
+index aff61f9a8f01864d3148b346b09d955b4d6587db..802d36abc12c46e6b7ae40159ed139c7e2290235 100644
+--- a/libkmpris/playercontainer.cpp
++++ b/libkmpris/playercontainer.cpp
+@@ -185,6 +185,7 @@ PlayerContainer::PlayerContainer(const QString &busAddress, QObject *parent)
+ 
+     initBindings();
+ 
++    // Connect before the initial fetch, so changes sent right after the GetAll replies are not lost
+     connect(m_propsIface, &OrgFreedesktopDBusPropertiesInterface::PropertiesChanged, this, &PlayerContainer::onPropertiesChanged);
+     connect(m_playerIface, &OrgMprisMediaPlayer2PlayerInterface::Seeked, this, &PlayerContainer::onSeeked);
+ 
+@@ -717,6 +718,7 @@ void PlayerContainer::onGetPropsFinished(QDBusPendingCallWatcher *watcher)
+         qCDebug(MPRIS2) << m_dbusAddress << "does not implement" << OrgFreedesktopDBusPropertiesInterface::staticInterfaceName() << "correctly"
+                         << "Error message was" << propsReply.error().name() << propsReply.error().message();
+         m_fetchesPending = 0;
++        m_refreshQueued = false;
+         Q_EMIT initialFetchFailed(this);
+         return;
+     }
+@@ -727,10 +729,15 @@ void PlayerContainer::onGetPropsFinished(QDBusPendingCallWatcher *watcher)
+         // Check if the player follows the specification dutifully.
+         if (m_identity.isEmpty()) {
+             qCDebug(MPRIS2) << "MPRIS2 service" << objectName() << "isn't standard-compliant, ignoring";
++            m_refreshQueued = false;
+             Q_EMIT initialFetchFailed(this);
+             return;
+         }
+ 
++        if (std::exchange(m_refreshQueued, false)) {
++            QMetaObject::invokeMethod(this, &PlayerContainer::refresh, Qt::QueuedConnection);
++        }
++
+         auto reportFetchFinished = [this] {
+             Q_EMIT initialFetchFinished(this);
+         };
+@@ -777,8 +784,10 @@ void PlayerContainer::onGetPropsFinished(QDBusPendingCallWatcher *watcher)
+ void PlayerContainer::onPropertiesChanged(const QString &interfaceName, const QVariantMap &changedProperties, const QStringList &invalidatedProperties)
+ {
+     if (!invalidatedProperties.empty() || interfaceName == u"org.mpris.MediaPlayer2.TrackList") {
+-        // Don't start another fetch while one is running, or it might never finish
+-        if (m_fetchesPending == 0) {
++        // Refreshing while a fetch is pending could keep it from ever finishing, so refresh once afterwards
++        if (m_fetchesPending > 0) {
++            m_refreshQueued = true;
++        } else {
+             refresh();
+         }
+     } else if (interfaceName == u"org.mpris.MediaPlayer2.Player" || interfaceName == u"org.mpris.MediaPlayer2") [[likely]] {
+diff --git a/libkmpris/playercontainer.h b/libkmpris/playercontainer.h
+index d3686fddfd34cbaa3d6d58e1a559d1211bbc8a20..33898d8fad184e1873a36a03eb9226f664884057 100644
+--- a/libkmpris/playercontainer.h
++++ b/libkmpris/playercontainer.h
+@@ -324,6 +324,7 @@ private:
+     void updateFromService(const KService::Ptr &service);
+ 
+     int m_fetchesPending = 0;
++    bool m_refreshQueued = false;
+     QString m_dbusAddress;
+     OrgFreedesktopDBusPropertiesInterface *m_propsIface = nullptr;
+     OrgMprisMediaPlayer2PlayerInterface *m_playerIface = nullptr;
+

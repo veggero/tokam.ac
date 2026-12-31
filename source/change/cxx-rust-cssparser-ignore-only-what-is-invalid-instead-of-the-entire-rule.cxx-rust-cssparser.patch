@@ -1,0 +1,173 @@
+From 28387829f005135bf790585d55bf8dd111373f7b Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Tue, 22 Dec 2026 10:35:20 +0000
+Subject: [PATCH] Ignore only what is invalid instead of the entire rule
+
+A single declaration with an error, or an error in a nested rule, removed the
+rule that contains it with everything else in it. CSS says that only the
+declaration should be ignored. All of the errors in a rule are reported now, not
+just the first one.
+---
+diff --git a/rust/src/details/rulesparser.rs b/rust/src/details/rulesparser.rs
+index 4326da6dae02fbb385ea50ebb30e92022172a446..eea5cd0e43e808e77d2e301a342207dc4f6dbb3f 100644
+--- a/rust/src/details/rulesparser.rs
++++ b/rust/src/details/rulesparser.rs
+@@ -20,6 +20,8 @@ pub struct ParsedRule {
+     pub selectors: Vec<Selector>,
+     pub properties: Vec<Property>,
+     pub nested_rules: Vec<Self>,
++    /// What is wrong in this rule and the ones inside of it.
++    pub errors: Vec<ParseError>,
+ }
+ 
+ #[derive(Debug)]
+@@ -80,6 +82,7 @@ impl<'i, const TOP_LEVEL: bool> cssparser::QualifiedRuleParser<'i> for RulesPars
+         _location: &cssparser::ParserState,
+         parser: &mut cssparser::Parser<'i, 't>,
+     ) -> Result<Self::QualifiedRule, cssparser::ParseError<'i, Self::Error>> {
++        let file = parser.current_source_url().unwrap_or("").to_string();
+         let mut nested_parser = NestedParser {
+             definitions: self.definitions,
+         };
+@@ -91,18 +94,20 @@ impl<'i, const TOP_LEVEL: bool> cssparser::QualifiedRuleParser<'i> for RulesPars
+ 
+         let mut properties = Vec::new();
+         let mut nested = Vec::new();
++        let mut errors = Vec::new();
+         while let Some(entry) = body_parser.next() {
+-            if let Ok(entry_contents) = entry {
+-                match entry_contents {
+-                    ParseResult::Property(property) => properties.push(property),
+-                    ParseResult::Rule(rule) => nested.push(rule),
+-                    ParseResult::PropertyDefinition(definition) => {
+-                        self.definitions.add(definition);
+-                    },
+-                    ParseResult::Import(_) => return parse_error(parser, ParseErrorKind::UnsupportedAtRule, String::from("@import can only be used at top level")),
+-                }
+-            } else {
+-                return Err(entry.unwrap_err().0)
++            match entry {
++                Ok(ParseResult::Property(property)) => properties.push(property),
++                Ok(ParseResult::Rule(mut rule)) => {
++                    errors.append(&mut rule.errors);
++                    nested.push(rule);
++                },
++                Ok(ParseResult::PropertyDefinition(definition)) => {
++                    self.definitions.add(definition);
++                },
++                Ok(ParseResult::Import(_)) => unreachable!("This is only parsed at top level"),
++                // As in CSS, only what is invalid is ignored and not the entire rule.
++                Err((error, _)) => errors.push(parse_error_from_cssparser_error(&error, file.clone())),
+             }
+         }
+ 
+@@ -110,6 +115,7 @@ impl<'i, const TOP_LEVEL: bool> cssparser::QualifiedRuleParser<'i> for RulesPars
+             selectors: prelude,
+             properties,
+             nested_rules: nested,
++            errors,
+         }))
+     }
+ }
+@@ -129,6 +135,7 @@ impl<'i, const TOP_LEVEL: bool> cssparser::AtRuleParser<'i> for RulesParser<'_,
+             "property" => {
+                 return Ok(AtRulePrelude::Property(input.expect_ident()?.to_string()));
+             },
++            "import" if !TOP_LEVEL => parse_error(input, ParseErrorKind::UnsupportedAtRule, String::from("@import can only be used at top level")),
+             "import" => {
+                 let url = input.expect_url_or_string()?.to_string();
+                 return Ok(AtRulePrelude::Import(url));
+diff --git a/rust/src/stylesheet.rs b/rust/src/stylesheet.rs
+index d0127861bb37213ac6524abde5691c922b4ed79a..9345f114d2f4ef2448b10f9369ce9a80b2d60afd 100644
+--- a/rust/src/stylesheet.rs
++++ b/rust/src/stylesheet.rs
+@@ -84,7 +84,8 @@ impl StyleSheet {
+             match entry {
+                 Ok(entry_contents) => {
+                     match entry_contents {
+-                        ParseResult::Rule(rule) => {
++                        ParseResult::Rule(mut rule) => {
++                            errors.append(&mut rule.errors);
+                             let mut parsed_rules = StyleRule::from_parsed_rule(&rule, self);
+                             rules.append(&mut parsed_rules);
+                         },
+diff --git a/rust/tests/stylesheet.rs b/rust/tests/stylesheet.rs
+index 1cd5d0eb6bdb9da6f119f58cbc7f5fbf062064d0..74f9d68e96fcc0dcdb33ec8b783304ef166136f4 100644
+--- a/rust/tests/stylesheet.rs
++++ b/rust/tests/stylesheet.rs
+@@ -421,6 +421,74 @@ fn errors() {
+     assert_eq!(stylesheet.all_errors(), file_errors);
+ }
+ 
++// Only what is invalid is ignored, everything around it still works.
++#[test]
++fn error_recovery() {
++    let mut stylesheet = StyleSheet::new(PathBuf::new());
++    setup(&stylesheet);
++    let result = stylesheet.parse_string(
++        "first {
++            test: 1px;
++            test: red;
++            unknown: 1px;
++            --variable: 3foo;
++            @import \"other.css\";
++            test: blue !important;
++            test green;
++            - {
++                test: red;
++            }
++
++            nested {
++                test: rgb(1, 2);
++            }
++        }
++
++        second {
++            test: lime, red;
++            test: lime;
++        }");
++    assert!(result.is_ok());
++
++    let colors: Vec<_> = stylesheet.rules.iter().map(|rule| rule.properties.iter().map(|property| property.values.clone()).collect::<Vec<_>>()).collect();
++    assert_eq!(colors, vec![
++        vec![vec![vec![Value::from(Color::rgba(255, 0, 0, 255))]]],
++        vec![],
++        vec![vec![vec![Value::from(Color::rgba(0, 255, 0, 255))]]],
++    ]);
++
++    let errors: Vec<_> = stylesheet.errors.iter().map(|error| (error.location.line, error.location.column, error.message.as_str())).collect();
++    assert_eq!(errors, vec![
++        (2, 19, "Parsing values for property test failed: Expected <color>, got 1px"),
++        (4, 21, "No definition for property unknown"),
++        (5, 25, "Parsing values for property --variable failed: Unknown unit foo"),
++        (6, 20, "@import can only be used at top level"),
++        (7, 24, "Unexpected !"),
++        (8, 17, "Unexpected green"),
++        (9, 15, "Invalid Selectors: Empty Selector"),
++        (14, 27, "Parsing values for property test failed: The arguments are neither those of a color nor start with from"),
++        (19, 23, "Parsing values for property test failed: Unexpected comma"),
++    ]);
++}
++
++// Everything up to the end is part of what was not closed.
++#[test]
++fn unclosed() {
++    for (input, message) in [
++        ("example { test: red; test: rgb(1, 2; } other { test: red; }", "Parsing values for property test failed: The arguments are neither those of a color nor start with from"),
++        ("example { test: red; test: (red; } other { test: red; }", "Parsing values for property test failed: Unexpected ("),
++        ("example { test: red; test: 'red; } other { test: red; }", "Parsing values for property test failed: Expected <color>, got red; } other { test: red; }"),
++    ] {
++        let mut stylesheet = StyleSheet::new(PathBuf::new());
++        setup(&stylesheet);
++        stylesheet.parse_string(input).unwrap();
++
++        assert_eq!(stylesheet.rules.len(), 1);
++        assert_eq!(stylesheet.rules[0].properties.len(), 1);
++        assert_eq!(stylesheet.errors.iter().map(|error| error.message.as_str()).collect::<Vec<_>>(), vec![message]);
++    }
++}
++
+ #[test]
+ fn urls_in_functions() {
+     let mut stylesheet = StyleSheet::new(PathBuf::from("/path/style.css"));
+

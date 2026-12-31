@@ -1,0 +1,300 @@
+From e86278422c025cef2abeebda43f98b2d23b75c11 Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Sat, 21 Nov 2026 19:12:14 +0000
+Subject: [PATCH] applets/devicenotifier: show data left to write and time left when removing
+
+When removing a device took longer than a second, the widget only said
+files were still being transferred. While unmounting, it now reads how
+much data is still waiting to be written and shows it with an estimate.
+
+BUG: 519938
+---
+diff --git a/applets/devicenotifier/devicecontrol.cpp b/applets/devicenotifier/devicecontrol.cpp
+index 890c5d346c96f035baa6fe383017e3781e89133f..c8bf015bd24da59198ef2a45b6972c9d08558320 100644
+--- a/applets/devicenotifier/devicecontrol.cpp
++++ b/applets/devicenotifier/devicecontrol.cpp
+@@ -122,6 +122,14 @@ QVariant DeviceControl::data(const QModelIndex &index, int role) const
+     case Actions: {
+         return deviceInfo.actionsInfo ? QVariant::fromValue(deviceInfo.actionsInfo.get()) : QVariant();
+     }
++    case PendingWriteText: {
++        const qint64 bytes = deviceInfo.stateInfo ? deviceInfo.stateInfo->pendingWriteBytes() : -1;
++        return bytes > 0 ? KFormat().formatByteSize(bytes) : QString();
++    }
++    case PendingWriteTimeText: {
++        const qint64 seconds = deviceInfo.stateInfo ? deviceInfo.stateInfo->pendingWriteSeconds() : -1;
++        return seconds > 0 ? KFormat().formatSpelloutDuration(seconds * 1000) : QString();
++    }
+     }
+ 
+     return {};
+@@ -147,6 +155,8 @@ QHash<int, QByteArray> DeviceControl::roleNames() const
+     roles[Timestamp] = "deviceTimestamp";
+     roles[Message] = "deviceMessage";
+     roles[Actions] = "deviceActions";
++    roles[PendingWriteText] = "devicePendingWriteText";
++    roles[PendingWriteTimeText] = "devicePendingWriteTimeText";
+     return roles;
+ }
+ 
+@@ -213,6 +223,7 @@ void DeviceControl::onDeviceAdded(const QString &udi)
+     endInsertRows();
+ 
+     connect(stateInfo.get(), &StateInfo::stateChanged, this, &DeviceControl::onDeviceStatusChanged);
++    connect(stateInfo.get(), &StateInfo::pendingWriteChanged, this, &DeviceControl::onDevicePendingWriteChanged);
+     connect(spaceInfo.get(), &SpaceInfo::sizeChanged, this, &DeviceControl::onDeviceSizeChanged);
+     connect(messageInfo.get(), &MessageInfo::messageChanged, this, &DeviceControl::onDeviceMessageChanged);
+ 
+@@ -394,7 +405,7 @@ void DeviceControl::onDeviceStatusChanged(const QString &udi)
+     for (int position = 0; position < m_devices.size(); ++position) {
+         if (m_devices[position].storageInfo && m_devices[position].storageInfo->device().udi() == udi) {
+             QModelIndex index = DeviceControl::index(position);
+-            Q_EMIT dataChanged(index, index, {Mounted, State, OperationResult, Emblems, IsBusy});
++            Q_EMIT dataChanged(index, index, {Mounted, State, OperationResult, Emblems, IsBusy, PendingWriteText, PendingWriteTimeText});
+ 
+             // If a deferred removal is pending and the device is no longer busy,
+             // process the removal now.
+@@ -420,4 +431,15 @@ void DeviceControl::onDeviceMessageChanged(const QString &udi)
+     qCDebug(APPLETS::DEVICENOTIFIER) << "Device Controller: Error for device : " << udi << " Fail to update. Device not exists";
+ }
+ 
++void DeviceControl::onDevicePendingWriteChanged(const QString &udi)
++{
++    for (int position = 0; position < m_devices.size(); ++position) {
++        if (m_devices[position].storageInfo && m_devices[position].storageInfo->device().udi() == udi) {
++            QModelIndex index = DeviceControl::index(position);
++            Q_EMIT dataChanged(index, index, {PendingWriteText, PendingWriteTimeText});
++            return;
++        }
++    }
++}
++
+ #include "moc_devicecontrol.cpp"
+diff --git a/applets/devicenotifier/devicecontrol.h b/applets/devicenotifier/devicecontrol.h
+index a79ed28cbc945f70b9b23acce5d3a00a3e3a3fd6..1c5674147e69d805f029735cc2ff2e035ad6a27d 100644
+--- a/applets/devicenotifier/devicecontrol.h
++++ b/applets/devicenotifier/devicecontrol.h
+@@ -39,6 +39,8 @@ public:
+         Timestamp,
+         Message,
+         Actions,
++        PendingWriteText,
++        PendingWriteTimeText,
+     };
+ 
+     Q_ENUM(DeviceModels)
+@@ -59,6 +61,7 @@ private Q_SLOTS:
+ 
+     void onDeviceSizeChanged(const QString &udi);
+     void onDeviceStatusChanged(const QString &udi);
++    void onDevicePendingWriteChanged(const QString &udi);
+     void onDeviceMessageChanged(const QString &udi);
+ 
+ private:
+diff --git a/applets/devicenotifier/qml/DeviceItem.qml b/applets/devicenotifier/qml/DeviceItem.qml
+index a7335a60039503059dd4cc8fba4638d13249867f..72c38a89c56d77228093aacb6f55bb15b1fafb70 100644
+--- a/applets/devicenotifier/qml/DeviceItem.qml
++++ b/applets/devicenotifier/qml/DeviceItem.qml
+@@ -36,6 +36,8 @@ PlasmaExtras.ExpandableListItem {
+     required property string deviceMessage
+     required property var deviceActions
+     required property var deviceEmblems
++    required property string devicePendingWriteText
++    required property string devicePendingWriteTimeText
+ 
+     property bool hasMessage: deviceItem.deviceMessage !== ""
+ 
+@@ -113,6 +115,11 @@ PlasmaExtras.ExpandableListItem {
+             return i18nc("Removing is a less technical word for Unmounting; translation should be short and mean \'Currently unmounting this device\'", "Removing…");
+         } else if (deviceItem.deviceState === StateInfo.Unmounting) {
+             // Unmounting; shown if unmount takes longer than 1 second
++            if (deviceItem.devicePendingWriteText !== "" && deviceItem.devicePendingWriteTimeText !== "") {
++                return i18nc("@info:status %1 is an amount of data, %2 is a duration", "Don't unplug yet! %1 still being transferred, about %2 left…", deviceItem.devicePendingWriteText, deviceItem.devicePendingWriteTimeText);
++            } else if (deviceItem.devicePendingWriteText !== "") {
++                return i18nc("@info:status %1 is an amount of data", "Don't unplug yet! %1 still being transferred…", deviceItem.devicePendingWriteText);
++            }
+             return i18n("Don't unplug yet! Files are still being transferred…");
+         }
+         return "";
+diff --git a/applets/devicenotifier/stateinfo.cpp b/applets/devicenotifier/stateinfo.cpp
+index 21f0242411ebe44c7a75ecd1fb521f69c0026962..263efdaf133293f5e33bb3f94d92cb4aa38f2f9c 100644
+--- a/applets/devicenotifier/stateinfo.cpp
++++ b/applets/devicenotifier/stateinfo.cpp
+@@ -8,6 +8,9 @@
+ 
+ #include "devicenotifier_debug.h"
+ 
++#include <cmath>
++
++#include <QFile>
+ #include <QTimer>
+ 
+ #include <Solid/Camera>
+@@ -22,6 +25,26 @@
+ #include <Solid/StorageDrive>
+ #include <Solid/StorageVolume>
+ 
++using namespace std::chrono_literals;
++
++// Data in the page cache that the kernel still has to write out, in bytes
++static qint64 readPendingWriteBytes()
++{
++    QFile file(QStringLiteral("/proc/meminfo"));
++    if (!file.open(QIODevice::ReadOnly | QIODevice::Text)) {
++        return -1;
++    }
++    qint64 kiloBytes = 0;
++    int found = 0;
++    for (const QByteArray &line : file.readAll().split('\n')) {
++        if (line.startsWith("Dirty:") || line.startsWith("Writeback:")) {
++            kiloBytes += line.mid(line.indexOf(':') + 1).trimmed().split(' ').value(0).toLongLong();
++            ++found;
++        }
++    }
++    return found == 2 ? kiloBytes * 1024 : -1;
++}
++
+ StateInfo::StateInfo(const std::shared_ptr<StorageInfo> &storageInfo, QObject *parent)
+     : QObject(parent)
+     , m_isBusy(false)
+@@ -35,6 +58,9 @@ StateInfo::StateInfo(const std::shared_ptr<StorageInfo> &storageInfo, QObject *p
+     , m_deviceTimeStamp(QDateTime::currentDateTimeUtc())
+     , m_storageInfo(storageInfo)
+ {
++    m_pendingWriteTimer.setInterval(1s);
++    connect(&m_pendingWriteTimer, &QTimer::timeout, this, &StateInfo::updatePendingWrite);
++
+     const Solid::Device &device = m_storageInfo->device();
+ 
+     if (device.is<Solid::OpticalDisc>()) {
+@@ -159,6 +185,48 @@ QVariant StateInfo::getOperationInfo() const
+     return m_operationInfo;
+ }
+ 
++qint64 StateInfo::pendingWriteBytes() const
++{
++    return m_pendingWriteBytes;
++}
++
++qint64 StateInfo::pendingWriteSeconds() const
++{
++    return m_pendingWriteSeconds;
++}
++
++void StateInfo::updatePendingWrite()
++{
++    const qint64 pending = readPendingWriteBytes();
++    if (pending > m_pendingWriteBaseline) {
++        m_pendingWriteBaseline = pending;
++        m_pendingWriteClock.start();
++    }
++
++    // Small amounts are mostly other devices' periodic writeback, not worth showing
++    const qint64 bytes = pending >= 1024 * 1024 ? pending : -1;
++    qint64 seconds = -1;
++    const qint64 elapsed = m_pendingWriteClock.elapsed();
++    if (bytes > 0 && elapsed >= 2000 && pending < m_pendingWriteBaseline) {
++        const double bytesPerSecond = (m_pendingWriteBaseline - pending) * 1000.0 / elapsed;
++        seconds = std::ceil(pending / bytesPerSecond);
++    }
++
++    if (bytes != m_pendingWriteBytes || seconds != m_pendingWriteSeconds) {
++        m_pendingWriteBytes = bytes;
++        m_pendingWriteSeconds = seconds;
++        Q_EMIT pendingWriteChanged(m_storageInfo->device().udi());
++    }
++}
++
++void StateInfo::stopPendingWrite()
++{
++    m_pendingWriteTimer.stop();
++    m_pendingWriteBaseline = -1;
++    m_pendingWriteBytes = -1;
++    m_pendingWriteSeconds = -1;
++}
++
+ void StateInfo::setMountingState(const QString &udi)
+ {
+     qCDebug(APPLETS::DEVICENOTIFIER) << "State Info " << udi << " : state changed to Mounting";
+@@ -188,6 +256,10 @@ void StateInfo::setUnmountingOnlyState(const QString &udi)
+     m_isUnmountOnly = true;
+     m_state = Unmounting;
+ 
++    stopPendingWrite();
++    m_pendingWriteTimer.start();
++    updatePendingWrite();
++
+     Q_EMIT stateChanged(udi);
+ }
+ 
+@@ -227,6 +299,7 @@ void StateInfo::setNotPresentState(const QString &udi)
+     // So there is no need to update it if the device was unmounted successfully.
+     if (!(m_state == UnmountDone && !m_isMounted) && m_storageInfo->device().udi() == udi) {
+         qCDebug(APPLETS::DEVICENOTIFIER) << "State Info " << udi << " : state changed to NotPresent";
++        stopPendingWrite();
+         m_isBusy = false;
+         m_wasRemovedWhileMounted = m_isMounted;
+         m_isMounted = false;
+@@ -239,6 +312,7 @@ void StateInfo::setNotPresentState(const QString &udi)
+ 
+ void StateInfo::setIdleState(Solid::ErrorType operationResult, QVariant operationInfo, const QString &udi)
+ {
++    stopPendingWrite();
+     m_isBusy = false;
+     m_operationResult = operationResult;
+     m_operationInfo = operationInfo;
+diff --git a/applets/devicenotifier/stateinfo.h b/applets/devicenotifier/stateinfo.h
+index abdc5c9b39a6ee2da39089d37d1976e6128633a7..4509a1f048dd0f4687e9f51357747f33674b99e7 100644
+--- a/applets/devicenotifier/stateinfo.h
++++ b/applets/devicenotifier/stateinfo.h
+@@ -10,6 +10,8 @@
+ #include <Solid/StorageAccess>
+ 
+ #include <QDateTime>
++#include <QElapsedTimer>
++#include <QTimer>
+ 
+ #include <qqmlintegration.h>
+ 
+@@ -70,6 +72,13 @@ public:
+     Solid::ErrorType getOperationResult() const;
+     QVariant getOperationInfo() const;
+ 
++    /**
++     * While unmounting, the amount of data still waiting to be written to disk
++     * and an estimate of how many seconds that will take, or -1 if unknown
++     */
++    qint64 pendingWriteBytes() const;
++    qint64 pendingWriteSeconds() const;
++
+ public Q_SLOTS:
+     void setNotPresentState(const QString &udi);
+ 
+@@ -89,7 +98,15 @@ Q_SIGNALS:
+      */
+     void stateChanged(const QString &udi);
+ 
++    /**
++     * Emitted when the pending write amount or its estimated time changes
++     */
++    void pendingWriteChanged(const QString &udi);
++
+ private:
++    void updatePendingWrite();
++    void stopPendingWrite();
++
+     bool m_isBusy;
+     bool m_isMounted;
+     bool m_isChecked;
+@@ -102,4 +119,10 @@ private:
+     QDateTime m_deviceTimeStamp;
+ 
+     std::shared_ptr<StorageInfo> m_storageInfo;
++
++    QTimer m_pendingWriteTimer;
++    QElapsedTimer m_pendingWriteClock;
++    qint64 m_pendingWriteBaseline = -1;
++    qint64 m_pendingWriteBytes = -1;
++    qint64 m_pendingWriteSeconds = -1;
+ };
+
