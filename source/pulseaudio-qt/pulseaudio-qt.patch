@@ -1,0 +1,362 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index a3d96d1fe9a76eb247d8b4ad5ea9e9145ee4fa86..a8a0d39620efac2fcccfb64a648752430390b769 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -1,6 +1,6 @@
+ cmake_minimum_required(VERSION 3.16)
+ 
+-set(PROJECT_VERSION 1.9.0)
++set(PROJECT_VERSION 1.10.0)
+ 
+ project(PulseAudioQt VERSION ${PROJECT_VERSION})
+ 
+diff --git a/src/card.cpp b/src/card.cpp
+index 070c343e21e5b7507dddb56dd24024f10d0a795f..6d1e712a5a799348828aceec9123caac52d63ea3 100644
+--- a/src/card.cpp
++++ b/src/card.cpp
+@@ -9,9 +9,11 @@
+ #include "debug.h"
+ 
+ #include "context.h"
++#include "device_p.h"
+ #include "indexedpulseobject_p.h"
+ #include "port_p.h"
+ #include "profile_p.h"
++#include "pulseobject_p.h"
+ 
+ #include <utility>
+ 
+@@ -115,7 +117,8 @@ void CardPrivate::update(const pa_card_info *info)
+             port = new CardPort(q);
+             m_ports << port;
+         }
+-        port->d->setInfo(*it);
++        port->Port::d->setInfo(*it);
++        port->PulseObject::d->updateProperties(*it);
+     }
+ 
+     QList<CardPort *> toDiscard;
+@@ -130,6 +133,16 @@ void CardPrivate::update(const pa_card_info *info)
+     }
+ 
+     Q_EMIT q->portsChanged();
++
++    // The name of a connected monitor comes from the card's ports
++    const auto sinks = q->sinks();
++    for (Sink *sink : sinks) {
++        sink->Device::d->updateDisplayName(q);
++    }
++    const auto sources = q->sources();
++    for (Source *source : sources) {
++        source->Device::d->updateDisplayName(q);
++    }
+ }
+ 
+ QList<Profile *> Card::profiles() const
+diff --git a/src/device.cpp b/src/device.cpp
+index 3021b81b437dc1ad625ad79c6bd3747f7bae7230..23d5a7b3efd9e10df9f22626a58cb7f59df1457b 100644
+--- a/src/device.cpp
++++ b/src/device.cpp
+@@ -7,6 +7,12 @@
+ #include "device.h"
+ #include "device_p.h"
+ 
++#include "card.h"
++#include "cardport.h"
++#include "context.h"
++
++using namespace Qt::StringLiterals;
++
+ namespace PulseAudioQt
+ {
+ Device::State Device::state() const
+@@ -19,6 +25,11 @@ QString Device::description() const
+     return d->m_description;
+ }
+ 
++QString Device::displayName() const
++{
++    return d->m_displayName;
++}
++
+ QString Device::formFactor() const
+ {
+     return d->m_formFactor;
+@@ -81,6 +92,43 @@ Device::State DevicePrivate::stateFromPaState(int value) const
+     }
+ }
+ 
++void DevicePrivate::updateDisplayName()
++{
++    const auto cards = Context::instance()->cards();
++    for (const Card *card : cards) {
++        if (card->index() == m_cardIndex) {
++            updateDisplayName(card);
++            return;
++        }
++    }
++    updateDisplayName(nullptr);
++}
++
++void DevicePrivate::updateDisplayName(const Card *card)
++{
++    QString displayName;
++
++    // Renaming a device sets its nick to the new name too; the user's name wins
++    if (card && m_activePortIndex < quint32(m_ports.size()) && m_pulseProperties.value(u"node.nick"_s).toString() != m_description) {
++        const QString portName = m_ports.at(m_activePortIndex)->name();
++        const auto cardPorts = card->ports();
++        for (const CardPort *port : cardPorts) {
++            if (port->name() == portName) {
++                displayName = port->properties().value(u"device.product.name"_s).toString();
++            }
++        }
++    }
++
++    if (displayName.isEmpty()) {
++        displayName = m_description;
++    }
++
++    if (m_displayName != displayName) {
++        m_displayName = displayName;
++        Q_EMIT q->displayNameChanged();
++    }
++}
++
+ Device::~Device()
+ {
+ }
+diff --git a/src/device.h b/src/device.h
+index 6082d6b790597ef16341a4d34274cd324a814b24..04b39b6bb8ccabbf52fe63546edb4029998fc9b6 100644
+--- a/src/device.h
++++ b/src/device.h
+@@ -25,6 +25,7 @@ class PULSEAUDIOQT_EXPORT Device : public VolumeObject
+     Q_OBJECT
+     Q_PROPERTY(State state READ state NOTIFY stateChanged)
+     Q_PROPERTY(QString description READ description NOTIFY descriptionChanged)
++    Q_PROPERTY(QString displayName READ displayName NOTIFY displayNameChanged)
+     Q_PROPERTY(QString formFactor READ formFactor NOTIFY formFactorChanged)
+     Q_PROPERTY(quint32 cardIndex READ cardIndex NOTIFY cardIndexChanged)
+     Q_PROPERTY(QList<Port *> ports READ ports NOTIFY portsChanged)
+@@ -60,6 +61,13 @@ public:
+      */
+     QString description() const;
+ 
++    /**
++     * The name to show for this device: the name of the monitor or receiver connected to its active port
++     * (e.g. over HDMI), if it reports one and the device wasn't renamed, else the description.
++     * @since 1.10
++     */
++    QString displayName() const;
++
+     /**
+      * The device's form factor.
+      * One of "internal", "speaker", "handset", "tv", "webcam", "microphone", "headset", "headphone", "hands-free", "car", "hifi", "computer", "portable".
+@@ -123,6 +131,7 @@ public:
+ Q_SIGNALS:
+     void stateChanged();
+     void descriptionChanged();
++    void displayNameChanged();
+     void formFactorChanged();
+     void cardIndexChanged();
+     void portsChanged();
+@@ -139,6 +148,7 @@ protected:
+     std::unique_ptr<class DevicePrivate> d;
+ 
+ private:
++    friend class CardPrivate;
+     friend class SinkPrivate;
+     friend class SourcePrivate;
+ };
+diff --git a/src/device_p.h b/src/device_p.h
+index 8a98ac819c20825c18f83cd473d42d3913e6e1fd..f489d2a52faf1c2f5e627f329cd3b47f356934aa 100644
+--- a/src/device_p.h
++++ b/src/device_p.h
+@@ -18,6 +18,8 @@
+ 
+ namespace PulseAudioQt
+ {
++class Card;
++
+ class DevicePrivate
+ {
+ public:
+@@ -26,6 +28,7 @@ public:
+     Device *q;
+ 
+     QString m_description;
++    QString m_displayName;
+     QString m_formFactor;
+     quint32 m_cardIndex = -1;
+     QList<Port *> m_ports;
+@@ -36,6 +39,8 @@ public:
+     bool m_virtualDevice = false;
+ 
+     Device::State stateFromPaState(int value) const;
++    void updateDisplayName();
++    void updateDisplayName(const Card *card);
+ 
+     template<typename PAInfo>
+     void updatePulseProperties(const PAInfo *info)
+@@ -55,8 +60,6 @@ public:
+     template<typename PAInfo>
+     void updateDevice(const PAInfo *info)
+     {
+-        q->VolumeObject::d->updateVolumeObject(info);
+-
+         auto qDescription = QString::fromUtf8(info->description);
+         if (m_description != qDescription) {
+             m_description = qDescription;
+@@ -116,15 +119,15 @@ public:
+         // Set active port
+         // Make sure it's -1 in the unlikely event that we don't have an active port
+         // https://bugs.kde.org/show_bug.cgi?id=496067
+-        m_activePortIndex = -1;
++        quint32 activePortIndex = -1;
+ 
+         if (info->active_port) {
+             for (Port *port : std::as_const(m_ports)) {
+                 if (QString::fromUtf8(info->active_port->name) == port->name()) {
+-                    m_activePortIndex = m_ports.indexOf(port);
++                    activePortIndex = m_ports.indexOf(port);
+                 }
+             }
+-            if (m_activePortIndex == static_cast<quint32>(-1)) {
++            if (activePortIndex == static_cast<quint32>(-1)) {
+                 qCWarning(PULSEAUDIOQT) << "Failed to find active port" << QString::fromUtf8(info->active_port->name);
+                 for (const auto &port : std::as_const(m_ports)) {
+                     qCWarning(PULSEAUDIOQT) << "Available port:" << port->name();
+@@ -133,7 +136,15 @@ public:
+         }
+ 
+         Q_EMIT q->portsChanged();
+-        Q_EMIT q->activePortIndexChanged();
++        if (activePortIndex != m_activePortIndex) {
++            m_activePortIndex = activePortIndex;
++            Q_EMIT q->activePortIndexChanged();
++        }
++
++        updateDisplayName();
++
++        // After the port, so that a mute or volume change that comes with a port change is seen on the new port
++        q->VolumeObject::d->updateVolumeObject(info);
+ 
+         Device::State infoState = stateFromPaState(info->state);
+         if (infoState != m_state) {
+diff --git a/src/port.cpp b/src/port.cpp
+index 0fff16986394103446962d908ecc704835aac77e..d8fcf4a6df4f4d36ad355a62208b6f25469305b1 100644
+--- a/src/port.cpp
++++ b/src/port.cpp
+@@ -32,4 +32,9 @@ Port::Type Port::type() const
+     return d->m_type;
+ }
+ 
++QString Port::availabilityGroup() const
++{
++    return d->m_availabilityGroup;
++}
++
+ } // PulseAudioQt
+diff --git a/src/port.h b/src/port.h
+index d6bdd99af663a5fbbbcd34eb212d2e671cb70389..36046527cfe864e80d48a619f9f83a09c8cfbb13 100644
+--- a/src/port.h
++++ b/src/port.h
+@@ -19,6 +19,7 @@ class PULSEAUDIOQT_EXPORT Port : public Profile
+ {
+     Q_OBJECT
+     Q_PROPERTY(Type type READ type NOTIFY typeChanged)
++    Q_PROPERTY(QString availabilityGroup READ availabilityGroup NOTIFY availabilityGroupChanged)
+ 
+ public:
+     ~Port() override;
+@@ -52,8 +53,19 @@ public:
+ 
+     Type type() const;
+ 
++    /**
++     * Ports that share a non-empty availability group are behind the same jack, and
++     * the server can't tell which of them is really connected when it is plugged in.
++     * @since 1.10
++     */
++    QString availabilityGroup() const;
++
+ Q_SIGNALS:
+     void typeChanged();
++    /**
++     * @since 1.10
++     */
++    void availabilityGroupChanged();
+ 
+ protected:
+     /** @private */
+diff --git a/src/port_p.h b/src/port_p.h
+index 7501c6654988e9ab8c19a25f0a83eaae58cde859..c61a44b153a59a476daa1644576a16e7b2d3b8ba 100644
+--- a/src/port_p.h
++++ b/src/port_p.h
+@@ -20,6 +20,7 @@ public:
+ 
+     Port *q;
+     Port::Type m_type = Port::Type::Unknown;
++    QString m_availabilityGroup;
+ 
+     template<typename PAInfo>
+     void setInfo(const PAInfo *info)
+@@ -38,6 +39,11 @@ public:
+ 
+ #if PA_CHECK_VERSION(14, 0, 0)
+         m_type = static_cast<Port::Type>(info->type);
++        const QString availabilityGroup = QString::fromUtf8(info->availability_group);
++        if (m_availabilityGroup != availabilityGroup) {
++            m_availabilityGroup = availabilityGroup;
++            Q_EMIT q->availabilityGroupChanged();
++        }
+ #endif
+         Q_EMIT q->typeChanged();
+ 
+diff --git a/src/server.cpp b/src/server.cpp
+index 7705c6d5de2985d91adbf74c3fe57d5023e845e0..77d1bc431e7d7a1bc9e3c1831e30107496fb43ad 100644
+--- a/src/server.cpp
++++ b/src/server.cpp
+@@ -24,9 +24,22 @@ Server::Server(Context *context)
+     Q_ASSERT(context);
+ 
+     connect(&context->d->m_sinks, &MapBaseQObject::added, this, &Server::updateDefaultDevices);
+-    connect(&context->d->m_sinks, &MapBaseQObject::removed, this, &Server::updateDefaultDevices);
+     connect(&context->d->m_sources, &MapBaseQObject::added, this, &Server::updateDefaultDevices);
+-    connect(&context->d->m_sources, &MapBaseQObject::removed, this, &Server::updateDefaultDevices);
++
++    // Drop a default device before the models start removing its row. Announcing the change in the middle of the
++    // removal makes views read the other devices at row indexes that are already out of date.
++    connect(&context->d->m_sinks, &MapBaseQObject::aboutToBeRemoved, this, [this, context](int index) {
++        if (context->d->m_sinks.objectAt(index) == d->m_defaultSink) {
++            d->m_defaultSink = nullptr;
++            Q_EMIT defaultSinkChanged(d->m_defaultSink);
++        }
++    });
++    connect(&context->d->m_sources, &MapBaseQObject::aboutToBeRemoved, this, [this, context](int index) {
++        if (context->d->m_sources.objectAt(index) == d->m_defaultSource) {
++            d->m_defaultSource = nullptr;
++            Q_EMIT defaultSourceChanged(d->m_defaultSource);
++        }
++    });
+ 
+     // WirePlumber detection works based on connected clients.
+     // Since we act on individual client changes let's compress them otherwise we may be switching state multiple times
+diff --git a/src/streamrestore.cpp b/src/streamrestore.cpp
+index f54cb56c646a888f910a42a4e880809e0287fd93..7a395fe97566b1767ca8b7f01902d3efbbfb8ee6 100644
+--- a/src/streamrestore.cpp
++++ b/src/streamrestore.cpp
+@@ -209,9 +209,10 @@ void StreamRestorePrivate::writeChanges(const pa_cvolume &volume, bool muted, co
+ 
+     // If no channel exists force one. We need one to be able to control the volume
+     // See https://bugs.kde.org/show_bug.cgi?id=407397
+-    if (info.channel_map.channels == 0) {
+-        info.channel_map.channels = 1;
+-        info.channel_map.map[0] = PA_CHANNEL_POSITION_MONO;
++    // PipeWire applies a mono entry to the first channel of a stream only, so write stereo instead
++    if (info.channel_map.channels <= 1) {
++        pa_channel_map_init_stereo(&info.channel_map);
++        pa_cvolume_set(&info.volume, info.channel_map.channels, pa_cvolume_max(&volume));
+     }
+ 
+     m_cache.valid = true;

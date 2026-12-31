@@ -1,0 +1,186 @@
+From 18b5a7880f7e67e694a9ee8d2de1a32f700b8f2f Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Tue, 22 Dec 2026 10:19:56 +0000
+Subject: [PATCH] Do not copy everything that is passed from Rust to C++
+
+cxx supports slices of Rust types, so there is no need to clone all properties
+and values into a new list just to convert each of them afterwards. Even asking
+for the type of a value made a copy of it.
+
+The fastest of 100 runs to load a large style went from 20.9 to 13.8 ms, and
+from 11.1 to 8.6 ms for the one of Breeze.
+---
+diff --git a/cpp/CssParser.cpp b/cpp/CssParser.cpp
+index 8804e224f5f79efb145f5a9b0e73da0809180442..a0dacabef32880c7d097f55c988cf39361f92fe0 100644
+--- a/cpp/CssParser.cpp
++++ b/cpp/CssParser.cpp
+@@ -123,8 +123,7 @@ void StyleSheet::Private::update()
+ {
+     rules.clear();
+     for (const auto &entry : stylesheet->rules()) {
+-        auto rule = Rule::fromRust(entry);
+-        rules.push_back(rule);
++        rules.push_back(Rule::fromRust(entry));
+     }
+ 
+     errors.clear();
+diff --git a/rust/src/ffi.rs b/rust/src/ffi.rs
+index 6d53749cf57c2b63524955d3e636d8104de4a4fd..13e1d55f5a6485a826899a6c529a5a19f8a3b92d 100644
+--- a/rust/src/ffi.rs
++++ b/rust/src/ffi.rs
+@@ -183,7 +183,7 @@ mod ffi {
+         fn to_integer(self: &Value) -> Result<i32>;
+         fn to_function_name(self: &Value) -> Result<&str>;
+         fn function_argument_count(self: &Value) -> usize;
+-        fn function_argument(self: &Value, index: usize) -> Vec<Value>;
++        fn function_argument(self: &Value, index: usize) -> &[Value];
+ 
+         type SelectorPart;
+         fn kind(self: &SelectorPart) -> SelectorKind;
+@@ -193,15 +193,15 @@ mod ffi {
+         fn attribute_value(self: &SelectorPart) -> &Value;
+ 
+         type Selector;
+-        fn parts(self: &Selector) -> Vec<SelectorPart>;
++        fn parts(self: &Selector) -> &[SelectorPart];
+ 
+         type Property;
+-        fn name(self: &Property) -> String;
+-        fn values(self: &Property) -> Vec<Value>;
++        fn name(self: &Property) -> &str;
++        fn values(self: &Property) -> &[Value];
+ 
+         type StyleRule;
+         fn selector(self: &StyleRule) -> &Selector;
+-        fn properties(self: &StyleRule) -> Vec<Property>;
++        fn properties(self: &StyleRule) -> &[Property];
+ 
+         type StyleSheet;
+         fn rules(self: &StyleSheet) -> Vec<StyleRule>;
+@@ -217,8 +217,8 @@ mod ffi {
+ 
+ macro_rules! convert_enum {
+     ($source:path, $target:path, { $($source_variant:pat => $target_variant:ident),* $(,)? }) => {
+-        impl From<$source> for $target {
+-            fn from(value: $source) -> Self {
++        impl From<&$source> for $target {
++            fn from(value: &$source) -> Self {
+                 match value {
+                     $(
+                         $source_variant => <$target>::$target_variant,
+@@ -317,7 +317,7 @@ impl From<&value::Dimension> for ffi::Dimension {
+     fn from(value: &value::Dimension) -> Self {
+         ffi::Dimension{
+             value: value.value,
+-            unit: value.unit.clone().into(),
++            unit: (&value.unit).into(),
+         }
+     }
+ }
+@@ -330,7 +330,7 @@ impl ffi::Dimension {
+ 
+ impl ffi::ModifiedColor {
+     fn operation_type(&self) -> ffi::ColorOperationType {
+-        (*self.operation.clone()).into()
++        self.operation.as_ref().into()
+     }
+ 
+     fn color_value(&self) -> Result<Box<Color>, ffi::ValueConversionError> {
+@@ -370,7 +370,7 @@ impl ffi::ModifiedColor {
+     fn relative_values(&self) -> Result<ffi::RelativeColorOperationValues, ffi::ValueConversionError> {
+         if let value::ColorOperation::Relative { space, channels } = self.operation.as_ref() {
+             Ok(ffi::RelativeColorOperationValues {
+-                space: (*space).into(),
++                space: space.into(),
+                 channels: channels.map(|channel| channel.into()),
+             })
+         } else {
+@@ -392,7 +392,7 @@ impl ffi::StyleSheetError {
+ 
+ impl value::Color {
+     fn color_type(&self) -> ffi::ColorType {
+-        self.data.clone().into()
++        (&self.data).into()
+     }
+ 
+     fn to_string(&self) -> String {
+@@ -431,7 +431,7 @@ impl value::Color {
+ 
+ impl value::Value {
+     fn value_type(&self) -> ffi::ValueType {
+-        self.data.clone().into()
++        (&self.data).into()
+     }
+ 
+     fn to_dimension(&self) -> Result<ffi::Dimension, ffi::ValueConversionError> {
+@@ -487,18 +487,18 @@ impl value::Value {
+     }
+ 
+     // cxx does not support nested lists, so these are returned one by one.
+-    fn function_argument(&self, index: usize) -> Vec<value::Value> {
++    fn function_argument(&self, index: usize) -> &[value::Value] {
+         if let value::ValueData::Function(function) = &self.data {
+-            function.arguments.get(index).cloned().unwrap_or_default()
++            function.arguments.get(index).map_or(&[], |argument| argument.as_slice())
+         } else {
+-            Vec::new()
++            &[]
+         }
+     }
+ }
+ 
+ impl SelectorPart {
+     fn kind(&self) -> ffi::SelectorKind {
+-        self.kind.into()
++        (&self.kind).into()
+     }
+ 
+     fn value(&self) -> &value::Value {
+@@ -518,8 +518,8 @@ impl SelectorPart {
+     }
+ 
+     fn attribute_operator(&self) -> ffi::AttributeOperator {
+-        if let SelectorValue::Attribute { name: _, operator, value: _ } = self.value {
+-            ffi::AttributeOperator::from(operator)
++        if let SelectorValue::Attribute { name: _, operator, value: _ } = &self.value {
++            operator.into()
+         } else {
+             ffi::AttributeOperator::None
+         }
+@@ -535,18 +535,18 @@ impl SelectorPart {
+ }
+ 
+ impl Selector {
+-    fn parts(&self) -> Vec<SelectorPart> {
+-        self.parts.clone()
++    fn parts(&self) -> &[SelectorPart] {
++        &self.parts
+     }
+ }
+ 
+ impl Property {
+-    fn name(&self) -> String {
+-        self.name.clone()
++    fn name(&self) -> &str {
++        &self.name
+     }
+ 
+-    fn values(&self) -> Vec<value::Value> {
+-        self.values.clone()
++    fn values(&self) -> &[value::Value] {
++        &self.values
+     }
+ }
+ 
+@@ -555,8 +555,8 @@ impl StyleRule {
+         &self.selector
+     }
+ 
+-    fn properties(&self) -> Vec<Property> {
+-        self.properties.clone()
++    fn properties(&self) -> &[Property] {
++        &self.properties
+     }
+ }
+ 
+

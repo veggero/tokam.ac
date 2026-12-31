@@ -1,0 +1,96 @@
+From c3d8501fe3e23c48a55ad9d0e506a2f876d1846f Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Sat, 21 Nov 2026 13:39:52 +0000
+Subject: [PATCH] applet, kded: allow deleting vaults whose encrypted folder is missing
+
+Such vaults were shown disabled, so Configure Vault and its Delete page
+were unreachable, and kded refused to delete them anyway. Keep Configure
+available for them and make deletion skip paths that no longer exist.
+
+BUG: 425043
+---
+diff --git a/kded/engine/fusebackend_p.cpp b/kded/engine/fusebackend_p.cpp
+index 77f0ec79306d63eea4eecf398690869ce44e8995..17818a0441066e08fb2d0df37ac1f44abb97f7ec 100644
+--- a/kded/engine/fusebackend_p.cpp
++++ b/kded/engine/fusebackend_p.cpp
+@@ -7,6 +7,7 @@
+ #include "fusebackend_p.h"
+ 
+ #include <QDir>
++#include <QFileInfo>
+ #include <QRegularExpression>
+ #include <QStandardPaths>
+ #include <QUrl>
+@@ -176,8 +177,19 @@ FutureResult<> FuseBackend::dismantle(const Device &device, const MountPoint &mo
+ 
+     lockMountPoint(mountPoint, false);
+ 
+-    // Removing the data and the mount point
+-    return transform(makeFuture<KJob *>(KIO::del({QUrl::fromLocalFile(device.data()), QUrl::fromLocalFile(mountPoint.data())})), [](KJob *job) {
++    // Removing the data and the mount point, if they still exist
++    QList<QUrl> urls;
++    for (const auto &path : {device.data(), mountPoint.data()}) {
++        if (QFileInfo::exists(path)) {
++            urls << QUrl::fromLocalFile(path);
++        }
++    }
++
++    if (urls.isEmpty()) {
++        return makeReadyFuture(Result<>::success());
++    }
++
++    return transform(makeFuture<KJob *>(KIO::del(urls)), [](KJob *job) {
+         job->deleteLater();
+         return job->error() == 0 ? Result<>::success() : Result<>::error(Error::DeletionError, job->errorString());
+     });
+diff --git a/kded/engine/vault.cpp b/kded/engine/vault.cpp
+index e45133584d5ba3d3bcf5efe331dee1353125db13..89382f67dab0f58177fbd289b61c0e7b8f2137c7 100644
+--- a/kded/engine/vault.cpp
++++ b/kded/engine/vault.cpp
+@@ -575,6 +575,9 @@ FutureResult<> Vault::dismantle(const Payload &payload)
+ {
+     const auto resolvedPath = [] (const QString& path) {
+         auto result = QDir(path).canonicalPath();
++        if (result.isEmpty()) {
++            result = QDir::cleanPath(path);
++        }
+         if (!result.endsWith(QLatin1Char('/'))) {
+             result += QLatin1Char('/');
+         }
+@@ -582,7 +585,6 @@ FutureResult<> Vault::dismantle(const Payload &payload)
+     };
+ 
+     const auto resolvedDevice = resolvedPath(d->device.data());
+-    const auto resolvedMount  = resolvedPath(d->data->mountPoint.data());
+ 
+     const auto devices = availableDevices();
+     const int matches = std::count_if(devices.cbegin(), devices.cend(),
+diff --git a/plasma/package/contents/ui/VaultItem.qml b/plasma/package/contents/ui/VaultItem.qml
+index a67ff86d510fd6ae77486d2dfc2e7bdbeccb50b3..b236ad9b4859381c6b86cc5f1247573615c4f7e7 100644
+--- a/plasma/package/contents/ui/VaultItem.qml
++++ b/plasma/package/contents/ui/VaultItem.qml
+@@ -38,6 +38,7 @@ PlasmaExtras.ExpandableListItem {
+     subtitle: model.message
+     subtitleCanWrap: true
+     defaultActionButtonAction: QQC2.Action {
++        enabled: root.model.isEnabled
+         icon.name: root.model.isOpened ? "lock-symbolic" : "unlock-symbolic"
+         text: root.model.isOpened ? i18nd("plasmavault-kde", "Lock Vault") : i18nd("plasmavault-kde", "Unlock and Open")
+         onTriggered: source => {
+@@ -49,7 +50,6 @@ PlasmaExtras.ExpandableListItem {
+         }
+     }
+     isBusy: Plasmoid.busy
+-    enabled: model.isEnabled
+     contextualActions: [
+         QQC2.Action {
+             enabled: root.model.isOpened
+@@ -60,6 +60,7 @@ PlasmaExtras.ExpandableListItem {
+             }
+         },
+         QQC2.Action {
++            enabled: root.model.isEnabled
+             icon.name: root.model.isOpened ? "window-close-symbolic" : "unlock-symbolic"
+             text: root.model.isOpened ? i18nd("plasmavault-kde", "Forcefully Lock Vault") : i18nd("plasmavault-kde", "Unlock Vault")
+             onTriggered: source => {
+

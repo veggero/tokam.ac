@@ -1,0 +1,140 @@
+From 249c5393225306dae9fac8d7a7a648bbc08a340e Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Thu, 24 Dec 2026 15:58:28 +0000
+Subject: [PATCH] daemon: show a notification when going to sleep fails
+
+When the system accepted a sleep request but then failed to sleep, e.g.
+because the kernel could not freeze tasks, nothing told the user. Now
+PowerDevil follows systemd's sleep service jobs and notifies on failure.
+
+BUG: 483107
+---
+diff --git a/daemon/controllers/suspendcontroller.cpp b/daemon/controllers/suspendcontroller.cpp
+index 5bb841b11a6c31d04e90597fd0152116eb657ce0..3c71ded38e4d9dfa9515e10fb46ce61d43c12663 100644
+--- a/daemon/controllers/suspendcontroller.cpp
++++ b/daemon/controllers/suspendcontroller.cpp
+@@ -16,6 +16,8 @@
+ 
+ #include <QDBusConnection>
+ #include <QDBusConnectionInterface>
++#include <QDBusMessage>
++#include <QDBusObjectPath>
+ 
+ #include <QDir>
+ #include <QFile>
+@@ -26,6 +28,7 @@ using namespace Qt::StringLiterals;
+ 
+ inline constexpr QLatin1StringView LOGIN1_SERVICE("org.freedesktop.login1");
+ inline constexpr QLatin1StringView CONSOLEKIT2_SERVICE("org.freedesktop.ConsoleKit");
++inline constexpr QLatin1StringView SYSTEMD_SERVICE("org.freedesktop.systemd1");
+ 
+ inline static const QLatin1String s_wakeupSysFsPath("/sys/class/wakeup");
+ 
+@@ -62,6 +65,19 @@ SuspendController::SuspendController()
+         connect(m_login1Interface.data(), SIGNAL(PrepareForSleep(bool)), this, SLOT(slotLogin1PrepareForSleep(bool)));
+     }
+ 
++    // logind doesn't tell whether going to sleep worked, the result of systemd's sleep service does
++    if (QDBusConnection::systemBus().interface()->isServiceRegistered(SYSTEMD_SERVICE)) {
++        QDBusConnection::systemBus().connect(SYSTEMD_SERVICE,
++                                             u"/org/freedesktop/systemd1"_s,
++                                             u"org.freedesktop.systemd1.Manager"_s,
++                                             u"JobRemoved"_s,
++                                             this,
++                                             SLOT(slotSystemdJobRemoved(uint, QDBusObjectPath, QString, QString)));
++        // systemd only sends its signals once someone subscribed
++        QDBusConnection::systemBus().asyncCall(
++            QDBusMessage::createMethodCall(SYSTEMD_SERVICE, u"/org/freedesktop/systemd1"_s, u"org.freedesktop.systemd1.Manager"_s, u"Subscribe"_s));
++    }
++
+ #ifdef Q_OS_LINUX
+     m_udevClient = new UdevQt::Client(this);
+ #endif
+@@ -120,6 +136,24 @@ void SuspendController::slotLogin1PrepareForSleep(bool active)
+     }
+ }
+ 
++void SuspendController::slotSystemdJobRemoved(uint id, const QDBusObjectPath &job, const QString &unit, const QString &result)
++{
++    Q_UNUSED(id)
++    Q_UNUSED(job)
++
++    if (result == u"done") {
++        return;
++    }
++
++    if (unit == u"systemd-suspend.service" || unit == u"systemd-hybrid-sleep.service" || unit == u"systemd-suspend-then-hibernate.service") {
++        qCWarning(POWERDEVIL) << "Going to sleep failed:" << unit << result;
++        Q_EMIT suspendFailed();
++    } else if (unit == u"systemd-hibernate.service") {
++        qCWarning(POWERDEVIL) << "Hibernating failed:" << unit << result;
++        Q_EMIT hibernateFailed();
++    }
++}
++
+ #ifdef Q_OS_LINUX
+ void SuspendController::snapshotWakeupCounts(bool active)
+ {
+diff --git a/daemon/controllers/suspendcontroller.h b/daemon/controllers/suspendcontroller.h
+index f63b8517aebe2c0bf096b2d2e8521852ebace9dc..4d46306331588498827d0da444144a9abae51414 100644
+--- a/daemon/controllers/suspendcontroller.h
++++ b/daemon/controllers/suspendcontroller.h
+@@ -68,8 +68,19 @@ Q_SIGNALS:
+      */
+     void aboutToSuspend();
+ 
++    /**
++     * This signal is emitted when the system tried to go to sleep and failed
++     */
++    void suspendFailed();
++
++    /**
++     * This signal is emitted when the system tried to hibernate and failed
++     */
++    void hibernateFailed();
++
+ private Q_SLOTS:
+     void slotLogin1PrepareForSleep(bool active);
++    void slotSystemdJobRemoved(uint id, const QDBusObjectPath &job, const QString &unit, const QString &result);
+ 
+ private:
+     SessionManagement m_sessionManagement;
+diff --git a/daemon/powerdevilcore.cpp b/daemon/powerdevilcore.cpp
+index 61cee25472ec2a989fe3caa98425d093dcb4065b..eadd239e642720c176c54b72b5498d4396e3e335 100644
+--- a/daemon/powerdevilcore.cpp
++++ b/daemon/powerdevilcore.cpp
+@@ -177,6 +177,18 @@ void Core::onControllersReady()
+ 
+     connect(PowerDevil::PolicyAgent::instance(), &PowerDevil::PolicyAgent::screenLockerActiveChanged, this, &Core::onScreenLockerActiveChanged);
+     connect(m_suspendController.get(), &SuspendController::resumeFromSuspend, this, &Core::onResumeFromSuspend);
++    connect(m_suspendController.get(), &SuspendController::suspendFailed, this, [this] {
++        emitNotification(QStringLiteral("sleepfailed"),
++                         i18nc("@title:notification", "Could not go to sleep"),
++                         i18nc("@info", "Something kept the computer from going to sleep. The system log may have more details."),
++                         QStringLiteral("system-suspend"));
++    });
++    connect(m_suspendController.get(), &SuspendController::hibernateFailed, this, [this] {
++        emitNotification(QStringLiteral("sleepfailed"),
++                         i18nc("@title:notification", "Could not hibernate"),
++                         i18nc("@info", "Something kept the computer from hibernating. The system log may have more details."),
++                         QStringLiteral("system-suspend-hibernate"));
++    });
+ 
+     // Initialize the action pool, which may also initialize profile-independent functionality
+     refreshActions();
+diff --git a/powerdevil.notifyrc b/powerdevil.notifyrc
+index 8683e6d1c8aaa5298896a72584a4b91ba0a5a13f..595617f898e624946e34f760c67e2ee355224c3e 100644
+--- a/powerdevil.notifyrc
++++ b/powerdevil.notifyrc
+@@ -1190,3 +1190,10 @@ Contexts=stdnot
+ Sound=power-unplug
+ Action=Sound
+ IconName=battery-low
++
++[Event/sleepfailed]
++Name=Sleep failed
++Comment=The system could not go to sleep or hibernate
++Contexts=warningnot
++Action=Popup
++IconName=system-suspend
+

@@ -1,0 +1,342 @@
+From d742fbc33708c6069c91751b3c841d5277430bca Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Tue, 15 Dec 2026 13:07:24 +0000
+Subject: [PATCH] applets/kicker: list system apps hidden by a Flatpak with the same id
+
+An app installed from the system and as a Flatpak with the same desktop
+file id only showed its Flatpak copy, since that one hides the other by
+the XDG rules. Menus and app search now list both, labelled by source.
+
+BUG: 509465
+---
+diff --git a/applets/kicker/appentry.cpp b/applets/kicker/appentry.cpp
+index 1ef46567d112c2684a22f9b7596187fd324457f7..75c0b6d21e49f29f6f44ee109d36afe691202054 100644
+--- a/applets/kicker/appentry.cpp
++++ b/applets/kicker/appentry.cpp
+@@ -30,6 +30,7 @@
+ #include <KWindowSystem>
+ #include <PlasmaActivities/ResourceInstance>
+ #include <launcherjobuidelegate.h>
++#include <shadowedapplication.h>
+ 
+ #include <Plasma/Plasma>
+ 
+@@ -417,7 +418,9 @@ QVariantList AppEntry::actions() const
+ 
+     if (m_service->isApplication()) {
+         actionList << Kicker::createSeparatorActionItem();
+-        actionList << Kicker::editApplicationAction(m_service);
++        if (!m_service->menuId().isEmpty()) {
++            actionList << Kicker::editApplicationAction(m_service);
++        }
+         actionList << Kicker::appstreamActions(m_service);
+     }
+ 
+@@ -427,7 +430,7 @@ QVariantList AppEntry::actions() const
+         if (appletConfig && appletConfig->contains(QStringLiteral("hiddenApplications")) && qobject_cast<AppsModel *>(m_owner)) {
+             const QStringList &hiddenApps = appletConfig->value(QStringLiteral("hiddenApplications")).toStringList();
+ 
+-            if (!hiddenApps.contains(m_service->menuId())) {
++            if (!m_service->menuId().isEmpty() && !hiddenApps.contains(m_service->menuId())) {
+                 QVariantMap hideAction = Kicker::createActionItem(i18n("Hide Application"), QStringLiteral("view-hidden"), QStringLiteral("hideApplication"));
+                 actionList << hideAction;
+             }
+@@ -448,7 +451,9 @@ bool AppEntry::run(const QString &actionId, const QVariant &argument)
+         job->setUiDelegate(new LauncherJobUiDelegate(m_service));
+         job->start();
+ 
+-        KActivities::ResourceInstance::notifyAccessed(QUrl(QString(u"applications:" + m_service->storageId())), QStringLiteral("org.kde.plasma.kicker"));
++        const QString shadowedId = KWorkSpace::shadowedSystemApplicationId(m_service);
++        KActivities::ResourceInstance::notifyAccessed(QUrl(QString(u"applications:" + (shadowedId.isEmpty() ? m_service->storageId() : shadowedId))),
++                                                      QStringLiteral("org.kde.plasma.kicker"));
+ 
+         return true;
+     }
+@@ -483,8 +488,16 @@ QString AppEntry::nameFromService(const KService::Ptr &service, NameFormat nameF
+         genericName = service->comment();
+     }
+ 
+-    // Tells apart the same app installed from different sources, e.g. from distro packages and Flatpak
+-    const QString packageFormat = Kicker::packageFormatIfAmbiguous(service);
++    // Tells apart the same app installed from different sources, e.g. from distro packages and Flatpak,
++    // and the Flatpak copy of an app and the system copy it hides, as both are listed
++    QString packageFormat;
++    if (KWorkSpace::shadowedSystemApplication(service)) {
++        packageFormat = i18nc("@item:intext package format an app was installed from", "Flatpak");
++    } else if (!KWorkSpace::shadowedSystemApplicationId(service).isEmpty()) {
++        packageFormat = i18nc("@item:intext an app installed with the system, not as a Flatpak", "System");
++    } else {
++        packageFormat = Kicker::packageFormatIfAmbiguous(service);
++    }
+ 
+     if (nameFormat == NameOnly || genericName.isEmpty() || name == genericName) {
+         if (!packageFormat.isEmpty()) {
+diff --git a/applets/kicker/appsmodel.cpp b/applets/kicker/appsmodel.cpp
+index fe5906b86b80495409dfb2c00c6079c32d1a6323..3139d056229cc1a863f5e7735d602db0fdc26b40 100644
+--- a/applets/kicker/appsmodel.cpp
++++ b/applets/kicker/appsmodel.cpp
+@@ -20,6 +20,7 @@
+ #include <KSycoca>
+ #include <algorithm>
+ #include <chrono>
++#include <shadowedapplication.h>
+ 
+ using namespace std::chrono_literals;
+ 
+@@ -557,6 +558,9 @@ void AppsModel::refreshInternal()
+ 
+                 if (!containsSameStorageId(m_entryList, service)) {
+                     m_entryList << new AppEntry(this, service, m_appNameFormat);
++                    if (const KService::Ptr shadowed = KWorkSpace::shadowedSystemApplication(service)) {
++                        m_entryList << new AppEntry(this, shadowed, m_appNameFormat);
++                    }
+                 }
+             } else if (p->isType(KST_KServiceSeparator) && m_showSeparators && m_showTopLevelItems) {
+                 if (m_entryList.empty()) {
+@@ -719,6 +723,9 @@ void AppsModel::processServiceGroup(KServiceGroup::Ptr group)
+ 
+             if (!containsSameStorageId(m_entryList, service)) {
+                 m_entryList << new AppEntry(this, service, m_appNameFormat);
++                if (const KService::Ptr shadowed = KWorkSpace::shadowedSystemApplication(service)) {
++                    m_entryList << new AppEntry(this, shadowed, m_appNameFormat);
++                }
+             }
+         } else if (p->isType(KST_KServiceSeparator) && m_showSeparators) {
+             if (!m_entryList.count()) {
+diff --git a/applets/kicker/autotests/CMakeLists.txt b/applets/kicker/autotests/CMakeLists.txt
+index 572c88931631d1f543b6886f6bb0d02dccab21d7..fbd35dc047df73fcbb78fdf791b54f4346948ab2 100644
+--- a/applets/kicker/autotests/CMakeLists.txt
++++ b/applets/kicker/autotests/CMakeLists.txt
+@@ -8,7 +8,7 @@ ecm_add_test(
+     ../containmentinterface.cpp
+     ../processrunner.cpp
+     TEST_NAME testrunnermodel
+-    LINK_LIBRARIES Qt::Test Qt::Quick KF6::ConfigCore KF6::GlobalAccel KF6::Runner KF6::Service KF6::I18n KF6::KIOGui KF6::KIOWidgets KF6::JobWidgets Plasma::Plasma Plasma::PlasmaQuick Plasma::Activities Plasma::ActivitiesStats PW::LibTaskManager
++    LINK_LIBRARIES Qt::Test Qt::Quick KF6::ConfigCore KF6::GlobalAccel KF6::Runner KF6::Service KF6::I18n KF6::KIOGui KF6::KIOWidgets KF6::JobWidgets Plasma::Plasma Plasma::PlasmaQuick Plasma::Activities Plasma::ActivitiesStats PW::LibTaskManager PW::KWorkspace
+ )
+ 
+ if (${HAVE_APPSTREAMQT})
+diff --git a/applets/kicker/rootmodel.cpp b/applets/kicker/rootmodel.cpp
+index e0c9e07fa4268a91e111d2c544badb2ffb8c2dc6..237695487795d29815e99fe0ab7359b50d8d9a93 100644
+--- a/applets/kicker/rootmodel.cpp
++++ b/applets/kicker/rootmodel.cpp
+@@ -386,7 +386,7 @@ void RootModel::refresh()
+         std::function<void(AbstractEntry *)> processEntry = [&](AbstractEntry *entry) {
+             if (entry->type() == AbstractEntry::ApplicationType) {
+                 auto *appEntry = static_cast<AppEntry *>(entry);
+-                appsHash.insert(appEntry->service()->menuId(), appEntry);
++                appsHash.insert(appEntry->service()->storageId(), appEntry);
+             } else if (entry->type() == AbstractEntry::GroupType) {
+                 auto *groupEntry = static_cast<GroupEntry *>(entry);
+                 AbstractModel *model = groupEntry->childModel();
+diff --git a/libkworkspace/CMakeLists.txt b/libkworkspace/CMakeLists.txt
+index 7107f6ad0be82f10f7ef10daec841f5f56fef46b..8a6df003a0acf0ed42c58954ad3e0ffbaecc79b9 100644
+--- a/libkworkspace/CMakeLists.txt
++++ b/libkworkspace/CMakeLists.txt
+@@ -11,6 +11,8 @@ set(kworkspace_LIB_SRCS kdisplaymanager.cpp
+     autostartscriptdesktopfile.h
+     launcherjobuidelegate.cpp
+     launcherjobuidelegate.h
++    shadowedapplication.cpp
++    shadowedapplication.h
+     login1_manager_interface.cpp
+     login1_manager_interface.h
+     outputorderwatcher.cpp
+@@ -91,6 +93,7 @@ install( FILES kdisplaymanager.h
+                kworkspace.h
+                sessionmanagement.h
+                autostartscriptdesktopfile.h
++               shadowedapplication.h
+                outputorderwatcher.h
+                ${CMAKE_CURRENT_BINARY_DIR}/config-libkworkspace.h
+                ${CMAKE_CURRENT_BINARY_DIR}/kworkspace_export.h
+diff --git a/libkworkspace/shadowedapplication.cpp b/libkworkspace/shadowedapplication.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..24017428e9972cd0541a4cb1ac4b7e3e27c9e51e
+--- /dev/null
++++ b/libkworkspace/shadowedapplication.cpp
+@@ -0,0 +1,53 @@
++/*
++    SPDX-FileCopyrightText: 2026 Niccolò Venerandi <niccolo@venerandi.com>
++    SPDX-License-Identifier: LGPL-2.1-or-later
++*/
++
++#include "shadowedapplication.h"
++
++#include <KDesktopFile>
++#include <QFileInfo>
++#include <QStandardPaths>
++
++using namespace Qt::StringLiterals;
++
++static bool isFlatpakExport(const QString &desktopFilePath)
++{
++    return QFileInfo(desktopFilePath).absolutePath().endsWith("/exports/share/applications"_L1);
++}
++
++KService::Ptr KWorkSpace::shadowedSystemApplication(const KService::Ptr &service)
++{
++    if (!service || service->property<QString>(u"X-Flatpak"_s).isEmpty() || !isFlatpakExport(service->entryPath())) {
++        return {};
++    }
++
++    const QStringList paths = QStandardPaths::locateAll(QStandardPaths::ApplicationsLocation, service->storageId());
++    for (const QString &path : paths) {
++        if (isFlatpakExport(path)) {
++            continue;
++        }
++
++        // Only the first one counts: any later one would be hidden even without the Flatpak
++        KDesktopFile file(path);
++        KService::Ptr shadowed(new KService(&file, path));
++        if (!shadowed->isValid() || !file.tryExec() || !shadowed->isApplication() || shadowed->noDisplay()
++            || !shadowed->property<QString>(u"X-Flatpak"_s).isEmpty()) {
++            return {};
++        }
++        return shadowed;
++    }
++
++    return {};
++}
++
++QString KWorkSpace::shadowedSystemApplicationId(const KService::Ptr &service)
++{
++    if (!service || !service->menuId().isEmpty()) {
++        return {};
++    }
++
++    const QString id = QFileInfo(service->entryPath()).fileName();
++    const KService::Ptr shadowed = shadowedSystemApplication(KService::serviceByStorageId(id));
++    return shadowed && shadowed->entryPath() == service->entryPath() ? id : QString();
++}
+diff --git a/libkworkspace/shadowedapplication.h b/libkworkspace/shadowedapplication.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..f70a4f4f785df8e880661651c9e0e84dd49509b4
+--- /dev/null
++++ b/libkworkspace/shadowedapplication.h
+@@ -0,0 +1,29 @@
++/*
++    SPDX-FileCopyrightText: 2026 Niccolò Venerandi <niccolo@venerandi.com>
++    SPDX-License-Identifier: LGPL-2.1-or-later
++*/
++
++#pragma once
++#include "kworkspace_export.h"
++
++#include <KService>
++
++namespace KWorkSpace
++{
++/**
++ * Flatpak exports the desktop files of its apps into directories that come before the system ones in
++ * XDG_DATA_DIRS, so an app installed both from the system and from Flatpak with the same desktop file id
++ * only shows up as its Flatpak copy.
++ *
++ * If @p service is such a Flatpak export, returns the system application it hides, loaded from its
++ * desktop file; otherwise returns nullptr. Desktop files the user overrides (e.g. with KMenuEdit) are not
++ * Flatpak exports, so they keep hiding the original one.
++ */
++KWORKSPACE_EXPORT KService::Ptr shadowedSystemApplication(const KService::Ptr &service);
++
++/**
++ * If @p service is a system application returned by shadowedSystemApplication(), returns its desktop
++ * file id, which KSycoca gives to the Flatpak copy; otherwise returns an empty string.
++ */
++KWORKSPACE_EXPORT QString shadowedSystemApplicationId(const KService::Ptr &service);
++}
+diff --git a/runners/services/servicerunner.cpp b/runners/services/servicerunner.cpp
+index 66ad3fdbbadb8b913200437dd7ae6a53de837bb5..53fda84a6e53c7172ad7cd6f033ca6f06f57164c 100644
+--- a/runners/services/servicerunner.cpp
++++ b/runners/services/servicerunner.cpp
+@@ -29,6 +29,7 @@
+ #include <KSycoca>
+ #include <PlasmaActivities/ResourceInstance>
+ #include <launcherjobuidelegate.h>
++#include <shadowedapplication.h>
+ 
+ #include <KIO/ApplicationLauncherJob>
+ #include <KIO/DesktopExecParser>
+@@ -251,7 +252,11 @@ private:
+     QString displayName(const KService::Ptr &service) const
+     {
+         const QString name = service->name();
+-        if (!m_ambiguousNames.contains(name)) {
++        // Tells apart the Flatpak copy of an app and the system copy it hides, as both are listed
++        if (!KWorkSpace::shadowedSystemApplicationId(service).isEmpty()) {
++            return i18nc("Search result, %1 is an application name", "%1 (System)", name);
++        }
++        if (!m_ambiguousNames.contains(name) && !KWorkSpace::shadowedSystemApplication(service)) {
+             return name;
+         }
+         if (!service->property<QString>(u"X-Flatpak"_s).isEmpty()) {
+@@ -544,9 +549,7 @@ ServiceRunner::ServiceRunner(QObject *parent, const KPluginMetaData &metaData)
+     connect(this, &KRunner::AbstractRunner::prepare, this, [this]() {
+         m_matching = true;
+         if (m_services.isEmpty()) {
+-            m_services = KApplicationTrader::query([](const KService::Ptr &service) {
+-                return !service->noDisplay();
+-            });
++            m_services = queryServices();
+         } else {
+             KSycoca::self()->ensureCacheValid();
+         }
+@@ -561,9 +564,7 @@ void ServiceRunner::init()
+     //  connect to the thread-local singleton here
+     connect(KSycoca::self(), &KSycoca::databaseChanged, this, [this]() {
+         if (m_matching) {
+-            m_services = KApplicationTrader::query([](const KService::Ptr &service) {
+-                return !service->noDisplay();
+-            });
++            m_services = queryServices();
+         } else {
+             // Invalidate for the next match session
+             m_services.clear();
+@@ -571,6 +572,23 @@ void ServiceRunner::init()
+     });
+ }
+ 
++QList<KService::Ptr> ServiceRunner::queryServices()
++{
++    const QList<KService::Ptr> apps = KApplicationTrader::query([](const KService::Ptr &service) {
++        return !service->noDisplay();
++    });
++
++    // Also offer the system copy of apps whose Flatpak copy hides it
++    QList<KService::Ptr> services = apps;
++    for (const KService::Ptr &service : apps) {
++        if (const KService::Ptr shadowed = KWorkSpace::shadowedSystemApplication(service)) {
++            services.append(shadowed);
++        }
++    }
++
++    return services;
++}
++
+ void ServiceRunner::match(KRunner::RunnerContext &context)
+ {
+     ServiceFinder finder(this, m_services);
+@@ -586,7 +604,9 @@ void ServiceRunner::run(const KRunner::RunnerContext & /*context*/, const KRunne
+         return;
+     }
+ 
+-    KActivities::ResourceInstance::notifyAccessed(QUrl(QString(u"applications:" + service->storageId())), QStringLiteral("org.kde.krunner"));
++    const QString shadowedId = KWorkSpace::shadowedSystemApplicationId(service);
++    KActivities::ResourceInstance::notifyAccessed(QUrl(QString(u"applications:" + (shadowedId.isEmpty() ? service->storageId() : shadowedId))),
++                                                  QStringLiteral("org.kde.krunner"));
+ 
+     KIO::ApplicationLauncherJob *job = nullptr;
+ 
+diff --git a/runners/services/servicerunner.h b/runners/services/servicerunner.h
+index 974d052b05bb3a2de9528f2b92f2cf31c769c60e..bbbe9c5d73fd837cd34661a674d1de0eb159b7d9 100644
+--- a/runners/services/servicerunner.h
++++ b/runners/services/servicerunner.h
+@@ -31,6 +31,8 @@ protected:
+     void setupMatch(const KService::Ptr &service, KRunner::QueryMatch &action);
+ 
+ private:
++    static QList<KService::Ptr> queryServices();
++
+     QList<KService::Ptr> m_services;
+     bool m_matching = false;
+ };
+

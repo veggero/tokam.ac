@@ -1,0 +1,103 @@
+From 51290833e21727d8c7ae35795b379bc67cfd2695 Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Mon, 30 Nov 2026 18:54:18 +0000
+Subject: [PATCH] workspace: let the user enable DDC/CI on monitors with broken DDC/CI
+
+Monitors on the DDC/CI quirk list could never use it and didn't show
+the option, so fixed firmware didn't help. DDC/CI now defaults to off
+for them and the user can enable it, saved separately from old configs.
+
+BUG: 514857
+---
+diff --git a/src/outputconfigurationstore.cpp b/src/outputconfigurationstore.cpp
+index 4deb314d6a0b71bd03f6c28e8ea501d0ea39fe2e..311ec68d781e91ea309dd986599bab2698895edd 100644
+--- a/src/outputconfigurationstore.cpp
++++ b/src/outputconfigurationstore.cpp
+@@ -437,6 +437,7 @@ void OutputConfigurationStore::storeConfig(const QList<BackendOutput *> &allOutp
+             .uuid = existingUuid,
+             .detectedDdcCi = output->detectedDdcCi(),
+             .allowDdcCi = output->allowDdcCi(),
++            .allowKnownBrokenDdcCi = output->isDdcCiKnownBroken() ? std::optional(output->allowDdcCi()) : std::nullopt,
+             .maxBitsPerColor = output->maxBitsPerColor(),
+             .edrPolicy = output->edrPolicy(),
+             .sharpness = output->sharpnessSetting(),
+@@ -554,7 +555,7 @@ OutputConfiguration OutputConfigurationStore::setupToConfig(Setup *setup, const
+             .uuid = state.uuid,
+             .replicationSource = setupState.replicationSource,
+             .detectedDdcCi = state.detectedDdcCi,
+-            .allowDdcCi = state.allowDdcCi,
++            .allowDdcCi = output->isDdcCiKnownBroken() ? state.allowKnownBrokenDdcCi.value_or(false) : state.allowDdcCi,
+             .maxBitsPerColor = state.maxBitsPerColor,
+             .edrPolicy = state.edrPolicy,
+             .sharpness = state.sharpness,
+@@ -803,7 +804,7 @@ OutputConfiguration OutputConfigurationStore::generateConfig(const QList<Backend
+             .colorPowerTradeoff = existingData.colorPowerTradeoff.value_or(BackendOutput::ColorPowerTradeoff::PreferEfficiency),
+             .uuid = existingData.uuid,
+             .detectedDdcCi = existingData.detectedDdcCi.value_or(false),
+-            .allowDdcCi = existingData.allowDdcCi.value_or(!output->isDdcCiKnownBroken()),
++            .allowDdcCi = output->isDdcCiKnownBroken() ? existingData.allowKnownBrokenDdcCi.value_or(false) : existingData.allowDdcCi.value_or(true),
+             .maxBitsPerColor = existingData.maxBitsPerColor,
+             .edrPolicy = existingData.edrPolicy.value_or(BackendOutput::EdrPolicy::Always),
+             .sharpness = existingData.sharpness.value_or(0),
+@@ -1453,6 +1454,9 @@ void OutputConfigurationStore::load()
+         if (const auto it = data.find("allowDdcCi"); it != data.end() && it->isBool()) {
+             state.allowDdcCi = it->toBool();
+         }
++        if (const auto it = data.find("allowKnownBrokenDdcCi"); it != data.end() && it->isBool()) {
++            state.allowKnownBrokenDdcCi = it->toBool();
++        }
+         if (const auto it = data.find("maxBitsPerColor"); it != data.end()) {
+             uint64_t bpc = it->toInteger(0);
+             if (bpc >= 6 && bpc <= 16) {
+@@ -1786,6 +1790,9 @@ void OutputConfigurationStore::save()
+         if (output.allowDdcCi) {
+             o["allowDdcCi"] = *output.allowDdcCi;
+         }
++        if (output.allowKnownBrokenDdcCi) {
++            o["allowKnownBrokenDdcCi"] = *output.allowKnownBrokenDdcCi;
++        }
+         if (output.maxBitsPerColor.has_value()) {
+             o["maxBitsPerColor"] = int(*output.maxBitsPerColor);
+         }
+diff --git a/src/outputconfigurationstore.h b/src/outputconfigurationstore.h
+index 859d97392e90e1df5737ff82124f7c0d6df4a4d7..914e1059a38b51ad31fd8f68648f91c6d94d48cc 100644
+--- a/src/outputconfigurationstore.h
++++ b/src/outputconfigurationstore.h
+@@ -106,6 +106,7 @@ private:
+         std::optional<QString> uuid;
+         std::optional<bool> detectedDdcCi;
+         std::optional<bool> allowDdcCi;
++        std::optional<bool> allowKnownBrokenDdcCi;
+         std::optional<uint32_t> maxBitsPerColor;
+         std::optional<BackendOutput::EdrPolicy> edrPolicy;
+         std::optional<double> sharpness;
+diff --git a/src/workspace.cpp b/src/workspace.cpp
+index e7c01c03be2797ec82757d8b862a39b83aca31c6..c889a90a0295632b49518a4b34be166812f86038 100644
+--- a/src/workspace.cpp
++++ b/src/workspace.cpp
+@@ -1650,17 +1650,16 @@ void Workspace::assignBrightnessDevices(OutputConfiguration &outputConfig)
+                 return false;
+             }
+             const auto changeset = outputConfig.constChangeSet(output);
+-            const bool disallowDdcCi = output->isDdcCiKnownBroken()
+-                || (changeset && !changeset->allowDdcCi.value_or(output->allowDdcCi()))
++            const bool disallowDdcCi = (changeset && !changeset->allowDdcCi.value_or(output->allowDdcCi()))
+                 || (!changeset && !output->allowDdcCi());
+-            if (disallowDdcCi && device->usesDdcCi()) {
++            const bool matches = output->isInternal()
++                || (output->edid().isValid() && !device->edidBeginning().isEmpty() && output->edid().raw().startsWith(device->edidBeginning()));
++            if (matches && disallowDdcCi && device->usesDdcCi()) {
++                // still report DDC/CI, so that the user can allow it
++                outputConfig.changeSet(output)->detectedDdcCi = true;
+                 return false;
+             }
+-            if (output->isInternal()) {
+-                return true;
+-            } else {
+-                return output->edid().isValid() && !device->edidBeginning().isEmpty() && output->edid().raw().startsWith(device->edidBeginning());
+-            }
++            return matches;
+         });
+         if (it != candidates.end()) {
+             BackendOutput *const output = *it;
+

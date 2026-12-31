@@ -1,0 +1,391 @@
+From a7f9bf94555a3e016a6e546c3ecea8f2b0470bb8 Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Mon, 21 Dec 2026 22:12:32 +0000
+Subject: [PATCH] kcms/colors: Make color schemes from the accent color
+
+The accent color can come from the wallpaper, and TintFactor mixes some of
+it into the other colors. That isn't enough for a color scheme whose
+backgrounds, text and accent are all made from one hue: mixing gives muddy
+colors.
+
+A color scheme file can now have a Tint group that says how its colors are
+made from the hue and saturation of the accent color. The literal colors of
+the file stay, so everything else that reads color schemes keeps working.
+When the scheme is applied, its colors are computed for the accent color,
+the wallpaper's one or a custom one, and land in kdeglobals like those of
+any other scheme. Without an accent color it keeps its own.
+
+An accent color with little saturation gives colors with as little, so
+that grey stays grey.
+
+A color can have a second lightness, used when the first one has less than
+3:1 against the background of its group, for text on bright accent colors.
+---
+diff --git a/kcms/colors/CMakeLists.txt b/kcms/colors/CMakeLists.txt
+index 9fa3f4cc0cc04a64f0034c0e40183f0478595224..49008f9491876a59dbc5a65d3187995f2a7d7a78 100644
+--- a/kcms/colors/CMakeLists.txt
++++ b/kcms/colors/CMakeLists.txt
+@@ -1,5 +1,18 @@
+ add_definitions(-DTRANSLATION_DOMAIN=\"kcm_colors\")
+ 
++# The color schemes that are made from the accent color, also for those who apply schemes outside of here
++add_library(colorschemetemplate STATIC)
++target_sources(colorschemetemplate PRIVATE
++    colorschemetemplate.cpp
++)
++target_link_libraries(colorschemetemplate PUBLIC
++    Qt::Gui
++    KF6::ConfigCore
++    KF6::GuiAddons
++)
++target_include_directories(colorschemetemplate PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
++set_target_properties(colorschemetemplate PROPERTIES POSITION_INDEPENDENT_CODE ON)
++
+ kcmutils_add_qml_kcm(kcm_colors)
+ 
+ kcmutils_generate_module_data(kcm_colors
+@@ -22,6 +35,7 @@ target_link_libraries(kcm_colors PRIVATE
+     KF6::KCMUtilsQuick
+     KF6::WindowSystem
+     KF6::ColorScheme
++    colorschemetemplate
+ )
+ 
+ target_sources(kcm_colors PRIVATE
+@@ -65,6 +79,7 @@ target_link_libraries(plasma-apply-colorscheme
+     KF6::DBusAddons
+     KF6::ColorScheme
+     PW::KWorkspace
++    colorschemetemplate
+ )
+ 
+ kcoreaddons_add_plugin(plasma_accentcolor_service INSTALL_NAMESPACE "kf6/kded")
+@@ -88,6 +103,7 @@ target_link_libraries(plasma_accentcolor_service
+     KF6::DBusAddons
+     KF6::ColorScheme
+     PW::KWorkspace
++    colorschemetemplate
+ )
+ 
+ install(FILES colorssettings.kcfg DESTINATION ${KDE_INSTALL_KCFGDIR})
+diff --git a/kcms/colors/colorsapplicator.cpp b/kcms/colors/colorsapplicator.cpp
+index c4947c0adf179fd13ca43a8376df445c8639ae43..0d4826ced0c3c419d359c6510c931c6c4fc2b69e 100644
+--- a/kcms/colors/colorsapplicator.cpp
++++ b/kcms/colors/colorsapplicator.cpp
+@@ -17,6 +17,7 @@
+ #include <QtMath>
+ 
+ #include "colorsapplicator.h"
++#include "colorschemetemplate.h"
+ 
+ using namespace Qt::StringLiterals;
+ 
+@@ -126,7 +127,7 @@ void applyScheme(const QString &colorSchemePath, KConfig *configOutput, KConfig:
+ {
+     const auto accent = accentColor.value_or(configOutput->group(QStringLiteral("General")).readEntry("AccentColor", QColor()));
+ 
+-    const auto hasAccent = [configOutput, &accent, accentColor]() {
++    bool hasAccent = [configOutput, &accent, accentColor]() {
+         if (accent == QColor(Qt::transparent)) {
+             return false;
+         }
+@@ -145,9 +146,10 @@ void applyScheme(const QString &colorSchemePath, KConfig *configOutput, KConfig:
+         configOutput->group(QStringLiteral("General")).writeEntry("ColorSchemeHash", fileHash);
+     }
+ 
+-    // Using KConfig::SimpleConfig because otherwise Header colors won't be
+-    // rewritten when a new color scheme is loaded.
+-    KSharedConfigPtr config = KSharedConfig::openConfig(colorSchemePath, KConfig::SimpleConfig);
++    const KSharedConfigPtr config = ColorSchemeTemplate::open(colorSchemePath, hasAccent ? accent : QColor());
++    if (ColorSchemeTemplate::isTemplate(*config)) {
++        hasAccent = false; // It already is in all colors
++    }
+ 
+     const auto applyAccentToTitlebar =
+         config->group(u"General"_s).readEntry("TitlebarIsAccentColored", config->group(u"General"_s).readEntry("accentActiveTitlebar", false));
+diff --git a/kcms/colors/colorschemetemplate.cpp b/kcms/colors/colorschemetemplate.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..4a80b7d943385631770b16972787b8fcb54d2bd5
+--- /dev/null
++++ b/kcms/colors/colorschemetemplate.cpp
+@@ -0,0 +1,199 @@
++/*
++    SPDX-FileCopyrightText: 2026 Niccolò Venerandi <niccolo@venerandi.com>
++
++    SPDX-License-Identifier: LGPL-2.0-only
++*/
++
++#include "colorschemetemplate.h"
++
++#include <KColorUtils>
++#include <KConfigGroup>
++
++#include <QColor>
++#include <QDebug>
++
++#include <algorithm>
++#include <cmath>
++#include <optional>
++
++using namespace Qt::StringLiterals;
++
++namespace
++{
++constexpr auto s_tintGroup = "Tint"_L1;
++// What the WCAG asks for large text and the parts of controls
++constexpr qreal s_minimumContrast = 3;
++
++struct Tint {
++    qreal hue; // 0 to 360
++    qreal saturation; // 0 to 1
++    qreal chroma = 1; // How much of their saturation the colors with the hue of the tint keep, less for an accent color near grey
++};
++
++/**
++ * Reads a number that may be relative to a value of the tint, which has the given name and is changed by the given operators
++ */
++std::optional<qreal> readComponent(QStringView text, QChar name, qreal value, QStringView operators)
++{
++    text = text.trimmed();
++    QChar operation;
++    if (text.startsWith(name)) {
++        text = text.sliced(1).trimmed();
++        if (text.isEmpty()) {
++            return value;
++        }
++        operation = text.front();
++        if (!operators.contains(operation)) {
++            return std::nullopt;
++        }
++        text = text.sliced(1);
++    }
++
++    bool ok = false;
++    const qreal number = text.toDouble(&ok);
++    if (!ok) {
++        return std::nullopt;
++    }
++    switch (operation.unicode()) {
++    case u'+':
++        return value + number;
++    case u'-':
++        return value - number;
++    case u'*':
++        return value * number;
++    default:
++        return number;
++    }
++}
++
++/**
++ * @param background What the color is on, invalid if it doesn't matter
++ */
++std::optional<QColor> readColor(const QString &entry, const Tint &tint, const QColor &background = QColor())
++{
++    const auto components = QStringView(entry).split(u',');
++    if (components.size() != 3) {
++        return std::nullopt;
++    }
++    const auto hue = readComponent(components[0], u'h', tint.hue, u"+-");
++    auto saturation = readComponent(components[1], u's', tint.saturation, u"*");
++    if (!hue || !saturation) {
++        return std::nullopt;
++    }
++    if (components[0].trimmed().startsWith(u'h')) {
++        *saturation *= tint.chroma;
++    }
++
++    QColor color;
++    for (const QStringView text : components[2].split(u'|')) {
++        const auto lightness = readComponent(text, {}, 0, {});
++        if (!lightness) {
++            return std::nullopt;
++        }
++        const qreal turns = *hue / 360;
++        // With the 8 bits per channel that the scheme stores
++        color = QColor(QColor::fromHslF(turns - std::floor(turns), std::clamp(*saturation, 0.0, 1.0), std::clamp(*lightness, 0.0, 1.0)).rgb());
++        if (!background.isValid() || KColorUtils::contrastRatio(color, background) >= s_minimumContrast) {
++            break;
++        }
++    }
++    return color;
++}
++
++/**
++ * The tint as the colors of the scheme use it
++ */
++Tint schemeTint(const KConfigGroup &group, const Tint &tint)
++{
++    const qreal greySaturation = group.readEntry("GreySaturation", 0.0);
++    return {
++        .hue = tint.hue,
++        .saturation = std::clamp(tint.saturation * group.readEntry("SaturationFactor", 1.0),
++                                 group.readEntry("MinimumSaturation", 0.0),
++                                 group.readEntry("MaximumSaturation", 1.0)),
++        .chroma = greySaturation > 0 ? std::min(tint.saturation / greySaturation, 1.0) : 1.0,
++    };
++}
++
++Tint defaultTint(const KConfigGroup &group)
++{
++    return {.hue = group.readEntry("Hue", 0.0), .saturation = group.readEntry("Saturation", 0.0)};
++}
++
++/**
++ * Calls a function with every color of the template, and the group with that color in the scheme
++ */
++template<typename Function>
++void forEachColor(KConfigGroup templateGroup, KConfigGroup schemeGroup, const Tint &tint, Function function)
++{
++    const QColor background =
++        readColor(templateGroup.readEntry("BackgroundNormal", QString()), tint).value_or(schemeGroup.readEntry("BackgroundNormal", QColor()));
++    const QStringList keys = templateGroup.keyList();
++    for (const QString &key : keys) {
++        const QString entry = templateGroup.readEntry(key, QString());
++        if (const auto color = readColor(entry, tint, background)) {
++            function(templateGroup, schemeGroup, key, *color);
++        } else {
++            qWarning() << "Invalid tinted color" << key << entry << "in" << templateGroup.config()->name();
++        }
++    }
++
++    const QStringList subgroups = templateGroup.groupList();
++    for (const QString &name : subgroups) {
++        forEachColor(templateGroup.group(name), schemeGroup.group(name), tint, function);
++    }
++}
++
++template<typename Function>
++void forEachColor(KConfig &scheme, const Tint &tint, Function function)
++{
++    const KConfigGroup tintGroup = scheme.group(s_tintGroup);
++    const Tint colorsTint = schemeTint(tintGroup, tint);
++    const QStringList groups = tintGroup.groupList();
++    for (const QString &name : groups) {
++        forEachColor(tintGroup.group(name), scheme.group(name), colorsTint, function);
++    }
++}
++}
++
++bool ColorSchemeTemplate::isTemplate(const KConfig &scheme)
++{
++    return scheme.hasGroup(s_tintGroup);
++}
++
++KSharedConfigPtr ColorSchemeTemplate::open(const QString &path, const QColor &accentColor)
++{
++    // Using KConfig::SimpleConfig because otherwise Header colors won't be
++    // rewritten when a new color scheme is loaded.
++    const KSharedConfigPtr file = KSharedConfig::openConfig(path, KConfig::SimpleConfig);
++    if (!accentColor.isValid() || accentColor.alpha() == 0 || !isTemplate(*file)) {
++        return file;
++    }
++
++    Tint tint = defaultTint(file->group(s_tintGroup));
++    if (accentColor.hslHue() >= 0) { // Grey has none, and its colors have no saturation that would show one
++        tint.hue = accentColor.hslHueF() * 360;
++    }
++    tint.saturation = accentColor.hslSaturationF();
++
++    // Without a file, so that it never gets saved. It has to be a KSharedConfig because that is what KColorScheme reads
++    KSharedConfigPtr scheme = KSharedConfig::openConfig(QString(), KConfig::SimpleConfig);
++    file->copyTo(QString(), scheme.data());
++    forEachColor(*scheme, tint, [](const KConfigGroup &, KConfigGroup schemeGroup, const QString &key, const QColor &color) {
++        schemeGroup.writeEntry(key, color);
++    });
++    return scheme;
++}
++
++void ColorSchemeTemplate::detachEditedColors(KConfig &scheme)
++{
++    if (!isTemplate(scheme)) {
++        return;
++    }
++    const Tint tint = defaultTint(scheme.group(s_tintGroup));
++    forEachColor(scheme, tint, [](KConfigGroup templateGroup, const KConfigGroup &schemeGroup, const QString &key, const QColor &color) {
++        if (schemeGroup.readEntry(key, QColor()) != color) {
++            templateGroup.deleteEntry(key);
++        }
++    });
++}
+diff --git a/kcms/colors/colorschemetemplate.h b/kcms/colors/colorschemetemplate.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..610843dd6522315cd1fe9367628c6fbef31c7a06
+--- /dev/null
++++ b/kcms/colors/colorschemetemplate.h
+@@ -0,0 +1,62 @@
++/*
++    SPDX-FileCopyrightText: 2026 Niccolò Venerandi <niccolo@venerandi.com>
++
++    SPDX-License-Identifier: LGPL-2.0-only
++*/
++
++#pragma once
++
++#include <KSharedConfig>
++
++class KConfig;
++class QColor;
++
++/**
++ * A color scheme whose colors are all made from the hue of the accent color.
++ *
++ * Such a scheme is an ordinary color scheme file with literal colors, which are those without an accent color, so everything that reads
++ * scheme files keeps working. Besides, it says in a @c Tint group how the colors are made:
++ * @code
++ * [Tint]
++ * Hue=213
++ * Saturation=0.7
++ * SaturationFactor=1.15
++ * MinimumSaturation=0.74
++ * MaximumSaturation=0.96
++ * GreySaturation=0.2
++ *
++ * [Tint][Colors:Window]
++ * BackgroundNormal=h,s*0.5,0.97
++ * ForegroundLink=h,0.72,0.46|0.3
++ * ForegroundVisited=h+50,0.45,0.45
++ * @endcode
++ *
++ * @c Hue (0 to 360) and @c Saturation (0 to 1) are those that the literal colors were made from. The other four are optional. The first three
++ * give the saturation that the colors are relative to: that of the accent color, times the factor, kept between the minimum and the maximum.
++ * An accent color with less saturation than @c GreySaturation makes the colors with its hue greyer by as much, so that grey gives grey.
++ *
++ * The subgroups have the names of the groups of the scheme and each entry replaces the one with the same key there. An entry is a hue,
++ * a saturation and a lightness. The hue can be @c h, @c h+degrees, @c h-degrees or a fixed number of degrees, the saturation @c s,
++ * @c s*factor or a fixed number from 0 to 1. The lightness is a number from 0 to 1. There can be another one after a @c |, for hues that
++ * can't be read on the @c BackgroundNormal of the group with the first. Colors without an entry are the same with any accent color.
++ */
++namespace ColorSchemeTemplate
++{
++/**
++ * Whether this color scheme is made from the accent color
++ */
++bool isTemplate(const KConfig &scheme);
++
++/**
++ * Opens a color scheme file with the colors that it has for an accent color.
++ *
++ * Without an accent color (invalid or transparent), or when the scheme isn't a template, the colors are those written in the file.
++ * Otherwise they are in a config of their own that never gets saved, and that is valid until the next call from the same thread.
++ */
++KSharedConfigPtr open(const QString &path, const QColor &accentColor);
++
++/**
++ * Makes the colors that were edited in a scheme independent of the accent color, because the scheme would replace them otherwise.
++ */
++void detachEditedColors(KConfig &scheme);
++}
+diff --git a/libklookandfeel/CMakeLists.txt b/libklookandfeel/CMakeLists.txt
+index 378aa4e44bce8e22b850209885cb47d0d8c467b5..bfd4cf39af8f4f8446128957f9df1d5081b4335a 100644
+--- a/libklookandfeel/CMakeLists.txt
++++ b/libklookandfeel/CMakeLists.txt
+@@ -41,6 +41,7 @@ target_link_libraries(klookandfeel
+         KF6::I18n
+         KF6::IconThemes
+         KF6::KIOGui
++        colorschemetemplate
+ )
+ 
+ target_include_directories(klookandfeel
+

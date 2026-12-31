@@ -1,0 +1,385 @@
+From bed63a538db9cd3c2f990a324908c608fade9240 Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Thu, 24 Dec 2026 16:54:57 +0000
+Subject: [PATCH] KUrlNavigator: Let the style animate the part of the path that changes
+
+The buttons of a longer path and the arrow in front of them can move and fade in,
+those of a path that gets shorter go the same way. If another folder is in the same
+place it only fades. The buttons are where they belong from the start and can be
+used meanwhile.
+
+How far and how long is up to the style, nothing changes with those that don't say
+anything about it.
+---
+diff --git a/src/filewidgets/kurlnavigator.cpp b/src/filewidgets/kurlnavigator.cpp
+index 3469ac032fc3d3d22da860fbe0a71630da70bc53..033e2a11fc1b66743e83c51d4125a555b93d94c7 100644
+--- a/src/filewidgets/kurlnavigator.cpp
++++ b/src/filewidgets/kurlnavigator.cpp
+@@ -43,8 +43,10 @@
+ #include <QStyle>
+ #include <QTimer>
+ #include <QUrlQuery>
++#include <QVariantAnimation>
+ 
+ #include <algorithm>
++#include <cmath>
+ #include <optional>
+ 
+ using namespace KDEPrivate;
+@@ -54,6 +56,53 @@ struct KUrlNavigatorData {
+ };
+ Q_DECLARE_METATYPE(KUrlNavigatorData)
+ 
++namespace
++{
++/*
++ * A picture of the end of the path that is no longer there. It moves away and fades like the
++ * transition says, and deletes itself then.
++ */
++class LeavingPath : public QWidget
++{
++public:
++    LeavingPath(const QPixmap &picture, const QRect &rect, const KStyleExtensions::PartTransition &transition, QWidget *parent)
++        : QWidget(parent)
++        , m_picture(picture)
++        , m_transition(transition)
++        , m_margin(std::ceil(transition.distance))
++    {
++        setAttribute(Qt::WA_TransparentForMouseEvents);
++        setGeometry(rect.adjusted(-m_margin, 0, m_margin, 0));
++
++        m_progress.setStartValue(0.0);
++        m_progress.setEndValue(1.0);
++        m_progress.setDuration(transition.duration);
++        connect(&m_progress, &QVariantAnimation::valueChanged, this, qOverload<>(&QWidget::update));
++        connect(&m_progress, &QVariantAnimation::finished, this, [this] {
++            hide();
++            deleteLater();
++        });
++        m_progress.start();
++    }
++
++protected:
++    void paintEvent(QPaintEvent * /*event*/) override
++    {
++        const int time = m_progress.currentTime();
++        const qreal offset = m_transition.offsetAt(time);
++        QPainter painter(this);
++        painter.setOpacity(m_transition.opacityAt(time));
++        painter.drawPixmap(QPointF(m_margin + (layoutDirection() == Qt::LeftToRight ? offset : -offset), 0), m_picture);
++    }
++
++private:
++    const QPixmap m_picture;
++    const KStyleExtensions::PartTransition m_transition;
++    const int m_margin;
++    QVariantAnimation m_progress;
++};
++}
++
+ class KUrlNavigatorPrivate
+ {
+ public:
+@@ -138,6 +187,12 @@ public:
+      */
+     void updateButtons(int startIndex);
+ 
++    /*
++     * Shows how the buttons from \a index on disappear, before they are deleted or
++     * get another folder. \a withSeparator is about the arrow in front of them.
++     */
++    void showButtonsLeaving(int index, bool withSeparator, const KStyleExtensions::PartTransition &transition);
++
+     /*
+      * Updates the visibility state of all buttons describing the URL. If the
+      * width of the URL navigator is too small, the buttons representing the upper
+@@ -822,6 +877,29 @@ void KUrlNavigatorPrivate::updateButtons(int startIndex)
+ 
+     const int oldButtonCount = m_navButtons.count();
+ 
++    // The style can let the part of the path that changes come and go. If the path only gets longer or
++    // shorter, that part is after the rest of it, otherwise it is in the place of the other one.
++    const auto hasPart = [&path, startIndex](int index) {
++        return index == 0 || !path.section(QLatin1Char('/'), startIndex + index, startIndex + index).isEmpty();
++    };
++    int unchangedCount = 0;
++    while (unchangedCount < oldButtonCount && hasPart(unchangedCount) && m_navButtons[unchangedCount]->url() == buttonUrl(startIndex + unchangedCount)) {
++        ++unchangedCount;
++    }
++    const bool isLonger = unchangedCount == oldButtonCount;
++    const bool isShorter = !hasPart(unchangedCount);
++    const bool showsChange = oldButtonCount > 0 && q->isVisible() && !(isLonger && isShorter);
++    const auto transition = [this, moves = isLonger || isShorter](KStyleExtensions::PartChange change) {
++        auto result = KStyleExtensions::partTransition(q, change);
++        if (!moves) {
++            result.distance = 0;
++        }
++        return result;
++    };
++    if (showsChange && !isLonger) {
++        showButtonsLeaving(unchangedCount, isShorter, transition(KStyleExtensions::PartChange::Leave));
++    }
++
+     int idx = startIndex;
+     bool hasNext = true;
+     do {
+@@ -888,6 +966,16 @@ void KUrlNavigatorPrivate::updateButtons(int startIndex)
+         m_navButtons.erase(itBegin, itEnd);
+     }
+ 
++    if (showsChange && !isShorter) {
++        const auto enter = transition(KStyleExtensions::PartChange::Enter);
++        for (int i = unchangedCount; i < newButtonCount; ++i) {
++            m_navButtons[i]->appear(enter, KUrlNavigatorButton::Contents::All);
++        }
++        if (isLonger) {
++            m_navButtons[unchangedCount - 1]->appear(enter, KUrlNavigatorButton::Contents::Separator);
++        }
++    }
++
+     m_dropDownButton->setToolTip(xi18nc("@info:tooltip for button. 1 is path",
+                                         "Go to any location on the path <filename>%1</filename>",
+                                         currentUrl.toDisplayString(QUrl::RemoveScheme | QUrl::NormalizePathSegments | QUrl::RemoveAuthority))
+@@ -895,6 +983,44 @@ void KUrlNavigatorPrivate::updateButtons(int startIndex)
+     updateButtonVisibility();
+ }
+ 
++void KUrlNavigatorPrivate::showButtonsLeaving(int index, bool withSeparator, const KStyleExtensions::PartTransition &transition)
++{
++    if (transition.duration <= 0) {
++        return;
++    }
++
++    const auto separatorButton = withSeparator && m_navButtons[index - 1]->isVisible() ? m_navButtons[index - 1] : nullptr;
++    QRect rect;
++    if (separatorButton) {
++        rect = separatorButton->separatorRect().translated(separatorButton->pos());
++    }
++    for (int i = index; i < m_navButtons.count(); ++i) {
++        if (m_navButtons[i]->isVisible()) {
++            rect |= m_navButtons[i]->geometry();
++        }
++    }
++    if (rect.isEmpty()) {
++        return;
++    }
++
++    QPixmap picture(rect.size() * q->devicePixelRatio());
++    picture.setDevicePixelRatio(q->devicePixelRatio());
++    picture.fill(Qt::transparent);
++    QPainter painter(&picture);
++    for (int i = index; i < m_navButtons.count(); ++i) {
++        if (m_navButtons[i]->isVisible()) {
++            m_navButtons[i]->render(&painter, m_navButtons[i]->pos() - rect.topLeft(), QRegion(), QWidget::DrawChildren);
++        }
++    }
++    if (separatorButton) {
++        painter.translate(separatorButton->pos() - rect.topLeft());
++        separatorButton->paintSeparator(&painter);
++    }
++    painter.end();
++
++    (new LeavingPath(picture, rect, transition, q))->show();
++}
++
+ void KUrlNavigatorPrivate::updateButtonVisibility()
+ {
+     if (m_editable) {
+diff --git a/src/filewidgets/kurlnavigatorbutton.cpp b/src/filewidgets/kurlnavigatorbutton.cpp
+index 68be11678d0d05f31903de798548519e82fc3293..b197fd858f4ce6165773e1aca747310de2569938 100644
+--- a/src/filewidgets/kurlnavigatorbutton.cpp
++++ b/src/filewidgets/kurlnavigatorbutton.cpp
+@@ -15,7 +15,6 @@
+ 
+ #include <KLocalizedString>
+ #include <KStringHandler>
+-#include <KStyleExtensions>
+ 
+ #include <QCollator>
+ #include <QKeyEvent>
+@@ -54,6 +53,10 @@ KUrlNavigatorButton::KUrlNavigatorButton(const QUrl &url, KUrlNavigator *parent)
+     connect(m_openSubDirsTimer, &QTimer::timeout, this, &KUrlNavigatorButton::startSubDirsJob);
+ 
+     connect(this, &QAbstractButton::pressed, this, &KUrlNavigatorButton::requestSubDirs);
++
++    m_transitionProgress.setStartValue(0.0);
++    m_transitionProgress.setEndValue(1.0);
++    connect(&m_transitionProgress, &QVariantAnimation::valueChanged, this, qOverload<>(&QWidget::update));
+ }
+ 
+ KUrlNavigatorButton::~KUrlNavigatorButton()
+@@ -174,6 +177,54 @@ bool KUrlNavigatorButton::drawSeparator() const
+     return m_drawSeparator;
+ }
+ 
++void KUrlNavigatorButton::appear(const KStyleExtensions::PartTransition &transition, Contents contents)
++{
++    m_transitionProgress.stop();
++    if (transition.duration <= 0) {
++        return;
++    }
++    m_transition = transition;
++    m_transitionContents = contents;
++    m_transitionProgress.setDuration(transition.duration);
++    m_transitionProgress.start();
++}
++
++void KUrlNavigatorButton::applyTransition(QPainter *painter) const
++{
++    const int time = m_transitionProgress.currentTime();
++    const qreal offset = m_transition.offsetAt(time);
++    painter->translate(layoutDirection() == Qt::LeftToRight ? offset : -offset, 0);
++    painter->setOpacity(painter->opacity() * m_transition.opacityAt(time));
++}
++
++int KUrlNavigatorButton::visibleWidth() const
++{
++    return std::min(width(), std::max(sizeHint().width(), minimumWidth()));
++}
++
++QRect KUrlNavigatorButton::separatorRect() const
++{
++    const int separatorWidth = m_drawSeparator ? arrowWidth() : 0;
++    return QRect(layoutDirection() == Qt::LeftToRight ? visibleWidth() - separatorWidth : 0, 0, separatorWidth, height());
++}
++
++void KUrlNavigatorButton::paintSeparator(QPainter *painter)
++{
++    const QColor color = textColor();
++
++    QStyleOption option;
++    option.initFrom(this);
++    option.palette = palette();
++    option.palette.setColor(QPalette::Text, color);
++    option.palette.setColor(QPalette::WindowText, color);
++    option.palette.setColor(QPalette::ButtonText, color);
++    option.rect = separatorRect();
++    if (!m_hoverOverArrow) {
++        option.state = QStyle::State_None;
++    }
++    style()->drawPrimitive(layoutDirection() == Qt::LeftToRight ? QStyle::PE_IndicatorArrowRight : QStyle::PE_IndicatorArrowLeft, &option, painter, this);
++}
++
+ QColor KUrlNavigatorButton::textColor() const
+ {
+     // The current folder is the one that is on, so that the style can make it stand out
+@@ -194,21 +245,17 @@ void KUrlNavigatorButton::paintEvent(QPaintEvent *event)
+     Q_UNUSED(event);
+ 
+     QPainter painter(this);
++    const bool isAppearing = m_transitionProgress.state() == QAbstractAnimation::Running;
++    if (isAppearing && m_transitionContents == Contents::All) {
++        applyTransition(&painter);
++    }
+ 
+     QFont adjustedFont(font());
+     adjustedFont.setBold(m_subDir.isEmpty());
+     painter.setFont(adjustedFont);
+ 
+-    int buttonWidth = width();
+-    int arrowWidth = KUrlNavigatorButton::arrowWidth();
+-
+-    int preferredWidth = sizeHint().width();
+-    if (preferredWidth < minimumWidth()) {
+-        preferredWidth = minimumWidth();
+-    }
+-    if (buttonWidth > preferredWidth) {
+-        buttonWidth = preferredWidth;
+-    }
++    const int buttonWidth = visibleWidth();
++    const int arrowWidth = KUrlNavigatorButton::arrowWidth();
+     const int buttonHeight = height();
+     const QColor fgColor = textColor();
+     const bool leftToRight = (layoutDirection() == Qt::LeftToRight);
+@@ -258,24 +305,10 @@ void KUrlNavigatorButton::paintEvent(QPaintEvent *event)
+ 
+     // Draw separator arrow
+     if (m_drawSeparator) {
+-        QStyleOption option;
+-        option.initFrom(this);
+-        option.palette = palette();
+-        option.palette.setColor(QPalette::Text, fgColor);
+-        option.palette.setColor(QPalette::WindowText, fgColor);
+-        option.palette.setColor(QPalette::ButtonText, fgColor);
+-
+-        if (leftToRight) {
+-            option.rect = QRect(textRect.right() + 1, 0, arrowWidth, buttonHeight);
+-        } else {
+-            // Separator is the first item in RtL mode
+-            option.rect = QRect(0, 0, arrowWidth, buttonHeight);
++        if (isAppearing && m_transitionContents == Contents::Separator) {
++            applyTransition(&painter);
+         }
+-
+-        if (!m_hoverOverArrow) {
+-            option.state = QStyle::State_None;
+-        }
+-        style()->drawPrimitive(leftToRight ? QStyle::PE_IndicatorArrowRight : QStyle::PE_IndicatorArrowLeft, &option, &painter, this);
++        paintSeparator(&painter);
+     }
+ }
+ 
+diff --git a/src/filewidgets/kurlnavigatorbutton_p.h b/src/filewidgets/kurlnavigatorbutton_p.h
+index 011216edc91649dd4c14f7e2233f4c70f5a84185..1edbdd92a150120e73418dc8d8d616eda51744c5 100644
+--- a/src/filewidgets/kurlnavigatorbutton_p.h
++++ b/src/filewidgets/kurlnavigatorbutton_p.h
+@@ -11,11 +11,14 @@
+ #include "kurlnavigatorbuttonbase_p.h"
+ #include "kurlnavigatormenu_p.h"
+ 
++#include <KStyleExtensions>
++
+ #include <kio/global.h>
+ #include <kio/udsentry.h>
+ 
+ #include <QPointer>
+ #include <QUrl>
++#include <QVariantAnimation>
+ 
+ class KJob;
+ class QDropEvent;
+@@ -76,6 +79,23 @@ public:
+     void setDrawSeparator(bool draw);
+     bool drawSeparator() const;
+ 
++    enum class Contents {
++        All,
++        Separator,
++    };
++
++    /*!
++     * Lets the button or only its separator appear like \a transition says. The button is already
++     * where it belongs, and can be used meanwhile.
++     */
++    void appear(const KStyleExtensions::PartTransition &transition, Contents contents);
++
++    /*!
++     * Returns the rect of the separator, which is empty if there is none.
++     */
++    QRect separatorRect() const;
++    void paintSeparator(QPainter *painter);
++
+     struct SubDirInfo {
+         QString name;
+         QString displayName;
+@@ -175,6 +195,8 @@ private:
+     QString plainText() const;
+ 
+     int arrowWidth() const;
++    int visibleWidth() const;
++    void applyTransition(QPainter *painter) const;
+     QColor textColor() const;
+     int textWidth() const;
+     bool isAboveSeparator(int x) const;
+@@ -200,6 +222,10 @@ private:
+     std::vector<SubDirInfo> m_subDirs;
+ 
+     int m_padding;
++
++    KStyleExtensions::PartTransition m_transition;
++    QVariantAnimation m_transitionProgress;
++    Contents m_transitionContents = Contents::All;
+ };
+ 
+ } // namespace KDEPrivate
+

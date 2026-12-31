@@ -1,0 +1,549 @@
+From 04411abb6eeffd87437e59c32e050c1d58aaee07 Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Thu, 31 Dec 2026 04:38:11 +0000
+Subject: [PATCH] Quick: Handle elements that change while their style is being updated
+
+The first property that changes can make QML change the element, which then
+updates its style in between. The outer update continued to set the remaining
+properties to the old ones. They were kept only until the next change, and after
+that the item read values from deleted memory.
+---
+diff --git a/autotests/output/quick/TestQuickElement.cpp b/autotests/output/quick/TestQuickElement.cpp
+index 68bc9078f580e5d034824d4841a215cc70892747..2087afab864e48e3a7e15c3c4fd4fb284bcb621f 100644
+--- a/autotests/output/quick/TestQuickElement.cpp
++++ b/autotests/output/quick/TestQuickElement.cpp
+@@ -3,6 +3,7 @@
+ 
+ #include <QQmlComponent>
+ #include <QQmlEngine>
++#include <QQmlProperty>
+ #include <QQuickItem>
+ #include <QQuickWindow>
+ #include <QtTest>
+@@ -30,16 +31,27 @@ public:
+         boxInPanel.append(Selector::create<SelectorType::DescendantCombinator>());
+         boxInPanel.append(box);
+         addRule(style.get(), boxInPanel, 0.75);
++
++        const SelectorList row{Selector::create<SelectorType::Type>(Identifier{u"row"_s})};
++        addRule(style.get(), row, 0.2, 1.0);
++        auto alternateRow = row;
++        alternateRow.append(Selector::create<SelectorType::Hint>(Identifier{u"alternate"_s}));
++        addRule(style.get(), alternateRow, 0.4, 2.0);
+         return true;
+     }
+ 
+ private:
+-    static void addRule(Style *style, const SelectorList &selectors, qreal opacity)
++    static void addRule(Style *style, const SelectorList &selectors, qreal opacity, std::optional<qreal> spacing = {})
+     {
+         auto properties = std::make_unique<StylePropertyGroup>();
+         auto display = std::make_unique<DisplayPropertyGroup>();
+         display->setOpacity(opacity);
+         properties->setDisplay(std::move(display));
++        if (spacing) {
++            auto layout = std::make_unique<LayoutPropertyGroup>();
++            layout->setSpacing(*spacing);
++            properties->setLayout(std::move(layout));
++        }
+ 
+         auto rule = StyleRule::create();
+         rule->setSelectors(selectors);
+@@ -93,6 +105,41 @@ private Q_SLOTS:
+         QTRY_VERIFY(root->property("hasRules").toBool());
+     }
+ 
++    // The first property that changes makes the element change again, while the others are still the previous ones.
++    void testChangesDuringUpdate()
++    {
++        QQmlEngine engine;
++        QQmlComponent component(&engine);
++        component.setData(R"(
++            import QtQuick
++            import org.kde.union.impl as Union
++
++            Item {
++                id: root
++                property string type: "box"
++                property bool alternate: false
++                Union.Element.type: type
++                Union.Element.hints: Union.ElementHint { name: "alternate"; when: root.alternate }
++                Connections {
++                    target: root.Union.Style.properties.display
++                    function onOpacityChanged(): void {
++                        root.alternate = root.type === "row"
++                    }
++                }
++            }
++        )",
++                          QUrl{});
++        const std::unique_ptr<QObject> root(component.create());
++        QVERIFY2(root, qPrintable(component.errorString()));
++        const auto style = qmlAttachedPropertiesObject<Quick::QuickStyle>(root.get(), false);
++        QVERIFY(style);
++
++        root->setProperty("type", u"row"_s);
++        QVERIFY(root->property("alternate").toBool());
++        QCOMPARE(QQmlProperty::read(style, u"properties.display.opacity"_s).value<QJSValue>().toNumber(), 0.4);
++        QCOMPARE(QQmlProperty::read(style, u"properties.layout.spacing"_s).value<QJSValue>().toNumber(), 2.0);
++    }
++
+     // An item without an element of its own moves to another parent, together with the elements inside of it.
+     void testAncestorChangesParent()
+     {
+diff --git a/src/output/qtquick/plugin/QuickStyle.cpp b/src/output/qtquick/plugin/QuickStyle.cpp
+index 865893dcb5f7da8d6b62b9ebc041c26faf44421d..3ebe3ca6c3d6cf35d3e3c208038f77a37ba0a99c 100644
+--- a/src/output/qtquick/plugin/QuickStyle.cpp
++++ b/src/output/qtquick/plugin/QuickStyle.cpp
+@@ -3,6 +3,8 @@
+ 
+ #include "QuickStyle.h"
+ 
++#include <utility>
++
+ #include <QCoreApplication>
+ #include <QQmlEngine>
+ 
+@@ -214,12 +216,16 @@ void QuickStyle::update()
+ 
+     // There are no properties if no style rule matches the element. This still
+     // needs to replace the properties of rules that matched previously.
+-    auto newProperties = element->styleProperties();
++    const auto newProperties = element->styleProperties();
+ 
+     // Keep a reference to the style property group around so it does not get
+-    // deleted until we are done with it.
++    // deleted until we are done with it. Something may react to the changes by
++    // changing the element, so this can already have others afterwards.
++    const auto previousProperties = std::exchange(m_stylePropertyGroup, newProperties);
+     m_properties->update(newProperties.get());
+-    m_stylePropertyGroup = std::move(newProperties);
++    if (m_stylePropertyGroup != newProperties) {
++        return;
++    }
+ 
+     QuickStyleUpdatedEvent event;
+     // Send to self to allow event filtering on this instance to react to changes.
+@@ -238,14 +244,17 @@ void QuickStyle::update()
+ 
+ void QuickStyle::updateFromTransition()
+ {
+-    auto newProperties = styleProperties();
++    const auto newProperties = styleProperties();
+     if (!newProperties) {
+         return;
+     }
+ 
+     if (newProperties != m_stylePropertyGroup) {
++        const auto previousProperties = std::exchange(m_stylePropertyGroup, newProperties);
+         m_properties->update(newProperties.get());
+-        m_stylePropertyGroup = std::move(newProperties);
++        if (m_stylePropertyGroup != newProperties) {
++            return;
++        }
+     } else {
+         // The values changed, but the group is the same.
+         m_properties->refreshColors();
+diff --git a/src/output/qtquick/plugin/properties/AlignmentPropertyGroupQuick.cpp b/src/output/qtquick/plugin/properties/AlignmentPropertyGroupQuick.cpp
+index 0d0c6a5d091ca1375b56ea1f9b8ee02c3c10b361..2977a5c35d576339c1155f30dff29ab4ea5fb591 100644
+--- a/src/output/qtquick/plugin/properties/AlignmentPropertyGroupQuick.cpp
++++ b/src/output/qtquick/plugin/properties/AlignmentPropertyGroupQuick.cpp
+@@ -28,10 +28,6 @@ void AlignmentPropertyGroupQuick::update(AlignmentPropertyGroup *newState)
+ 
+     m_state = newState;
+ 
+-    if (!newState) {
+-    } else {
+-    }
+-
+     Q_EMIT containerChanged();
+     Q_EMIT horizontalChanged();
+     Q_EMIT verticalChanged();
+diff --git a/src/output/qtquick/plugin/properties/BackgroundPropertyGroupQuick.cpp b/src/output/qtquick/plugin/properties/BackgroundPropertyGroupQuick.cpp
+index 228a1c3152680ed75c4ee50ce39af9962d2ae18a..ff5c794842eb37e65e31646d6a3af1c7e4b2feb2 100644
+--- a/src/output/qtquick/plugin/properties/BackgroundPropertyGroupQuick.cpp
++++ b/src/output/qtquick/plugin/properties/BackgroundPropertyGroupQuick.cpp
+@@ -28,10 +28,6 @@ void BackgroundPropertyGroupQuick::update(BackgroundPropertyGroup *newState)
+ 
+     m_state = newState;
+ 
+-    if (!newState) {
+-    } else {
+-    }
+-
+     Q_EMIT colorChanged();
+     Q_EMIT imagesChanged();
+     Q_EMIT imageSourceChanged();
+diff --git a/src/output/qtquick/plugin/properties/BorderPropertyGroupQuick.cpp b/src/output/qtquick/plugin/properties/BorderPropertyGroupQuick.cpp
+index e56600a83282b3c3305a5e0663bcc7e118fd2dca..f1f150aeec7eca149c3f8f663c0932a1e4668a2c 100644
+--- a/src/output/qtquick/plugin/properties/BorderPropertyGroupQuick.cpp
++++ b/src/output/qtquick/plugin/properties/BorderPropertyGroupQuick.cpp
+@@ -32,16 +32,22 @@ void BorderPropertyGroupQuick::update(BorderPropertyGroup *newState)
+ 
+     m_state = newState;
+ 
+-    if (!newState) {
+-        m_left->update(nullptr);
+-        m_right->update(nullptr);
+-        m_top->update(nullptr);
+-        m_bottom->update(nullptr);
+-    } else {
+-        m_left->update(newState->left());
+-        m_right->update(newState->right());
+-        m_top->update(newState->top());
+-        m_bottom->update(newState->bottom());
++    // Something may react to a change by changing the element, which updates all of this in the meantime.
++    m_left->update(newState ? newState->left() : nullptr);
++    if (m_state != newState) {
++        return;
++    }
++    m_right->update(newState ? newState->right() : nullptr);
++    if (m_state != newState) {
++        return;
++    }
++    m_top->update(newState ? newState->top() : nullptr);
++    if (m_state != newState) {
++        return;
++    }
++    m_bottom->update(newState ? newState->bottom() : nullptr);
++    if (m_state != newState) {
++        return;
+     }
+ 
+     Q_EMIT imagesChanged();
+diff --git a/src/output/qtquick/plugin/properties/CornerPropertyGroupQuick.cpp b/src/output/qtquick/plugin/properties/CornerPropertyGroupQuick.cpp
+index ff6f1745a26fb64955dc9c6eab351509ac9c9502..cfbf8126c3393e26c66a343b7d533bdfabb92406 100644
+--- a/src/output/qtquick/plugin/properties/CornerPropertyGroupQuick.cpp
++++ b/src/output/qtquick/plugin/properties/CornerPropertyGroupQuick.cpp
+@@ -28,10 +28,6 @@ void CornerPropertyGroupQuick::update(CornerPropertyGroup *newState)
+ 
+     m_state = newState;
+ 
+-    if (!newState) {
+-    } else {
+-    }
+-
+     Q_EMIT radiusChanged();
+     Q_EMIT shapeChanged();
+     Q_EMIT updated();
+diff --git a/src/output/qtquick/plugin/properties/CornersPropertyGroupQuick.cpp b/src/output/qtquick/plugin/properties/CornersPropertyGroupQuick.cpp
+index 078de01aa4c5d385748c9b304cbea9e3ab90b53a..1e8178b4c079b7eac3e9ec8b2a1882ceae5735df 100644
+--- a/src/output/qtquick/plugin/properties/CornersPropertyGroupQuick.cpp
++++ b/src/output/qtquick/plugin/properties/CornersPropertyGroupQuick.cpp
+@@ -32,16 +32,22 @@ void CornersPropertyGroupQuick::update(CornersPropertyGroup *newState)
+ 
+     m_state = newState;
+ 
+-    if (!newState) {
+-        m_topLeft->update(nullptr);
+-        m_topRight->update(nullptr);
+-        m_bottomLeft->update(nullptr);
+-        m_bottomRight->update(nullptr);
+-    } else {
+-        m_topLeft->update(newState->topLeft());
+-        m_topRight->update(newState->topRight());
+-        m_bottomLeft->update(newState->bottomLeft());
+-        m_bottomRight->update(newState->bottomRight());
++    // Something may react to a change by changing the element, which updates all of this in the meantime.
++    m_topLeft->update(newState ? newState->topLeft() : nullptr);
++    if (m_state != newState) {
++        return;
++    }
++    m_topRight->update(newState ? newState->topRight() : nullptr);
++    if (m_state != newState) {
++        return;
++    }
++    m_bottomLeft->update(newState ? newState->bottomLeft() : nullptr);
++    if (m_state != newState) {
++        return;
++    }
++    m_bottomRight->update(newState ? newState->bottomRight() : nullptr);
++    if (m_state != newState) {
++        return;
+     }
+ 
+     Q_EMIT updated();
+diff --git a/src/output/qtquick/plugin/properties/DisplayPropertyGroupQuick.cpp b/src/output/qtquick/plugin/properties/DisplayPropertyGroupQuick.cpp
+index 99c4e0d44a4d25d90ecc212eecd5f83189730855..09ec4f94b1a76450f24662514174754ebb8fd213 100644
+--- a/src/output/qtquick/plugin/properties/DisplayPropertyGroupQuick.cpp
++++ b/src/output/qtquick/plugin/properties/DisplayPropertyGroupQuick.cpp
+@@ -28,10 +28,6 @@ void DisplayPropertyGroupQuick::update(DisplayPropertyGroup *newState)
+ 
+     m_state = newState;
+ 
+-    if (!newState) {
+-    } else {
+-    }
+-
+     Q_EMIT visibleChanged();
+     Q_EMIT opacityChanged();
+     Q_EMIT scaleChanged();
+diff --git a/src/output/qtquick/plugin/properties/FontPropertyGroupQuick.cpp b/src/output/qtquick/plugin/properties/FontPropertyGroupQuick.cpp
+index 2d3bbf0b5a89849139115c3eb974df9eb3d81522..ec4297a0a6e44b99b9606b3b6d3d8acb374300fe 100644
+--- a/src/output/qtquick/plugin/properties/FontPropertyGroupQuick.cpp
++++ b/src/output/qtquick/plugin/properties/FontPropertyGroupQuick.cpp
+@@ -28,10 +28,6 @@ void FontPropertyGroupQuick::update(FontPropertyGroup *newState)
+ 
+     m_state = newState;
+ 
+-    if (!newState) {
+-    } else {
+-    }
+-
+     Q_EMIT familyChanged();
+     Q_EMIT sizeChanged();
+     Q_EMIT weightChanged();
+diff --git a/src/output/qtquick/plugin/properties/IconPropertyGroupQuick.cpp b/src/output/qtquick/plugin/properties/IconPropertyGroupQuick.cpp
+index e16239810eef3def2e7adf3472e8d084bab16ce1..b5cac81560496613b68b43ae4b33321c5901ee56 100644
+--- a/src/output/qtquick/plugin/properties/IconPropertyGroupQuick.cpp
++++ b/src/output/qtquick/plugin/properties/IconPropertyGroupQuick.cpp
+@@ -28,10 +28,6 @@ void IconPropertyGroupQuick::update(IconPropertyGroup *newState)
+ 
+     m_state = newState;
+ 
+-    if (!newState) {
+-    } else {
+-    }
+-
+     Q_EMIT nameChanged();
+     Q_EMIT sourceChanged();
+     Q_EMIT accentColorChanged();
+diff --git a/src/output/qtquick/plugin/properties/LayoutPropertyGroupQuick.cpp b/src/output/qtquick/plugin/properties/LayoutPropertyGroupQuick.cpp
+index e264b9d28080a0fcab8934705252595fb37a6b9b..a177b3f9c4e39fc3df033ea8637a831647853212 100644
+--- a/src/output/qtquick/plugin/properties/LayoutPropertyGroupQuick.cpp
++++ b/src/output/qtquick/plugin/properties/LayoutPropertyGroupQuick.cpp
+@@ -32,16 +32,22 @@ void LayoutPropertyGroupQuick::update(LayoutPropertyGroup *newState)
+ 
+     m_state = newState;
+ 
+-    if (!newState) {
+-        m_alignment->update(nullptr);
+-        m_padding->update(nullptr);
+-        m_inset->update(nullptr);
+-        m_margins->update(nullptr);
+-    } else {
+-        m_alignment->update(newState->alignment());
+-        m_padding->update(newState->padding());
+-        m_inset->update(newState->inset());
+-        m_margins->update(newState->margins());
++    // Something may react to a change by changing the element, which updates all of this in the meantime.
++    m_alignment->update(newState ? newState->alignment() : nullptr);
++    if (m_state != newState) {
++        return;
++    }
++    m_padding->update(newState ? newState->padding() : nullptr);
++    if (m_state != newState) {
++        return;
++    }
++    m_inset->update(newState ? newState->inset() : nullptr);
++    if (m_state != newState) {
++        return;
++    }
++    m_margins->update(newState ? newState->margins() : nullptr);
++    if (m_state != newState) {
++        return;
+     }
+ 
+     Q_EMIT widthChanged();
+diff --git a/src/output/qtquick/plugin/properties/LinePropertyGroupQuick.cpp b/src/output/qtquick/plugin/properties/LinePropertyGroupQuick.cpp
+index 517a2f1da953bde1ad9351363f68cef9d1420f8d..af0a9aada7c045d3b06a03991087ff8d0aaf194e 100644
+--- a/src/output/qtquick/plugin/properties/LinePropertyGroupQuick.cpp
++++ b/src/output/qtquick/plugin/properties/LinePropertyGroupQuick.cpp
+@@ -28,10 +28,6 @@ void LinePropertyGroupQuick::update(LinePropertyGroup *newState)
+ 
+     m_state = newState;
+ 
+-    if (!newState) {
+-    } else {
+-    }
+-
+     Q_EMIT sizeChanged();
+     Q_EMIT colorChanged();
+     Q_EMIT styleChanged();
+diff --git a/src/output/qtquick/plugin/properties/OutlinePropertyGroupQuick.cpp b/src/output/qtquick/plugin/properties/OutlinePropertyGroupQuick.cpp
+index 187d4cc88d281724fa1946bdbee2b4a9739eedd9..7b761d9b8066898d903e2778b1fb26fd29caec2a 100644
+--- a/src/output/qtquick/plugin/properties/OutlinePropertyGroupQuick.cpp
++++ b/src/output/qtquick/plugin/properties/OutlinePropertyGroupQuick.cpp
+@@ -32,16 +32,22 @@ void OutlinePropertyGroupQuick::update(OutlinePropertyGroup *newState)
+ 
+     m_state = newState;
+ 
+-    if (!newState) {
+-        m_left->update(nullptr);
+-        m_right->update(nullptr);
+-        m_top->update(nullptr);
+-        m_bottom->update(nullptr);
+-    } else {
+-        m_left->update(newState->left());
+-        m_right->update(newState->right());
+-        m_top->update(newState->top());
+-        m_bottom->update(newState->bottom());
++    // Something may react to a change by changing the element, which updates all of this in the meantime.
++    m_left->update(newState ? newState->left() : nullptr);
++    if (m_state != newState) {
++        return;
++    }
++    m_right->update(newState ? newState->right() : nullptr);
++    if (m_state != newState) {
++        return;
++    }
++    m_top->update(newState ? newState->top() : nullptr);
++    if (m_state != newState) {
++        return;
++    }
++    m_bottom->update(newState ? newState->bottom() : nullptr);
++    if (m_state != newState) {
++        return;
+     }
+ 
+     Q_EMIT updated();
+diff --git a/src/output/qtquick/plugin/properties/ShadowPropertyGroupQuick.cpp b/src/output/qtquick/plugin/properties/ShadowPropertyGroupQuick.cpp
+index 7815a0f0661633c2dd196c2e733c4f59b8d80320..4550879f212223ac7ca2101fcf3631bf0b015522 100644
+--- a/src/output/qtquick/plugin/properties/ShadowPropertyGroupQuick.cpp
++++ b/src/output/qtquick/plugin/properties/ShadowPropertyGroupQuick.cpp
+@@ -28,10 +28,6 @@ void ShadowPropertyGroupQuick::update(ShadowPropertyGroup *newState)
+ 
+     m_state = newState;
+ 
+-    if (!newState) {
+-    } else {
+-    }
+-
+     Q_EMIT layersChanged();
+     Q_EMIT updated();
+ }
+diff --git a/src/output/qtquick/plugin/properties/SizePropertyGroupQuick.cpp b/src/output/qtquick/plugin/properties/SizePropertyGroupQuick.cpp
+index c2c437a2de2c4518a637a4e9cdb80e89ac8c60b1..2a719e5583cbd9958b19f348265c3e8d8dadc9a4 100644
+--- a/src/output/qtquick/plugin/properties/SizePropertyGroupQuick.cpp
++++ b/src/output/qtquick/plugin/properties/SizePropertyGroupQuick.cpp
+@@ -28,10 +28,6 @@ void SizePropertyGroupQuick::update(SizePropertyGroup *newState)
+ 
+     m_state = newState;
+ 
+-    if (!newState) {
+-    } else {
+-    }
+-
+     Q_EMIT leftChanged();
+     Q_EMIT rightChanged();
+     Q_EMIT topChanged();
+diff --git a/src/output/qtquick/plugin/properties/StylePropertyGroupQuick.cpp b/src/output/qtquick/plugin/properties/StylePropertyGroupQuick.cpp
+index c0ed4bcaa973e89cfe565760edcd304f54b29473..d7f48c284523208950b9e84841482d0690d3d847 100644
+--- a/src/output/qtquick/plugin/properties/StylePropertyGroupQuick.cpp
++++ b/src/output/qtquick/plugin/properties/StylePropertyGroupQuick.cpp
+@@ -37,26 +37,42 @@ void StylePropertyGroupQuick::update(StylePropertyGroup *newState)
+ 
+     m_state = newState;
+ 
+-    if (!newState) {
+-        m_display->update(nullptr);
+-        m_layout->update(nullptr);
+-        m_text->update(nullptr);
+-        m_icon->update(nullptr);
+-        m_background->update(nullptr);
+-        m_border->update(nullptr);
+-        m_outline->update(nullptr);
+-        m_corners->update(nullptr);
+-        m_shadow->update(nullptr);
+-    } else {
+-        m_display->update(newState->display());
+-        m_layout->update(newState->layout());
+-        m_text->update(newState->text());
+-        m_icon->update(newState->icon());
+-        m_background->update(newState->background());
+-        m_border->update(newState->border());
+-        m_outline->update(newState->outline());
+-        m_corners->update(newState->corners());
+-        m_shadow->update(newState->shadow());
++    // Something may react to a change by changing the element, which updates all of this in the meantime.
++    m_display->update(newState ? newState->display() : nullptr);
++    if (m_state != newState) {
++        return;
++    }
++    m_layout->update(newState ? newState->layout() : nullptr);
++    if (m_state != newState) {
++        return;
++    }
++    m_text->update(newState ? newState->text() : nullptr);
++    if (m_state != newState) {
++        return;
++    }
++    m_icon->update(newState ? newState->icon() : nullptr);
++    if (m_state != newState) {
++        return;
++    }
++    m_background->update(newState ? newState->background() : nullptr);
++    if (m_state != newState) {
++        return;
++    }
++    m_border->update(newState ? newState->border() : nullptr);
++    if (m_state != newState) {
++        return;
++    }
++    m_outline->update(newState ? newState->outline() : nullptr);
++    if (m_state != newState) {
++        return;
++    }
++    m_corners->update(newState ? newState->corners() : nullptr);
++    if (m_state != newState) {
++        return;
++    }
++    m_shadow->update(newState ? newState->shadow() : nullptr);
++    if (m_state != newState) {
++        return;
+     }
+ 
+     Q_EMIT updated();
+diff --git a/src/output/qtquick/plugin/properties/TextPropertyGroupQuick.cpp b/src/output/qtquick/plugin/properties/TextPropertyGroupQuick.cpp
+index 90f704299f1de8c39938c686380cba5078bc63fb..beaa9897b08c5256f73bb0aafbfa51664ad614a0 100644
+--- a/src/output/qtquick/plugin/properties/TextPropertyGroupQuick.cpp
++++ b/src/output/qtquick/plugin/properties/TextPropertyGroupQuick.cpp
+@@ -29,10 +29,10 @@ void TextPropertyGroupQuick::update(TextPropertyGroup *newState)
+ 
+     m_state = newState;
+ 
+-    if (!newState) {
+-        m_font->update(nullptr);
+-    } else {
+-        m_font->update(newState->font());
++    // Something may react to a change by changing the element, which updates all of this in the meantime.
++    m_font->update(newState ? newState->font() : nullptr);
++    if (m_state != newState) {
++        return;
+     }
+ 
+     Q_EMIT horizontalAlignmentChanged();
+diff --git a/tools/propertygenerator/templates/qml_group.cpp.j2 b/tools/propertygenerator/templates/qml_group.cpp.j2
+index f59ae8ed0ceb9ab1a16b1b1ba966eb674f7e726e..5b4da1ce0820625707f590516fb52bc0be1cb2d1 100644
+--- a/tools/propertygenerator/templates/qml_group.cpp.j2
++++ b/tools/propertygenerator/templates/qml_group.cpp.j2
+@@ -43,19 +43,17 @@ void {{ group_name }}::update({{ type }} *newState)
+ 
+     m_state = newState;
+ 
+-    if (!newState) {
++{% if children | selectattr("children") | list %}
++    // Something may react to a change by changing the element, which updates all of this in the meantime.
++{% endif %}
+ {% for property in children %}
+-    {% if property.children %}
+-        m_{{ property.name }}->update(nullptr);
+-    {% endif %}
+-{% endfor %}
+-    } else {
+-{% for property in children %}
+-    {% if property.children %}
+-        m_{{ property.name }}->update(newState->{{ property.name }}());
+-    {% endif %}
+-{% endfor %}
++{% if property.children %}
++    m_{{ property.name }}->update(newState ? newState->{{ property.name }}() : nullptr);
++    if (m_state != newState) {
++        return;
+     }
++{% endif %}
++{% endfor %}
+ 
+ {% for property in children %}
+ {% if not property.children %}
+

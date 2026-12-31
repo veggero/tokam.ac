@@ -1,0 +1,152 @@
+From 4ac4f17a8e748bde09363726a25ee927b486d32a Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Wed, 30 Dec 2026 09:49:16 +0000
+Subject: [PATCH] Tokamak: glue between fixes (build fix, wallpaper search)
+
+
+---
+diff --git a/applets/devicenotifier/actionsinfo.cpp b/applets/devicenotifier/actionsinfo.cpp
+index c2cf10ba73b605445dfef6bbbc5742ce8f09df2b..24fc56b99bab0d4389932729c0f7c5230d4b0b74 100644
+--- a/applets/devicenotifier/actionsinfo.cpp
++++ b/applets/devicenotifier/actionsinfo.cpp
+@@ -102,7 +102,8 @@ QString ActionsInfo::defaultActionText() const
+ 
+ bool ActionsInfo::defaultActionIsMountAndOpen() const
+ {
+-    return m_defaultAction->isMountAndOpen();
++    const auto mountAndOpenAction = qobject_cast<MountAndOpenAction *>(m_defaultAction);
++    return mountAndOpenAction && mountAndOpenAction->isMountAndOpen();
+ }
+ 
+ int ActionsInfo::rowCount(const QModelIndex &parent) const
+diff --git a/applets/devicenotifier/actionsinfo.h b/applets/devicenotifier/actionsinfo.h
+index f139c0cc3d94fead2447b72df28acbbc4653412e..a8fe3a7eef33f335cceb07d9a770333821d82814 100644
+--- a/applets/devicenotifier/actionsinfo.h
++++ b/applets/devicenotifier/actionsinfo.h
+@@ -16,7 +16,6 @@
+ #include "stateinfo.h"
+ #include "storageinfo.h"
+ 
+-class MountAndOpenAction;
+ class PredicatesMonitor;
+ 
+ class ActionsInfo : public QAbstractListModel
+@@ -86,7 +85,7 @@ private Q_SLOTS:
+ 
+ private:
+     bool m_isEmpty;
+-    MountAndOpenAction *m_defaultAction;
++    ActionInterface *m_defaultAction;
+     ActionInterface *m_unmountAction;
+     QList<ActionInterface *> m_actions;
+     QHash<QString, std::pair<int, ActionInterface *>> m_notValidActions;
+diff --git a/klipper/historymodel.cpp b/klipper/historymodel.cpp
+index fa3ecdf6456fc3c786b16cb10349d46f62ed7b67..7ba71bee856a66861c47398a029c6eb65bf44214 100644
+--- a/klipper/historymodel.cpp
++++ b/klipper/historymodel.cpp
+@@ -1268,7 +1268,7 @@ void HistoryModel::checkClipData(QClipboard::Mode mode, const QMimeData *data)
+             clearHasPassword();
+         }
+         if (selectionMode && m_bActionOnSelection) {
+-            Q_EMIT selectionForAction(std::make_shared<HistoryItem>(computeUuid(data), data->formats(), textFromMimeData(data)));
++            Q_EMIT selectionForAction(std::make_shared<HistoryItem>(Utils::computeUuid(data), data->formats(), textFromMimeData(data)));
+         }
+         return;
+     }
+diff --git a/libkworkspace/CMakeLists.txt b/libkworkspace/CMakeLists.txt
+index 8a6df003a0acf0ed42c58954ad3e0ffbaecc79b9..c1968ce3ee963b34f0cd26a429fd6a23443f3c64 100644
+--- a/libkworkspace/CMakeLists.txt
++++ b/libkworkspace/CMakeLists.txt
+@@ -48,8 +48,8 @@ target_link_libraries(kworkspace
+         Qt::Core
+         KF6::ConfigCore
+         KF6::CoreAddons
+-        KF6::JobWidgets
+-        KF6::Service
++        $<BUILD_INTERFACE:KF6::JobWidgets>
++        $<BUILD_INTERFACE:KF6::Service>
+         Qt::Qml
+     PRIVATE
+         Qt::DBus
+diff --git a/wallpapers/image/plugin/imagefiltermodel.cpp b/wallpapers/image/plugin/imagefiltermodel.cpp
+index 2cd160151756aeee930fb0893125c478de03cb3a..344d49d3f8cecf9b50baac139033751ab6cdf15f 100644
+--- a/wallpapers/image/plugin/imagefiltermodel.cpp
++++ b/wallpapers/image/plugin/imagefiltermodel.cpp
+@@ -105,6 +105,23 @@ void ImageFilterModel::setAlbum(const QString &album)
+     Q_EMIT albumChanged();
+ }
+ 
++QString ImageFilterModel::searchText() const
++{
++    return m_searchText;
++}
++
++void ImageFilterModel::setSearchText(const QString &searchText)
++{
++    if (m_searchText == searchText) {
++        return;
++    }
++
++    beginFilterChange();
++    m_searchText = searchText;
++    endFilterChange(Direction::Rows);
++    Q_EMIT searchTextChanged();
++}
++
+ bool ImageFilterModel::sortByModified() const
+ {
+     return m_sortByModified;
+@@ -146,6 +163,13 @@ void ImageFilterModel::openContainingFolder(int row) const
+ bool ImageFilterModel::filterAcceptsRow(int sourceRow, const QModelIndex &sourceParent) const
+ {
+     const QModelIndex index = sourceModel()->index(sourceRow, 0, sourceParent);
++    if (const QString query = m_searchText.trimmed(); !query.isEmpty()) {
++        const QString fileName = index.data(ImageRoles::SourceRole).toUrl().adjusted(QUrl::StripTrailingSlash).fileName();
++        if (!index.data(Qt::DisplayRole).toString().contains(query, Qt::CaseInsensitive) && !fileName.contains(query, Qt::CaseInsensitive)) {
++            return false;
++        }
++    }
++
+     if (!m_album.isEmpty() && !WallpaperAlbums::instance()->contains(m_album, index.data(ImageRoles::SourceRole).toUrl().toString())) {
+         return false;
+     }
+diff --git a/wallpapers/image/plugin/imagefiltermodel.h b/wallpapers/image/plugin/imagefiltermodel.h
+index 9bc10a0e1a578cf29095bdab9000d4a09691c949..6ee1d5d4c88081f964cd0366c09d72787da14a8d 100644
+--- a/wallpapers/image/plugin/imagefiltermodel.h
++++ b/wallpapers/image/plugin/imagefiltermodel.h
+@@ -31,6 +31,10 @@ class ImageFilterModel : public QSortFilterProxyModel
+      * The id of the album whose wallpapers are listed, or empty for all of them
+      */
+     Q_PROPERTY(QString album READ album WRITE setAlbum NOTIFY albumChanged)
++    /**
++     * Only wallpapers whose name or file name contains this text are listed, ignoring case
++     */
++    Q_PROPERTY(QString searchText READ searchText WRITE setSearchText NOTIFY searchTextChanged)
+ 
+     /**
+      * Whether the newest wallpapers come first, instead of sorting by name with the user's own wallpapers first
+@@ -53,6 +57,9 @@ public:
+     QString album() const;
+     void setAlbum(const QString &album);
+ 
++    QString searchText() const;
++    void setSearchText(const QString &searchText);
++
+     bool sortByModified() const;
+     void setSortByModified(bool sortByModified);
+ 
+@@ -64,6 +71,7 @@ Q_SIGNALS:
+     void showSystemWallpapersChanged();
+     void currentImageChanged();
+     void albumChanged();
++    void searchTextChanged();
+     void sortByModifiedChanged();
+ 
+ protected:
+@@ -76,4 +84,5 @@ private:
+     QString m_currentImage;
+     QString m_currentImagePath;
+     QString m_album;
++    QString m_searchText;
+ };
+

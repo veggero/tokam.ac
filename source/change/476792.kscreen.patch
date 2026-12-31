@@ -1,0 +1,218 @@
+From 8dd1b087acca3f33f781fdf66c488991553cc804 Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Tue, 24 Nov 2026 20:37:45 +0000
+Subject: [PATCH] plasmoid: add a Tablet Mode switch
+
+Tablet Mode could only be changed in System Settings, which is tedious on
+2-in-1 laptops that don't report being folded. The applet now offers a
+switch for it, and turning a forced mode off goes back to automatic.
+
+BUG: 476792
+---
+diff --git a/plasmoid/CMakeLists.txt b/plasmoid/CMakeLists.txt
+index a428b184a540e302b7d1f7bc076d2094825fc26e..cedf2af7119422eb219fc2f2e63f14236a09bccf 100644
+--- a/plasmoid/CMakeLists.txt
++++ b/plasmoid/CMakeLists.txt
+@@ -6,6 +6,7 @@ plasma_add_applet(org.kde.kscreen
+     InhibitionHint.qml
+     PresentationModeItem.qml
+     ScreenLayoutSelection.qml
++    TabletModeItem.qml
+   CPP_SOURCES
+     kscreenapplet.cpp
+ )
+@@ -13,6 +14,7 @@ plasma_add_applet(org.kde.kscreen
+ target_link_libraries(org.kde.kscreen PRIVATE
+                       Qt::Qml
+                       KF6::I18n
++                      KF6::ConfigCore
+                       Plasma::Plasma
+                       KF6::Screen
+                       kscreen_common
+diff --git a/plasmoid/PresentationModeItem.qml b/plasmoid/PresentationModeItem.qml
+index 6eec09a3fe2a9e72f68339b0119043d32fbf46ce..366988cca49c9066da418c4f56f2f2a2ec9457f0 100644
+--- a/plasmoid/PresentationModeItem.qml
++++ b/plasmoid/PresentationModeItem.qml
+@@ -52,6 +52,7 @@ ColumnLayout {
+     InhibitionHint {
+         Layout.fillWidth: true
+         Layout.leftMargin: presentationModeSwitch.indicator.width + presentationModeSwitch.spacing
++        visible: text !== ""
+ 
+         iconSource: root.activeInhibitions.length > 0 ? root.activeInhibitions[0].icon || "" : ""
+         text: {
+diff --git a/plasmoid/TabletModeItem.qml b/plasmoid/TabletModeItem.qml
+new file mode 100644
+index 0000000000000000000000000000000000000000..66dae7aa3a65945389afbb5bb03a09e301271bf2
+--- /dev/null
++++ b/plasmoid/TabletModeItem.qml
+@@ -0,0 +1,43 @@
++/*
++    SPDX-FileCopyrightText: 2026 Niccolò Venerandi <niccolo@venerandi.com>
++
++    SPDX-License-Identifier: GPL-2.0-only OR GPL-3.0-only OR LicenseRef-KDE-Accepted-GPL
++*/
++
++pragma ComponentBehavior: Bound
++
++import QtQuick
++import QtQuick.Layouts
++
++import org.kde.kirigami as Kirigami
++import org.kde.plasma.components as PlasmaComponents3
++import org.kde.plasma.extras as PlasmaExtras
++import org.kde.plasma.plasmoid
++
++ColumnLayout {
++    id: root
++
++    spacing: Kirigami.Units.smallSpacing
++
++    PlasmaComponents3.Switch {
++        id: tabletModeSwitch
++        Layout.fillWidth: true
++        // Remove spacing between checkbox and the explanatory label below
++        Layout.bottomMargin: -root.spacing
++        text: i18n("Enable Tablet Mode")
++
++        onToggled: Plasmoid.setTabletModeEnabled(checked) // qmllint disable missing-property
++
++        Binding on checked {
++            value: Kirigami.Settings.tabletMode
++        }
++    }
++
++    PlasmaExtras.DescriptiveLabel {
++        Layout.fillWidth: true
++        Layout.leftMargin: tabletModeSwitch.indicator.width + tabletModeSwitch.spacing
++        font: Kirigami.Theme.smallFont
++        text: i18n("In Tablet Mode, the on-screen keyboard will appear when needed.")
++        wrapMode: Text.WordWrap
++    }
++}
+diff --git a/plasmoid/kscreenapplet.cpp b/plasmoid/kscreenapplet.cpp
+index 522f65e2a9c53833adb3d78b8b99f39ad8edad63..00d1bffd81c72898644d69af4d7a629128b5407a 100644
+--- a/plasmoid/kscreenapplet.cpp
++++ b/plasmoid/kscreenapplet.cpp
+@@ -10,6 +10,9 @@
+ #include <QMetaEnum>
+ #include <QQmlEngine> // for qmlRegisterType
+ 
++#include <KConfigGroup>
++#include <KSharedConfig>
++
+ #include <KScreen/Config>
+ #include <KScreen/ConfigMonitor>
+ #include <KScreen/GetConfigOperation>
+@@ -41,6 +44,10 @@ void KScreenApplet::init()
+ 
+                 checkOutputs();
+             });
++
++    m_kwinConfigWatcher = KConfigWatcher::create(KSharedConfig::openConfig(QStringLiteral("kwinrc")));
++    connect(m_kwinConfigWatcher.data(), &KConfigWatcher::configChanged, this, &KScreenApplet::checkTabletMode);
++    checkTabletMode();
+ }
+ 
+ int KScreenApplet::connectedOutputCount() const
+@@ -58,6 +65,34 @@ void KScreenApplet::applyLayoutPreset(KScreen::OsdAction::Action action)
+     KScreen::OsdAction::applyAction(m_screenConfiguration, action);
+ }
+ 
++bool KScreenApplet::isTabletModeForced() const
++{
++    return m_tabletModeForced;
++}
++
++void KScreenApplet::setTabletModeEnabled(bool enabled)
++{
++    KConfigGroup group = m_kwinConfigWatcher->config()->group(QStringLiteral("Input"));
++    QString mode = QStringLiteral("on");
++    if (!enabled) {
++        // Turning off a forced mode gives control back to the automatic detection,
++        // only turning off what was detected forces it off
++        mode = group.readEntry("TabletMode", QStringLiteral("auto")) == QLatin1String("on") ? QStringLiteral("auto") : QStringLiteral("off");
++    }
++    group.writeEntry("TabletMode", mode, KConfig::Notify);
++    group.sync();
++}
++
++void KScreenApplet::checkTabletMode()
++{
++    const KConfigGroup group = m_kwinConfigWatcher->config()->group(QStringLiteral("Input"));
++    const bool forced = group.readEntry("TabletMode", QStringLiteral("auto")) != QLatin1String("auto");
++    if (m_tabletModeForced != forced) {
++        m_tabletModeForced = forced;
++        Q_EMIT tabletModeForcedChanged();
++    }
++}
++
+ void KScreenApplet::checkOutputs()
+ {
+     if (!m_screenConfiguration) {
+diff --git a/plasmoid/kscreenapplet.h b/plasmoid/kscreenapplet.h
+index 12a4009f6aa74bbddaf05787587c4d867e31dc24..e682ef2c72b5685deb29eb55d87499f5dee8c1d5 100644
+--- a/plasmoid/kscreenapplet.h
++++ b/plasmoid/kscreenapplet.h
+@@ -9,6 +9,8 @@
+ 
+ #include <Plasma/Applet>
+ 
++#include <KConfigWatcher>
++
+ #include <KScreen/Types>
+ 
+ #include "common/osdaction.h"
+@@ -35,6 +37,10 @@ class KScreenApplet : public Plasma::Applet
+      */
+     Q_PROPERTY(KScreen::OsdAction::Action currentLayoutPreset READ currentLayoutPreset NOTIFY currentLayoutPresetChanged FINAL)
+     Q_PROPERTY(QVariant availableActions READ availableActions CONSTANT STORED false FINAL)
++    /**
++     * Whether Tablet Mode is set to always on or always off instead of automatic
++     */
++    Q_PROPERTY(bool tabletModeForced READ isTabletModeForced NOTIFY tabletModeForcedChanged FINAL)
+ 
+ public:
+     explicit KScreenApplet(QObject *parent, const KPluginMetaData &data, const QVariantList &args);
+@@ -49,14 +55,21 @@ public:
+ 
+     QVariant availableActions();
+ 
++    bool isTabletModeForced() const;
++    Q_INVOKABLE void setTabletModeEnabled(bool enabled);
++
+ Q_SIGNALS:
+     void connectedOutputCountChanged();
+     void currentLayoutPresetChanged();
++    void tabletModeForcedChanged();
+ 
+ private:
+     void checkOutputs();
++    void checkTabletMode();
+ 
+     KScreen::ConfigPtr m_screenConfiguration;
+     int m_connectedOutputCount = 0;
+     KScreen::OsdAction::Action m_currentLayoutPreset = KScreen::OsdAction::NoAction;
++    KConfigWatcher::Ptr m_kwinConfigWatcher;
++    bool m_tabletModeForced = false;
+ };
+diff --git a/plasmoid/main.qml b/plasmoid/main.qml
+index d3b82806b49bda456ae90649da465e1536682dee..14297d483020f06eedc10fd1263c99ed3720de67 100644
+--- a/plasmoid/main.qml
++++ b/plasmoid/main.qml
+@@ -72,6 +72,14 @@ PlasmoidItem {
+             inhibitionControl: root.inhibitionControl
+         }
+ 
++        TabletModeItem {
++            Layout.fillWidth: true
++            Layout.topMargin: Kirigami.Units.smallSpacing * 2
++            Layout.leftMargin: Kirigami.Units.smallSpacing
++            Layout.rightMargin: Kirigami.Units.smallSpacing
++            visible: Kirigami.Settings.tabletModeAvailable || Plasmoid.tabletModeForced // qmllint disable missing-property
++        }
++
+         // compact the layout
+         Item {
+             Layout.fillHeight: true
+

@@ -1,0 +1,739 @@
+From de39d01d1f691acd6f7823abc8bc5f796263e757 Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Sat, 21 Nov 2026 18:20:54 +0000
+Subject: [PATCH] backends/drm: add an opt-in HDMI-CEC One Touch Play setting
+
+TVs used as monitors stayed off when the session started, as KWin never
+talked to them over HDMI-CEC. Outputs with a CEC adapter, which a udev
+rule now opens to the active session, get an opt-in setting to wake it.
+
+BUG: 524509
+---
+diff --git a/autotests/drm/CMakeLists.txt b/autotests/drm/CMakeLists.txt
+index 0d55d61e4be2445cd8dfb0c5dd6e665d481fd8cd..8bfd2d7067923da1441b1863b4bd55f431873f2b 100644
+--- a/autotests/drm/CMakeLists.txt
++++ b/autotests/drm/CMakeLists.txt
+@@ -3,6 +3,7 @@ set(mockDRM_SRCS
+     ../../src/backends/drm/drm_backend.cpp
+     ../../src/backends/drm/drm_blob.cpp
+     ../../src/backends/drm/drm_buffer.cpp
++    ../../src/backends/drm/drm_cec.cpp
+     ../../src/backends/drm/drm_colorop.cpp
+     ../../src/backends/drm/drm_commit.cpp
+     ../../src/backends/drm/drm_commit_thread.cpp
+diff --git a/src/backends/drm/70-kwin-cec.rules b/src/backends/drm/70-kwin-cec.rules
+new file mode 100644
+index 0000000000000000000000000000000000000000..2692b531b7fe213466fd0911aeba0db439c415ba
+--- /dev/null
++++ b/src/backends/drm/70-kwin-cec.rules
+@@ -0,0 +1,5 @@
++# SPDX-FileCopyrightText: 2026 Niccolò Venerandi <niccolo@venerandi.com>
++# SPDX-License-Identifier: CC0-1.0
++
++# Let the active session open HDMI-CEC adapters, so KWin can turn on TVs used as screens
++SUBSYSTEM=="cec", TAG+="uaccess"
+diff --git a/src/backends/drm/CMakeLists.txt b/src/backends/drm/CMakeLists.txt
+index 5bcb89ee175d68d906e3ac0a8ca40d64f1f7dd42..9fec378764926c5d0ab11422e7753fcdab541228 100644
+--- a/src/backends/drm/CMakeLists.txt
++++ b/src/backends/drm/CMakeLists.txt
+@@ -2,6 +2,7 @@ target_sources(kwin PRIVATE
+     drm_backend.cpp
+     drm_blob.cpp
+     drm_buffer.cpp
++    drm_cec.cpp
+     drm_colorop.cpp
+     drm_commit.cpp
+     drm_commit_thread.cpp
+@@ -19,3 +20,6 @@ target_sources(kwin PRIVATE
+ )
+ 
+ target_link_libraries(kwin PRIVATE gbm::gbm PkgConfig::Libxcvt)
++
++set(KWIN_UDEV_RULES_DIR "${CMAKE_INSTALL_PREFIX}/lib/udev/rules.d" CACHE PATH "Install directory for udev rules")
++install(FILES 70-kwin-cec.rules DESTINATION ${KWIN_UDEV_RULES_DIR})
+diff --git a/src/backends/drm/drm_backend.cpp b/src/backends/drm/drm_backend.cpp
+index 83a097fce50710b32592e35c3c37089639242e04..99a84ff41c94bdeac2b25294febb9b787f30ff18 100644
+--- a/src/backends/drm/drm_backend.cpp
++++ b/src/backends/drm/drm_backend.cpp
+@@ -14,6 +14,7 @@
+ #include "core/gpumanager.h"
+ #include "core/outputconfiguration.h"
+ #include "core/session.h"
++#include "drm_cec.h"
+ #include "drm_gpu.h"
+ #include "drm_layer.h"
+ #include "drm_logging.h"
+@@ -108,6 +109,7 @@ DrmBackend::DrmBackend(Session *session, QObject *parent)
+     : OutputBackend(parent)
+     , m_udev(std::make_unique<Udev>())
+     , m_udevMonitor(m_udev->createMonitor())
++    , m_cecAdapters(std::make_unique<DrmCecAdapters>(m_udev.get()))
+     , m_session(session)
+ {
+ }
+@@ -420,6 +422,11 @@ const std::vector<std::unique_ptr<DrmGpu>> &DrmBackend::gpus() const
+     return m_gpus;
+ }
+ 
++DrmCecAdapters *DrmBackend::cecAdapters() const
++{
++    return m_cecAdapters.get();
++}
++
+ }
+ 
+ #include "moc_drm_backend.cpp"
+diff --git a/src/backends/drm/drm_backend.h b/src/backends/drm/drm_backend.h
+index affe1d42edec07df2205740039a7415d44e7b76c..406b0edf72b0c7d4e53577cd08f2e44eeb73128c 100644
+--- a/src/backends/drm/drm_backend.h
++++ b/src/backends/drm/drm_backend.h
+@@ -27,6 +27,7 @@ class UdevDevice;
+ 
+ class Cursor;
+ class DrmAuthHandle;
++class DrmCecAdapters;
+ class DrmGpu;
+ 
+ class KWIN_EXPORT DrmBackend : public OutputBackend
+@@ -57,6 +58,7 @@ public:
+     void updateOutputs(DrmGpu *onlyUpdate = nullptr);
+ 
+     const std::vector<std::unique_ptr<DrmGpu>> &gpus() const;
++    DrmCecAdapters *cecAdapters() const;
+ 
+ Q_SIGNALS:
+     void gpuAdded(KWin::DrmGpu *gpu);
+@@ -72,6 +74,7 @@ private:
+     std::unique_ptr<Udev> m_udev;
+     std::unique_ptr<UdevMonitor> m_udevMonitor;
+     std::unique_ptr<QSocketNotifier> m_socketNotifier;
++    std::unique_ptr<DrmCecAdapters> m_cecAdapters;
+     Session *m_session;
+     QList<BackendOutput *> m_outputs;
+ 
+diff --git a/src/backends/drm/drm_cec.cpp b/src/backends/drm/drm_cec.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..5ed35a85a6e2bbe5e954807c0ef08b6253d48ab4
+--- /dev/null
++++ b/src/backends/drm/drm_cec.cpp
+@@ -0,0 +1,193 @@
++/*
++    KWin - the KDE window manager
++    This file is part of the KDE project.
++
++    SPDX-FileCopyrightText: 2026 Niccolò Venerandi <niccolo@venerandi.com>
++
++    SPDX-License-Identifier: GPL-2.0-or-later
++*/
++#include "drm_cec.h"
++#include "drm_logging.h"
++#include "utils/filedescriptor.h"
++#include "utils/udev.h"
++
++#include <QFile>
++#include <QSocketNotifier>
++#include <QThreadPool>
++
++#include <cerrno>
++#include <cstring>
++#include <fcntl.h>
++#include <linux/cec-funcs.h>
++#include <linux/cec.h>
++#include <optional>
++#include <sys/ioctl.h>
++#include <sys/sysmacros.h>
++
++namespace KWin
++{
++
++static std::optional<cec_connector_info> connectorInfo(const QString &devNode)
++{
++    FileDescriptor fd(open(QFile::encodeName(devNode).constData(), O_RDWR | O_NONBLOCK | O_CLOEXEC));
++    if (!fd.isValid()) {
++        qCDebug(KWIN_DRM) << "Failed to open" << devNode << strerror(errno);
++        return std::nullopt;
++    }
++    cec_caps caps{};
++    if (ioctl(fd.get(), CEC_ADAP_G_CAPS, &caps) != 0 || !(caps.capabilities & CEC_CAP_CONNECTOR_INFO)) {
++        return std::nullopt;
++    }
++    cec_connector_info info{};
++    if (ioctl(fd.get(), CEC_ADAP_G_CONNECTOR_INFO, &info) != 0 || info.type != CEC_CONNECTOR_TYPE_DRM) {
++        return std::nullopt;
++    }
++    return info;
++}
++
++static uint8_t existingLogicalAddress(int fd)
++{
++    cec_log_addrs addrs{};
++    if (ioctl(fd, CEC_ADAP_G_LOG_ADDRS, &addrs) == 0 && addrs.num_log_addrs > 0) {
++        return addrs.log_addr[0];
++    }
++    return CEC_LOG_ADDR_INVALID;
++}
++
++static std::optional<uint8_t> claimLogicalAddress(int fd)
++{
++    cec_caps caps{};
++    if (ioctl(fd, CEC_ADAP_G_CAPS, &caps) != 0 || !(caps.capabilities & CEC_CAP_LOG_ADDRS)) {
++        return std::nullopt;
++    }
++    cec_log_addrs addrs{
++        .cec_version = CEC_OP_CEC_VERSION_1_4,
++        .num_log_addrs = 1,
++        .vendor_id = CEC_VENDOR_ID_NONE,
++    };
++    std::strncpy(addrs.osd_name, "KDE Plasma", sizeof(addrs.osd_name) - 1);
++    addrs.primary_device_type[0] = CEC_OP_PRIM_DEVTYPE_PLAYBACK;
++    addrs.log_addr_type[0] = CEC_LOG_ADDR_TYPE_PLAYBACK;
++    addrs.all_device_types[0] = CEC_OP_ALL_DEVTYPE_PLAYBACK;
++    if (ioctl(fd, CEC_ADAP_S_LOG_ADDRS, &addrs) != 0) {
++        qCDebug(KWIN_DRM) << "Failed to claim a CEC logical address" << strerror(errno);
++        return std::nullopt;
++    }
++    return addrs.log_addr[0];
++}
++
++static void releaseLogicalAddress(int fd)
++{
++    cec_log_addrs addrs{};
++    if (ioctl(fd, CEC_ADAP_S_LOG_ADDRS, &addrs) != 0) {
++        qCDebug(KWIN_DRM) << "Failed to release the CEC logical address" << strerror(errno);
++    }
++}
++
++DrmCecAdapters::DrmCecAdapters(Udev *udev)
++    : m_monitor(udev->createMonitor())
++{
++    if (m_monitor) {
++        m_monitor->filterSubsystemDevType("cec");
++        const int fd = m_monitor->fd();
++        if (fd != -1) {
++            m_notifier = std::make_unique<QSocketNotifier>(fd, QSocketNotifier::Read);
++            connect(m_notifier.get(), &QSocketNotifier::activated, this, &DrmCecAdapters::handleUdevEvent);
++            m_monitor->enable();
++        }
++    }
++    const auto devices = udev->listCecAdapters();
++    for (const auto &device : devices) {
++        add(device->devNode());
++    }
++}
++
++DrmCecAdapters::~DrmCecAdapters() = default;
++
++bool DrmCecAdapters::add(const QString &devNode)
++{
++    const std::optional<cec_connector_info> info = connectorInfo(devNode);
++    if (!info) {
++        return m_adapters.remove(devNode);
++    }
++    m_adapters[devNode] = Connector{
++        .cardNumber = info->drm.card_no,
++        .connectorId = info->drm.connector_id,
++    };
++    return true;
++}
++
++void DrmCecAdapters::handleUdevEvent()
++{
++    bool changed = false;
++    while (auto device = m_monitor->getDevice()) {
++        const QString devNode = device->devNode();
++        if (devNode.isEmpty()) {
++            continue;
++        }
++        if (device->action() == QLatin1StringView("add")) {
++            changed |= add(devNode);
++        } else if (device->action() == QLatin1StringView("remove")) {
++            changed |= m_adapters.remove(devNode);
++        }
++    }
++    if (changed) {
++        Q_EMIT adaptersChanged();
++    }
++}
++
++QString DrmCecAdapters::adapter(dev_t drmDevice, uint32_t connectorId) const
++{
++    for (auto it = m_adapters.cbegin(); it != m_adapters.cend(); ++it) {
++        if (it->cardNumber == minor(drmDevice) && it->connectorId == connectorId) {
++            return it.key();
++        }
++    }
++    return QString();
++}
++
++void DrmCecAdapters::oneTouchPlay(const QString &adapter)
++{
++    // talking to the adapter blocks until the messages are acknowledged
++    QThreadPool::globalInstance()->start([adapter]() {
++        const FileDescriptor fd(open(QFile::encodeName(adapter).constData(), O_RDWR | O_CLOEXEC));
++        if (!fd.isValid()) {
++            qCDebug(KWIN_DRM) << "Failed to open" << adapter << strerror(errno);
++            return;
++        }
++        uint16_t physicalAddress = CEC_PHYS_ADDR_INVALID;
++        if (ioctl(fd.get(), CEC_ADAP_G_PHYS_ADDR, &physicalAddress) != 0 || physicalAddress == CEC_PHYS_ADDR_INVALID) {
++            return;
++        }
++        // use the address another program (cec-ctl, libcec...) configured, and
++        // don't leave one we claimed ourselves behind on the adapter
++        uint8_t logicalAddress = existingLogicalAddress(fd.get());
++        bool claimed = false;
++        if (logicalAddress == CEC_LOG_ADDR_INVALID) {
++            const std::optional<uint8_t> claimedAddress = claimLogicalAddress(fd.get());
++            claimed = claimedAddress.has_value();
++            logicalAddress = claimedAddress.value_or(CEC_LOG_ADDR_INVALID);
++        }
++        if (logicalAddress == CEC_LOG_ADDR_INVALID) {
++            logicalAddress = CEC_LOG_ADDR_UNREGISTERED;
++        }
++
++        cec_msg msg;
++        cec_msg_init(&msg, logicalAddress, CEC_LOG_ADDR_TV);
++        cec_msg_image_view_on(&msg);
++        if (ioctl(fd.get(), CEC_TRANSMIT, &msg) != 0 || !(msg.tx_status & CEC_TX_STATUS_OK)) {
++            qCDebug(KWIN_DRM) << "Failed to send CEC Image View On" << strerror(errno) << msg.tx_status;
++        } else if (logicalAddress != CEC_LOG_ADDR_UNREGISTERED) {
++            cec_msg_init(&msg, logicalAddress, CEC_LOG_ADDR_BROADCAST);
++            cec_msg_active_source(&msg, physicalAddress);
++            if (ioctl(fd.get(), CEC_TRANSMIT, &msg) != 0 || !(msg.tx_status & CEC_TX_STATUS_OK)) {
++                qCDebug(KWIN_DRM) << "Failed to send CEC Active Source" << strerror(errno) << msg.tx_status;
++            }
++        }
++        if (claimed) {
++            releaseLogicalAddress(fd.get());
++        }
++    });
++}
++
++}
+diff --git a/src/backends/drm/drm_cec.h b/src/backends/drm/drm_cec.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..89f03bbab97016947532df837592119408be0ef4
+--- /dev/null
++++ b/src/backends/drm/drm_cec.h
+@@ -0,0 +1,67 @@
++/*
++    KWin - the KDE window manager
++    This file is part of the KDE project.
++
++    SPDX-FileCopyrightText: 2026 Niccolò Venerandi <niccolo@venerandi.com>
++
++    SPDX-License-Identifier: GPL-2.0-or-later
++*/
++#pragma once
++
++#include <QHash>
++#include <QObject>
++#include <QString>
++
++#include <cstdint>
++#include <memory>
++#include <sys/types.h>
++
++class QSocketNotifier;
++
++namespace KWin
++{
++
++class Udev;
++class UdevMonitor;
++
++/**
++ * Keeps track of the HDMI-CEC adapters that belong to DRM connectors.
++ */
++class DrmCecAdapters : public QObject
++{
++    Q_OBJECT
++
++public:
++    explicit DrmCecAdapters(Udev *udev);
++    ~DrmCecAdapters() override;
++
++    /**
++     * @returns the device node of the HDMI-CEC adapter of the given connector,
++     * or an empty string if it has none we can access
++     */
++    QString adapter(dev_t drmDevice, uint32_t connectorId) const;
++
++    /**
++     * Asks the HDMI-CEC device on the given adapter, usually a TV, to turn on
++     * and switch to our input ("One Touch Play"). This happens asynchronously.
++     */
++    static void oneTouchPlay(const QString &adapter);
++
++Q_SIGNALS:
++    void adaptersChanged();
++
++private:
++    void handleUdevEvent();
++    bool add(const QString &devNode);
++
++    struct Connector
++    {
++        uint32_t cardNumber;
++        uint32_t connectorId;
++    };
++    std::unique_ptr<UdevMonitor> m_monitor;
++    std::unique_ptr<QSocketNotifier> m_notifier;
++    QHash<QString, Connector> m_adapters;
++};
++
++}
+diff --git a/src/backends/drm/drm_output.cpp b/src/backends/drm/drm_output.cpp
+index fdd3f4e45db5bd85ad66a756479908951c8a8412..7e09b2960fb6e7183c7781ae0d22b605cecaa408 100644
+--- a/src/backends/drm/drm_output.cpp
++++ b/src/backends/drm/drm_output.cpp
+@@ -8,6 +8,7 @@
+ */
+ #include "drm_output.h"
+ #include "drm_backend.h"
++#include "drm_cec.h"
+ #include "drm_connector.h"
+ #include "drm_crtc.h"
+ #include "drm_gpu.h"
+@@ -75,6 +76,12 @@ DrmOutput::DrmOutput(const std::shared_ptr<DrmConnector> &conn, DrmPipeline *pip
+         .minVrrRefreshRateHz = edid->minVrrRefreshRateHz(),
+     });
+     updateConnectorProperties();
++
++    connect(m_gpu->platform()->cecAdapters(), &DrmCecAdapters::adaptersChanged, this, [this]() {
++        Information next = m_information;
++        next.capabilities = computeCapabilities();
++        setInformation(next);
++    });
+ }
+ 
+ bool DrmOutput::addLeaseObjects(QList<uint32_t> &objectList)
+@@ -265,6 +272,9 @@ BackendOutput::Capabilities DrmOutput::computeCapabilities() const
+     if (m_reduceRefreshRateOnBatteryAvailable) {
+         capabilities |= Capability::ReduceRefreshRateOnBattery;
+     }
++    if (!m_gpu->platform()->cecAdapters()->adapter(m_gpu->drmDevice()->deviceId(), m_connector->id()).isEmpty()) {
++        capabilities |= Capability::HdmiCec;
++    }
+     return capabilities;
+ }
+ 
+@@ -641,6 +651,7 @@ bool DrmOutput::queueChanges(const std::shared_ptr<OutputChangeSet> &props)
+     m_nextState->autoBrightnessCurve = props->autoBrightnessCurve.value_or(m_state.autoBrightnessCurve);
+     m_nextState->abmLevel = props->abmLevel.value_or(m_state.abmLevel);
+     m_nextState->reduceRefreshRateOnBattery = props->reduceRefreshRateOnBattery.value_or(m_state.reduceRefreshRateOnBattery);
++    m_nextState->oneTouchPlay = props->oneTouchPlay.value_or(m_state.oneTouchPlay);
+ 
+     const bool bt2020 = m_nextState->wideColorGamut && (capabilities() & Capability::WideColorGamut);
+     const bool hdr = m_nextState->highDynamicRange && (capabilities() & Capability::HighDynamicRange);
+@@ -689,6 +700,13 @@ void DrmOutput::applyQueuedChanges(const std::shared_ptr<OutputChangeSet> &props
+     if (nextOff != currentOff && m_nextState->dpmsMode == DpmsMode::Off && m_gpu->atomicModeSetting()) {
+         m_nextState->dpmsMode = DpmsMode::TurningOff;
+     }
++    const bool wasOn = m_state.enabled && m_state.dpmsMode == DpmsMode::On;
++    if (!wasOn && m_nextState->enabled && m_nextState->dpmsMode == DpmsMode::On && m_nextState->oneTouchPlay) {
++        const QString cecAdapter = m_gpu->platform()->cecAdapters()->adapter(m_gpu->drmDevice()->deviceId(), m_connector->id());
++        if (!cecAdapter.isEmpty()) {
++            DrmCecAdapters::oneTouchPlay(cecAdapter);
++        }
++    }
+     setState(*m_nextState);
+     m_nextState.reset();
+ 
+diff --git a/src/core/backendoutput.cpp b/src/core/backendoutput.cpp
+index 78522b5597fc191886d9754a72ae580a41c77e8b..d936c70a9f326234463669b9f821ee9a5d75f69f 100644
+--- a/src/core/backendoutput.cpp
++++ b/src/core/backendoutput.cpp
+@@ -429,6 +429,9 @@ void BackendOutput::setState(const State &state)
+     if (oldState.reduceRefreshRateOnBattery != state.reduceRefreshRateOnBattery) {
+         Q_EMIT reduceRefreshRateOnBatteryChanged();
+     }
++    if (oldState.oneTouchPlay != state.oneTouchPlay) {
++        Q_EMIT oneTouchPlayChanged();
++    }
+     if (oldState.enabled != state.enabled) {
+         Q_EMIT enabledChanged();
+     }
+@@ -806,6 +809,11 @@ bool BackendOutput::reduceRefreshRateOnBattery() const
+     return m_state.reduceRefreshRateOnBattery;
+ }
+ 
++bool BackendOutput::oneTouchPlay() const
++{
++    return m_state.oneTouchPlay;
++}
++
+ DrmDevice *BackendOutput::scanoutDevice() const
+ {
+     return m_scanoutDevice;
+diff --git a/src/core/backendoutput.h b/src/core/backendoutput.h
+index 6c38947c0b0141b882295fbd7a0759fcaf278aba..590e973e579a26b1b60914424741367dda63ea8d 100644
+--- a/src/core/backendoutput.h
++++ b/src/core/backendoutput.h
+@@ -88,6 +88,7 @@ public:
+         Disable = 1 << 19,
+         ExternallyManagedScale = 1 << 20,
+         ReduceRefreshRateOnBattery = 1 << 21,
++        HdmiCec = 1 << 22,
+     };
+     Q_DECLARE_FLAGS(Capabilities, Capability)
+ 
+@@ -372,6 +373,7 @@ public:
+ 
+     uint32_t abmLevel() const;
+     bool reduceRefreshRateOnBattery() const;
++    bool oneTouchPlay() const;
+ 
+     DrmDevice *scanoutDevice() const;
+ 
+@@ -447,6 +449,7 @@ Q_SIGNALS:
+     void hdrColorProfileSourceChanged();
+     void abmLevelChanged();
+     void reduceRefreshRateOnBatteryChanged();
++    void oneTouchPlayChanged();
+ 
+ protected:
+     struct Information
+@@ -535,6 +538,7 @@ protected:
+         BrightnessReason lastBrightnessAdjustmentReason = BrightnessReason::ManualAdjustment;
+         uint32_t abmLevel = 0;
+         bool reduceRefreshRateOnBattery = false;
++        bool oneTouchPlay = false;
+     };
+ 
+     void setInformation(const Information &information);
+diff --git a/src/core/outputconfiguration.h b/src/core/outputconfiguration.h
+index ac46a5f139cb2f7812a820bbe086d5da9cd17857..66153a51f7f655b018dfaf0efdff5b2c4bc777d7 100644
+--- a/src/core/outputconfiguration.h
++++ b/src/core/outputconfiguration.h
+@@ -73,6 +73,7 @@ public:
+     std::optional<BackendOutput::BrightnessReason> brightnessReason;
+     std::optional<uint32_t> abmLevel;
+     std::optional<bool> reduceRefreshRateOnBattery;
++    std::optional<bool> oneTouchPlay;
+ };
+ 
+ class KWIN_EXPORT OutputConfiguration
+diff --git a/src/outputconfigurationstore.cpp b/src/outputconfigurationstore.cpp
+index 311ec68d781e91ea309dd986599bab2698895edd..2338d130f0c3266f7f006dc69f9cd4fe260e020f 100644
+--- a/src/outputconfigurationstore.cpp
++++ b/src/outputconfigurationstore.cpp
+@@ -446,6 +446,7 @@ void OutputConfigurationStore::storeConfig(const QList<BackendOutput *> &allOutp
+             .autoBrightnessCurve = output->autoBrightnessCurve(),
+             .abmLevel = output->abmLevel(),
+             .reduceRefreshRateOnBattery = output->reduceRefreshRateOnBattery(),
++            .oneTouchPlay = output->oneTouchPlay(),
+         };
+         *outputIt = SetupState{
+             .outputIndex = *outputIndex,
+@@ -564,6 +565,7 @@ OutputConfiguration OutputConfigurationStore::setupToConfig(Setup *setup, const
+             .autoBrightnessCurve = state.autoBrightnessCurve,
+             .abmLevel = state.abmLevel,
+             .reduceRefreshRateOnBattery = state.reduceRefreshRateOnBattery.value_or(false),
++            .oneTouchPlay = state.oneTouchPlay,
+         };
+     }
+     return ret;
+@@ -814,6 +816,7 @@ OutputConfiguration OutputConfigurationStore::generateConfig(const QList<Backend
+             .autoBrightnessCurve = existingData.autoBrightnessCurve,
+             .abmLevel = existingData.abmLevel.value_or(0),
+             .reduceRefreshRateOnBattery = existingData.reduceRefreshRateOnBattery.value_or(false),
++            .oneTouchPlay = existingData.oneTouchPlay.value_or(false),
+         };
+         if ((output->capabilities() & BackendOutput::Capability::BuiltInColorProfile) && !params.isSoftwareRendered) {
+             changeset->colorProfileSource = BackendOutput::ColorProfileSource::EDID;
+@@ -1502,6 +1505,9 @@ void OutputConfigurationStore::load()
+         if (const auto it = data.find("reduceRefreshRateOnBattery"); it != data.end() && it->isBool()) {
+             state.reduceRefreshRateOnBattery = it->toBool();
+         }
++        if (const auto it = data.find("oneTouchPlay"); it != data.end() && it->isBool()) {
++            state.oneTouchPlay = it->toBool();
++        }
+         outputDatas.push_back(state);
+     }
+ 
+@@ -1830,6 +1836,9 @@ void OutputConfigurationStore::save()
+         if (output.reduceRefreshRateOnBattery) {
+             o["reduceRefreshRateOnBattery"] = *output.reduceRefreshRateOnBattery;
+         }
++        if (output.oneTouchPlay) {
++            o["oneTouchPlay"] = *output.oneTouchPlay;
++        }
+         outputsData.append(o);
+     }
+     outputs["data"] = outputsData;
+diff --git a/src/outputconfigurationstore.h b/src/outputconfigurationstore.h
+index 914e1059a38b51ad31fd8f68648f91c6d94d48cc..864a8c2af58e99f0dec4b5eb9bda0c986d4d7814 100644
+--- a/src/outputconfigurationstore.h
++++ b/src/outputconfigurationstore.h
+@@ -115,6 +115,7 @@ private:
+         std::optional<AutoBrightnessCurve> autoBrightnessCurve;
+         std::optional<uint32_t> abmLevel;
+         std::optional<bool> reduceRefreshRateOnBattery;
++        std::optional<bool> oneTouchPlay;
+     };
+     struct SetupState
+     {
+diff --git a/src/utils/udev.cpp b/src/utils/udev.cpp
+index f4cf49d9422fbc2ed4ba22b33b8b323234312b9c..78b3e3bdac7086f2ce1edb7ff8b73037fd9638e2 100644
+--- a/src/utils/udev.cpp
++++ b/src/utils/udev.cpp
+@@ -168,6 +168,17 @@ std::vector<std::unique_ptr<UdevDevice>> Udev::listRenderNodes()
+ #endif
+ }
+ 
++std::vector<std::unique_ptr<UdevDevice>> Udev::listCecAdapters()
++{
++    if (!m_udev) {
++        return {};
++    }
++    UdevEnumerate enumerate(this);
++    enumerate.addMatch(UdevEnumerate::Match::SubSystem, "cec");
++    enumerate.scan();
++    return enumerate.find();
++}
++
+ std::unique_ptr<UdevDevice> Udev::deviceFromSyspath(const char *syspath)
+ {
+     auto dev = udev_device_new_from_syspath(m_udev, syspath);
+diff --git a/src/utils/udev.h b/src/utils/udev.h
+index 40148266863874d9bd08b7fd100dd762f11e56fa..3db6993bb7123564e49df3b2b5e9bcc01968e769 100644
+--- a/src/utils/udev.h
++++ b/src/utils/udev.h
+@@ -86,6 +86,7 @@ public:
+     }
+     std::vector<std::unique_ptr<UdevDevice>> listGPUs();
+     std::vector<std::unique_ptr<UdevDevice>> listRenderNodes();
++    std::vector<std::unique_ptr<UdevDevice>> listCecAdapters();
+     std::unique_ptr<UdevDevice> deviceFromSyspath(const char *syspath);
+     std::unique_ptr<UdevMonitor> createMonitor();
+     operator udev *() const
+diff --git a/src/wayland/outputdevice_v2.cpp b/src/wayland/outputdevice_v2.cpp
+index 1c25dad74479b94292b366a4dbf594f6071a686d..095760564234f238d68d74aee3fd80ed86432804 100644
+--- a/src/wayland/outputdevice_v2.cpp
++++ b/src/wayland/outputdevice_v2.cpp
+@@ -157,6 +157,9 @@ static uint32_t kwinCapabilitiesToOutputDeviceCapabilities(BackendOutput::Capabi
+     if (caps & BackendOutput::Capability::ReduceRefreshRateOnBattery) {
+         ret |= QtWaylandServer::kde_output_device_v2::capability_reduce_refresh_rate_on_battery;
+     }
++    if (caps & BackendOutput::Capability::HdmiCec) {
++        ret |= QtWaylandServer::kde_output_device_v2::capability_hdmi_cec;
++    }
+     return ret;
+ }
+ 
+@@ -224,6 +227,7 @@ public:
+     void sendHdrColorProfileSource(Resource *resource);
+     void sendAbmLevel(Resource *resource);
+     void sendReduceRefreshRateOnBattery(Resource *resource);
++    void sendOneTouchPlay(Resource *resource);
+ 
+     OutputDeviceV2Interface *q;
+     BackendOutput *m_handle;
+@@ -276,6 +280,7 @@ public:
+     color_profile_source m_hdrColorProfile = color_profile_source::color_profile_source_EDID;
+     uint32_t m_abmLevel = 0;
+     bool m_reduceRefreshRateOnBattery = false;
++    bool m_oneTouchPlay = false;
+ 
+ protected:
+     void kde_output_device_v2_bind_resource(Resource *resource) override;
+@@ -364,6 +369,7 @@ OutputDeviceV2Interface::OutputDeviceV2Interface(BackendOutput *handle)
+     updateHdrColorProfileSource();
+     updateAbmLevel();
+     updateReduceRefreshRateOnBattery();
++    updateOneTouchPlay();
+ 
+     connect(handle, &BackendOutput::positionChanged,
+             this, &OutputDeviceV2Interface::updateGlobalPosition);
+@@ -409,6 +415,7 @@ OutputDeviceV2Interface::OutputDeviceV2Interface(BackendOutput *handle)
+     connect(handle, &BackendOutput::hdrColorProfileSourceChanged, this, &OutputDeviceV2Interface::updateHdrColorProfileSource);
+     connect(handle, &BackendOutput::abmLevelChanged, this, &OutputDeviceV2Interface::updateAbmLevel);
+     connect(handle, &BackendOutput::reduceRefreshRateOnBatteryChanged, this, &OutputDeviceV2Interface::updateReduceRefreshRateOnBattery);
++    connect(handle, &BackendOutput::oneTouchPlayChanged, this, &OutputDeviceV2Interface::updateOneTouchPlay);
+ 
+     // Delay the done event to batch property updates.
+     d->m_doneTimer.setSingleShot(true);
+@@ -501,6 +508,7 @@ void OutputDeviceV2InterfacePrivate::kde_output_device_v2_bind_resource(Resource
+     sendHdrColorProfileSource(resource);
+     sendAbmLevel(resource);
+     sendReduceRefreshRateOnBattery(resource);
++    sendOneTouchPlay(resource);
+     if (!m_uuid.isEmpty()) {
+         sendDone(resource);
+     }
+@@ -763,6 +771,13 @@ void OutputDeviceV2InterfacePrivate::sendReduceRefreshRateOnBattery(Resource *re
+     }
+ }
+ 
++void OutputDeviceV2InterfacePrivate::sendOneTouchPlay(Resource *resource)
++{
++    if (resource->version() >= KDE_OUTPUT_DEVICE_V2_ONE_TOUCH_PLAY_SINCE_VERSION) {
++        send_one_touch_play(resource->handle, m_oneTouchPlay);
++    }
++}
++
+ void OutputDeviceV2Interface::updateGeometry()
+ {
+     const auto clientResources = d->resourceMap();
+@@ -1294,6 +1309,18 @@ void OutputDeviceV2Interface::updateReduceRefreshRateOnBattery()
+     }
+ }
+ 
++void OutputDeviceV2Interface::updateOneTouchPlay()
++{
++    if (d->m_oneTouchPlay != d->m_handle->oneTouchPlay()) {
++        d->m_oneTouchPlay = d->m_handle->oneTouchPlay();
++        const auto clientResources = d->resourceMap();
++        for (const auto &resource : clientResources) {
++            d->sendOneTouchPlay(resource);
++        }
++        scheduleDone();
++    }
++}
++
+ OutputDeviceV2Interface *OutputDeviceV2Interface::get(wl_resource *native)
+ {
+     if (auto devicePrivate = resource_cast<OutputDeviceV2InterfacePrivate *>(native)) {
+diff --git a/src/wayland/outputdevice_v2.h b/src/wayland/outputdevice_v2.h
+index 9b12c21146fb91ef7f085aeee450daa837a66c95..42f9cb8bd7b9a22a20538ba5f425607d9d43fdd5 100644
+--- a/src/wayland/outputdevice_v2.h
++++ b/src/wayland/outputdevice_v2.h
+@@ -109,6 +109,7 @@ private:
+     void updateHdrColorProfileSource();
+     void updateAbmLevel();
+     void updateReduceRefreshRateOnBattery();
++    void updateOneTouchPlay();
+ 
+     void scheduleDone();
+ 
+diff --git a/src/wayland/outputmanagement_v2.cpp b/src/wayland/outputmanagement_v2.cpp
+index 0fc7bca4e4463004e84135184837060d86324d0c..0420f12ad6484dfe99148a110e6d10e2a7d53135 100644
+--- a/src/wayland/outputmanagement_v2.cpp
++++ b/src/wayland/outputmanagement_v2.cpp
+@@ -82,6 +82,7 @@ protected:
+     void kde_output_configuration_v2_set_hdr_color_profile_source(Resource *resource, ::wl_resource *outputdevice, uint32_t color_profile_source) override;
+     void kde_output_configuration_v2_set_abm_level(Resource *resource, ::wl_resource *outputdevice, uint32_t level) override;
+     void kde_output_configuration_v2_set_reduce_refresh_rate_on_battery(Resource *resource, ::wl_resource *outputdevice, uint32_t enabled) override;
++    void kde_output_configuration_v2_set_one_touch_play(Resource *resource, ::wl_resource *outputdevice, uint32_t enabled) override;
+ 
+     void sendFailure(Resource *resource, const QString &reason);
+ };
+@@ -588,6 +589,16 @@ void OutputConfigurationV2Interface::kde_output_configuration_v2_set_reduce_refr
+     }
+ }
+ 
++void OutputConfigurationV2Interface::kde_output_configuration_v2_set_one_touch_play(Resource *resource, ::wl_resource *outputdevice, uint32_t enabled)
++{
++    if (invalid) {
++        return;
++    }
++    if (OutputDeviceV2Interface *output = OutputDeviceV2Interface::get(outputdevice)) {
++        config.changeSet(output->handle())->oneTouchPlay = bool(enabled);
++    }
++}
++
+ void OutputConfigurationV2Interface::kde_output_configuration_v2_destroy_resource(Resource *resource)
+ {
+     delete this;
+

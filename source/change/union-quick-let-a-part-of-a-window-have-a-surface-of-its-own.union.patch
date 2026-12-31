@@ -1,0 +1,395 @@
+From 8c27689ae26ccb52c9e4c31d82228595f96ed407 Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Mon, 28 Dec 2026 18:29:27 +0000
+Subject: [PATCH] Quick: Let a part of a window have a surface of its own
+
+Something like an applet on the desktop looks like a window, but is only a
+part of one. WindowSurface::container is for those: the headings in it are
+connected to its edges instead of those of the window. As what is behind it
+is in the same window, StyledRectangle::windowBackdrop can turn off the
+backdrop of the compositor.
+---
+diff --git a/autotests/output/quick/TestQuickWindowSurface.cpp b/autotests/output/quick/TestQuickWindowSurface.cpp
+index c2e091b0b6668442727ccab45c511acbef706fa7..6a9f74e50d136058771fde211bff6e089aa0163a 100644
+--- a/autotests/output/quick/TestQuickWindowSurface.cpp
++++ b/autotests/output/quick/TestQuickWindowSurface.cpp
+@@ -187,6 +187,81 @@ private Q_SLOTS:
+         QTRY_COMPARE(surface->headerHeight(), 50.0);
+     }
+ 
++    // The surface of a part of the window only has what is in there.
++    void testContainer()
++    {
++        const auto instance = create(
++            "Window {\n"
++            "    width: 200\n"
++            "    height: 200\n"
++            "    property alias card: card\n"
++            "    property alias surface: surface\n"
++            "    property alias bar: bar\n"
++            "    property alias footer: footer\n"
++            "    property alias windowBar: windowBar\n"
++            "    Union.StyledRectangle {\n"
++            "        id: windowBar\n"
++            "        width: 200\n"
++            "        height: 30\n"
++            "        windowEdges: Qt.TopEdge\n"
++            "    }\n"
++            "    Item {\n"
++            "        id: card\n"
++            "        x: 50\n"
++            "        y: 50\n"
++            "        width: 100\n"
++            "        height: 100\n"
++            "        rotation: 30\n"
++            "        Union.WindowSurface {\n"
++            "            id: surface\n"
++            "            anchors.fill: parent\n"
++            "            container: card\n"
++            "        }\n"
++            "        Union.StyledRectangle {\n"
++            "            id: bar\n"
++            "            width: 100\n"
++            "            height: 20\n"
++            "            windowEdges: Qt.TopEdge\n"
++            "        }\n"
++            "        Union.StyledRectangle {\n"
++            "            id: footer\n"
++            "            y: 90\n"
++            "            width: 100\n"
++            "            height: 10\n"
++            "            windowEdges: Qt.BottomEdge\n"
++            "        }\n"
++            "    }\n"
++            "}\n");
++        QVERIFY(instance);
++        const auto window = qobject_cast<QQuickWindow *>(instance.get());
++        window->show();
++        QVERIFY(QTest::qWaitForWindowExposed(window));
++
++        const auto surface = instance->property("surface").value<WindowSurface *>();
++        const auto bar = instance->property("bar").value<StyledRectangle *>();
++        const auto footer = instance->property("footer").value<StyledRectangle *>();
++        const auto windowBar = instance->property("windowBar").value<StyledRectangle *>();
++        QTRY_COMPARE(surface->headerHeight(), 20.0);
++        QCOMPARE(surface->footerHeight(), 10.0);
++        QCOMPARE(bar->attachedEdges(), Qt::TopEdge);
++        QCOMPARE(footer->attachedEdges(), Qt::BottomEdge);
++        const auto children = surface->childItems();
++        QVERIFY(std::ranges::none_of(children, &QQuickItem::isVisible));
++
++        // The window has its own
++        const auto windowSurface = WindowSurface::forWindow(window);
++        QVERIFY(windowSurface);
++        QVERIFY(windowSurface != surface);
++        QTRY_COMPARE(windowSurface->headerHeight(), 30.0);
++        QCOMPARE(windowBar->attachedEdges(), Qt::TopEdge);
++
++        // Something that is moved into it belongs to it from then on.
++        footer->setParentItem(window->contentItem());
++        QTRY_COMPARE(surface->footerHeight(), 0.0);
++        footer->setParentItem(instance->property("card").value<QQuickItem *>());
++        QTRY_COMPARE(surface->footerHeight(), 10.0);
++    }
++
+     void testBars_data()
+     {
+         QTest::addColumn<QByteArray>("window");
+diff --git a/src/output/qtquick/plugin/StyledRectangle.cpp b/src/output/qtquick/plugin/StyledRectangle.cpp
+index 194689c237c253a5e9374f30b51614081b1d955d..00c4f0ebf6ec8a292c66c62684e9e3fc0205db29 100644
+--- a/src/output/qtquick/plugin/StyledRectangle.cpp
++++ b/src/output/qtquick/plugin/StyledRectangle.cpp
+@@ -248,6 +248,22 @@ void StyledRectangle::setWindowFrame(bool newWindowFrame)
+     Q_EMIT windowFrameChanged();
+ }
+ 
++bool StyledRectangle::hasWindowBackdrop() const
++{
++    return m_hasWindowBackdrop;
++}
++
++void StyledRectangle::setWindowBackdrop(bool newWindowBackdrop)
++{
++    if (newWindowBackdrop == m_hasWindowBackdrop) {
++        return;
++    }
++
++    m_hasWindowBackdrop = newWindowBackdrop;
++    polish();
++    Q_EMIT windowBackdropChanged();
++}
++
+ bool StyledRectangle::containsPointer() const
+ {
+     return m_containsPointer;
+@@ -393,7 +409,7 @@ void StyledRectangle::updateBackdrop()
+     const auto filter = safePropertyLookup(properties, BackdropFilter{}, &StylePropertyGroup::background, &BackgroundPropertyGroup::backdropFilter);
+     // What is on top of something else in the same window shows what is below it,
+     // which is something the compositor cannot do.
+-    const auto enabled = window() && isVisible() && !size().isEmpty() && filter && !isInOverlay(this);
++    const auto enabled = m_hasWindowBackdrop && window() && isVisible() && !size().isEmpty() && filter && !isInOverlay(this);
+ 
+     QPoint offset;
+     QWindow *renderWindow = nullptr;
+@@ -435,18 +451,18 @@ void StyledRectangle::updateWindowEdges()
+ {
+     // What is in a popup is on top of the window instead of being a part of it.
+     const auto enabled = (m_windowEdges || m_windowStrip) && isVisible() && !isInOverlay(this);
+-    const auto surface = enabled ? WindowSurface::ensureForWindow(window()) : nullptr;
++    const auto surface = enabled ? WindowSurface::ensureForItem(this) : nullptr;
+     if (m_surface && m_surface != surface) {
+         m_surface->removeBar(this);
+     }
+     m_surface = surface;
+ 
+     if (m_surface) {
+-        const auto rect = mapRectToScene(boundingRect());
+         m_surface->setBar(this,
+                           WindowSurface::Bar{
+-                              .rect = m_surface->mapRectFromScene(rect),
+-                              .visibleRect = m_surface->mapRectFromScene(rect & sceneClip()),
++                              // Not by way of the scene, where both of them could be rotated
++                              .rect = mapRectToItem(m_surface, boundingRect()),
++                              .visibleRect = m_surface->mapRectFromScene(mapRectToScene(boundingRect()) & sceneClip()),
+                           });
+     } else {
+         setAttachedEdges({});
+diff --git a/src/output/qtquick/plugin/StyledRectangle.h b/src/output/qtquick/plugin/StyledRectangle.h
+index e74f8ef65f8cc730df3cb44fb2308628980fdea6..b18114dcd90d46d32ceab259ad308bc986e1df96 100644
+--- a/src/output/qtquick/plugin/StyledRectangle.h
++++ b/src/output/qtquick/plugin/StyledRectangle.h
+@@ -124,6 +124,21 @@ public:
+     void setWindowFrame(bool newWindowFrame);
+     Q_SIGNAL void windowFrameChanged();
+ 
++    /*!
++     * \qmlproperty bool StyledRectangle::windowBackdrop
++     *
++     * Whether the backdrop of this element is what is behind the window.
++     *
++     * Set this to false for an element that is on top of something else in the
++     * same window, and use a Backdrop for what is behind it.
++     *
++     * This is true by default.
++     */
++    Q_PROPERTY(bool windowBackdrop READ hasWindowBackdrop WRITE setWindowBackdrop NOTIFY windowBackdropChanged)
++    bool hasWindowBackdrop() const;
++    void setWindowBackdrop(bool newWindowBackdrop);
++    Q_SIGNAL void windowBackdropChanged();
++
+     /*!
+      * \qmlproperty bool StyledRectangle::containsPointer
+      *
+@@ -203,6 +218,7 @@ private:
+     std::unique_ptr<PopupWindowSurface> m_popupWindow;
+     std::unique_ptr<WindowShadow> m_windowShadow;
+     bool m_windowFrame = false;
++    bool m_hasWindowBackdrop = true;
+     bool m_containsPointer = false;
+     bool m_windowShadowChanged = true;
+ 
+diff --git a/src/output/qtquick/plugin/WindowSurface.cpp b/src/output/qtquick/plugin/WindowSurface.cpp
+index b5ad1e819859ed11395a37efd5f25b0d70e938c9..c039cf6590d199ebcc1424d45690c4809647d0ed 100644
+--- a/src/output/qtquick/plugin/WindowSurface.cpp
++++ b/src/output/qtquick/plugin/WindowSurface.cpp
+@@ -27,6 +27,8 @@ using namespace Qt::StringLiterals;
+ 
+ using SurfaceHash = QHash<QQuickWindow *, WindowSurface *>;
+ Q_GLOBAL_STATIC(SurfaceHash, s_surfaces)
++using ContainerHash = QHash<const QQuickItem *, WindowSurface *>;
++Q_GLOBAL_STATIC(ContainerHash, s_containers)
+ 
+ namespace
+ {
+@@ -99,6 +101,9 @@ WindowSurface::WindowSurface(QQuickItem *parent)
+ 
+ WindowSurface::~WindowSurface()
+ {
++    if (m_container && s_containers.exists() && s_containers->value(m_container) == this) {
++        s_containers->remove(m_container);
++    }
+     setWindow(nullptr);
+ }
+ 
+@@ -152,6 +157,22 @@ WindowSurface *WindowSurface::ensureForWindow(QQuickWindow *window)
+     return surface;
+ }
+ 
++WindowSurface *WindowSurface::ensureForItem(QQuickItem *item)
++{
++    if (!item->window()) {
++        return nullptr;
++    }
++
++    if (!s_containers->isEmpty()) {
++        for (auto ancestor = item->parentItem(); ancestor; ancestor = ancestor->parentItem()) {
++            if (const auto surface = s_containers->value(ancestor, nullptr)) {
++                return surface;
++            }
++        }
++    }
++    return ensureForWindow(item->window());
++}
++
+ void WindowSurface::removeFromWindow(QQuickWindow *window)
+ {
+     const auto surface = forWindow(window);
+@@ -194,6 +215,50 @@ qreal WindowSurface::footerHeight() const
+     return m_footer->height();
+ }
+ 
++QQuickItem *WindowSurface::container() const
++{
++    return m_container;
++}
++
++void WindowSurface::setContainer(QQuickItem *newContainer)
++{
++    if (newContainer == m_container) {
++        return;
++    }
++
++    if (m_container) {
++        disconnect(m_container, &QObject::destroyed, this, nullptr);
++        if (s_containers.exists() && s_containers->value(m_container) == this) {
++            s_containers->remove(m_container);
++        }
++    }
++    // They may be on a different surface now.
++    const auto elements = m_bars.keys();
++    for (const auto element : elements) {
++        element->polish();
++    }
++
++    m_container = newContainer;
++    if (m_container) {
++        setWindow(nullptr);
++        const QQuickItem *key = m_container;
++        s_containers->insert(key, this);
++        connect(m_container, &QObject::destroyed, this, [key]() {
++            s_containers->remove(key);
++        });
++        if (const auto surface = forWindow(window())) {
++            const auto elements = surface->m_bars.keys();
++            for (const auto element : elements) {
++                element->polish();
++            }
++        }
++    } else if (isComponentComplete()) {
++        setWindow(window());
++    }
++    polish();
++    Q_EMIT containerChanged();
++}
++
+ void WindowSurface::removeBar(StyledRectangle *element)
+ {
+     if (m_bars.remove(element)) {
+@@ -201,6 +266,14 @@ void WindowSurface::removeBar(StyledRectangle *element)
+     }
+ }
+ 
++void WindowSurface::componentComplete()
++{
++    QQuickItem::componentComplete();
++    if (!m_container) {
++        setWindow(window());
++    }
++}
++
+ bool WindowSurface::eventFilter(QObject *watched, QEvent *event)
+ {
+     if (event->type() == DefaultStyleChangedEvent::s_type) {
+@@ -213,7 +286,10 @@ bool WindowSurface::eventFilter(QObject *watched, QEvent *event)
+ void WindowSurface::itemChange(QQuickItem::ItemChange change, const QQuickItem::ItemChangeData &value)
+ {
+     if (change == QQuickItem::ItemSceneChange) {
+-        setWindow(value.window);
++        // It may still get a container before it is complete.
++        if (!m_container && isComponentComplete()) {
++            setWindow(value.window);
++        }
+     } else if (change == QQuickItem::ItemDevicePixelRatioHasChanged) {
+         polish();
+         update();
+@@ -263,7 +339,7 @@ void WindowSurface::updatePolish()
+     const auto between = QRectF{0.0, header.extent(), width(), height() - header.extent() - footer.extent()};
+ 
+     // Otherwise an element is the background of the window.
+-    const auto drawsBars = !WindowShadow::existsForWindow(m_window);
++    const auto drawsBars = !m_container && !WindowShadow::existsForWindow(m_window);
+     const auto setRect = [drawsBars](StyledRectangle *element, const QRectF &rect) {
+         element->setPosition(rect.topLeft());
+         element->setSize(rect.size());
+diff --git a/src/output/qtquick/plugin/WindowSurface.h b/src/output/qtquick/plugin/WindowSurface.h
+index 8b1c2f31521fd23b4a817276ca50cb6cb1952f51..9550aa43ec024928308c0d296e55407395a45004 100644
+--- a/src/output/qtquick/plugin/WindowSurface.h
++++ b/src/output/qtquick/plugin/WindowSurface.h
+@@ -48,6 +48,9 @@ class WindowBodyItem;
+  * part of that element and this does not draw anything. It can still be used to
+  * find out where header and footer are.
+  *
++ * The same is possible for a part of a window that looks like one, see
++ * WindowSurface::container.
++ *
+  * A window that is shown as a part of another one, like that of a QQuickWidget,
+  * also has a surface. It does not paint anything, but tells the output that
+  * draws the window around it which bars there are, see Union::EmbeddedWindow.
+@@ -69,6 +72,17 @@ class UNIONQUICKIMPL_EXPORT WindowSurface : public QQuickItem
+      * The height of the footer of the window, or 0 if it does not have any.
+      */
+     Q_PROPERTY(qreal footerHeight READ footerHeight NOTIFY barsChanged)
++    /*!
++     * \qmlproperty Item WindowSurface::container
++     *
++     * An item that looks like a window, but only is a part of one.
++     *
++     * If this is set, the surface is only for the elements in this item, and they
++     * are not a part of the header or footer of the window. It should be at the
++     * place of the background of that item. Like for a window that has an element
++     * as its background, this does not draw anything.
++     */
++    Q_PROPERTY(QQuickItem *container READ container WRITE setContainer NOTIFY containerChanged)
+ 
+ public:
+     explicit WindowSurface(QQuickItem *parent = nullptr);
+@@ -85,6 +99,13 @@ public:
+      * That is not the case if an element is the background of the window.
+      */
+     static WindowSurface *ensureForWindow(QQuickWindow *window);
++    /*!
++     * Returns the surface that an item is on, which is that of the closest
++     * container that it is in, or that of its window.
++     *
++     * If the window should have a surface, but doesn't, this creates it.
++     */
++    static WindowSurface *ensureForItem(QQuickItem *item);
+     /*!
+      * A window got a background of its own. This removes its surface, unless it
+      * was not created by ensureForWindow().
+@@ -114,8 +135,14 @@ public:
+     qreal headerHeight() const;
+     qreal footerHeight() const;
+ 
++    QQuickItem *container() const;
++    void setContainer(QQuickItem *newContainer);
++
++    void componentComplete() override;
++
+ Q_SIGNALS:
+     void barsChanged();
++    void containerChanged();
+ 
+ protected:
+     bool eventFilter(QObject *watched, QEvent *event) override;
+@@ -133,7 +160,9 @@ private:
+     void updateEmbeddedBars();
+     void applyPlacements();
+ 
++    // This is not set if there is a container.
+     QPointer<QQuickWindow> m_window;
++    QPointer<QQuickItem> m_container;
+     QPointer<Union::WindowBackdrop> m_backdrop;
+     // Only set if the window is a part of another one.
+     std::unique_ptr<Union::EmbeddedWindow> m_embeddedWindow;
+

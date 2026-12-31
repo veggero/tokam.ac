@@ -1,0 +1,116 @@
+From e2b6b7776f83343ddf6fa94bf64112f731ca7df4 Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Sat, 21 Nov 2026 00:08:00 +0000
+Subject: [PATCH] components/inhibition: collapse duplicate inhibitions
+
+An app that keeps requesting the same inhibition without releasing it
+got one popup entry per request, and the list was rebuilt on every
+change, so a few hundred of them kept plasmashell busy. Keep only one.
+
+BUG: 526663
+---
+diff --git a/components/inhibition/inhibitioncontrol.cpp b/components/inhibition/inhibitioncontrol.cpp
+index 5ab361c5ecb6acdf5a3aec56057714659a3976fb..6eac4a49a86705d4bfc3153f2b8c18b4bf977976 100644
+--- a/components/inhibition/inhibitioncontrol.cpp
++++ b/components/inhibition/inhibitioncontrol.cpp
+@@ -18,6 +18,7 @@
+ #include <QDBusServiceWatcher>
+ #include <QDBusVariant>
+ #include <QLocale>
++#include <QSet>
+ #include <QString>
+ #include <QVariant>
+ 
+@@ -397,6 +398,7 @@ void InhibitionControl::checkInhibitions()
+ QList<RequestedInhibition> InhibitionControl::updatedInhibitions(const QList<PolicyAgentInhibition> &inhibitions)
+ {
+     QList<RequestedInhibition> result;
++    QSet<QString> seen;
+ 
+     for (const PolicyAgentInhibition &inhibition : inhibitions) {
+         if (inhibition.who == "plasmashell"_L1 || inhibition.who == "org.kde.plasmashell"_L1) {
+@@ -410,6 +412,18 @@ QList<RequestedInhibition> InhibitionControl::updatedInhibitions(const QList<Pol
+             continue; // maybe we'll support other inhibition types at a later point
+         }
+ 
++        // An application may hold any number of inhibitions at the same time, and a buggy
++        // one can keep requesting them without ever releasing. Such duplicates are
++        // indistinguishable in the UI, so only keep the first of each kind: the Repeater in
++        // InhibitionItem.qml instantiates one delegate per entry and discards all of them
++        // whenever the list changes, which stalls plasmashell for good once an application
++        // has leaked a few hundred inhibitions.
++        const QString key = inhibition.who + u'\x1f' + inhibition.why + u'\x1f' + inhibition.what + u'\x1f' + QString::number(inhibition.flags);
++        if (seen.contains(key)) {
++            continue;
++        }
++        seen.insert(key);
++
+         const bool active = inhibition.flags & PolicyAgentInhibition::Active;
+         const bool allowed = inhibition.flags & PolicyAgentInhibition::Allowed;
+ 
+
+From 3f099027c9cd1999011f69175dec591b9823b93d Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Sat, 21 Nov 2026 00:15:24 +0000
+Subject: [PATCH] components/inhibition: keep one inhibition list request in flight
+
+Every inhibition change made the applet fetch the whole list again, so
+blocking or adding hundreds at once sent as many large requests, which
+clogged plasmashell's D-Bus connection for good. Coalesce the requests.
+
+BUG: 526663
+---
+diff --git a/components/inhibition/inhibitioncontrol.cpp b/components/inhibition/inhibitioncontrol.cpp
+index 6eac4a49a86705d4bfc3153f2b8c18b4bf977976..0a2d56e36e90262c7c9b66b59d5954a8861a9839 100644
+--- a/components/inhibition/inhibitioncontrol.cpp
++++ b/components/inhibition/inhibitioncontrol.cpp
+@@ -25,6 +25,8 @@
+ #include <KConfigGroup>
+ #include <KService>
+ 
++#include <utility>
++
+ #include "inhibitmonitor_p.h"
+ 
+ using namespace Qt::Literals::StringLiterals;
+@@ -376,6 +378,14 @@ void InhibitionControl::onPolicyAgentPropertiesChanged(const QString &ifaceName,
+ 
+ void InhibitionControl::checkInhibitions()
+ {
++    // Many inhibitions can change at once, e.g. when an app releases all of them,
++    // so keep a single call in flight instead of one per change notification
++    if (m_inhibitionsCallPending) {
++        m_inhibitionsChangedMeanwhile = true;
++        return;
++    }
++    m_inhibitionsCallPending = true;
++
+     QDBusMessage msg = QDBusMessage::createMethodCall(SOLID_POWERMANAGEMENT_SERVICE, POLICY_AGENT_PATH, u"org.freedesktop.DBus.Properties"_s, u"Get"_s);
+     msg << POLICY_AGENT_IFACE << u"RequestedInhibitions"_s;
+     QDBusPendingCall call = QDBusConnection::sessionBus().asyncCall(msg);
+@@ -392,6 +402,11 @@ void InhibitionControl::checkInhibitions()
+             qCWarning(INHIBITION) << "Failed to retrieve inhibitions:" << reply.error().message();
+         }
+         watcher->deleteLater();
++
++        m_inhibitionsCallPending = false;
++        if (std::exchange(m_inhibitionsChangedMeanwhile, false)) {
++            checkInhibitions();
++        }
+     });
+ }
+ 
+diff --git a/components/inhibition/inhibitioncontrol.h b/components/inhibition/inhibitioncontrol.h
+index af3db348d66799ab31d913e83a0b3b52b8e15c80..eb40ff5b666404873dd5f221115c264f10339947 100644
+--- a/components/inhibition/inhibitioncontrol.h
++++ b/components/inhibition/inhibitioncontrol.h
+@@ -142,6 +142,8 @@ private:
+     std::unique_ptr<QDBusServiceWatcher> m_solidWatcher;
+     std::unique_ptr<QDBusServiceWatcher> m_fdoWatcher;
+     bool m_isSilent = false;
++    bool m_inhibitionsCallPending = false;
++    bool m_inhibitionsChangedMeanwhile = false;
+     KSharedConfig::Ptr m_screenLockerConfig;
+     KConfigWatcher::Ptr m_screenLockerConfigWatcher;
+ 
+

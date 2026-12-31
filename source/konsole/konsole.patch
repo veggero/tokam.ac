@@ -1,0 +1,654 @@
+diff --git a/desktop/org.kde.konsole.desktop b/desktop/org.kde.konsole.desktop
+index c4f14042ec6b7b2ad31e38cbf5d7e393d51e6f5e..2a71c33f68fd4f767f4a18f4856d63143a734fd5 100755
+--- a/desktop/org.kde.konsole.desktop
++++ b/desktop/org.kde.konsole.desktop
+@@ -8,7 +8,6 @@ Actions=NewWindow;NewTab;
+ X-DocPath=konsole/index.html
+ StartupNotify=true
+ X-KDE-AuthorizeAction=shell_access
+-X-KDE-Shortcuts=Ctrl+Alt+T
+ StartupWMClass=konsole
+ X-TerminalArgExec=-e
+ X-TerminalArgDir=--workdir
+diff --git a/src/autotests/CMakeLists.txt b/src/autotests/CMakeLists.txt
+index df194800c146e810ebd62055f7c00d8706a3e3de..4653e5c06ea66ede3a3bb66755f26a7852e795e0 100644
+--- a/src/autotests/CMakeLists.txt
++++ b/src/autotests/CMakeLists.txt
+@@ -30,10 +30,14 @@ ecm_add_tests(
+     ScreenTest.cpp
+     SessionTest.cpp
+     ShellCommandTest.cpp
+-    TerminalTest.cpp
+     LINK_LIBRARIES konsoleprivate Qt::Test
+ )
+ 
++ecm_add_test(
++    TerminalTest.cpp
++    LINK_LIBRARIES konsoleprivate konsolecolorscheme Qt::Test
++)
++
+ ecm_add_test(
+     ProcessInfoTest.cpp
+     LINK_LIBRARIES konsoleprivate KF6::CoreAddons Qt::Test
+diff --git a/src/autotests/TerminalTest.cpp b/src/autotests/TerminalTest.cpp
+index 258e1273d1a4105e250c0f7edf72cb728105ba61..7230b0a1cf1313448742b8d22d266a3efb56dbb7 100644
+--- a/src/autotests/TerminalTest.cpp
++++ b/src/autotests/TerminalTest.cpp
+@@ -7,17 +7,100 @@
+ // Own
+ #include "TerminalTest.h"
+ 
++#include <QApplication>
++#include <QLabel>
++#include <QLayout>
++#include <QProxyStyle>
++#include <QStyleOption>
+ #include <QTest>
+ 
++#include <algorithm>
++
+ // Konsole
++#include "../ViewProperties.h"
+ #include "../terminalDisplay/TerminalColor.h"
+ #include "../terminalDisplay/TerminalDisplay.h"
+ #include "../terminalDisplay/TerminalScrollBar.h"
+ 
+ #include "../characters/CharacterColor.h"
++#include "../colorscheme/ColorScheme.h"
++#include "../widgets/TerminalHeaderBar.h"
+ 
+ using namespace Konsole;
+ 
++/**
++ * A style that knows the elements that a terminal asks for.
++ */
++class TerminalStyle : public QProxyStyle
++{
++    Q_OBJECT
++    Q_CLASSINFO("X-KDE-CustomElements", "true")
++
++public:
++    static constexpr int TextColor = 0xff001236;
++    static constexpr int Contents = 0xff001237;
++
++    TerminalStyle()
++        : QProxyStyle(QStringLiteral("fusion"))
++    {
++    }
++
++    int styleHint(StyleHint hint, const QStyleOption *option, const QWidget *widget, QStyleHintReturn *returnData) const override
++    {
++        // KStyleExtensions asks this way which elements exist
++        if (int(hint) == int(0xff000001)) {
++            const QString element = widget ? widget->objectName() : QString();
++            if (element == QLatin1String("SH_Text_Color")) {
++                return TextColor;
++            } else if (element == QLatin1String("SE_WidgetContents")) {
++                return Contents;
++            }
++            return 0;
++        } else if (int(hint) == TextColor) {
++            return int(QColor(option->state.testFlag(QStyle::State_Selected) ? Qt::red : Qt::blue).rgba());
++        }
++        return QProxyStyle::styleHint(hint, option, widget, returnData);
++    }
++
++    // Like styles that keep data for each widget, this one only knows those that it polished
++    void polish(QWidget *widget) override
++    {
++        polished.insert(widget);
++        QProxyStyle::polish(widget);
++    }
++
++    QRect subElementRect(SubElement element, const QStyleOption *option, const QWidget *widget) const override
++    {
++        if (int(element) == Contents) {
++            return polished.contains(widget) ? option->rect.adjusted(3, 2, -3, -2) : option->rect;
++        }
++        return QProxyStyle::subElementRect(element, option, widget);
++    }
++
++    void drawPrimitive(PrimitiveElement element, const QStyleOption *option, QPainter *painter, const QWidget *widget) const override
++    {
++        if (element == PE_Widget) {
++            header = *option;
++        } else {
++            QProxyStyle::drawPrimitive(element, option, painter, widget);
++        }
++    }
++
++    // The option of the last widget that got its background
++    mutable QStyleOption header;
++    QSet<const QWidget *> polished;
++};
++
++class TitleProperties : public ViewProperties
++{
++public:
++    explicit TitleProperties(const QString &title)
++        : ViewProperties(nullptr)
++    {
++        setTitle(title);
++    }
++};
++
+ void TerminalTest::testScrollBarPositions()
+ {
+     TerminalDisplay display(nullptr);
+@@ -54,17 +137,139 @@ void TerminalTest::testColorTable()
+     QVERIFY(colorTable[1] != colorEntry);
+ }
+ 
++void TerminalTest::testSize_data()
++{
++    QTest::addColumn<Enum::ScrollBarPositionEnum>("scrollBarPosition");
++    QTest::addColumn<bool>("highlightScrolledLines");
++
++    QTest::newRow("no scroll bar") << Enum::ScrollBarHidden << false;
++    QTest::newRow("no scroll bar, highlight") << Enum::ScrollBarHidden << true;
++    QTest::newRow("left") << Enum::ScrollBarLeft << false;
++    QTest::newRow("left, highlight") << Enum::ScrollBarLeft << true;
++    QTest::newRow("right") << Enum::ScrollBarRight << false;
++    QTest::newRow("right, highlight") << Enum::ScrollBarRight << true;
++}
++
+ void TerminalTest::testSize()
+ {
++    QFETCH(Enum::ScrollBarPositionEnum, scrollBarPosition);
++    QFETCH(bool, highlightScrolledLines);
++
+     TerminalDisplay display(nullptr);
++    display.setWallpaper(ColorScheme().wallpaper());
++    display.headerBar()->hide(); // It is only there in split views
++    display.scrollBar()->setScrollBarPosition(scrollBarPosition);
++    display.scrollBar()->setHighlightScrolledLines(highlightScrolledLines);
+ 
+     QCOMPARE(display.columns(), 1);
+     QCOMPARE(display.lines(), 1);
+ 
+-    // TODO: setSize doesn't change size...
+-    // display.setSize(80, 25);
++    // There has to be space for exactly this many characters in the size that the terminal asks for
++    display.setSize(80, 25);
++    display.setAttribute(Qt::WA_DontShowOnScreen);
++    display.show();
++    display.resize(display.sizeHint());
++    QCOMPARE(display.columns(), 80);
++    QCOMPARE(display.lines(), 25);
++
++    display.resize(display.sizeHint() - QSize(1, 1));
++    QCOMPARE(display.columns(), 79);
++    QCOMPARE(display.lines(), 24);
++}
++
++void TerminalTest::testScrollBarPalette()
++{
++    QProxyStyle otherStyle(QStringLiteral("fusion"));
++    QProxyStyle style(QStringLiteral("fusion"));
++    style.baseStyle()->setObjectName(QStringLiteral("union"));
++
++    TerminalDisplay display(nullptr);
++    TerminalScrollBar *scrollBar = display.scrollBar();
++    const QPalette terminalPalette(Qt::red);
++
++    // Most styles don't look good with the colors of the terminal
++    scrollBar->setStyle(&otherStyle);
++    scrollBar->updatePalette(terminalPalette);
++    QCOMPARE_NE(scrollBar->palette().color(QPalette::Button), QColor(Qt::red));
++
++    // Those that do are known
++    scrollBar->setStyle(&style);
++    QCOMPARE(scrollBar->palette().color(QPalette::Button), QColor(Qt::red));
++
++    scrollBar->setStyle(&otherStyle);
++    QCOMPARE_NE(scrollBar->palette().color(QPalette::Button), QColor(Qt::red));
++}
++
++void TerminalTest::testStyledHeader()
++{
++    QProxyStyle otherStyle(QStringLiteral("fusion"));
++    TerminalStyle style;
++
++    TerminalDisplay display(nullptr);
++    display.setWallpaper(ColorScheme().wallpaper());
++    TerminalHeaderBar *header = display.headerBar();
++
++    TitleProperties properties(QStringLiteral("Title"));
++    header->finishHeaderSetup(&properties);
++    const auto labels = header->findChildren<QLabel *>();
++    const auto title = std::ranges::find_if(labels, [](const QLabel *label) {
++        return label->text() == QLatin1String("Title");
++    });
++    QVERIFY(title != labels.end());
++    const auto titleColor = [&title] {
++        return (*title)->palette().color(QPalette::WindowText);
++    };
++
++    header->setStyle(&style);
++    header->resize(400, 30);
++    header->grab();
++    QCOMPARE(style.header.rect, header->rect());
++    QVERIFY(!style.header.state.testFlag(QStyle::State_Selected));
++    QCOMPARE(titleColor(), QColor(Qt::blue));
++
++    // It can show which view has the focus
++    header->setFocusIndicatorState(true);
++    header->grab();
++    QVERIFY(style.header.state.testFlag(QStyle::State_Selected));
++    QCOMPARE(titleColor(), QColor(Qt::red));
++
++    header->setStyle(&otherStyle);
++    QCOMPARE(titleColor(), header->palette().color(QPalette::WindowText));
++}
++
++void TerminalTest::testHeaderMargins()
++{
++    // The style of the application, which is the one that the header has before it is polished
++    auto style = new TerminalStyle;
++    QApplication::setStyle(style);
++
++    TerminalDisplay display(nullptr);
++    display.setWallpaper(ColorScheme().wallpaper());
++    TerminalHeaderBar *header = display.headerBar();
++    header->ensurePolished();
++    QCOMPARE(header->layout()->contentsMargins(), QMargins(3, 2, 3, 2));
++
++    QApplication::setStyle(QStringLiteral("fusion"));
++}
++
++void TerminalTest::testStyleMargins()
++{
++    TerminalStyle style;
++    TerminalDisplay display(nullptr);
++    display.setWallpaper(ColorScheme().wallpaper());
++    display.headerBar()->hide();
++    display.scrollBar()->setScrollBarPosition(Enum::ScrollBarHidden);
++    display.scrollBar()->setHighlightScrolledLines(false);
++    display.setSize(80, 25);
++    const QSize withoutStyle = display.sizeHint();
++
++    // The style wants 3 and 2 around the text, which is more than the margin of 1
++    display.setStyle(&style);
++    display.setSize(80, 25);
++    QCOMPARE(display.sizeHint(), withoutStyle + QSize(4, 2));
+ }
+ 
+ QTEST_MAIN(TerminalTest)
+ 
++#include "TerminalTest.moc"
+ #include "moc_TerminalTest.cpp"
+diff --git a/src/autotests/TerminalTest.h b/src/autotests/TerminalTest.h
+index 57c8c383145e69a60718d0df847b1251df481aca..92eada30a4c3fa86bf9a4bdca2226bb4709bdccd 100644
+--- a/src/autotests/TerminalTest.h
++++ b/src/autotests/TerminalTest.h
+@@ -18,7 +18,12 @@ class TerminalTest : public QObject
+ private Q_SLOTS:
+     void testScrollBarPositions();
+     void testColorTable();
++    void testSize_data();
+     void testSize();
++    void testScrollBarPalette();
++    void testStyledHeader();
++    void testHeaderMargins();
++    void testStyleMargins();
+ 
+ private:
+ };
+diff --git a/src/colorscheme/ColorSchemeViewDelegate.cpp b/src/colorscheme/ColorSchemeViewDelegate.cpp
+index bb216c7719602b16b5f10e3c996af91b1cadb6c5..6b4b2bfead084f306d3847d31920173f1b3da54f 100644
+--- a/src/colorscheme/ColorSchemeViewDelegate.cpp
++++ b/src/colorscheme/ColorSchemeViewDelegate.cpp
+@@ -53,13 +53,15 @@ void ColorSchemeViewDelegate::paint(QPainter *painter, const QStyleOptionViewIte
+     QFontMetrics profileFontMetrics(profileFont);
+     const int sampleTextWidth = profileFontMetrics.boundingRect(sampleText).width();
+ 
+-    painter->drawText(option.rect.adjusted(sampleTextWidth + 15, 0, 0, 0), Qt::AlignLeft | Qt::AlignVCenter, index.data(Qt::DisplayRole).toString());
++    // Around the preview and before the name
++    const int margin = 8;
++    painter->drawText(option.rect.adjusted(margin + sampleTextWidth + 8 + margin, 0, 0, 0), Qt::AlignLeft | Qt::AlignVCenter, index.data(Qt::DisplayRole).toString());
+ 
+     // Draw the preview
+     const int x = option.rect.left();
+     const int y = option.rect.top();
+ 
+-    QRect previewRect(x + 4, y + 4, sampleTextWidth + 8, option.rect.height() - 8);
++    QRect previewRect(x + margin, y + 4, sampleTextWidth + 8, option.rect.height() - 8);
+ 
+     if (m_compositingActive()) {
+         painter->save();
+diff --git a/src/terminalDisplay/TerminalDisplay.cpp b/src/terminalDisplay/TerminalDisplay.cpp
+index f7fbddc92cdda575691779e1517690717e1142cf..b94547d0c00397ce08a3630e6bed41ec7cc5a86e 100644
+--- a/src/terminalDisplay/TerminalDisplay.cpp
++++ b/src/terminalDisplay/TerminalDisplay.cpp
+@@ -44,6 +44,8 @@
+ #include <KMessageBox>
+ #include <KMessageWidget>
+ #include <KShell>
++#include <KStyleExtensions>
++#include <kwidgetsaddons_version.h>
+ 
+ // Konsole
+ #include "extras/AutoScrollHandler.h"
+@@ -317,6 +319,20 @@ TerminalDisplay::TerminalDisplay(QWidget *parent)
+ 
+     _terminalColor = new TerminalColor(this);
+     connect(_terminalColor, &TerminalColor::onPalette, _scrollBar, &TerminalScrollBar::updatePalette);
++    // These are parts of the window and not of the terminal.
++    connect(_terminalColor, &TerminalColor::onPalette, this, [this] {
++        // Copying the palette isn't enough: one without any colors of its own takes those of the parent.
++        const auto applicationPalette = QApplication::palette();
++        auto palette = applicationPalette;
++        for (const auto group : {QPalette::Active, QPalette::Inactive, QPalette::Disabled}) {
++            for (int i = 0; i < QPalette::NColorRoles; ++i) {
++                const auto role = QPalette::ColorRole(i);
++                palette.setBrush(group, role, applicationPalette.brush(group, role));
++            }
++        }
++        _headerBar->setPalette(palette);
++        _searchBar->setPalette(palette);
++    });
+ 
+     _terminalPainter = new TerminalPainter(this);
+ 
+@@ -1203,6 +1219,29 @@ void TerminalDisplay::clearImage()
+     std::fill(_image, _image + _imageSize, Screen::DefaultChar);
+ }
+ 
++QMargins TerminalDisplay::contentMargins() const
++{
++    const auto &highlight = _scrollBar->highlightScrolledLines();
++    const int highlightWidth = highlight.isEnabled() ? highlight.HIGHLIGHT_SCROLLED_LINES_WIDTH : 0;
++    QMargins margins(_margin + highlightWidth, _margin, _margin + highlightWidth, _margin);
++#if KWIDGETSADDONS_VERSION >= QT_VERSION_CHECK(6, 34, 0)
++    // The style can want more space around the text
++    const QMargins styleMargins = KStyleExtensions::contentsMargins(this);
++    margins = QMargins(qMax(margins.left(), styleMargins.left()),
++                       qMax(margins.top(), styleMargins.top()),
++                       qMax(margins.right(), styleMargins.right()),
++                       qMax(margins.bottom(), styleMargins.bottom()));
++#endif
++
++    const auto position = _scrollBar->scrollBarPosition();
++    if (position == Enum::ScrollBarLeft) {
++        margins.setLeft(margins.left() + _scrollBar->sizeHint().width());
++    } else if (position == Enum::ScrollBarRight) {
++        margins.setRight(margins.right() + _scrollBar->sizeHint().width());
++    }
++    return margins;
++}
++
+ void TerminalDisplay::calcGeometry()
+ {
+     const auto headerHeight = _headerBar->isVisible() ? _headerBar->height() : 0;
+@@ -1211,21 +1250,15 @@ void TerminalDisplay::calcGeometry()
+                        contentsRect().height() - headerHeight // height
+     );
+ 
+-    _contentRect = contentsRect().adjusted(
+-        _margin + (_scrollBar->highlightScrolledLines().isEnabled() ? _scrollBar->highlightScrolledLines().HIGHLIGHT_SCROLLED_LINES_WIDTH : 0),
+-        _margin,
+-        -_margin - (_scrollBar->highlightScrolledLines().isEnabled() ? _scrollBar->highlightScrolledLines().HIGHLIGHT_SCROLLED_LINES_WIDTH : 0),
+-        -_margin);
++    _contentRect = contentsRect().marginsRemoved(contentMargins());
+ 
+     switch (_scrollBar->scrollBarPosition()) {
+     case Enum::ScrollBarHidden:
+         break;
+     case Enum::ScrollBarLeft:
+-        _contentRect.setLeft(_contentRect.left() + _scrollBar->width());
+         _scrollBar->move(contentsRect().left(), contentsRect().top() + headerHeight);
+         break;
+     case Enum::ScrollBarRight:
+-        _contentRect.setRight(_contentRect.right() - _scrollBar->width());
+         _scrollBar->move(contentsRect().left() + contentsRect().width() - _scrollBar->width(), contentsRect().top() + headerHeight);
+         break;
+     }
+@@ -1252,11 +1285,10 @@ void TerminalDisplay::calcGeometry()
+ // calculate the needed size, this must be synced with calcGeometry()
+ void TerminalDisplay::setSize(int columns, int lines)
+ {
+-    const int scrollBarWidth = _scrollBar->isHidden() ? 0 : _scrollBar->sizeHint().width();
+-    const int horizontalMargin = _margin * 2;
+-    const int verticalMargin = _margin * 2;
+-
+-    QSize newSize = QSize(horizontalMargin + scrollBarWidth + (columns * _terminalFont->fontWidth()), verticalMargin + (lines * _terminalFont->fontHeight()));
++    // The style knows that the scroll bar is in a terminal only once the terminal is polished
++    ensurePolished();
++    const QMargins margins = contentMargins();
++    const QSize newSize = QSize(columns * _terminalFont->fontWidth(), lines * _terminalFont->fontHeight()).grownBy(margins);
+ 
+     if (newSize != size()) {
+         _size = newSize;
+@@ -3126,6 +3158,13 @@ bool TerminalDisplay::event(QEvent *event)
+         scrollEvent(static_cast<QScrollEvent *>(event));
+         break;
+ 
++    case QEvent::StyleChange:
++        // The space around the text can be another one
++        if (contentsRect().isValid()) {
++            updateImageSize();
++        }
++        break;
++
+     default:
+         break;
+     }
+diff --git a/src/terminalDisplay/TerminalDisplay.h b/src/terminalDisplay/TerminalDisplay.h
+index 8928c0a48249223c99861679cf219310d65604bc..45b28f5755699374145e2a22ca111d096106e9db 100644
+--- a/src/terminalDisplay/TerminalDisplay.h
++++ b/src/terminalDisplay/TerminalDisplay.h
+@@ -84,6 +84,7 @@ inline QRect highdpi_adjust_rect(const QRect &rect)
+ class KONSOLEPRIVATE_EXPORT TerminalDisplay : public QWidget
+ {
+     Q_OBJECT
++    Q_CLASSINFO("X-KDE-StyleElement", "terminal")
+ 
+ public:
+     /** Constructs a new terminal display widget with the specified parent. */
+@@ -643,6 +644,8 @@ private:
+     // current size in columns and lines
+     void showResizeNotification();
+ 
++    // the space around the text, which includes the scroll bar
++    QMargins contentMargins() const;
+     void calcGeometry();
+     void updateImageSize();
+     void makeImage();
+diff --git a/src/terminalDisplay/TerminalScrollBar.cpp b/src/terminalDisplay/TerminalScrollBar.cpp
+index c7ae618e848ae02a7083c75dbe3538df83084549..9386c3b2e5551699669f1b4787d1caefd86db323 100644
+--- a/src/terminalDisplay/TerminalScrollBar.cpp
++++ b/src/terminalDisplay/TerminalScrollBar.cpp
+@@ -262,7 +262,7 @@ void TerminalScrollBar::updatePalette(const QPalette &pal)
+     // scrollbar coloring, in particular in conjunction with light terminal background colors.
+     // Use custom colors only for widget styles matched by the allowlist below, otherwise
+     // fall back to generic widget colors.
+-    if (appStyle->objectName() == QLatin1String("breeze")) {
++    if (appStyle->objectName() == QLatin1String("breeze") || appStyle->objectName() == QLatin1String("union")) {
+         setPalette(_backgroundMatchingPalette);
+     } else {
+         setPalette(QGuiApplication::palette());
+diff --git a/src/terminalDisplay/extras/HighlightScrolledLines.cpp b/src/terminalDisplay/extras/HighlightScrolledLines.cpp
+index e11dd180d339bf2503498e7f007fa7eb6a31ef12..8f520fa38e7953c3310236d85192c027a878ef27 100644
+--- a/src/terminalDisplay/extras/HighlightScrolledLines.cpp
++++ b/src/terminalDisplay/extras/HighlightScrolledLines.cpp
+@@ -18,7 +18,7 @@ HighlightScrolledLines::HighlightScrolledLines() = default;
+ 
+ HighlightScrolledLines::~HighlightScrolledLines() = default;
+ 
+-bool HighlightScrolledLines::isEnabled()
++bool HighlightScrolledLines::isEnabled() const
+ {
+     return _enabled;
+ }
+diff --git a/src/terminalDisplay/extras/HighlightScrolledLines.h b/src/terminalDisplay/extras/HighlightScrolledLines.h
+index 7c6a516da7aab9b84971dc152f5ce06527758bab..2347865da5ee1fc54aa1348fdcf44f7fd809d719 100644
+--- a/src/terminalDisplay/extras/HighlightScrolledLines.h
++++ b/src/terminalDisplay/extras/HighlightScrolledLines.h
+@@ -38,7 +38,7 @@ public:
+     /**
+      * Return if highlight lines is enabled
+      */
+-    bool isEnabled();
++    bool isEnabled() const;
+     /**
+      * Enable or disable the highlight lines
+      */
+diff --git a/src/widgets/IncrementalSearchBar.cpp b/src/widgets/IncrementalSearchBar.cpp
+index 1987c377ab0290569ed53dcb0bb5cd3f98fd71e8..482456b6bb87296597b2b93b0515fcc44e0c2501 100644
+--- a/src/widgets/IncrementalSearchBar.cpp
++++ b/src/widgets/IncrementalSearchBar.cpp
+@@ -39,7 +39,6 @@ IncrementalSearchBar::IncrementalSearchBar(QWidget *parent)
+     , _caseSensitiveButton(nullptr)
+     , _searchTimer(nullptr)
+ {
+-    setPalette(qApp->palette());
+     setAutoFillBackground(true);
+ 
+     // SubWindow flag limits tab focus switching to this widget
+diff --git a/src/widgets/TerminalHeaderBar.cpp b/src/widgets/TerminalHeaderBar.cpp
+index c641cb0dcbfa30a60395cc4c5c187572c1339543..8a9422237cf71555da42cc65c0179aaabf4c5724 100644
+--- a/src/widgets/TerminalHeaderBar.cpp
++++ b/src/widgets/TerminalHeaderBar.cpp
+@@ -13,6 +13,7 @@
+ #include "widgets/ViewSplitter.h"
+ 
+ #include <KLocalizedString>
++#include <KStyleExtensions>
+ #include <QApplication>
+ #include <QBoxLayout>
+ #include <QDrag>
+@@ -25,6 +26,7 @@
+ #include <QStylePainter>
+ #include <QTabBar>
+ #include <QToolButton>
++#include <kwidgetsaddons_version.h>
+ 
+ namespace Konsole
+ {
+@@ -111,6 +113,45 @@ TerminalHeaderBar::TerminalHeaderBar(QWidget *parent)
+     setFocusIndicatorState(false);
+ }
+ 
++void TerminalHeaderBar::updateStyle()
++{
++#if KWIDGETSADDONS_VERSION >= QT_VERSION_CHECK(6, 34, 0)
++    m_boxLayout->setContentsMargins(KStyleExtensions::contentsMargins(this));
++#endif
++    updateTitleColor();
++}
++
++void TerminalHeaderBar::updateTitleColor()
++{
++#if KWIDGETSADDONS_VERSION >= QT_VERSION_CHECK(6, 34, 0)
++    auto titlePalette = palette();
++    titlePalette.setColor(QPalette::WindowText, KStyleExtensions::textColor(styleOption(), this, titlePalette.color(QPalette::WindowText)));
++    m_terminalTitle->setPalette(titlePalette);
++#endif
++}
++
++QStyleOption TerminalHeaderBar::styleOption() const
++{
++    QStyleOption option;
++    option.initFrom(this);
++    // The palette of this widget only undoes that of the terminal. It would tell the style that these colors were chosen for the header.
++    option.palette = QApplication::palette();
++    option.state.setFlag(QStyle::State_Selected, m_terminalIsFocused);
++    return option;
++}
++
++bool TerminalHeaderBar::event(QEvent *event)
++{
++    const bool result = QWidget::event(event);
++    // The style knows this widget only once it is polished
++    if (event->type() == QEvent::Polish || event->type() == QEvent::StyleChange) {
++        updateStyle();
++    } else if (event->type() == QEvent::PaletteChange) {
++        updateTitleColor();
++    }
++    return result;
++}
++
+ void TerminalHeaderBar::mouseDoubleClickEvent(QMouseEvent *ev)
+ {
+     if (ev->button() != Qt::LeftButton) {
+@@ -129,9 +170,9 @@ void TerminalHeaderBar::finishHeaderSetup(ViewProperties *properties)
+     m_terminalTitle->setText(properties->title());
+ 
+     connect(properties, &Konsole::ViewProperties::iconChanged, this, [this, properties] {
+-        m_terminalIcon->setPixmap(properties->icon().pixmap(QSize(22, 22)));
++        m_terminalIcon->setPixmap(properties->icon().pixmap(QSize(16, 16)));
+     });
+-    m_terminalIcon->setPixmap(properties->icon().pixmap(QSize(22, 22)));
++    m_terminalIcon->setPixmap(properties->icon().pixmap(QSize(16, 16)));
+ 
+     connect(properties, &Konsole::ViewProperties::notificationChanged, this, &Konsole::TerminalHeaderBar::updateNotification);
+ 
+@@ -145,6 +186,7 @@ void TerminalHeaderBar::finishHeaderSetup(ViewProperties *properties)
+ void TerminalHeaderBar::setFocusIndicatorState(bool focused)
+ {
+     m_terminalIsFocused = focused;
++    updateTitleColor();
+     update();
+ }
+ 
+@@ -191,6 +233,14 @@ void TerminalHeaderBar::setExpandedMode(bool expand)
+ 
+ void TerminalHeaderBar::paintEvent(QPaintEvent *paintEvent)
+ {
++    // A style that knows what this is draws all of it
++    if (KStyleExtensions::customSubElement(QStringLiteral("SE_WidgetContents"), this)) {
++        QPainter painter(this);
++        const auto option = styleOption();
++        style()->drawPrimitive(QStyle::PE_Widget, &option, &painter, this);
++        return;
++    }
++
+     /* Try to get the widget that's 10px above this one.
+      * If the widget is something else than a TerminalWidget, a TabBar or a QSplitter,
+      * draw a 1px line to separate it from the others.
+diff --git a/src/widgets/TerminalHeaderBar.h b/src/widgets/TerminalHeaderBar.h
+index 561a271cbb245d9f9e0dcf02de09758bb1fb6b01..b2276b75012b613c2c8e9e4faca1bae26e5d104a 100644
+--- a/src/widgets/TerminalHeaderBar.h
++++ b/src/widgets/TerminalHeaderBar.h
+@@ -7,8 +7,10 @@
+ #ifndef TERMINAL_HEADER_BAR_H
+ #define TERMINAL_HEADER_BAR_H
+ 
++#include "konsoleprivate_export.h"
+ #include "session/Session.h"
+ #include <QPoint>
++#include <QStyleOption>
+ #include <QWidget>
+ 
+ class QLabel;
+@@ -21,9 +23,10 @@ namespace Konsole
+ class TerminalDisplay;
+ class ViewProperties;
+ 
+-class TerminalHeaderBar : public QWidget
++class KONSOLEPRIVATE_EXPORT TerminalHeaderBar : public QWidget
+ {
+     Q_OBJECT
++    Q_CLASSINFO("X-KDE-StyleElement", "viewheader")
+ public:
+     // TODO: Verify if the terminalDisplay is needed, or some other thing like SessionController.
+     explicit TerminalHeaderBar(QWidget *parent = nullptr);
+@@ -41,6 +44,7 @@ public Q_SLOTS:
+     void updateSpecialState(ViewProperties *item);
+ 
+ protected:
++    bool event(QEvent *event) override;
+     void paintEvent(QPaintEvent *paintEvent) override;
+     void mousePressEvent(QMouseEvent *ev) override;
+     void mouseReleaseEvent(QMouseEvent *ev) override;
+@@ -52,6 +56,10 @@ Q_SIGNALS:
+     void requestMoveToNewTab();
+ 
+ private:
++    void updateStyle();
++    void updateTitleColor();
++    QStyleOption styleOption() const;
++
+     QBoxLayout *m_boxLayout;
+     QLabel *m_terminalTitle;
+     QLabel *m_terminalIcon;

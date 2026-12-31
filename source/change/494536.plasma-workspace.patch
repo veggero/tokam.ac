@@ -1,0 +1,204 @@
+From 731828b867930f42ab146a6fd101ace2108d8b9c Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Fri, 25 Dec 2026 22:19:39 +0000
+Subject: [PATCH] wallpapers/image: don't freeze when the wallpaper's share goes away
+
+MediaProxy probed each wallpaper file on the GUI thread and KDirWatch
+polled network mounts there too, so a dead share froze the lock screen.
+The file is now probed in a thread and network paths aren't watched.
+
+BUG: 494536
+---
+diff --git a/wallpapers/image/imagepackage/contents/ui/ImageStackView.qml b/wallpapers/image/imagepackage/contents/ui/ImageStackView.qml
+index a3df2c4a63b51a8ddfb065bc3c8797377c9b0c64..17bb6f21798ee0c408b7ca852727a83a5854fa9f 100644
+--- a/wallpapers/image/imagepackage/contents/ui/ImageStackView.qml
++++ b/wallpapers/image/imagepackage/contents/ui/ImageStackView.qml
+@@ -93,9 +93,7 @@ QQC2.StackView {
+         }
+ 
+         if (mediaProxy.providerType == Wallpaper.Provider.Unknown) {
+-            console.error("The backend got an unknown wallpaper provider type. The wallpaper will now fall back to the default. Please check your wallpaper configuration!");
+-            wallpaperInterface.loading = false;
+-            mediaProxy.useSingleImageDefaults();
++            // Still looking at the source, the proxy falls back to the default itself if it isn't usable
+             return;
+         }
+ 
+diff --git a/wallpapers/image/plugin/autotests/tst_imagebackend.qml b/wallpapers/image/plugin/autotests/tst_imagebackend.qml
+index 52410c549ddbd12ba7144a7edeb1f98547a3b3cd..319eaefa2ce4decd5f9e84ddb65344a2b838dc7d 100644
+--- a/wallpapers/image/plugin/autotests/tst_imagebackend.qml
++++ b/wallpapers/image/plugin/autotests/tst_imagebackend.qml
+@@ -93,7 +93,7 @@ TestCase {
+ 
+         verify(testPackage.toString().length > 0);
+         imageWallpaper.image = testPackage;
+-        verify(mediaProxy.modelImage.toString().indexOf("plasma-workspace/wallpapers/image/plugin/autotests/testdata/default/package/contents/images/1024x768.jpg") > 0);
++        tryVerify(() => mediaProxy.modelImage.toString().indexOf("plasma-workspace/wallpapers/image/plugin/autotests/testdata/default/package/contents/images/1024x768.jpg") > 0);
+ 
+         const image = createTemporaryObject(mainImage, window, {source: mediaProxy.modelImage});
+ 
+diff --git a/wallpapers/image/plugin/model/imageproxymodel.cpp b/wallpapers/image/plugin/model/imageproxymodel.cpp
+index 65f136f0c2a9ba0147cabea3eae427f24a6cc411..f13c9bbfed382948354d00bf0cd897870f49432b 100644
+--- a/wallpapers/image/plugin/model/imageproxymodel.cpp
++++ b/wallpapers/image/plugin/model/imageproxymodel.cpp
+@@ -9,6 +9,7 @@
+ #include <QDir>
+ 
+ #include <KConfigGroup>
++#include <KFileSystemType>
+ #include <KIO/OpenFileManagerWindowJob>
+ #include <KSharedConfig>
+ #include <algorithm>
+@@ -291,7 +292,8 @@ void ImageProxyModel::setupDirWatch()
+ {
+     // Monitor file changes in the custom directories for the slideshow backend.
+     for (const QString &path : std::as_const(m_customPaths)) {
+-        if (QFileInfo(path).isDir()) {
++        // KDirWatch polls network mounts on the GUI thread, which hangs the wallpaper once they stop answering
++        if (QFileInfo(path).isDir() && (m_imageModel->m_usedInConfig || KFileSystemType::fileSystemType(path) != KFileSystemType::Nfs)) {
+             m_dirWatch.addDir(path, KDirWatch::WatchFiles | KDirWatch::WatchSubDirs);
+         }
+     }
+diff --git a/wallpapers/image/plugin/utils/mediaproxy.cpp b/wallpapers/image/plugin/utils/mediaproxy.cpp
+index 49cadb9ae2a87e63e1693ff01470d9c223cc0bc3..96e3c533d10597c623ff115bd5853a860efee263 100644
+--- a/wallpapers/image/plugin/utils/mediaproxy.cpp
++++ b/wallpapers/image/plugin/utils/mediaproxy.cpp
+@@ -11,15 +11,18 @@
+ #include <QCryptographicHash>
+ #include <QDir>
+ #include <QFileInfo>
++#include <QFuture>
+ #include <QGuiApplication>
+ #include <QMimeDatabase>
+ #include <QMovie>
++#include <QPromise>
+ #include <QScreen>
+ #include <QStandardPaths>
+ #include <QUrlQuery>
+ #include <QtConcurrent>
+ 
+ #include <KConfigGroup>
++#include <KFileSystemType>
+ #include <KIO/FileCopyJob>
+ #include <KIO/OpenUrlJob>
+ #include <KNotificationJobUiDelegate>
+@@ -31,6 +34,8 @@
+ 
+ #include "debug.h"
+ 
++#include <thread>
++
+ Q_GLOBAL_STATIC(Plasma::Theme, s_theme);
+ 
+ namespace
+@@ -122,9 +127,6 @@ void MediaProxy::setSource(const QString &url)
+         m_dirWatch.removeFile(m_source.toLocalFile());
+     }
+     m_source = sanitizedUrl;
+-    if (QFileInfo(m_source.toLocalFile()).isFile()) {
+-        m_dirWatch.addFile(m_source.toLocalFile());
+-    }
+     Q_EMIT sourceChanged();
+ 
+     updateBackup();
+@@ -408,6 +410,68 @@ void MediaProxy::determineProviderType()
+     }
+ }
+ 
++void MediaProxy::probeSource()
++{
++    if (m_probing) {
++        // Probed when the pending probe answers
++        return;
++    }
++    m_probing = true;
++
++    // The source can be on a network mount that stopped answering, so look at it outside the GUI thread
++    // and keep the current wallpaper until it answers. Not in the thread pool, which is waited for on exit.
++    using Types = std::pair<Provider::Type, BackgroundType::Type>;
++    QPromise<Types> promise;
++    QFuture<Types> future = promise.future();
++    std::thread([promise = std::move(promise), path = m_source.toLocalFile(), backup = m_source == m_backupSource ? m_backup : QString()]() mutable {
++        promise.start();
++        QFileInfo info(path);
++        if (!info.exists() && !backup.isEmpty() && QFileInfo::exists(backup)) {
++            // Same as localSource()
++            info = QFileInfo(backup);
++        }
++        if (info.isDir()) {
++            promise.addResult(Types(Provider::Type::Package, BackgroundType::Type::Unknown));
++        } else {
++            promise.addResult(Types(info.isFile() ? Provider::Type::Image : Provider::Type::Unknown, backgroundTypeForFile(info.filePath())));
++        }
++        promise.finish();
++    }).detach();
++
++    future.then(this, [this, source = m_source](const Types &types) {
++        m_probing = false;
++        if (source != m_source) {
++            if (m_providerType == Provider::Type::Unknown) {
++                processSource();
++            }
++            return;
++        }
++
++        if (types.first == Provider::Type::Unknown) {
++            qCWarning(IMAGEWALLPAPER) << "Unknown wallpaper provider type for" << m_source << ", falling back to the default wallpaper";
++            useSingleImageDefaults();
++            return;
++        }
++
++        m_providerType = types.first;
++        Q_EMIT providerTypeChanged();
++
++        if (m_providerType == Provider::Type::Package) {
++            processSource();
++            return;
++        }
++
++        const QString path = m_source.toLocalFile();
++        // KDirWatch polls network mounts on the GUI thread, which hangs once they stop answering
++        if (localSource() == m_source && KFileSystemType::fileSystemType(path) != KFileSystemType::Nfs) {
++            m_dirWatch.addFile(path);
++        }
++        m_backgroundType = m_source.fragment() == QLatin1String("day-night") ? BackgroundType::Type::DayNight : types.second;
++        Q_EMIT backgroundTypeChanged();
++        updateModelImage(nullptr);
++    });
++}
++
+ void MediaProxy::processSource(KPackage::Package *package, bool doesBlockSignal)
+ {
+     if (!m_ready) {
+@@ -415,6 +479,10 @@ void MediaProxy::processSource(KPackage::Package *package, bool doesBlockSignal)
+     }
+ 
+     if (m_providerType == Provider::Type::Unknown) {
++        if (!package) {
++            probeSource();
++            return;
++        }
+         determineProviderType();
+     }
+ 
+diff --git a/wallpapers/image/plugin/utils/mediaproxy.h b/wallpapers/image/plugin/utils/mediaproxy.h
+index 04aa33b4e60f6af7bb28c3067103c9d4964b91ea..7d4dcc574ce577d2524fbebf3b8068fad949dc9e 100644
+--- a/wallpapers/image/plugin/utils/mediaproxy.h
++++ b/wallpapers/image/plugin/utils/mediaproxy.h
+@@ -163,6 +163,7 @@ private:
+     void determineBackgroundType(KPackage::Package *package);
+     void loadImageFile(bool doesBlockSignal);
+     void determineProviderType();
++    void probeSource();
+     void processSource(KPackage::Package *package = nullptr, bool doesBlockSignal = false);
+ 
+     QUrl findPreferredImageInPackage(KPackage::Package &package);
+@@ -173,6 +174,7 @@ private:
+     void updateBackup();
+ 
+     bool m_ready = false;
++    bool m_probing = false;
+ 
+     QUrl m_source;
+     bool m_isDefaultSource = false;
+

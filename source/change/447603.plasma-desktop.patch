@@ -1,0 +1,339 @@
+From 08e828ff9b7bfa42090894011274d18eb51b8ca0 Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Sat, 21 Nov 2026 13:15:02 +0000
+Subject: [PATCH] applets/taskmanager: scroll tasks instead of shrinking them to nothing
+
+When the panel was crowded, tasks shrank with no lower limit and their
+icons became unusable. Tasks now keep their icon size and scroll, by
+wheel or touch drag, with faded edges, keeping the active task in view.
+
+BUG: 447603
+---
+diff --git a/applets/taskmanager/qml/MouseHandler.qml b/applets/taskmanager/qml/MouseHandler.qml
+index 24e0985387db020e57cf3d96b3442a70a1686291..217b6006737ea33efa1775daf8dec7edb580fd62 100644
+--- a/applets/taskmanager/qml/MouseHandler.qml
++++ b/applets/taskmanager/qml/MouseHandler.qml
+@@ -37,15 +37,13 @@ DropArea {
+             return;
+         }
+ 
+-        // RtL horizontal TaskLists do not include the spacer (which are initial in this
+-        // configuration), if any, but the mouse event coordinates do. We need to subtract
+-        // them, or we end thinking we're dragging way right of where we actually are.
+-        const rtlSpacerAdjustment = target.LayoutMirroring.enabled ? tasks.width - target.width : 0;
+         let above;
+         if (isGroupDialog) {
+             above = target.itemAt(event.x, event.y);
+         } else {
+-            above = target.childAt(event.x - rtlSpacerAdjustment, event.y);
++            // The TaskList can be offset by RtL spacers and by scrolling.
++            const pos = mapToItem(target, event.x, event.y);
++            above = target.childAt(pos.x, pos.y);
+         }
+ 
+         if (!above) {
+@@ -213,7 +211,8 @@ DropArea {
+                 rotation += 15;
+                 increment--;
+             }
+-            const anchor = dropArea.target.childAt(event.x, event.y);
++            const pos = dropArea.isGroupDialog ? Qt.point(event.x, event.y) : dropArea.mapToItem(dropArea.target, event.x, event.y);
++            const anchor = dropArea.target.childAt(pos.x, pos.y);
+             if (Plasmoid.configuration.wheelEnabled === 3) {
+ 
+                 const task = anchor as Task;
+diff --git a/applets/taskmanager/qml/Task.qml b/applets/taskmanager/qml/Task.qml
+index b5a1d522b2ee7d9b9fcbd2cdcf19b9946d2c0e17..d795daba9e158deba25890e888098ecee438cca9 100644
+--- a/applets/taskmanager/qml/Task.qml
++++ b/applets/taskmanager/qml/Task.qml
+@@ -48,6 +48,12 @@ PlasmaCore.ToolTipArea {
+     Layout.maximumHeight: tasksRoot.vertical ? TaskManagerApplet.LayoutMetrics.preferredMaxHeight(taskList.stripeCount) : -1
+     Layout.leftMargin: showDesktopSeparator && !tasksRoot.vertical ? Kirigami.Units.largeSpacing : 0
+     Layout.topMargin: showDesktopSeparator && tasksRoot.vertical ? Kirigami.Units.largeSpacing : 0
++    Layout.minimumWidth: tasksRoot.vertical || inPopup
++        ? -1
++        : Math.min(Layout.maximumWidth, TaskManagerApplet.LayoutMetrics.preferredMinLauncherWidth())
++    Layout.minimumHeight: !tasksRoot.vertical || inPopup
++        ? -1
++        : Math.min(Layout.maximumHeight, TaskManagerApplet.LayoutMetrics.preferredMinHeight())
+ 
+     required property var model
+     required property int index
+@@ -60,6 +66,8 @@ PlasmaCore.ToolTipArea {
+     property bool toolTipOpen: false
+     property bool inPopup: false
+     property bool isWindow: model.IsWindow
++    readonly property bool isActive: model.IsActive
++    readonly property bool demandsAttention: model.IsDemandingAttention || (smartLauncherItem && smartLauncherItem.urgent)
+     property int childCount: model.ChildCount
+     property int previousChildCount: 0
+     property alias labelText: label.text
+@@ -262,6 +270,18 @@ PlasmaCore.ToolTipArea {
+         }
+     }
+ 
++    onIsActiveChanged: {
++        if (isActive && !inPopup) {
++            tasksRoot.showTask(task);
++        }
++    }
++
++    onDemandsAttentionChanged: {
++        if (demandsAttention && !inPopup) {
++            tasksRoot.showTask(task);
++        }
++    }
++
+     onChildCountChanged: {
+         if (TaskManagerApplet.TaskTools.taskManagerInstanceCount < 2 && childCount > previousChildCount) {
+             tasksModel.requestPublishDelegateGeometry(modelIndex(), task);
+@@ -479,6 +499,7 @@ PlasmaCore.ToolTipArea {
+         DragHandler {
+             id: dragHandler
+             grabPermissions: PointerHandler.CanTakeOverFromHandlersOfDifferentType
++            acceptedDevices: task.inPopup || !touchScrollHandler.enabled ? PointerDevice.AllDevices : PointerDevice.AllDevices & ~PointerDevice.TouchScreen
+ 
+             function setRequestedInhibitDnd(value: bool): void {
+                 // This is modifying the value in the panel containment that
+@@ -799,7 +820,7 @@ PlasmaCore.ToolTipArea {
+         },
+         State {
+             name: "attention"
+-            when: task.model.IsDemandingAttention || (task.smartLauncherItem && task.smartLauncherItem.urgent)
++            when: task.demandsAttention
+ 
+             PropertyChanges {
+                 frame.basePrefix: "attention"
+@@ -833,6 +854,9 @@ PlasmaCore.ToolTipArea {
+         if (!inPopup && !model.IsWindow) {
+             taskInitComponent.createObject(task);
+         }
++        if (!inPopup && (isActive || demandsAttention)) {
++            tasksRoot.showTask(task);
++        }
+         completed = true;
+     }
+     Component.onDestruction: {
+diff --git a/applets/taskmanager/qml/main.qml b/applets/taskmanager/qml/main.qml
+index 903c125d8d3f4d82f7e500ca82195c2eea3eec69..ef9a5330989ecd521d9c8faf5c0a81f5376ad045 100644
+--- a/applets/taskmanager/qml/main.qml
++++ b/applets/taskmanager/qml/main.qml
+@@ -6,6 +6,7 @@
+ pragma ComponentBehavior: Bound
+ 
+ import QtQuick
++import QtQuick.Effects
+ import QtQuick.Layouts
+ 
+ import org.kde.plasma.plasmoid
+@@ -529,8 +530,138 @@ PlasmoidItem {
+                 top: parent.top
+             }
+ 
+-            height: taskList.height
+-            width: taskList.width
++            height: Math.min(taskList.height, tasks.height)
++            width: Math.min(taskList.width, tasks.width)
++            clip: overflow > 0
++
++            // When the tasks don't fit even at their minimum size, scroll them
++            // instead of shrinking them further.
++            readonly property real overflow: tasks.vertical ? taskList.height - tasks.height : taskList.width - tasks.width
++            property real scrollPosition: 0
++            readonly property real scrollOffset: Math.max(0, Math.min(scrollPosition, overflow))
++            readonly property bool clippedAtStart: overflow > 0 && (tasks.vertical ? taskList.y < 0 : taskList.x < 0)
++            readonly property bool clippedAtEnd: overflow > 0 && (tasks.vertical ? taskList.y + taskList.height > height : taskList.x + taskList.width > width)
++
++            // The task to keep in view until the user scrolls
++            property Item scrollTarget
++
++            function showTask(task: Item): void {
++                scrollTarget = task;
++                Qt.callLater(scrollToTarget);
++            }
++
++            function scrollToTarget(): void {
++                if (!scrollTarget || overflow <= 0) {
++                    return;
++                }
++                const start = tasks.vertical ? scrollTarget.y : scrollTarget.x;
++                const end = start + (tasks.vertical ? scrollTarget.height : scrollTarget.width);
++                const visibleStart = tasks.vertical ? -taskList.y : -taskList.x;
++                const visibleEnd = visibleStart + (tasks.vertical ? height : width);
++                let delta = 0;
++                if (start < visibleStart) {
++                    delta = start - visibleStart;
++                } else if (end > visibleEnd) {
++                    delta = Math.min(end - visibleEnd, start - visibleStart);
++                }
++                // A mirrored TaskList is anchored to the right, so it scrolls the other way
++                const mirrored = !tasks.vertical && taskList.LayoutMirroring.enabled;
++                scrollPosition = Math.max(0, Math.min(scrollOffset + (mirrored ? -delta : delta), overflow));
++            }
++
++            function scrollBy(event): void {
++                let delta = event.pixelDelta.y || event.pixelDelta.x;
++                if (delta === 0) {
++                    const taskSize = tasks.vertical ? TaskManagerApplet.LayoutMetrics.preferredMinHeight() : TaskManagerApplet.LayoutMetrics.preferredMinLauncherWidth();
++                    delta = (event.angleDelta.y || event.angleDelta.x) / 120 * taskSize;
++                }
++                scrollTarget = null;
++                scrollPosition = Math.max(0, Math.min(scrollOffset - delta, overflow));
++            }
++
++            onOverflowChanged: Qt.callLater(scrollToTarget)
++            onScrollOffsetChanged: iconGeometryTimer.restart()
++
++            Connections {
++                target: tmf.scrollTarget
++                function onXChanged(): void {
++                    Qt.callLater(tmf.scrollToTarget);
++                }
++                function onYChanged(): void {
++                    Qt.callLater(tmf.scrollToTarget);
++                }
++                function onWidthChanged(): void {
++                    Qt.callLater(tmf.scrollToTarget);
++                }
++                function onHeightChanged(): void {
++                    Qt.callLater(tmf.scrollToTarget);
++                }
++            }
++
++            // The vertical wheel keeps the configured scrolling behavior and needs Shift
++            // to scroll the tasks; horizontal scrolling always scrolls them.
++            WheelHandler {
++                acceptedDevices: PointerDevice.Mouse | PointerDevice.TouchPad
++                acceptedModifiers: Plasmoid.configuration.wheelEnabled === 0 ? Qt.KeyboardModifierMask : Qt.ShiftModifier
++                enabled: tmf.overflow > 0
++                onWheel: event => tmf.scrollBy(event)
++            }
++            WheelHandler {
++                acceptedDevices: PointerDevice.Mouse | PointerDevice.TouchPad
++                orientation: Qt.Horizontal
++                enabled: tmf.overflow > 0
++                onWheel: event => tmf.scrollBy(event)
++            }
++            // Touch drags scroll the tasks; tasks don't take touch drags then
++            DragHandler {
++                id: touchScrollHandler
++
++                property real startOffset
++
++                acceptedDevices: PointerDevice.TouchScreen
++                target: null
++                xAxis.enabled: !tasks.vertical
++                yAxis.enabled: tasks.vertical
++                enabled: tmf.overflow > 0
++                onActiveChanged: {
++                    tmf.scrollTarget = null;
++                    startOffset = tmf.scrollOffset;
++                }
++                onActiveTranslationChanged: {
++                    const mirrored = !tasks.vertical && taskList.LayoutMirroring.enabled;
++                    const delta = tasks.vertical ? activeTranslation.y : (mirrored ? -activeTranslation.x : activeTranslation.x);
++                    tmf.scrollPosition = Math.max(0, Math.min(startOffset - delta, tmf.overflow));
++                }
++            }
++
++            // Fade the tasks out at the edges where some are scrolled out of view
++            layer.enabled: clippedAtStart || clippedAtEnd
++            layer.effect: MultiEffect {
++                maskEnabled: true
++                maskSource: fadeMask
++                maskThresholdMin: 0.5
++                maskSpreadAtMin: 1
++            }
++
++            Rectangle {
++                id: fadeMask
++
++                // A whole task, so an icon fades even when only a task's padding is cut
++                readonly property real taskSize: tasks.vertical ? TaskManagerApplet.LayoutMetrics.preferredMinHeight() : TaskManagerApplet.LayoutMetrics.preferredMinLauncherWidth()
++                readonly property real fadeLength: Math.min(taskSize, (tasks.vertical ? height : width) / 4) / (tasks.vertical ? height : width)
++
++                width: tmf.width
++                height: tmf.height
++                visible: false
++                layer.enabled: true
++                gradient: Gradient {
++                    orientation: tasks.vertical ? Gradient.Vertical : Gradient.Horizontal
++                    GradientStop { position: 0; color: tmf.clippedAtStart ? "transparent" : "white" }
++                    GradientStop { position: fadeMask.fadeLength; color: "white" }
++                    GradientStop { position: 1 - fadeMask.fadeLength; color: "white" }
++                    GradientStop { position: 1; color: tmf.clippedAtEnd ? "transparent" : "white" }
++                }
++            }
+ 
+             TaskList {
+                 id: taskList
+@@ -539,6 +670,8 @@ PlasmoidItem {
+                 anchors {
+                     left: parent.left
+                     top: parent.top
++                    leftMargin: tasks.vertical ? 0 : -tmf.scrollOffset
++                    topMargin: tasks.vertical ? -tmf.scrollOffset : 0
+                 }
+ 
+                 count: tasksModel.count
+@@ -566,6 +699,14 @@ PlasmoidItem {
+                         }, 0);
+                     return Math.round(totalMaxHeight / heightOccupation);
+                 }
++                readonly property real contentMinimumWidth: {
++                    const totalMinWidth = children.reduce((accumulator, child) => accumulator + child.Layout.minimumWidth, 0);
++                    return Math.ceil(totalMinWidth / widthOccupation) || 0;
++                }
++                readonly property real contentMinimumHeight: {
++                    const totalMinHeight = children.reduce((accumulator, child) => accumulator + child.Layout.minimumHeight, 0);
++                    return Math.ceil(totalMinHeight / heightOccupation) || 0;
++                }
+                 width: {
+                     if (tasks.shouldShrinkToZero) {
+                         return 0;
+@@ -573,7 +714,7 @@ PlasmoidItem {
+                     if (tasks.vertical) {
+                         return tasks.width * Math.min(1, widthOccupation);
+                     } else {
+-                        return Math.min(tasks.width, Layout.maximumWidth);
++                        return Math.max(Math.min(tasks.width, Layout.maximumWidth), contentMinimumWidth);
+                     }
+                 }
+                 height: {
+@@ -581,7 +722,7 @@ PlasmoidItem {
+                         return 0;
+                     }
+                     if (tasks.vertical) {
+-                        return Math.min(tasks.height, Layout.maximumHeight);
++                        return Math.max(Math.min(tasks.height, Layout.maximumHeight), contentMinimumHeight);
+                     } else {
+                         return tasks.height * Math.min(1, heightOccupation);
+                     }
+@@ -618,6 +759,14 @@ PlasmoidItem {
+                         tasksRoot: tasks
+                         moveAnimationEnabled: !compressSizeChangesTimer.running
+                     }
++
++                    onItemAdded: (index, item) => {
++                        // Show launching apps; new windows are shown when they
++                        // become active or demand attention.
++                        if ((item as Task).model.IsStartup) {
++                            tmf.showTask(item);
++                        }
++                    }
+                 }
+             }
+         }
+@@ -659,6 +808,11 @@ PlasmoidItem {
+         }
+     }
+ 
++    // Scrolls the task into view when the tasks don't all fit
++    function showTask(task: Item): void {
++        tmf.showTask(task);
++    }
++
+     function activateTaskAtIndex(index: int): void {
+         const task = taskRepeater.itemAt(index) as Task;
+         if (task) {
+

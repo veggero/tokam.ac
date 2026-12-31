@@ -1,0 +1,172 @@
+From 597bce8835be795007aceded62606b5e4836f8ac Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Fri, 25 Dec 2026 22:50:38 +0000
+Subject: [PATCH] kded: resume players paused by a session switch once audio is back
+
+Switching to another TTY or user session removes its audio devices, so
+WirePlumber pauses the players using them and they stayed paused after
+coming back. Resume what was playing if audio is back right after that.
+
+BUG: 513642
+---
+diff --git a/src/kded/audioshortcutsservice.cpp b/src/kded/audioshortcutsservice.cpp
+index 131fbdb2aa2d140d6290ed9b9dab22e554acdf77..63cada3c74725f9d7353962f1a055d9ec9e08bef 100644
+--- a/src/kded/audioshortcutsservice.cpp
++++ b/src/kded/audioshortcutsservice.cpp
+@@ -9,7 +9,11 @@
+ 
+ #include <QAction>
+ #include <QDBusConnection>
++#include <QDBusConnectionInterface>
+ #include <QDBusMessage>
++#include <QDBusObjectPath>
++#include <QDBusPendingCallWatcher>
++#include <QDBusPendingReply>
+ #include <QDateTime>
+ #include <QFile>
+ #include <QGuiApplication>
+@@ -41,6 +45,9 @@ K_PLUGIN_CLASS_WITH_JSON(AudioShortcutsService, "audioshortcutsservice.json")
+ 
+ constexpr QLatin1String OSD_DBUS_SERVICE = "org.kde.plasmashell"_L1;
+ constexpr QLatin1String OSD_DBUS_PATH = "/org/kde/osdService"_L1;
++constexpr QLatin1String LOGIN1_SERVICE = "org.freedesktop.login1"_L1;
++constexpr QLatin1String MPRIS_PATH = "/org/mpris/MediaPlayer2"_L1;
++constexpr QLatin1String MPRIS_PLAYER_INTERFACE = "org.mpris.MediaPlayer2.Player"_L1;
+ 
+ // Virtual devices (effects, routing) feed a physical device, muting them would also silence recordings
+ static bool isGlobalMuteTarget(const PulseAudioQt::AbstractModel *model, const QModelIndex &index)
+@@ -124,6 +131,13 @@ AudioShortcutsService::AudioShortcutsService(QObject *parent, const QList<QVaria
+         updateApplicationActions();
+     });
+ 
++    watchSession();
++    m_forgetPlayersTimer.setSingleShot(true);
++    m_forgetPlayersTimer.setInterval(std::chrono::seconds(5));
++    connect(&m_forgetPlayersTimer, &QTimer::timeout, this, [this] {
++        m_playersToResume.clear();
++    });
++
+     QList<QAction *> actions;
+ 
+     QAction *volumeUpAction = new QAction(this);
+@@ -645,6 +659,8 @@ void AudioShortcutsService::handleDefaultSinkChange()
+ {
+     const PulseAudioQt::Sink *defaultSink = PulseAudioQt::Context::instance()->server()->defaultSink();
+ 
++    resumePlayers();
++
+     // we don't want to show the OSD on startup nor when we didn't have a sink before (e.g. after a TTY change), nor when
+     // the sound server, still finding devices after that, switches back to the sink that was the default before.
+     const bool hadDefaultSink = m_hasDefaultSink;
+@@ -1203,6 +1219,79 @@ bool AudioShortcutsService::contextAutoConnecting() const
+     return PulseAudioQt::Context::instance()->isAutoConnecting();
+ }
+ 
++void AudioShortcutsService::watchSession()
++{
++    QDBusMessage message = QDBusMessage::createMethodCall(LOGIN1_SERVICE, u"/org/freedesktop/login1"_s, u"org.freedesktop.login1.Manager"_s, u"GetSession"_s);
++    message.setArguments({u"auto"_s});
++    auto watcher = new QDBusPendingCallWatcher(QDBusConnection::systemBus().asyncCall(message), this);
++    connect(watcher, &QDBusPendingCallWatcher::finished, this, [this](QDBusPendingCallWatcher *watcher) {
++        watcher->deleteLater();
++        const QDBusPendingReply<QDBusObjectPath> reply = *watcher;
++        if (reply.isError()) {
++            return;
++        }
++        QDBusConnection::systemBus().connect(LOGIN1_SERVICE,
++                                             reply.value().path(),
++                                             u"org.freedesktop.DBus.Properties"_s,
++                                             u"PropertiesChanged"_s,
++                                             this,
++                                             SLOT(onSessionPropertiesChanged(QString, QVariantMap, QStringList)));
++    });
++}
++
++void AudioShortcutsService::onSessionPropertiesChanged(const QString &interface, const QVariantMap &changedProperties, const QStringList &)
++{
++    const auto active = changedProperties.constFind(u"Active"_s);
++    if (interface != "org.freedesktop.login1.Session"_L1 || active == changedProperties.cend()) {
++        return;
++    }
++    m_sessionActive = active->toBool();
++    if (m_sessionActive) {
++        resumePlayers();
++        // Only an output that comes back right after the switch is the one the session lost
++        m_forgetPlayersTimer.start();
++        return;
++    }
++
++    m_forgetPlayersTimer.stop();
++    // logind reports the switch before the session loses its audio devices, which makes WirePlumber pause the players using them
++    m_playersToResume.clear();
++    auto watcher = new QDBusPendingCallWatcher(QDBusConnection::sessionBus().interface()->asyncCall(u"ListNames"_s), this);
++    connect(watcher, &QDBusPendingCallWatcher::finished, this, [this](QDBusPendingCallWatcher *watcher) {
++        watcher->deleteLater();
++        const QDBusPendingReply<QStringList> reply = *watcher;
++        for (const QString &service : reply.value()) {
++            // Players on other devices exposed by KDE Connect keep playing there, see bug 427209
++            if (!service.startsWith("org.mpris.MediaPlayer2."_L1) || service.startsWith("org.mpris.MediaPlayer2.kdeconnect.mpris_"_L1)) {
++                continue;
++            }
++            QDBusMessage message = QDBusMessage::createMethodCall(service, MPRIS_PATH, u"org.freedesktop.DBus.Properties"_s, u"Get"_s);
++            message.setArguments({MPRIS_PLAYER_INTERFACE, u"PlaybackStatus"_s});
++            auto statusWatcher = new QDBusPendingCallWatcher(QDBusConnection::sessionBus().asyncCall(message), this);
++            connect(statusWatcher, &QDBusPendingCallWatcher::finished, this, [this, service](QDBusPendingCallWatcher *statusWatcher) {
++                statusWatcher->deleteLater();
++                const QDBusPendingReply<QDBusVariant> reply = *statusWatcher;
++                if (reply.isValid() && reply.value().variant().toString() == "Playing"_L1) {
++                    m_playersToResume.append(service);
++                }
++            });
++        }
++    });
++}
++
++void AudioShortcutsService::resumePlayers()
++{
++    // Players resumed before an output device is back would play to the dummy output and be paused again when it is replaced
++    const PulseAudioQt::Sink *defaultSink = PulseAudioQt::Context::instance()->server()->defaultSink();
++    if (!m_sessionActive || !defaultSink || defaultSink->name() == DUMMY_OUTPUT_NAME) {
++        return;
++    }
++    for (const QString &service : std::as_const(m_playersToResume)) {
++        QDBusConnection::sessionBus().asyncCall(QDBusMessage::createMethodCall(service, MPRIS_PATH, MPRIS_PLAYER_INTERFACE, u"Play"_s));
++    }
++    m_playersToResume.clear();
++}
++
+ #include "audioshortcutsservice.moc"
+ 
+ #include "moc_audioshortcutsservice.cpp"
+diff --git a/src/kded/audioshortcutsservice.h b/src/kded/audioshortcutsservice.h
+index d15bb2aad285ae0d7ec7b4112e0be9a56ac7cc74..7a6b3e38dca873549cc19bfe00315dfd590bfd04 100644
+--- a/src/kded/audioshortcutsservice.h
++++ b/src/kded/audioshortcutsservice.h
+@@ -69,6 +69,7 @@ Q_SIGNALS:
+ 
+ private Q_SLOTS:
+     void handlePrepareForSleep(bool sleep);
++    void onSessionPropertiesChanged(const QString &interface, const QVariantMap &changedProperties, const QStringList &invalidatedProperties);
+ 
+ private:
+     struct ActiveApplication {
+@@ -119,6 +120,8 @@ private:
+     void pushToTalk(bool talk);
+     [[nodiscard]] bool isQuietHours() const;
+     void updateQuietHours(bool muteAgain);
++    void watchSession();
++    void resumePlayers();
+ 
+     PulseAudioQt::SinkModel *m_sinkModel = nullptr;
+     PulseAudioQt::SourceModel *m_sourceModel = nullptr;
+@@ -129,6 +132,9 @@ private:
+     VolumeFeedback *m_feedback;
+     bool m_hasDefaultSink = false;
+     QString m_lastDefaultSinkName;
++    bool m_sessionActive = true;
++    QStringList m_playersToResume;
++    QTimer m_forgetPlayersTimer;
+     PreferredDevice m_preferredDevice;
+     CombinedOutputs m_combinedOutputs;
+     PulseAudioQt::ModuleManager m_moduleManager;
+

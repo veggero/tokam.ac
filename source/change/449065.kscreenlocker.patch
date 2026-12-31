@@ -1,0 +1,331 @@
+From b9edbe1f6fe86ea26717e52e189a826550b8dd3b Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Sat, 26 Dec 2026 16:37:28 +0000
+Subject: [PATCH] greeter: allow showing System Monitor widgets on the lock screen
+
+The lock screen only had its own clock, so people who keep system
+monitors on their desktop lost them when locking. The greeter now loads
+the System Monitor widgets listed in a new Widgets setting of the KCM.
+
+BUG: 449065
+---
+diff --git a/greeter/CMakeLists.txt b/greeter/CMakeLists.txt
+index 9e5ad635e5d023cd224a5e23534bb3bdf39c3b56..c6f7baef229eba2d419106a47a624f0815fdc2ce 100644
+--- a/greeter/CMakeLists.txt
++++ b/greeter/CMakeLists.txt
+@@ -84,6 +84,7 @@ target_link_libraries(kscreenlocker_greet PRIVATE
+     Qt::Qml
+     LayerShellQt::Interface
+     KF6::ScreenDpms
++    KF6::Screen
+ )
+ 
+ qt_generate_foreign_qml_types(kscreenlocker_authenticator kscreenlocker_greet)
+diff --git a/greeter/greeterapp.cpp b/greeter/greeterapp.cpp
+index 94471f081683665affa91cfdf5ec4428492a1672..cceda6ac6ce2ad8e30d43c4f5aed0cdfab6b55f5 100644
+--- a/greeter/greeterapp.cpp
++++ b/greeter/greeterapp.cpp
+@@ -26,6 +26,9 @@ SPDX-License-Identifier: GPL-2.0-or-later
+ #include <KCrash>
+ #include <KLocalizedContext>
+ #include <KLocalizedQmlContext>
++#include <KScreen/Config>
++#include <KScreen/GetConfigOperation>
++#include <KScreen/Output>
+ #include <KScreenDpms/Dpms>
+ #include <KWindowSystem>
+ 
+@@ -34,7 +37,10 @@ SPDX-License-Identifier: GPL-2.0-or-later
+ #include <KPackage/Package>
+ #include <KPackage/PackageLoader>
+ 
++#include <Plasma/Containment>
++#include <Plasma/Corona>
+ #include <Plasma/Plasma>
++#include <PlasmaQuick/AppletQuickItem>
+ #include <PlasmaQuick/PlasmaQuick>
+ 
+ // Qt
+@@ -167,6 +173,21 @@ void ActiveScreenMonitor::onScreenChange(QQuickView *view)
+     }
+ }
+ 
++namespace
++{
++class WidgetsCorona : public Plasma::Corona
++{
++public:
++    using Plasma::Corona::Corona;
++
++    QRect screenGeometry(uint id) const override
++    {
++        Q_UNUSED(id)
++        return {};
++    }
++};
++}
++
+ // App
+ UnlockApp::UnlockApp(int &argc, char **argv)
+     : QGuiApplication(argc, argv)
+@@ -202,6 +223,8 @@ UnlockApp::~UnlockApp()
+         }
+     }
+     qDeleteAll(m_views);
++    // The widgets need the application to still exist when they are destroyed
++    delete m_widgetsCorona;
+ }
+ 
+ void UnlockApp::initialize()
+@@ -209,6 +232,7 @@ void UnlockApp::initialize()
+     KScreenSaverSettingsBase::self()->load();
+ 
+     setShell(m_shellIntegration->defaultShell());
++    loadWidgets();
+ 
+     m_wallpaperPackage = KPackage::PackageLoader::self()->loadPackage(QStringLiteral("Plasma/Wallpaper"));
+     m_wallpaperPackage.setPath(KScreenSaverSettingsBase::self()->wallpaperPluginId());
+@@ -252,6 +276,43 @@ QWindow *UnlockApp::getActiveScreen()
+     return activeScreen;
+ }
+ 
++void UnlockApp::loadWidgets()
++{
++    const QStringList pluginIds = KScreenSaverSettingsBase::self()->widgets();
++    if (pluginIds.isEmpty()) {
++        return;
++    }
++
++    m_widgetsCorona = new WidgetsCorona(this);
++    m_widgetsCorona->setKPackage(m_shellIntegration->package());
++    // The widgets can't be configured from the lock screen, so always start from their defaults
++    m_widgetsCorona->config()->deleteGroup(QStringLiteral("Containments"));
++
++    Plasma::Containment *containment = m_widgetsCorona->createContainment(QStringLiteral("null"));
++    for (const QString &pluginId : pluginIds) {
++        // Only the System Monitor presets offered in the settings are known to work here
++        const KPluginMetaData metaData = KPackage::PackageLoader::self()->loadPackage(QStringLiteral("Plasma/Applet"), pluginId).metadata();
++        if (metaData.value(u"X-Plasma-RootPath") != QLatin1String("org.kde.plasma.systemmonitor")) {
++            continue;
++        }
++        if (QQuickItem *item = PlasmaQuick::AppletQuickItem::itemForApplet(containment->createApplet(pluginId))) {
++            m_widgetItems.append(item);
++        }
++    }
++
++    // QScreen doesn't know which output is the primary one on Wayland
++    connect(new KScreen::GetConfigOperation(KScreen::GetConfigOperation::NoEDID),
++            &KScreen::ConfigOperation::finished,
++            this,
++            [this](KScreen::ConfigOperation *op) {
++                const KScreen::ConfigPtr config = qobject_cast<KScreen::GetConfigOperation *>(op)->config();
++                if (config && config->primaryOutput()) {
++                    m_primaryOutputName = config->primaryOutput()->name();
++                    updateWidgetsView();
++                }
++            });
++}
++
+ QQuickItem *UnlockApp::loadWallpaperPlugin(QObject *parent, int width, int height, KConfigPropertyMap *config)
+ {
+     if (!m_wallpaperPackage.isValid()) {
+@@ -303,7 +364,34 @@ void UnlockApp::handleScreen(QScreen *screen)
+         }
+         m_views.removeOne(view);
+         delete view;
++        updateWidgetsView();
+     });
++    updateWidgetsView();
++}
++
++void UnlockApp::updateWidgetsView()
++{
++    if (m_widgetItems.isEmpty() || m_views.isEmpty()) {
++        return;
++    }
++
++    // An applet item can only be shown once, so the widgets go on the primary screen
++    QQuickView *widgetsView = m_views.constFirst();
++    for (QQuickView *view : std::as_const(m_views)) {
++        if (view->screen()->name() == m_primaryOutputName) {
++            widgetsView = view;
++            break;
++        }
++    }
++    if (widgetsView == m_widgetsView) {
++        return;
++    }
++
++    if (m_widgetsView) {
++        QQmlProperty(m_widgetsView->rootObject(), QStringLiteral("widgets")).write(QVariant::fromValue(QList<QObject *>()));
++    }
++    m_widgetsView = widgetsView;
++    QQmlProperty(m_widgetsView->rootObject(), QStringLiteral("widgets")).write(QVariant::fromValue(m_widgetItems));
+ }
+ 
+ QQuickView *UnlockApp::createViewForScreen(QScreen *screen)
+diff --git a/greeter/greeterapp.h b/greeter/greeterapp.h
+index cdbc89e897793f4d38e6fcf1acbc0101217f6860..9f2aa7b4c9398c4229ed449db8feea8e61027f05 100644
+--- a/greeter/greeterapp.h
++++ b/greeter/greeterapp.h
+@@ -7,6 +7,7 @@ SPDX-License-Identifier: GPL-2.0-or-later
+ 
+ #include <KPackage/PackageStructure>
+ #include <QGuiApplication>
++#include <QPointer>
+ #include <QQuickView>
+ #include <QUrl>
+ 
+@@ -21,6 +22,11 @@ class Registry;
+ 
+ class QQuickItem;
+ 
++namespace Plasma
++{
++class Corona;
++}
++
+ class KConfigPropertyMap;
+ 
+ class Authenticator;
+@@ -78,6 +84,8 @@ private Q_SLOTS:
+ 
+ private:
+     void initialize();
++    void loadWidgets();
++    void updateWidgetsView();
+     QQuickItem *loadWallpaperPlugin(QObject *parent, int width, int height, KConfigPropertyMap *config);
+     void screenGeometryChanged(QScreen *screen, const QRect &geo);
+     QWindow *getActiveScreen();
+@@ -85,6 +93,10 @@ private:
+     QString m_packageName;
+     QUrl m_mainQmlPath;
+     QList<QQuickView *> m_views;
++    Plasma::Corona *m_widgetsCorona = nullptr;
++    QList<QObject *> m_widgetItems;
++    QPointer<QQuickView> m_widgetsView;
++    QString m_primaryOutputName;
+     QTimer *m_delayedLockTimer;
+     bool m_testing;
+     bool m_immediateLock;
+diff --git a/kcm/CMakeLists.txt b/kcm/CMakeLists.txt
+index 7f35dce7bf745db7018f25d55f81b8206bdc90a7..7f35d9ca575fe31cdb49950a282d9d0b968658ca 100644
+--- a/kcm/CMakeLists.txt
++++ b/kcm/CMakeLists.txt
+@@ -20,6 +20,7 @@ target_link_libraries(kcm_screenlocker PRIVATE
+     KF6::I18n
+     KF6::GlobalAccel
+     WorkerInterface
++    Plasma::Plasma
+ )
+ if(HAVE_LIBXCRYPT)
+     target_link_libraries(kcm_screenlocker PRIVATE PkgConfig::LIBXCRYPT)
+diff --git a/kcm/kcm.cpp b/kcm/kcm.cpp
+index f5a03379bafe8786afaaaa2b276d50f7b3a1e8e1..dbd81b9074f6510d5c1363fc1e22f01e44474abc 100644
+--- a/kcm/kcm.cpp
++++ b/kcm/kcm.cpp
+@@ -21,7 +21,9 @@ SPDX-License-Identifier: GPL-2.0-or-later
+ #include <KLocalizedString>
+ #include <KPluginFactory>
+ #include <KSharedConfig>
++#include <Plasma/PluginLoader>
+ 
++#include <QCollator>
+ #include <QDBusArgument>
+ #include <QDBusConnection>
+ #include <QDBusMessage>
+@@ -69,8 +71,10 @@ ScreenLockerKcm::ScreenLockerKcm(QObject *parent, const KPluginMetaData &data)
+ 
+     constexpr const char *url = "org.kde.private.kcms.screenlocker";
+     qRegisterMetaType<QList<WallpaperInfo>>("QList<WallpaperInfo>");
++    qRegisterMetaType<QList<WidgetInfo>>("QList<WidgetInfo>");
+     qmlRegisterAnonymousType<KScreenSaverSettings>(url, 1);
+     qmlRegisterAnonymousType<WallpaperInfo>(url, 1);
++    qmlRegisterAnonymousType<WidgetInfo>(url, 1);
+     qmlRegisterAnonymousType<ScreenLocker::WallpaperIntegration>(url, 1);
+     qmlRegisterAnonymousType<KConfigPropertyMap>(url, 1);
+     qmlProtectModule(url, 1);
+@@ -297,6 +301,25 @@ void ScreenLockerKcm::removePin()
+     Q_EMIT hasPinChanged();
+ }
+ 
++QList<WidgetInfo> ScreenLockerKcm::availableWidgets() const
++{
++    QList<WidgetInfo> widgets;
++    const auto plugins = Plasma::PluginLoader::self()->listAppletMetaData(QString());
++    for (const KPluginMetaData &plugin : plugins) {
++        // Other widgets may use QtWidgets or popup windows, which the greeter can't host
++        if (plugin.value(u"X-Plasma-RootPath") != QLatin1String("org.kde.plasma.systemmonitor")) {
++            continue;
++        }
++        widgets.append({plugin.name(), plugin.pluginId(), plugin.iconName()});
++    }
++    QCollator collator;
++    collator.setCaseSensitivity(Qt::CaseInsensitive);
++    std::sort(widgets.begin(), widgets.end(), [&collator](const WidgetInfo &w1, const WidgetInfo &w2) {
++        return collator.compare(w1.name, w2.name) < 0;
++    });
++    return widgets;
++}
++
+ KScreenSaverSettings *ScreenLockerKcm::settings() const
+ {
+     return &KScreenSaverSettings::getInstance();
+diff --git a/kcm/kcm.h b/kcm/kcm.h
+index e31772482ebd83a108c0ec446189fc76fa3e514b..b540dbc5b4f5eb79d686e4f5b222a6c4a6ab61d9 100644
+--- a/kcm/kcm.h
++++ b/kcm/kcm.h
+@@ -17,6 +17,16 @@ SPDX-License-Identifier: GPL-2.0-or-later
+ #include "kscreensaversettings.h"
+ #include "wallpaper_integration.h"
+ 
++struct WidgetInfo {
++    Q_PROPERTY(QString name MEMBER name CONSTANT)
++    Q_PROPERTY(QString id MEMBER id CONSTANT)
++    Q_PROPERTY(QString icon MEMBER icon CONSTANT)
++    QString name;
++    QString id;
++    QString icon;
++    Q_GADGET
++};
++
+ class ScreenLockerKcmForm;
+ class AppearanceSettings;
+ namespace ScreenLocker
+@@ -51,6 +61,8 @@ public:
+     Q_INVOKABLE void setPin(const QString &pin);
+     Q_INVOKABLE void removePin();
+ 
++    Q_INVOKABLE QList<WidgetInfo> availableWidgets() const;
++
+     KScreenSaverSettings *settings() const;
+     QUrl shellConfigFile() const;
+     QUrl wallpaperConfigFile() const;
+diff --git a/kcm/ui/Appearance.qml b/kcm/ui/Appearance.qml
+index a4723bd96b6e21385786927d063ac2317c78ecb5..d395efffbd646154544142fec1e3550b827b6d8a 100644
+--- a/kcm/ui/Appearance.qml
++++ b/kcm/ui/Appearance.qml
+@@ -113,6 +113,8 @@ Kirigami.ScrollablePage {
+             onConfigurationForceChanged: kcm.forceUpdateState()
+             // Cancel out page margins so it touches the edges
+             Layout.margins: -appearanceRoot.padding
++            // Keep room for the wallpaper list; the page scrolls instead
++            Layout.minimumHeight: Kirigami.Units.gridUnit * 20
+             Binding {
+                 target: wallpaperConfig.currentItem
+                 when: wallpaperConfig.currentItem.hasOwnProperty("formAlignmentGroup")
+diff --git a/settings/kscreenlockersettings.kcfg b/settings/kscreenlockersettings.kcfg
+index 7357cbbd3e988b935bf775bff81f02c857e02fc4..91b4595863ee6a3a00bce2ab2554f5ba45645f26 100644
+--- a/settings/kscreenlockersettings.kcfg
++++ b/settings/kscreenlockersettings.kcfg
+@@ -49,5 +49,9 @@
+       <label></label>
+       <whatsthis></whatsthis>
+     </entry>
++    <entry name="widgets" key="Widgets" type="StringList">
++      <default></default>
++      <label>Widgets shown on the lock screen</label>
++    </entry>
+   </group>
+ </kcfg>
+

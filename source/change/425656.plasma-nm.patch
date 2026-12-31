@@ -1,0 +1,278 @@
+From 014300fb8f844575ca69230d51944e65e6a34698 Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Thu, 26 Nov 2026 17:45:02 +0000
+Subject: [PATCH] kded: ask whether a new network is home/work or public with firewalld
+
+Firewalld only treats a network differently once it has a zone, which
+users rarely set. The first time a new Wi-Fi or wired network is used,
+ask once whether it is a home or work network or a public one.
+
+BUG: 425656
+---
+diff --git a/kded/CMakeLists.txt b/kded/CMakeLists.txt
+index 106112f7592bf7150ff35769eccb0171b2afad99..b0ea7fe09d55c1ee0696f178ae4e507e524afd22 100644
+--- a/kded/CMakeLists.txt
++++ b/kded/CMakeLists.txt
+@@ -5,6 +5,7 @@ add_library(kded_networkmanagement MODULE)
+ target_sources(kded_networkmanagement PRIVATE
+     bluetoothmonitor.cpp
+     connectivitymonitor.cpp
++    firewallzonemonitor.cpp
+     notification.cpp
+     monitor.cpp
+     passworddialog.cpp
+@@ -12,6 +13,7 @@ target_sources(kded_networkmanagement PRIVATE
+     service.cpp
+     bluetoothmonitor.h
+     connectivitymonitor.h
++    firewallzonemonitor.h
+     notification.h
+     monitor.h
+     passworddialog.h
+@@ -47,6 +49,7 @@ target_link_libraries(kded_networkmanagement
+     KF6::ModemManagerQt
+     Qt6::Qml
+     Qt6Keychain::Qt6Keychain
++    QCoro::DBus
+ )
+ 
+ if(BUILD_EDITORQML)
+diff --git a/kded/firewallzonemonitor.cpp b/kded/firewallzonemonitor.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..1bf543bd74826750f1d197b631fb16912dcaf5de
+--- /dev/null
++++ b/kded/firewallzonemonitor.cpp
+@@ -0,0 +1,145 @@
++/*
++    SPDX-FileCopyrightText: 2026 Niccolò Venerandi <niccolo@venerandi.com>
++
++    SPDX-License-Identifier: GPL-2.0-only OR GPL-3.0-only OR LicenseRef-KDE-Accepted-GPL
++*/
++
++#include "firewallzonemonitor.h"
++
++#include <QDBusConnection>
++#include <QDBusMessage>
++#include <QDBusReply>
++
++#include <KLocalizedString>
++#include <KNotification>
++
++#include <NetworkManagerQt/Ipv4Setting>
++#include <NetworkManagerQt/Manager>
++#include <NetworkManagerQt/Settings>
++
++#include <QCoroDBus>
++
++#include "plasma_nm_kded.h"
++
++FirewallZoneMonitor::FirewallZoneMonitor(QObject *parent)
++    : QObject(parent)
++{
++    connect(NetworkManager::settingsNotifier(), &NetworkManager::SettingsNotifier::connectionAdded, this, &FirewallZoneMonitor::addConnection);
++    connect(NetworkManager::settingsNotifier(), &NetworkManager::SettingsNotifier::connectionRemoved, this, [this](const QString &path) {
++        m_newConnections.remove(path);
++    });
++    connect(NetworkManager::notifier(), &NetworkManager::Notifier::activeConnectionAdded, this, &FirewallZoneMonitor::addActiveConnection);
++}
++
++void FirewallZoneMonitor::addConnection(const QString &path)
++{
++    const NetworkManager::Connection::Ptr connection = NetworkManager::findConnection(path);
++    if (!connection) {
++        return;
++    }
++
++    // NetworkManager announces every profile again when it restarts, so only ask for ones that were never connected
++    const NetworkManager::ConnectionSettings::Ptr settings = connection->settings();
++    const QDateTime timestamp = settings->timestamp();
++    const auto ipv4Setting = settings->setting(NetworkManager::Setting::Ipv4).staticCast<NetworkManager::Ipv4Setting>();
++    if ((settings->connectionType() == NetworkManager::ConnectionSettings::Wired || settings->connectionType() == NetworkManager::ConnectionSettings::Wireless)
++        && settings->master().isEmpty() && settings->zone().isEmpty() && ipv4Setting->method() != NetworkManager::Ipv4Setting::Shared
++        && (!timestamp.isValid() || timestamp.toSecsSinceEpoch() <= 0)) {
++        m_newConnections.insert(path);
++    }
++}
++
++void FirewallZoneMonitor::addActiveConnection(const QString &path)
++{
++    const NetworkManager::ActiveConnection::Ptr ac = NetworkManager::findActiveConnection(path);
++    if (!ac || !ac->isValid() || !ac->connection() || !m_newConnections.contains(ac->connection()->path())) {
++        return;
++    }
++
++    const NetworkManager::Connection::Ptr connection = ac->connection();
++    if (ac->state() == NetworkManager::ActiveConnection::Activated) {
++        askForZone(connection);
++        return;
++    }
++
++    connect(ac.data(), &NetworkManager::ActiveConnection::stateChanged, this, [this, connection](NetworkManager::ActiveConnection::State state) {
++        if (state == NetworkManager::ActiveConnection::Activated) {
++            askForZone(connection);
++        }
++    });
++}
++
++QCoro::Task<> FirewallZoneMonitor::askForZone(NetworkManager::Connection::Ptr connection)
++{
++    // Ask only once, whatever the answer
++    if (!m_newConnections.remove(connection->path()) || !connection->settings()->zone().isEmpty()) {
++        co_return;
++    }
++
++    // Only zone-based firewalls can do something with the answer
++    const QDBusMessage zonesMsg = QDBusMessage::createMethodCall(QStringLiteral("org.fedoraproject.FirewallD1"),
++                                                                 QStringLiteral("/org/fedoraproject/FirewallD1"),
++                                                                 QStringLiteral("org.fedoraproject.FirewallD1.zone"),
++                                                                 QStringLiteral("getZones"));
++    const QDBusReply<QStringList> zones = co_await QDBusConnection::systemBus().asyncCall(zonesMsg);
++    if (!zones.isValid() || !zones.value().contains(QLatin1String("public"))) {
++        co_return;
++    }
++
++    // Distributions such as Fedora make a more open zone than "home" the default, so keep that one for trusted networks
++    const QDBusMessage defaultZoneMsg = QDBusMessage::createMethodCall(QStringLiteral("org.fedoraproject.FirewallD1"),
++                                                                       QStringLiteral("/org/fedoraproject/FirewallD1"),
++                                                                       QStringLiteral("org.fedoraproject.FirewallD1"),
++                                                                       QStringLiteral("getDefaultZone"));
++    const QDBusReply<QString> defaultZone = co_await QDBusConnection::systemBus().asyncCall(defaultZoneMsg);
++    if (!defaultZone.isValid()) {
++        co_return;
++    }
++    const QString homeZone = defaultZone.value() == QLatin1String("public") ? QStringLiteral("home") : defaultZone.value();
++    if (!zones.value().contains(homeZone)) {
++        co_return;
++    }
++
++    const QString uuid = connection->uuid();
++    auto notification = new KNotification(QStringLiteral("FirewallZone"), KNotification::Persistent);
++    notification->setComponentName(QStringLiteral("networkmanagement"));
++    notification->setIconName(QStringLiteral("security-medium"));
++    notification->setTitle(connection->name());
++    notification->setText(i18n("Is this a home or work network? Public networks, like those in cafés and airports, get stricter firewall rules."));
++
++    auto homeAction = notification->addAction(i18nc("@action:button network type", "Home or Work"));
++    connect(homeAction, &KNotificationAction::activated, this, [this, uuid, homeZone]() {
++        setZone(uuid, homeZone);
++    });
++    auto publicAction = notification->addAction(i18nc("@action:button network type", "Public"));
++    connect(publicAction, &KNotificationAction::activated, this, [this, uuid]() {
++        setZone(uuid, QStringLiteral("public"));
++    });
++
++    notification->sendEvent();
++}
++
++QCoro::Task<> FirewallZoneMonitor::setZone(const QString &uuid, const QString &zone)
++{
++    const NetworkManager::Connection::Ptr connection = NetworkManager::findConnectionByUuid(uuid);
++    if (!connection) {
++        co_return;
++    }
++
++    NetworkManager::ConnectionSettings settings(connection->settings());
++    settings.setZone(zone);
++
++    const QDBusReply<void> reply = co_await connection->update(settings.toMap());
++    if (!reply.isValid()) {
++        qCWarning(PLASMA_NM_KDED_LOG) << "Failed to set firewall zone of" << connection->name() << reply.error().message();
++
++        auto notification = new KNotification(QStringLiteral("FailedToUpdateConnection"), KNotification::CloseOnTimeout);
++        notification->setComponentName(QStringLiteral("networkmanagement"));
++        notification->setTitle(i18n("Failed to update connection %1", connection->name()));
++        notification->setText(reply.error().message());
++        notification->setIconName(QStringLiteral("dialog-warning"));
++        notification->sendEvent();
++    }
++}
++
++#include "moc_firewallzonemonitor.cpp"
+diff --git a/kded/firewallzonemonitor.h b/kded/firewallzonemonitor.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..7716b6dead1426bf89e33492b293efa089a64cd5
+--- /dev/null
++++ b/kded/firewallzonemonitor.h
+@@ -0,0 +1,33 @@
++/*
++    SPDX-FileCopyrightText: 2026 Niccolò Venerandi <niccolo@venerandi.com>
++
++    SPDX-License-Identifier: GPL-2.0-only OR GPL-3.0-only OR LicenseRef-KDE-Accepted-GPL
++*/
++
++#ifndef PLASMA_NM_FIREWALL_ZONE_MONITOR_H
++#define PLASMA_NM_FIREWALL_ZONE_MONITOR_H
++
++#include <NetworkManagerQt/Connection>
++
++#include <QObject>
++#include <QSet>
++
++#include <QCoroTask>
++
++class FirewallZoneMonitor : public QObject
++{
++    Q_OBJECT
++public:
++    explicit FirewallZoneMonitor(QObject *parent);
++
++private:
++    void addConnection(const QString &path);
++    void addActiveConnection(const QString &path);
++    QCoro::Task<> askForZone(NetworkManager::Connection::Ptr connection);
++    QCoro::Task<> setZone(const QString &uuid, const QString &zone);
++
++    // Profiles added while running that were never connected
++    QSet<QString> m_newConnections;
++};
++
++#endif // PLASMA_NM_FIREWALL_ZONE_MONITOR_H
+diff --git a/kded/networkmanagement.notifyrc b/kded/networkmanagement.notifyrc
+index 721249c2e2a410937361532eb659838e35cc549c..d6d644aca7b3ef636a73da1bf600290e2e0fd72f 100644
+--- a/kded/networkmanagement.notifyrc
++++ b/kded/networkmanagement.notifyrc
+@@ -990,6 +990,12 @@ Urgency=Low
+ IconName=dialog-password
+ Action=Popup
+ 
++[Event/FirewallZone]
++Name=Choose Network Type
++Urgency=Normal
++IconName=security-medium
++Action=Popup
++
+ [Event/LimitedConnectivity]
+ Name=Limited Connectivity
+ Name[ar]=اتصال محدود
+diff --git a/kded/service.cpp b/kded/service.cpp
+index ccad9dfa2a6c696cd839da2b2d94d23176595cbf..ab38192f3f9b7fa6859abfe0206b8c374a9b39d2 100644
+--- a/kded/service.cpp
++++ b/kded/service.cpp
+@@ -13,6 +13,7 @@
+ 
+ #include "configuration.h"
+ #include "connectivitymonitor.h"
++#include "firewallzonemonitor.h"
+ #include "handler.h"
+ #include "monitor.h"
+ #include "notification.h"
+@@ -49,6 +50,7 @@ public:
+     QAction *airplaneModeAction = nullptr;
+     int rfkillFd = -1;
+     QSocketNotifier *rfkillNotifier = nullptr;
++    FirewallZoneMonitor *firewallZoneMonitor = nullptr;
+ };
+ 
+ NetworkManagementService::NetworkManagementService(QObject *parent, const QVariantList &)
+@@ -116,6 +118,10 @@ void NetworkManagementService::init()
+         }
+ #endif
+     }
++
++    if (!d->firewallZoneMonitor) {
++        d->firewallZoneMonitor = new FirewallZoneMonitor(this);
++    }
+ }
+ 
+ void NetworkManagementService::toggleAirplaneMode()
+

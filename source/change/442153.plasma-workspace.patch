@@ -1,0 +1,79 @@
+From ab177d156e667fb947916f51da4a981d61685306 Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Sat, 21 Nov 2026 13:29:53 +0000
+Subject: [PATCH] applets/systemtray: find icon theme paths inside Flatpak sandboxes
+
+Flatpak apps such as Steam send an IconThemePath that only exists inside
+their sandbox, so their tray icon was empty. If the path is missing on
+the host, look it up through the root of the app's own sandbox process.
+
+BUG: 442153
+---
+diff --git a/applets/systemtray/statusnotifieritemsource.cpp b/applets/systemtray/statusnotifieritemsource.cpp
+index aa124b9c1d328f8eec41ec4eaa6e718fdc9279d8..f213d58b1a547e12356b4b9380499575e66b3083 100644
+--- a/applets/systemtray/statusnotifieritemsource.cpp
++++ b/applets/systemtray/statusnotifieritemsource.cpp
+@@ -28,8 +28,10 @@
+ #include <QFileInfo>
+ #include <QIcon>
+ #include <QImage>
++#include <QJsonDocument>
+ #include <QPainter>
+ #include <QPixmap>
++#include <QStandardPaths>
+ #include <QSysInfo>
+ #include <QVariantMap>
+ 
+@@ -124,6 +126,15 @@ StatusNotifierItemSource::StatusNotifierItemSource(const QString &notifierItemId
+         m_flatpakInstance = instance;
+         if (!instance.isEmpty()) {
+             qCDebug(SYSTEM_TRAY) << "StatusNotifierItem" << notifierItemId << "is a flatpak" << instance;
++            m_flatpakRoot = "/proc/"_L1 + QString::number(pid.value()) + "/root"_L1;
++            // With a filtered session bus the peer is the sandbox's xdg-dbus-proxy, so use the app's own pid
++            QFile bwrapInfo(QStandardPaths::writableLocation(QStandardPaths::RuntimeLocation) + "/.flatpak/"_L1 + instance + "/bwrapinfo.json"_L1);
++            if (bwrapInfo.open(QIODevice::ReadOnly)) {
++                const int childPid = QJsonDocument::fromJson(bwrapInfo.readAll())["child-pid"_L1].toInt();
++                if (childPid > 0) {
++                    m_flatpakRoot = "/proc/"_L1 + QString::number(childPid) + "/root"_L1;
++                }
++            }
+         }
+     }
+ 
+@@ -329,9 +340,14 @@ void StatusNotifierItemSource::refreshCallback(QDBusPendingCallWatcher *call)
+         // IconThemePath (handle this one first, because it has an impact on
+         // others)
+         QVariantMap properties = reply.argumentAt<0>();
+-        QString path = properties[QStringLiteral("IconThemePath")].toString();
++        const QString themePath = properties[QStringLiteral("IconThemePath")].toString();
+ 
+-        if (!path.isEmpty() && path != m_iconThemePath) {
++        if (!themePath.isEmpty() && themePath != m_iconThemePath) {
++            QString path = themePath;
++            // Paths sent by a flatpak may only exist inside its sandbox
++            if (!m_flatpakRoot.isEmpty() && !QFileInfo::exists(path) && QFileInfo::exists(m_flatpakRoot + path)) {
++                path = m_flatpakRoot + path;
++            }
+             if (!m_customIconLoader) {
+                 m_customIconLoader = new KIconLoader(QString(), QStringList(), this);
+             }
+@@ -354,7 +370,7 @@ void StatusNotifierItemSource::refreshCallback(QDBusPendingCallWatcher *call)
+                 m_customIconLoader->addAppDir(appName.size() ? appName : QStringLiteral("unused"), path);
+             });
+         }
+-        m_iconThemePath = path;
++        m_iconThemePath = themePath;
+ 
+         m_category = properties[QStringLiteral("Category")].toString();
+         m_status = properties[QStringLiteral("Status")].toString();
+diff --git a/applets/systemtray/statusnotifieritemsource.h b/applets/systemtray/statusnotifieritemsource.h
+index e4bcc1b8cc7bcdc02e34a33ddd6abdbd3ad45ea9..76889c76f7cd8c2a29f0eab8852b82758a490312 100644
+--- a/applets/systemtray/statusnotifieritemsource.h
++++ b/applets/systemtray/statusnotifieritemsource.h
+@@ -98,4 +98,5 @@ private:
+     QString m_toolTipTitle;
+     QString m_windowId;
+     QString m_flatpakInstance;
++    QString m_flatpakRoot;
+ };
+

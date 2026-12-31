@@ -1,0 +1,365 @@
+From 402e971e1c273b23398eb4dcb68e70aaeaf4f726 Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Sat, 21 Nov 2026 17:32:50 +0000
+Subject: [PATCH] appmenu: Export the menus of GTK Wayland windows
+
+The GMenu to DBusMenu conversion only ran in the kded-x11 proxy, so only
+X11 windows got one. Share it with appmenu for KWin's Wayland windows,
+and open their menus on Alt mnemonics since GTK then hides its own bar.
+
+BUG: 424485
+---
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index a63b75298ee344b498d1e62090026f5a8e54360b..0d180b1b482ab79057ff7bd700e02acc661abbd8 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -468,10 +468,7 @@ endif()
+ 
+ ecm_optional_add_subdirectory(xembed-sni-proxy)
+ 
+-if (WITH_X11)
+-    #TODO port away from X11
+-    ecm_optional_add_subdirectory(gmenu-dbusmenu-proxy)
+-endif()
++add_subdirectory(gmenu-dbusmenu-proxy)
+ 
+ add_subdirectory(soliduiserver)
+ 
+diff --git a/appmenu/CMakeLists.txt b/appmenu/CMakeLists.txt
+index f4c0afdc33f71e65ab2f6df7a9ed0419bced6fc4..8fdf0ebde7de8106e82e1ec7abdc5d69371db219 100644
+--- a/appmenu/CMakeLists.txt
++++ b/appmenu/CMakeLists.txt
+@@ -21,11 +21,13 @@ set(kded_appmenu_SRCS
+     appmenu.cpp
+     menuimporter.cpp
+     appmenu_dbus.cpp
++    gtkmenuproxy.cpp
+     verticalmenu.cpp
+ 
+     appmenu.h
+     menuimporter.h
+     appmenu_dbus.h
++    gtkmenuproxy.h
+     verticalmenu.h
+     )
+ 
+@@ -59,6 +61,7 @@ target_link_libraries(appmenu
+     PkgConfig::XKBCommon
+     Plasma::PlasmaQuick
+     dbusmenuqt
++    gmenudbusmenuproxy_common
+ )
+ if (HAVE_X11)
+     target_link_libraries(appmenu XCB::XCB)
+diff --git a/appmenu/appmenu.cpp b/appmenu/appmenu.cpp
+index a0bfa6c980cf3399cd0f8b4d1f46ab09c862e5bf..0d95236e87cfc17ff45295566a7f0da06895af77 100644
+--- a/appmenu/appmenu.cpp
++++ b/appmenu/appmenu.cpp
+@@ -14,6 +14,7 @@
+ #include "appmenu_dbus.h"
+ #include "appmenu_debug.h"
+ #include "appmenuadaptor.h"
++#include "gtkmenuproxy.h"
+ #include "kdbusimporter.h"
+ #include "menuimporteradaptor.h"
+ #include "verticalmenu.h"
+@@ -90,6 +91,7 @@ AppMenuModule::AppMenuModule(QObject *parent, const QList<QVariant> &)
+ 
+         // Setup a menu importer if needed
+         if (!m_menuImporter) {
++            m_gtkMenuProxy = new GtkMenuProxy(this);
+             m_menuImporter = new MenuImporter(this);
+             connect(m_menuImporter, &MenuImporter::WindowRegistered, this, &AppMenuModule::slotWindowRegistered);
+             m_menuImporter->connectToBus();
+@@ -105,6 +107,7 @@ AppMenuModule::AppMenuModule(QObject *parent, const QList<QVariant> &)
+                                                  this,
+                                                  SLOT(itemActivationRequested(int, uint)));
+         delete std::exchange(m_menuImporter, nullptr);
++        delete std::exchange(m_gtkMenuProxy, nullptr);
+     });
+ 
+     if (QDBusConnection::sessionBus().interface()->isServiceRegistered(QStringLiteral("org.kde.kappmenuview"))) {
+diff --git a/appmenu/appmenu.h b/appmenu/appmenu.h
+index 0d370e27f0ef4c88816b7b653b29c4123b3ee996..f9befd4c407b9a52fbb6f8e56933dc6510d02c33 100644
+--- a/appmenu/appmenu.h
++++ b/appmenu/appmenu.h
+@@ -16,6 +16,7 @@
+ class QDBusServiceWatcher;
+ class KDBusMenuImporter;
+ class AppmenuDBus;
++class GtkMenuProxy;
+ class VerticalMenu;
+ 
+ class AppMenuModule : public KDEDModule, protected QDBusContext
+@@ -69,6 +70,7 @@ private:
+     KDBusMenuImporter *getImporter(const QString &service, const QString &path);
+ 
+     MenuImporter *m_menuImporter = nullptr;
++    GtkMenuProxy *m_gtkMenuProxy = nullptr;
+     AppmenuDBus *m_appmenuDBus;
+     QDBusServiceWatcher *m_menuViewWatcher;
+     QPointer<VerticalMenu> m_menu;
+diff --git a/appmenu/gtkmenuproxy.cpp b/appmenu/gtkmenuproxy.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..81513f4d181176a21335ed3d43355a25a38edc5e
+--- /dev/null
++++ b/appmenu/gtkmenuproxy.cpp
+@@ -0,0 +1,85 @@
++/*
++    SPDX-FileCopyrightText: 2026 Niccolò Venerandi <niccolo@venerandi.com>
++
++    SPDX-License-Identifier: LGPL-2.1-or-later
++*/
++
++#include "gtkmenuproxy.h"
++
++#include <QDBusConnection>
++
++#include "../gmenu-dbusmenu-proxy/window.h"
++
++static const QString s_serviceName = QStringLiteral("org.kde.GtkMenuProxy");
++static const QString s_objectPath = QStringLiteral("/GtkMenuProxy");
++
++GtkMenuProxy::GtkMenuProxy(QObject *parent)
++    : QObject(parent)
++{
++    QDBusConnection::sessionBus().registerObject(s_objectPath, this, QDBusConnection::ExportScriptableSlots | QDBusConnection::ExportScriptableSignals);
++    QDBusConnection::sessionBus().registerService(s_serviceName);
++}
++
++GtkMenuProxy::~GtkMenuProxy()
++{
++    QDBusConnection::sessionBus().unregisterService(s_serviceName);
++    QDBusConnection::sessionBus().unregisterObject(s_objectPath);
++    qDeleteAll(m_windows);
++}
++
++void GtkMenuProxy::RegisterWindow(const QString &windowId,
++                                  const QString &serviceName,
++                                  const QString &applicationObjectPath,
++                                  const QString &windowObjectPath,
++                                  const QString &applicationMenuObjectPath,
++                                  const QString &menuBarObjectPath)
++{
++    delete m_windows.take(windowId);
++
++    if (serviceName.isEmpty() || (applicationMenuObjectPath.isEmpty() && menuBarObjectPath.isEmpty())) {
++        return;
++    }
++
++    auto *window = new Window(serviceName);
++    window->setApplicationObjectPath(applicationObjectPath);
++    window->setWindowObjectPath(windowObjectPath);
++    window->setApplicationMenuObjectPath(applicationMenuObjectPath);
++    window->setMenuBarObjectPath(menuBarObjectPath);
++    m_windows.insert(windowId, window);
++
++    auto announceMenu = [this, windowId, window] {
++        const auto mnemonics = window->menuBarMnemonics().keys();
++        Q_EMIT WindowMenuChanged(windowId,
++                                 QDBusConnection::sessionBus().baseService(),
++                                 window->proxyObjectPath(),
++                                 QString(mnemonics.constData(), mnemonics.size()));
++    };
++    connect(window, &Window::requestWriteWindowProperties, this, announceMenu);
++    // KWin opens the menus for the mnemonics of the menu bar that GTK hides
++    connect(window, &Window::LayoutUpdated, this, [window, announceMenu] {
++        if (window->hasMenu()) {
++            announceMenu();
++        }
++    });
++    connect(window, &Window::requestRemoveWindowProperties, this, [this, windowId] {
++        Q_EMIT WindowMenuChanged(windowId, QString(), QString(), QString());
++    });
++
++    window->init();
++}
++
++void GtkMenuProxy::UnregisterWindow(const QString &windowId)
++{
++    delete m_windows.take(windowId);
++}
++
++void GtkMenuProxy::ActivateMnemonic(const QString &windowId, const QString &mnemonic)
++{
++    if (Window *window = m_windows.value(windowId); window && !mnemonic.isEmpty()) {
++        if (const int id = window->menuBarMnemonics().value(mnemonic.at(0), -1); id != -1) {
++            Q_EMIT window->ItemActivationRequested(id, 0);
++        }
++    }
++}
++
++#include "moc_gtkmenuproxy.cpp"
+diff --git a/appmenu/gtkmenuproxy.h b/appmenu/gtkmenuproxy.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..9502b3655730ec3dfde322ed2034a01a5c7d20de
+--- /dev/null
++++ b/appmenu/gtkmenuproxy.h
+@@ -0,0 +1,45 @@
++/*
++    SPDX-FileCopyrightText: 2026 Niccolò Venerandi <niccolo@venerandi.com>
++
++    SPDX-License-Identifier: LGPL-2.1-or-later
++*/
++
++#pragma once
++
++#include <QHash>
++#include <QObject>
++#include <QString>
++
++class Window;
++
++/**
++ * Exports the GMenus of GTK Wayland windows as DBusMenus.
++ *
++ * KWin learns the D-Bus address of a GTK window's menus through gtk_shell1,
++ * registers the window here and gets the address of the DBusMenu back.
++ */
++class GtkMenuProxy : public QObject
++{
++    Q_OBJECT
++    Q_CLASSINFO("D-Bus Interface", "org.kde.GtkMenuProxy")
++
++public:
++    explicit GtkMenuProxy(QObject *parent = nullptr);
++    ~GtkMenuProxy() override;
++
++public Q_SLOTS:
++    Q_SCRIPTABLE void RegisterWindow(const QString &windowId,
++                                     const QString &serviceName,
++                                     const QString &applicationObjectPath,
++                                     const QString &windowObjectPath,
++                                     const QString &applicationMenuObjectPath,
++                                     const QString &menuBarObjectPath);
++    Q_SCRIPTABLE void UnregisterWindow(const QString &windowId);
++    Q_SCRIPTABLE void ActivateMnemonic(const QString &windowId, const QString &mnemonic);
++
++Q_SIGNALS:
++    Q_SCRIPTABLE void WindowMenuChanged(const QString &windowId, const QString &serviceName, const QString &objectPath, const QString &mnemonics);
++
++private:
++    QHash<QString, Window *> m_windows;
++};
+diff --git a/gmenu-dbusmenu-proxy/CMakeLists.txt b/gmenu-dbusmenu-proxy/CMakeLists.txt
+index fc5a3420da3121caeb39a6c800a73783e89b6c2a..e0f2123d21913a0a426c1dcf1dbf7ab87fd9fac0 100644
+--- a/gmenu-dbusmenu-proxy/CMakeLists.txt
++++ b/gmenu-dbusmenu-proxy/CMakeLists.txt
+@@ -5,37 +5,31 @@ add_definitions(-DQT_NO_CAST_TO_ASCII
+ -DQT_NO_CAST_FROM_ASCII
+ -DQT_NO_CAST_FROM_BYTEARRAY)
+ 
+-find_package(XCB
+-    REQUIRED COMPONENTS
+-        XCB
+-)
+-
+-set(GMENU_DBUSMENU_PROXY_SRCS
+-    menuproxy.cpp menuproxy.h
+-    window.cpp
+-    menu.cpp
++# The GMenu to DBusMenu conversion, also used by the appmenu kded module for Wayland windows
++set(gmenudbusmenuproxy_common_SRCS
++    window.cpp window.h
++    menu.cpp menu.h
+     actions.cpp actions.h
+     gdbusmenutypes_p.cpp
+     icons.cpp icons.h
+     utils.cpp utils.h
+-    ../libdbusmenuqt/dbusmenutypes_p.cpp
+ )
+ 
+-qt_add_dbus_adaptor(GMENU_DBUSMENU_PROXY_SRCS ../libdbusmenuqt/com.canonical.dbusmenu.xml window.h Window)
++qt_add_dbus_adaptor(gmenudbusmenuproxy_common_SRCS ../libdbusmenuqt/com.canonical.dbusmenu.xml window.h Window)
+ 
+ set_source_files_properties(org.gtk.Actions.xml PROPERTIES
+         NO_NAMESPACE true
+         INCLUDE "gdbusmenutypes_p.h"
+ )
+-qt_add_dbus_interface(GMENU_DBUSMENU_PROXY_SRCS org.gtk.Actions.xml gtkactions_interface)
++qt_add_dbus_interface(gmenudbusmenuproxy_common_SRCS org.gtk.Actions.xml gtkactions_interface)
+ 
+ set_source_files_properties(org.gtk.Menus.xml PROPERTIES
+         NO_NAMESPACE true
+         INCLUDE "gdbusmenutypes_p.h"
+ )
+-qt_add_dbus_interface(GMENU_DBUSMENU_PROXY_SRCS org.gtk.Menus.xml gtkmenus_interface)
++qt_add_dbus_interface(gmenudbusmenuproxy_common_SRCS org.gtk.Menus.xml gtkmenus_interface)
+ 
+-ecm_qt_declare_logging_category(GMENU_DBUSMENU_PROXY_SRCS HEADER debug.h
++ecm_qt_declare_logging_category(gmenudbusmenuproxy_common_SRCS HEADER debug.h
+                                                IDENTIFIER DBUSMENUPROXY
+                                                CATEGORY_NAME kde.dbusmenuproxy
+                                                DEFAULT_SEVERITY Info
+@@ -43,11 +37,30 @@ ecm_qt_declare_logging_category(GMENU_DBUSMENU_PROXY_SRCS HEADER debug.h
+                                                EXPORT PLASMAWORKSPACE
+                                            )
+ 
+-kcoreaddons_add_plugin(gmenudbusmenuproxy SOURCES ${GMENU_DBUSMENU_PROXY_SRCS} INSTALL_NAMESPACE "kf6/kded-x11")
++add_library(gmenudbusmenuproxy_common STATIC ${gmenudbusmenuproxy_common_SRCS})
++set_property(TARGET gmenudbusmenuproxy_common PROPERTY POSITION_INDEPENDENT_CODE ON)
++target_include_directories(gmenudbusmenuproxy_common PUBLIC ${CMAKE_CURRENT_BINARY_DIR})
++target_link_libraries(gmenudbusmenuproxy_common PUBLIC
++    Qt::DBus
++    Qt::Gui
++    dbusmenuqt
++)
++
++if (NOT WITH_X11)
++    return()
++endif()
++
++find_package(XCB
++    REQUIRED COMPONENTS
++        XCB
++)
++
++kcoreaddons_add_plugin(gmenudbusmenuproxy SOURCES menuproxy.cpp menuproxy.h INSTALL_NAMESPACE "kf6/kded-x11")
+ 
+ set_package_properties(XCB PROPERTIES TYPE REQUIRED)
+ 
+ target_link_libraries(gmenudbusmenuproxy
++    gmenudbusmenuproxy_common
+     Qt::Core
+     Qt::DBus
+     KF6::CoreAddons
+diff --git a/gmenu-dbusmenu-proxy/window.cpp b/gmenu-dbusmenu-proxy/window.cpp
+index 5a6d5d2fc2d55697019bd9fedb1b0c60e9934cbe..526db3fda9d9b820d5dfc2b1a767d65077f04e87 100644
+--- a/gmenu-dbusmenu-proxy/window.cpp
++++ b/gmenu-dbusmenu-proxy/window.cpp
+@@ -191,6 +191,11 @@ QString Window::proxyObjectPath() const
+     return m_proxyObjectPath;
+ }
+ 
++bool Window::hasMenu() const
++{
++    return (m_applicationMenu && m_applicationMenu->hasMenu()) || (m_menuBar && m_menuBar->hasMenu());
++}
++
+ QHash<QChar, int> Window::menuBarMnemonics()
+ {
+     QHash<QChar, int> mnemonics;
+@@ -377,9 +382,7 @@ bool Window::registerDBusObject()
+ 
+ void Window::updateWindowProperties()
+ {
+-    const bool hasMenu = ((m_applicationMenu && m_applicationMenu->hasMenu()) || (m_menuBar && m_menuBar->hasMenu()));
+-
+-    if (!hasMenu) {
++    if (!hasMenu()) {
+         Q_EMIT requestRemoveWindowProperties();
+         return;
+     }
+diff --git a/gmenu-dbusmenu-proxy/window.h b/gmenu-dbusmenu-proxy/window.h
+index c2de21fa14bc27f092cd0d3ee10fad648de7172f..e28ee93864ca5eb2b538462278aeb064bdcbb7d1 100644
+--- a/gmenu-dbusmenu-proxy/window.h
++++ b/gmenu-dbusmenu-proxy/window.h
+@@ -62,6 +62,7 @@ public:
+ 
+     QString proxyObjectPath() const;
+ 
++    bool hasMenu() const;
+     // Menu bar entries that have a mnemonic, by their lower case mnemonic character
+     QHash<QChar, int> menuBarMnemonics();
+     void requestActivation(int id, uint timestamp);
+

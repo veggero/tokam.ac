@@ -1,0 +1,259 @@
+diff --git a/autotests/kconfigloadertest.cpp b/autotests/kconfigloadertest.cpp
+index 292cb019baeb7636503157135c6e286f6fb79db3..9a0346ccc79e3845b3b2517d93a6397b5084622a 100644
+--- a/autotests/kconfigloadertest.cpp
++++ b/autotests/kconfigloadertest.cpp
+@@ -258,6 +258,42 @@ void ConfigLoaderTest::testConfigGroup()
+     delete loader;
+ }
+ 
++void ConfigLoaderTest::testDefaults()
++{
++    QString fileName = s_testName + QLatin1String(".xml");
++    QFile configFile(QFINDTESTDATA(QString::fromLatin1("/") + fileName));
++
++    KConfig config(QStringLiteral("kconfigloadertestdefaults"));
++    config.group(QStringLiteral("SubGroup")).group(QStringLiteral("kconfigloadertest")).writeEntry("DefaultIntItem", 13);
++    config.sync();
++
++    KConfig defaults(QString(), KConfig::SimpleConfig);
++    KConfigGroup defaultsGroup = defaults.group(QStringLiteral("kconfigloadertest"));
++    defaultsGroup.writeEntry("DefaultIntItem", 42);
++    defaultsGroup.writeEntry("DefaultBoolItem", false);
++    defaultsGroup.writeEntry("DefaultEnumItemString", QStringLiteral("Oranges"));
++    defaultsGroup.writeEntry("DefaultStringListItem", QStringLiteral("Six,Seven"));
++    defaults.group(QStringLiteral("OtherGroup")).writeEntry("DefaultStringItem", QStringLiteral("OtherString"));
++
++    KConfigLoader loader(config.group(QStringLiteral("SubGroup")), &configFile, defaults);
++
++    auto intItem = static_cast<KConfigSkeleton::ItemInt *>(loader.findItemByName(QStringLiteral("DefaultIntItem")));
++    QCOMPARE(intItem->value(), 13);
++    QCOMPARE(intItem->getDefault().toInt(), 42);
++
++    auto boolItem = static_cast<KConfigSkeleton::ItemBool *>(loader.findItemByName(QStringLiteral("DefaultBoolItem")));
++    QCOMPARE(boolItem->value(), false);
++
++    auto enumItem = static_cast<KConfigSkeleton::ItemEnum *>(loader.findItemByName(QStringLiteral("DefaultEnumItemString")));
++    QCOMPARE(enumItem->value(), 1);
++
++    auto stringListItem = static_cast<KConfigSkeleton::ItemStringList *>(loader.findItemByName(QStringLiteral("DefaultStringListItem")));
++    QCOMPARE(stringListItem->value(), QStringList({QStringLiteral("Six"), QStringLiteral("Seven")}));
++
++    auto stringItem = static_cast<KConfigSkeleton::ItemString *>(loader.findItemByName(QStringLiteral("DefaultStringItem")));
++    QCOMPARE(stringItem->value(), QStringLiteral("TestString"));
++}
++
+ QTEST_MAIN(ConfigLoaderTest)
+ 
+ #include "moc_kconfigloadertest.cpp"
+diff --git a/autotests/kconfigloadertest.h b/autotests/kconfigloadertest.h
+index d054d1e2270e6175f1924c436183c74f6302fd16..94ba3e1e80125d2be8d392c4f521e6c90f278d1a 100644
+--- a/autotests/kconfigloadertest.h
++++ b/autotests/kconfigloadertest.h
+@@ -48,6 +48,7 @@ private Q_SLOTS:
+     void ulongLongDefaultValue();
+     void timeDefaultValue();
+     void testConfigGroup();
++    void testDefaults();
+ 
+ private:
+     KConfigLoader *cl;
+diff --git a/src/gui/kconfigloader.cpp b/src/gui/kconfigloader.cpp
+index 1bff0f5b6387c6aa4f181067b649f54d477db5ec..0ca7bd9054ea6f5ce8fe96d9fdd8cbe141624562 100644
+--- a/src/gui/kconfigloader.cpp
++++ b/src/gui/kconfigloader.cpp
+@@ -15,20 +15,34 @@
+ 
+ #include <QDebug>
+ 
+-void ConfigLoaderPrivate::parse(KConfigLoader *loader, QIODevice *xml)
++void ConfigLoaderPrivate::parse(KConfigLoader *loader, QIODevice *xml, const KConfigBase *defaults)
+ {
+     clearData();
+     loader->clearItems();
+ 
+     if (xml) {
+-        ConfigLoaderHandler handler(loader, this);
++        ConfigLoaderHandler handler(loader, this, defaults);
+         handler.parse(xml);
+     }
+ }
+ 
+-ConfigLoaderHandler::ConfigLoaderHandler(KConfigLoader *config, ConfigLoaderPrivate *d)
++// FIXME: obviously this is broken and should be using the group as the root,
++//       but KConfigSkeleton does not currently support this. it will eventually though,
++//       at which point this can be addressed properly
++void ConfigLoaderPrivate::setBaseGroup(const KConfigGroup &config)
++{
++    KConfigGroup group = config.parent();
++    baseGroup = config.name();
++    while (group.isValid() && group.name() != QLatin1String("<default>")) {
++        baseGroup = group.name() + QLatin1Char('\x1d') + baseGroup;
++        group = group.parent();
++    }
++}
++
++ConfigLoaderHandler::ConfigLoaderHandler(KConfigLoader *config, ConfigLoaderPrivate *d, const KConfigBase *defaults)
+     : m_config(config)
+     , d(d)
++    , m_defaults(defaults)
+ {
+     resetState();
+ }
+@@ -88,6 +102,7 @@ void ConfigLoaderHandler::startElement(const QStringView localName, const QXmlSt
+                 group = attr.value().toString();
+             }
+         }
++        m_group = group;
+         if (group.isEmpty()) {
+             group = d->baseGroup;
+         } else {
+@@ -169,6 +184,14 @@ void ConfigLoaderHandler::addItem()
+ 
+     m_name.remove(QLatin1Char(' '));
+ 
++    if (m_defaults) {
++        const KConfigGroup defaultsGroup = m_defaults->group(m_group);
++        const QString key = m_key.isEmpty() ? m_name : m_key;
++        if (defaultsGroup.hasKey(key)) {
++            m_default = defaultsGroup.readEntry(key, QString());
++        }
++    }
++
+     KConfigSkeletonItem *item = nullptr;
+ 
+     if (m_type == QLatin1String("bool")) {
+@@ -368,22 +391,36 @@ KConfigLoader::KConfigLoader(KSharedConfigPtr config, QIODevice *xml, QObject *p
+     d->parse(this, xml);
+ }
+ 
+-// FIXME: obviously this is broken and should be using the group as the root,
+-//       but KConfigSkeleton does not currently support this. it will eventually though,
+-//       at which point this can be addressed properly
+ KConfigLoader::KConfigLoader(const KConfigGroup &config, QIODevice *xml, QObject *parent)
+     : KConfigSkeleton(KSharedConfig::openConfig(config.config()->name(), config.config()->openFlags(), config.config()->locationType()), parent)
+     , d(new ConfigLoaderPrivate)
+ {
+-    KConfigGroup group = config.parent();
+-    d->baseGroup = config.name();
+-    while (group.isValid() && group.name() != QLatin1String("<default>")) {
+-        d->baseGroup = group.name() + QLatin1Char('\x1d') + d->baseGroup;
+-        group = group.parent();
+-    }
++    d->setBaseGroup(config);
+     d->parse(this, xml);
+ }
+ 
++KConfigLoader::KConfigLoader(const QString &configFile, QIODevice *xml, const KConfigBase &defaults, QObject *parent)
++    : KConfigSkeleton(configFile, parent)
++    , d(new ConfigLoaderPrivate)
++{
++    d->parse(this, xml, &defaults);
++}
++
++KConfigLoader::KConfigLoader(KSharedConfigPtr config, QIODevice *xml, const KConfigBase &defaults, QObject *parent)
++    : KConfigSkeleton(std::move(config), parent)
++    , d(new ConfigLoaderPrivate)
++{
++    d->parse(this, xml, &defaults);
++}
++
++KConfigLoader::KConfigLoader(const KConfigGroup &config, QIODevice *xml, const KConfigBase &defaults, QObject *parent)
++    : KConfigSkeleton(KSharedConfig::openConfig(config.config()->name(), config.config()->openFlags(), config.config()->locationType()), parent)
++    , d(new ConfigLoaderPrivate)
++{
++    d->setBaseGroup(config);
++    d->parse(this, xml, &defaults);
++}
++
+ KConfigLoader::~KConfigLoader()
+ {
+     delete d;
+diff --git a/src/gui/kconfigloader.h b/src/gui/kconfigloader.h
+index 884245401e50df683f1ba6da0d19c0897cc4d109..290ee98b54e7ea9f9ab8064fe88b9fcc34024dcd 100644
+--- a/src/gui/kconfigloader.h
++++ b/src/gui/kconfigloader.h
+@@ -120,6 +120,48 @@ public:
+      **/
+     KConfigLoader(const KConfigGroup &config, QIODevice *xml, QObject *parent = nullptr);
+ 
++    /*!
++     * Creates a KConfigSkeleton populated using the definition found in
++     * the desired KConfigXT \a xml data, as a child of \a parent.
++     *
++     * The default value of each entry is replaced by the value of the same
++     * group and key in \a defaults, if it has one, written like a
++     * \c {<default>} element of the XML.
++     *
++     * This will in turn be stored in \a configFile.
++     *
++     * \since 6.33
++     **/
++    KConfigLoader(const QString &configFile, QIODevice *xml, const KConfigBase &defaults, QObject *parent = nullptr);
++
++    /*!
++     * Creates a KConfigSkeleton populated using the definition found in
++     * the desired KConfigXT \a xml data, as a child of \a parent.
++     *
++     * The default value of each entry is replaced by the value of the same
++     * group and key in \a defaults, if it has one, written like a
++     * \c {<default>} element of the XML.
++     *
++     * This will in turn be stored in \a config object.
++     *
++     * \since 6.33
++     **/
++    KConfigLoader(KSharedConfigPtr config, QIODevice *xml, const KConfigBase &defaults, QObject *parent = nullptr);
++
++    /*!
++     * Creates a KConfigSkeleton populated using the definition found in
++     * the desired KConfigXT \a xml data, as a child of \a parent.
++     *
++     * The default value of each entry is replaced by the value of the same
++     * group and key in \a defaults, if it has one, written like a
++     * \c {<default>} element of the XML.
++     *
++     * This will in turn be stored in the \a config group to be used as the root for configuration items.
++     *
++     * \since 6.33
++     **/
++    KConfigLoader(const KConfigGroup &config, QIODevice *xml, const KConfigBase &defaults, QObject *parent = nullptr);
++
+     ~KConfigLoader() override;
+ 
+     /*!
+diff --git a/src/gui/kconfigloader_p.h b/src/gui/kconfigloader_p.h
+index eebba96d0d5298ea47d37708a6774695a612ac60..9550fa47b9ee3b56f7858261e55e32353f62ac2e 100644
+--- a/src/gui/kconfigloader_p.h
++++ b/src/gui/kconfigloader_p.h
+@@ -194,7 +194,8 @@ public:
+         return v;
+     }
+ 
+-    void parse(KConfigLoader *loader, QIODevice *xml);
++    void parse(KConfigLoader *loader, QIODevice *xml, const KConfigBase *defaults = nullptr);
++    void setBaseGroup(const KConfigGroup &config);
+ 
+     /*!
+      * Whether or not to write out default values.
+diff --git a/src/gui/kconfigloaderhandler_p.h b/src/gui/kconfigloaderhandler_p.h
+index 297e546273cfe533ef0f17779feae0cbf8554326..56d1b943628e909445cfca5ffe16fd9662e652da 100644
+--- a/src/gui/kconfigloaderhandler_p.h
++++ b/src/gui/kconfigloaderhandler_p.h
+@@ -13,7 +13,7 @@
+ class ConfigLoaderHandler
+ {
+ public:
+-    ConfigLoaderHandler(KConfigLoader *config, ConfigLoaderPrivate *d);
++    ConfigLoaderHandler(KConfigLoader *config, ConfigLoaderPrivate *d, const KConfigBase *defaults);
+ 
+     bool parse(QIODevice *input);
+ 
+@@ -26,6 +26,8 @@ private:
+ 
+     KConfigLoader *m_config;
+     ConfigLoaderPrivate *d;
++    const KConfigBase *m_defaults;
++    QString m_group;
+     int m_min;
+     int m_max;
+     QString m_name;

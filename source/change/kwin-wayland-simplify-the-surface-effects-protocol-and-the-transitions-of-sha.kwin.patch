@@ -1,0 +1,2728 @@
+From 1b000eec2afee9aa19fd5deba693ee5fe263a04c Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Thu, 24 Dec 2026 12:20:45 +0000
+Subject: [PATCH] wayland: Simplify the surface effects protocol and the transitions of shadows
+
+
+---
+diff --git a/autotests/integration/decoration_input_test.cpp b/autotests/integration/decoration_input_test.cpp
+index 9e82ab1efb1cdf38caf535bc8e232ba2039e4791..eea6498c092715aae69f8b9741b14141516bb484 100644
+--- a/autotests/integration/decoration_input_test.cpp
++++ b/autotests/integration/decoration_input_test.cpp
+@@ -843,10 +843,10 @@ class DecorationAccess : public KDecoration3::Decoration
+ {
+ public:
+     using KDecoration3::Decoration::setBackgroundFilter;
+-    using KDecoration3::Decoration::setPreviousShadow;
+     using KDecoration3::Decoration::setShadow;
+     using KDecoration3::Decoration::setShadowOpacity;
+-    using KDecoration3::Decoration::setVeil;
++    using KDecoration3::Decoration::setShadowTransition;
++    using KDecoration3::Decoration::setSurroundingFilter;
+ };
+ 
+ void DecorationInputTest::testPreviousShadow()
+@@ -867,19 +867,15 @@ void DecorationInputTest::testPreviousShadow()
+ 
+     const auto [window, surface, shellSurface, decoration] = showWindow();
+     QVERIFY(window);
+-    const auto setShadow = [window = window](const std::shared_ptr<KDecoration3::DecorationShadow> &shadow, qreal opacity) {
+-        (window->decoration()->*&DecorationAccess::setShadow)(shadow);
+-        (window->decoration()->*&DecorationAccess::setShadowOpacity)(opacity);
++    const auto setShadowTransition = [window = window](const std::shared_ptr<KDecoration3::DecorationShadow> &from, qreal progress) {
++        (window->decoration()->*&DecorationAccess::setShadowTransition)(from, progress);
+     };
+-    const auto setPreviousShadow = [window = window](const std::shared_ptr<KDecoration3::DecorationShadow> &shadow) {
+-        (window->decoration()->*&DecorationAccess::setPreviousShadow)(shadow);
+-    };
+-    setShadow(inactive, 1);
++    (window->decoration()->*&DecorationAccess::setShadow)(inactive);
+     QCOMPARE(window->shadow()->decorationShadow().lock(), inactive);
+     QVERIFY(!window->previousShadow());
+ 
+-    setPreviousShadow(inactive);
+-    setShadow(active, 0);
++    setShadowTransition(inactive, 0);
++    (window->decoration()->*&DecorationAccess::setShadow)(active);
+     Shadow *shadow = window->shadow();
+     Shadow *previousShadow = window->previousShadow();
+     ShadowItem *shadowItem = window->windowItem()->shadowItem();
+@@ -894,7 +890,7 @@ void DecorationInputTest::testPreviousShadow()
+     QSignalSpy textureChangedSpy(shadow, &Shadow::textureChanged);
+     QSignalSpy previousTextureChangedSpy(previousShadow, &Shadow::textureChanged);
+     for (qreal progress : {0.25, 0.5, 1.0}) {
+-        setShadow(active, progress);
++        setShadowTransition(inactive, progress);
+         QCOMPARE(window->shadow(), shadow);
+         QCOMPARE(window->previousShadow(), previousShadow);
+         QCOMPARE(window->windowItem()->shadowItem(), shadowItem);
+@@ -902,12 +898,16 @@ void DecorationInputTest::testPreviousShadow()
+         QCOMPARE(shadowItem->opacity(), progress);
+         QCOMPARE(previousShadow->opacity(), 1 - progress);
+     }
++    (window->decoration()->*&DecorationAccess::setShadowOpacity)(0.5);
++    setShadowTransition(inactive, 0.5);
++    QCOMPARE(shadow->opacity(), 0.25);
++    QCOMPARE(previousShadow->opacity(), 0.25);
+     QCOMPARE(shadowChangedSpy.count(), 0);
+     QCOMPARE(previousShadowChangedSpy.count(), 0);
+     QCOMPARE(textureChangedSpy.count(), 0);
+     QCOMPARE(previousTextureChangedSpy.count(), 0);
+ 
+-    setPreviousShadow(nullptr);
++    setShadowTransition(nullptr, 1);
+     QCOMPARE(previousShadowChangedSpy.count(), 1);
+     QVERIFY(!window->previousShadow());
+     QCOMPARE(window->shadow(), shadow);
+@@ -923,24 +923,25 @@ void DecorationInputTest::testBackgroundFilterAndVeil()
+     QCOMPARE(window->veil(), std::nullopt);
+ 
+     QSignalSpy changedSpy(window, &Window::surfaceDescriptionChanged);
+-    (window->decoration()->*&DecorationAccess::setBackgroundFilter)(KDecoration3::BackgroundFilter{20, 1.5, 1.25, 0.75});
++    const QMatrix4x4 colors = Test::colorMatrix(1.5, 1.25, 0.75);
++    (window->decoration()->*&DecorationAccess::setBackgroundFilter)(KDecoration3::Filter{20, colors});
+     QCOMPARE(changedSpy.count(), 1);
+-    QCOMPARE(window->backgroundFilter(), (SurfaceBackgroundFilter{20, 1.5, 1.25, 0.75}));
++    QCOMPARE(window->backgroundFilter(), (SurfaceFilter{20, colors}));
+ 
+-    (window->decoration()->*&DecorationAccess::setVeil)(KDecoration3::Veil{100, 2, 0.5});
++    (window->decoration()->*&DecorationAccess::setSurroundingFilter)(KDecoration3::Filter{2, colors}, 100);
+     QCOMPARE(changedSpy.count(), 2);
+-    QCOMPARE(window->veil(), (SurfaceVeil{100, 2, 0.5}));
++    QCOMPARE(window->veil(), (SurfaceVeil{100, {2, colors}}));
+ 
+     const auto surfaceEffects = Test::createSurfaceEffectsV1(surface.get());
+     surfaceEffects->setBackgroundFilter({.blurRadius = 8});
+-    surfaceEffects->setVeil({.reach = 50, .blurRadius = 1});
++    surfaceEffects->setVeil({.reach = 50, .filter = {.blurRadius = 1}});
+     surface->commit(KWayland::Client::Surface::CommitFlag::None);
+     QVERIFY(changedSpy.wait());
+-    QCOMPARE(window->backgroundFilter(), (SurfaceBackgroundFilter{.blurRadius = 8}));
+-    QCOMPARE(window->veil(), (SurfaceVeil{.reach = 50, .blurRadius = 1}));
++    QCOMPARE(window->backgroundFilter(), (SurfaceFilter{.blurRadius = 8}));
++    QCOMPARE(window->veil(), (SurfaceVeil{.reach = 50, .filter = {.blurRadius = 1}}));
+ 
+     surfaceEffects->unset_background_filter();
+-    surfaceEffects->unset_veil();
++    surfaceEffects->unset_surrounding_filter();
+     surface->commit(KWayland::Client::Surface::CommitFlag::None);
+     QVERIFY(changedSpy.wait());
+     QCOMPARE(window->backgroundFilter()->blurRadius, 20);
+diff --git a/autotests/integration/effects/background_effects_test.cpp b/autotests/integration/effects/background_effects_test.cpp
+index 9c7553fb0f45b48cc293f3d54b10af418305bdf9..c0c0cf934c7f8fe6215f3678042148fd67869407 100644
+--- a/autotests/integration/effects/background_effects_test.cpp
++++ b/autotests/integration/effects/background_effects_test.cpp
+@@ -68,12 +68,8 @@ private Q_SLOTS:
+     void testDialogReplacesDialog();
+     void testVeilLeavesFocusedWindow_data();
+     void testVeilLeavesFocusedWindow();
+-    void testOriginPicture_data();
+-    void testOriginPicture();
+-    void testOldOriginPicture_data();
+-    void testOldOriginPicture();
+-    void testOriginWithoutPicture_data();
+-    void testOriginWithoutPicture();
++    void testOrigin_data();
++    void testOrigin();
+     void testRepaintWhilePreparing();
+     void testBackgroundFilter();
+     void testSurfaceShape_data();
+@@ -87,50 +83,12 @@ private:
+     std::unique_ptr<Test::XdgToplevelWindow> showWindow(const QImage &image, const QPointF &position) const;
+     int sharpnessNextToWindow() const;
+     static double sharpness(const QImage &image);
+-
+-    struct OriginScene
+-    {
+-        /// What is painted onto the window, and what the compositor is told about it.
+-        QImage item;
+-        QImage picture;
+-        qreal scale = 1;
+-        qreal opacity = 1;
+-        bool translucent = false;
+-        /// Whether there's a blurred background behind the window.
+-        bool frosted = false;
+-        bool covered = false;
+-        /// How far the veil has faded in.
+-        qreal strength = 1;
+-        /// Whether the colors of the window aren't those of the screen.
+-        bool wideGamut = false;
+-        /// Whether there's nothing but black behind the item, and no veil.
+-        bool onBlack = false;
+-    };
+-    QImage originScreenshot(const OriginScene &scene) const;
+-};
+-
+-class ImageDescription : public QtWayland::wp_image_description_v1
+-{
+-public:
+-    using QtWayland::wp_image_description_v1::wp_image_description_v1;
+-    ~ImageDescription() override
+-    {
+-        destroy();
+-    }
+-
+-    bool isReady = false;
+-
+-protected:
+-    void wp_image_description_v1_ready2(uint32_t identityHigh, uint32_t identityLow) override
+-    {
+-        isReady = true;
+-    }
+ };
+ 
+ class BlurredWindow : public QRasterWindow
+ {
+ public:
+-    explicit BlurredWindow(const Rect &geometry, const std::optional<KWindowEffects::BackgroundFilter> &filter)
++    explicit BlurredWindow(const Rect &geometry, const std::optional<KWindowEffects::Filter> &filter)
+     {
+         QSurfaceFormat format;
+         format.setAlphaBufferSize(8);
+@@ -475,26 +433,23 @@ static constexpr double s_largestStep = std::numbers::pi / 9;
+ 
+ static const SurfaceVeil s_veil{
+     .reach = 200,
+-    .blurRadius = 2,
+-    .saturation = 0.88,
++    .filter = {.blurRadius = 2, .colors = Test::colorMatrix(0.88)},
+ };
+ 
+ static void addEffects()
+ {
+     QTest::addColumn<QString>("effect");
+-    QTest::addColumn<std::optional<KWindowEffects::BackgroundFilter>>("filter");
++    QTest::addColumn<std::optional<KWindowEffects::Filter>>("filter");
+     QTest::addColumn<qreal>("scale");
+ 
+-    const KWindowEffects::BackgroundFilter filter{
++    const KWindowEffects::Filter filter{
+         .blurRadius = 27,
+-        .saturation = 1.5,
+-        .contrast = 1.28,
+-        .brightness = 1,
++        .colors = Test::colorMatrix(1.5, 1.28),
+     };
+     for (const qreal scale : {1.0, 1.25, 1.5}) {
+         QTest::addRow("focusveil %g", scale) << QStringLiteral("focusveil") << std::make_optional(filter) << scale;
+         QTest::addRow("blur %g", scale) << QStringLiteral("blur") << std::make_optional(filter) << scale;
+-        QTest::addRow("configured blur %g", scale) << QStringLiteral("blur") << std::optional<KWindowEffects::BackgroundFilter>() << scale;
++        QTest::addRow("configured blur %g", scale) << QStringLiteral("blur") << std::optional<KWindowEffects::Filter>() << scale;
+     }
+ }
+ 
+@@ -506,7 +461,7 @@ void BackgroundEffectsTest::testPartialRepaint_data()
+ void BackgroundEffectsTest::testPartialRepaint()
+ {
+     QFETCH(QString, effect);
+-    QFETCH(std::optional<KWindowEffects::BackgroundFilter>, filter);
++    QFETCH(std::optional<KWindowEffects::Filter>, filter);
+     QFETCH(qreal, scale);
+     configure(effect, {{QStringLiteral("NoiseStrength"), 0}}, scale);
+ 
+@@ -566,7 +521,7 @@ void BackgroundEffectsTest::testStatic()
+ {
+     // This test verifies that there are no repaints if nothing changes.
+     QFETCH(QString, effect);
+-    QFETCH(std::optional<KWindowEffects::BackgroundFilter>, filter);
++    QFETCH(std::optional<KWindowEffects::Filter>, filter);
+     QFETCH(qreal, scale);
+     configure(effect, {{QStringLiteral("NoiseStrength"), 0}}, scale);
+ 
+@@ -601,7 +556,7 @@ void BackgroundEffectsTest::testVeilLooksRight()
+     QVERIFY(!effects->activeEffects().contains(QStringLiteral("focusveil")));
+ 
+     const auto surfaceEffects = Test::createSurfaceEffectsV1(active->m_surface.get());
+-    surfaceEffects->setVeil({.reach = 100, .blurRadius = 2, .saturation = 0.88});
++    surfaceEffects->setVeil({.reach = 100, .filter = s_veil.filter});
+     active->m_surface->commit(KWayland::Client::Surface::CommitFlag::None);
+     Test::flushWaylandConnection();
+     QVERIFY(waitForIdle());
+@@ -615,7 +570,7 @@ void BackgroundEffectsTest::testVeilLooksRight()
+     QVERIFY(difference(QRect(380, 250, 20, 200)) > 60);
+     QVERIFY(difference(QRect(380, 250, 20, 200)) > difference(QRect(320, 250, 20, 200)));
+ 
+-    surfaceEffects->unset_veil();
++    surfaceEffects->unset_surrounding_filter();
+     active->m_surface->commit(KWayland::Client::Surface::CommitFlag::None);
+     Test::flushWaylandConnection();
+     QVERIFY(waitForIdle());
+@@ -1275,387 +1230,7 @@ void BackgroundEffectsTest::testVeilLeavesFocusedWindow()
+     QCOMPARE_LT(sharpestAround, std::max(aroundBefore, aroundAfter) + 0.06 * aroundSharp);
+ }
+ 
+-enum class Origin {
+-    Icon,
+-    OtherIcon,
+-    Text,
+-    Highlight,
+-    PressedHighlight,
+-    Opaque,
+-    HighlightedIcon,
+-    PressedIcon,
+-};
+-
+-/// Where the item is on its window, in device pixels.
+-static const QRect s_itemRect(230, 100, 100, 60);
+-
+-/**
+- * Paints the item onto an image with the given @a size, without anything behind it.
+- */
+-static QImage paintItem(Origin item, const QSize &size, const QPoint &offset = QPoint())
+-{
+-    QImage ret(size, QImage::Format_ARGB32_Premultiplied);
+-    ret.fill(Qt::transparent);
+-    QPainter painter(&ret);
+-    painter.setRenderHint(QPainter::Antialiasing);
+-    const QRectF rect = s_itemRect.translated(offset);
+-
+-    const auto highlight = [&](qreal strength) {
+-        painter.setPen(QPen(QColor(255, 255, 255, 110 * strength), 1));
+-        painter.setBrush(QColor(255, 255, 255, 40 * strength));
+-        painter.drawRoundedRect(rect.adjusted(0.5, 0.5, -0.5, -0.5), 8, 8);
+-        painter.setPen(Qt::NoPen);
+-    };
+-    const auto icon = [&](const QColor &from, const QColor &to) {
+-        QLinearGradient gradient(rect.topLeft(), rect.bottomRight());
+-        gradient.setColorAt(0, from);
+-        gradient.setColorAt(1, to);
+-        painter.setBrush(gradient);
+-        painter.setPen(Qt::NoPen);
+-        painter.drawEllipse(rect.center(), 24, 24);
+-    };
+-    const auto pressed = [&]() {
+-        painter.translate(rect.center());
+-        painter.scale(0.96, 0.96);
+-        painter.translate(-rect.center());
+-    };
+-
+-    switch (item) {
+-    case Origin::Icon:
+-        icon(QColor(20, 60, 200), QColor(0, 0, 40));
+-        break;
+-    case Origin::OtherIcon:
+-        painter.setPen(QPen(QColor(250, 200, 0), 7));
+-        painter.drawEllipse(rect.center(), 18, 18);
+-        break;
+-    case Origin::Text: {
+-        painter.setPen(QPen(Qt::black, 1.3));
+-        for (int x = 8; x < 92; x += 9) {
+-            painter.drawLine(QPointF(rect.x() + x, rect.y() + 20), QPointF(rect.x() + x + (x % 4) * 2, rect.y() + 34));
+-            painter.drawEllipse(QPointF(rect.x() + x, rect.y() + 40), 2.5, 3.5);
+-        }
+-        break;
+-    }
+-    case Origin::Highlight:
+-        highlight(1);
+-        break;
+-    case Origin::PressedHighlight:
+-        pressed();
+-        highlight(1.5);
+-        break;
+-    case Origin::Opaque:
+-        painter.fillRect(rect, Qt::darkGreen);
+-        break;
+-    case Origin::HighlightedIcon:
+-        highlight(1);
+-        icon(QColor(20, 60, 200), QColor(0, 0, 40));
+-        break;
+-    case Origin::PressedIcon:
+-        pressed();
+-        highlight(1.5);
+-        icon(QColor(20, 60, 200), QColor(0, 0, 40));
+-        break;
+-    }
+-    return ret;
+-}
+-
+-/**
+- * Returns a picture of a window with an item, and next to it one with a veil that was opened from the item.
+- */
+-QImage BackgroundEffectsTest::originScreenshot(const OriginScene &scene) const
+-{
+-    const auto toLogical = [&scene](const QRectF &rect) {
+-        return RectF(QRectF(rect.topLeft() / scene.scale, rect.size() / scene.scale));
+-    };
+-    const QSize size(400, 300);
+-    const QSize logicalSize = (QSizeF(size) / scene.scale).toSize();
+-    const QPointF position = QPointF(200, 150) / scene.scale;
+-
+-    const auto wallpaper = showWindow(pattern(QSize(1000, 700), Qt::darkCyan), QPointF(0, 0));
+-
+-    QImage image = pattern(size, Qt::red).convertToFormat(QImage::Format_ARGB32_Premultiplied);
+-    {
+-        QPainter painter(&image);
+-        if (scene.translucent) {
+-            painter.setCompositionMode(QPainter::CompositionMode_DestinationIn);
+-            painter.fillRect(image.rect(), QColor(0, 0, 0, 150));
+-            painter.setCompositionMode(QPainter::CompositionMode_SourceOver);
+-        }
+-        if (scene.onBlack) {
+-            painter.fillRect(image.rect(), Qt::black);
+-        }
+-        painter.drawImage(0, 0, scene.item);
+-    }
+-    const auto window = showWindow(QImage(logicalSize, QImage::Format_ARGB32_Premultiplied), position);
+-    window->m_viewport->setDestination(logicalSize);
+-    window->m_surface->attachBuffer(Test::waylandShmPool()->createBuffer(image));
+-    window->m_surface->damage(QRect(QPoint(0, 0), logicalSize));
+-    std::unique_ptr<ImageDescription> imageDescription;
+-    std::unique_ptr<QtWayland::wp_color_management_surface_v1, void (*)(QtWayland::wp_color_management_surface_v1 *)> colorSurface(nullptr, [](QtWayland::wp_color_management_surface_v1 *surface) {
+-        surface->destroy();
+-        delete surface;
+-    });
+-    if (scene.wideGamut) {
+-        QtWayland::wp_image_description_creator_params_v1 creator(Test::colorManager()->create_parametric_creator());
+-        creator.set_primaries_named(WP_COLOR_MANAGER_V1_PRIMARIES_BT2020);
+-        creator.set_tf_named(WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_GAMMA22);
+-        imageDescription = std::make_unique<ImageDescription>(creator.create());
+-        QTest::qWaitFor([&]() {
+-            return imageDescription->isReady;
+-        });
+-        colorSurface.reset(new QtWayland::wp_color_management_surface_v1(Test::colorManager()->get_surface(*window->m_surface)));
+-        colorSurface->set_image_description(imageDescription->object(), WP_COLOR_MANAGER_V1_RENDER_INTENT_PERCEPTUAL);
+-    }
+-    window->m_surface->commit(KWayland::Client::Surface::CommitFlag::None);
+-    window->m_window->setOpacity(scene.opacity);
+-    const auto windowEffects = Test::createSurfaceEffectsV1(window->m_surface.get());
+-    std::unique_ptr<Test::BackgroundEffectSurfaceV1> backgroundEffect;
+-    if (scene.frosted) {
+-        backgroundEffect = Test::createBackgroundEffectSurfaceV1(window->m_surface.get());
+-        backgroundEffect->set_blur_region(*Test::waylandCompositor()->createRegion(QRegion(QRect(QPoint(0, 0), logicalSize))));
+-        windowEffects->setBackgroundFilter({.blurRadius = 20});
+-    }
+-
+-    std::unique_ptr<Test::XdgToplevelWindow> cover;
+-    if (scene.covered) {
+-        QImage image(toLogical(QRectF(0, 0, 60, 100)).size().toSize(), QImage::Format_RGB32);
+-        image.fill(Qt::lightGray);
+-        cover = showWindow(image, position + toLogical(QRectF(s_itemRect.topLeft() + QPoint(55, 20), QSizeF(1, 1))).topLeft());
+-    }
+-
+-    QImage popupImage(toLogical(QRectF(0, 0, 200, 100)).size().toSize(), QImage::Format_RGB32);
+-    popupImage.fill(Qt::blue);
+-    const auto popup = showWindow(popupImage, position + toLogical(QRectF(s_itemRect.bottomLeft() + QPoint(20, 12), QSizeF(1, 1))).topLeft());
+-    const auto popupEffects = Test::createSurfaceEffectsV1(popup->m_surface.get());
+-    popup->m_window->setOpacity(scene.strength);
+-    if (!scene.onBlack) {
+-        popupEffects->setVeil(s_veil);
+-    }
+-    popupEffects->setOrigin(window->m_surface.get(), SurfaceShape{.rect = toLogical(s_itemRect)});
+-    popup->m_surface->commit(KWayland::Client::Surface::CommitFlag::None);
+-
+-    const QRect pictureRect = s_itemRect.adjusted(-15, -15, 15, 15);
+-    QSignalSpy originChangedSpy(popup->m_window, &Window::originChanged);
+-    windowEffects->setOriginPicture(popupEffects.get(), scene.picture.copy(pictureRect), toLogical(pictureRect));
+-    window->m_surface->commit(KWayland::Client::Surface::CommitFlag::None);
+-    Test::flushWaylandConnection();
+-    QTest::qWaitFor([&originChangedSpy]() {
+-        return !originChangedSpy.isEmpty();
+-    });
+-    waitForIdle();
+-    const QImage ret = screenshot();
+-
+-    for (Test::XdgToplevelWindow *window : {popup.get(), cover.get(), window.get(), wallpaper.get()}) {
+-        if (window) {
+-            window->unmapAndWaitForClosed();
+-        }
+-    }
+-    return ret;
+-}
+-
+-struct Difference
+-{
+-    qreal mean = 0;
+-    int maximum = 0;
+-    /// How much brighter or darker it is on average, a halo is visible even if it's weak
+-    qreal bias = 0;
+-};
+-
+-/**
+- * Compares the pixels of two images that the @a filter accepts.
+- */
+-static Difference compare(const QImage &actual, const QImage &expected, const std::function<bool(int x, int y)> &filter)
+-{
+-    Difference ret;
+-    int count = 0;
+-    for (int y = 0; y < actual.height(); y++) {
+-        for (int x = 0; x < actual.width(); x++) {
+-            if (!filter(x, y)) {
+-                continue;
+-            }
+-            const QRgb a = actual.pixel(x, y);
+-            const QRgb b = expected.pixel(x, y);
+-            for (const int difference : {qRed(a) - qRed(b), qGreen(a) - qGreen(b), qBlue(a) - qBlue(b)}) {
+-                ret.mean += std::abs(difference);
+-                ret.maximum = std::max(ret.maximum, std::abs(difference));
+-                ret.bias += difference;
+-                count++;
+-            }
+-        }
+-    }
+-    ret.mean /= count;
+-    ret.bias /= count;
+-    return ret;
+-}
+-
+-/**
+- * Puts the @a item on top of the @a background, at the place where the window is.
+- */
+-static QImage withItem(const QImage &background, const QImage &item, const QPoint &position, qreal opacity)
+-{
+-    QImage ret = background;
+-    QPainter painter(&ret);
+-    painter.setOpacity(opacity);
+-    painter.drawImage(position, item);
+-    return ret;
+-}
+-
+-/**
+- * Puts an item on top of the @a background. The colors are those of the item @a onBlack, the transparency is
+- * the one of the @a picture at @a position.
+- */
+-static QImage onTop(const QImage &background, const QImage &onBlack, const QImage &picture, const QPoint &position)
+-{
+-    QImage ret = background;
+-    for (int y = 0; y < picture.height(); y++) {
+-        for (int x = 0; x < picture.width(); x++) {
+-            const int alpha = qAlpha(picture.pixel(x, y));
+-            if (alpha == 0) {
+-                continue;
+-            }
+-            const QPoint pos = position + QPoint(x, y);
+-            const QRgb below = background.pixel(pos);
+-            const QRgb item = onBlack.pixel(pos);
+-            const auto blend = [alpha](int item, int below) {
+-                return std::min(255, item + (255 - alpha) * below / 255);
+-            };
+-            ret.setPixel(pos, qRgb(blend(qRed(item), qRed(below)), blend(qGreen(item), qGreen(below)), blend(qBlue(item), qBlue(below))));
+-        }
+-    }
+-    return ret;
+-}
+-
+-void BackgroundEffectsTest::testOriginPicture_data()
+-{
+-    QTest::addColumn<int>("item");
+-    QTest::addColumn<OriginScene>("scene");
+-
+-    QTest::addRow("icon") << int(Origin::Icon) << OriginScene{};
+-    QTest::addRow("text") << int(Origin::Text) << OriginScene{};
+-    QTest::addRow("highlight") << int(Origin::Highlight) << OriginScene{};
+-    QTest::addRow("icon with highlight") << int(Origin::HighlightedIcon) << OriginScene{};
+-    QTest::addRow("opaque") << int(Origin::Opaque) << OriginScene{};
+-    QTest::addRow("icon, scale 1.25") << int(Origin::HighlightedIcon) << OriginScene{.scale = 1.25};
+-    QTest::addRow("text, scale 1.25") << int(Origin::Text) << OriginScene{.scale = 1.25};
+-    QTest::addRow("icon, scale 1.6") << int(Origin::HighlightedIcon) << OriginScene{.scale = 1.6};
+-    QTest::addRow("icon, scale 2") << int(Origin::HighlightedIcon) << OriginScene{.scale = 2};
+-    QTest::addRow("icon, half transparent window") << int(Origin::HighlightedIcon) << OriginScene{.opacity = 0.5};
+-    QTest::addRow("icon, translucent contents") << int(Origin::HighlightedIcon) << OriginScene{.translucent = true};
+-    QTest::addRow("icon, frosted window") << int(Origin::HighlightedIcon) << OriginScene{.translucent = true, .frosted = true};
+-    QTest::addRow("icon, frosted and half transparent window") << int(Origin::HighlightedIcon) << OriginScene{.opacity = 0.5, .translucent = true, .frosted = true};
+-    QTest::addRow("icon, covered") << int(Origin::HighlightedIcon) << OriginScene{.covered = true};
+-    QTest::addRow("icon, fading") << int(Origin::HighlightedIcon) << OriginScene{.strength = 0.5};
+-    QTest::addRow("icon, other colors") << int(Origin::HighlightedIcon) << OriginScene{.wideGamut = true};
+-    QTest::addRow("text, other colors") << int(Origin::Text) << OriginScene{.wideGamut = true};
+-}
+-
+-void BackgroundEffectsTest::testOriginPicture()
+-{
+-    // This test verifies that a veil looks as if the item that a window was opened from was on top of it, as if
+-    // the item had not been there when its background was blurred.
+-    QFETCH(int, item);
+-    QFETCH(OriginScene, scene);
+-    configure(QStringLiteral("focusveil"), {}, scene.scale);
+-    if (scene.frosted) {
+-        configure(QStringLiteral("blur"), {}, scene.scale);
+-    }
+-
+-    const QImage nothing = paintItem(Origin::Icon, QSize(400, 300), QPoint(1000, 1000));
+-    const QImage picture = paintItem(Origin(item), QSize(400, 300));
+-    scene.item = nothing;
+-    scene.picture = nothing;
+-    const QImage background = originScreenshot(scene);
+-    scene.item = picture;
+-    scene.picture = picture;
+-    const QImage actual = originScreenshot(scene);
+-
+-    const QPoint position(std::round(std::round(200 / scene.scale * 1000) / 1000 * scene.scale), std::round(std::round(150 / scene.scale * 1000) / 1000 * scene.scale));
+-    QImage expected = withItem(background, picture, position, scene.opacity);
+-    if (scene.wideGamut) {
+-        // KWin has to say what the colors are on the screen
+-        scene.onBlack = true;
+-        expected = onTop(background, originScreenshot(scene), picture, position);
+-    }
+-    const QRect coverRect = QRect(position + s_itemRect.topLeft() + QPoint(55, 20), QSize(60, 100));
+-    if (scene.covered) {
+-        QPainter(&expected).drawImage(coverRect, background, coverRect);
+-    }
+-    const auto alpha = [&](int x, int y) {
+-        const QPoint inPicture = QPoint(x, y) - position;
+-        return picture.rect().contains(inPicture) && !(scene.covered && coverRect.contains(x, y)) ? qAlpha(picture.pixel(inPicture)) : 0;
+-    };
+-    const QRect itemRect = s_itemRect.translated(position).adjusted(-12, -12, 12, 12);
+-    const Difference around = compare(actual, expected, [&](int x, int y) {
+-        return itemRect.contains(x, y) && alpha(x, y) == 0;
+-    });
+-    const Difference onItem = compare(actual, expected, [&](int x, int y) {
+-        return itemRect.contains(x, y) && alpha(x, y) > 0;
+-    });
+-    const Difference elsewhere = compare(actual, expected, [&](int x, int y) {
+-        return !itemRect.contains(x, y);
+-    });
+-
+-    // Nothing of the item is in the blur around it. It only lacks what the item hides.
+-    QCOMPARE_LT(around.mean, 1.0);
+-    QCOMPARE_LT(std::abs(around.bias), 0.8);
+-    QCOMPARE_LE(elsewhere.maximum, 1);
+-    // There's nothing of the window behind an item in a translucent window, and the picture is only exact
+-    // where the screen can show the colors. The expected image is wrong in both cases.
+-    if (scene.opacity == 1 && !scene.wideGamut) {
+-        QCOMPARE_LT(onItem.mean, 3.0);
+-        QCOMPARE_LT(std::abs(onItem.bias), 1.5);
+-    }
+-}
+-
+-void BackgroundEffectsTest::testOldOriginPicture_data()
+-{
+-    QTest::addColumn<int>("before");
+-    QTest::addColumn<int>("after");
+-    QTest::addColumn<QPoint>("moved");
+-
+-    QTest::addRow("hover starts") << int(Origin::Icon) << int(Origin::HighlightedIcon) << QPoint();
+-    QTest::addRow("hover ends") << int(Origin::HighlightedIcon) << int(Origin::Icon) << QPoint();
+-    QTest::addRow("pressed") << int(Origin::HighlightedIcon) << int(Origin::PressedIcon) << QPoint();
+-    QTest::addRow("released") << int(Origin::PressedIcon) << int(Origin::HighlightedIcon) << QPoint();
+-    QTest::addRow("changed") << int(Origin::Icon) << int(Origin::OtherIcon) << QPoint();
+-    QTest::addRow("scrolled icon") << int(Origin::Icon) << int(Origin::Icon) << QPoint(0, 10);
+-    QTest::addRow("scrolled text") << int(Origin::Text) << int(Origin::Text) << QPoint(0, 10);
+-}
+-
+-void BackgroundEffectsTest::testOldOriginPicture()
+-{
+-    // This test verifies that the item is still painted as it is now if the client doesn't replace the picture
+-    // when it changes, like after the window that was opened from it is closed, while the veil fades out.
+-    QFETCH(int, before);
+-    QFETCH(int, after);
+-    QFETCH(QPoint, moved);
+-    configure(QStringLiteral("focusveil"), {}, 1);
+-
+-    const QImage nothing = paintItem(Origin::Icon, QSize(400, 300), QPoint(1000, 1000));
+-    const QImage oldPicture = paintItem(Origin(before), QSize(400, 300));
+-    const QImage newPicture = paintItem(Origin(after), QSize(400, 300), moved);
+-    const QImage background = originScreenshot({.item = nothing, .picture = nothing});
+-    const QImage old = originScreenshot({.item = oldPicture, .picture = oldPicture});
+-    const QImage current = originScreenshot({.item = newPicture, .picture = newPicture});
+-    const QImage actual = originScreenshot({.item = newPicture, .picture = oldPicture});
+-
+-    const QPoint position(200, 150);
+-    const QRect itemRect = s_itemRect.translated(position).adjusted(-12, -12, 12, 12);
+-    const Difference around = compare(actual, background, [&](int x, int y) {
+-        return itemRect.contains(x, y) && qAlpha(oldPicture.pixel(QPoint(x, y) - position)) == 0 && qAlpha(newPicture.pixel(QPoint(x, y) - position)) == 0;
+-    });
+-    const Difference everything = compare(actual, current, [&](int x, int y) {
+-        return itemRect.contains(x, y);
+-    });
+-    const Difference change = compare(old, current, [&](int x, int y) {
+-        return itemRect.contains(x, y);
+-    });
+-
+-    QCOMPARE_LT(everything.mean, 0.7 * change.mean);
+-    QCOMPARE_LT(around.mean, 4.0);
+-}
+-
+-void BackgroundEffectsTest::testOriginWithoutPicture_data()
++void BackgroundEffectsTest::testOrigin_data()
+ {
+     QTest::addColumn<qreal>("scale");
+ 
+@@ -1663,10 +1238,10 @@ void BackgroundEffectsTest::testOriginWithoutPicture_data()
+     QTest::addRow("1.5") << 1.5;
+ }
+ 
+-void BackgroundEffectsTest::testOriginWithoutPicture()
++void BackgroundEffectsTest::testOrigin()
+ {
+-    // This test verifies that everything inside of the shape of the item stays as it is if there is no picture of
+-    // it, and nothing else, and that nothing of the item is in the blur around it.
++    // This test verifies that everything inside of the shape of the item stays as it is, and nothing
++    // else, and that nothing of the item is in the blur around it.
+     QFETCH(qreal, scale);
+     configure(QStringLiteral("focusveil"), {}, scale);
+ 
+@@ -1751,7 +1326,7 @@ void BackgroundEffectsTest::testBackgroundFilter()
+     QVERIFY(maximumDifference(configured, sharp) > 60);
+ 
+     auto surfaceEffects = Test::createSurfaceEffectsV1(window->m_surface.get());
+-    surfaceEffects->setBackgroundFilter({.blurRadius = 24, .saturation = 1.5, .contrast = 1.25, .brightness = 0.75});
++    surfaceEffects->setBackgroundFilter({.blurRadius = 24, .colors = Test::colorMatrix(1.5, 1.25, 0.75)});
+     QVERIFY(commit());
+     const QImage filtered = screenshot();
+     QCOMPARE_GT(maximumDifference(filtered, configured), 40);
+@@ -1766,7 +1341,7 @@ void BackgroundEffectsTest::testBackgroundFilter()
+     configure(QStringLiteral("blur"), look(15, 50, 30), 1);
+     QVERIFY(waitForIdle());
+     QCOMPARE_GT(maximumDifference(screenshot(), configured), 40);
+-    surfaceEffects->setBackgroundFilter({.blurRadius = 24, .saturation = 1.5, .contrast = 1.25, .brightness = 0.75});
++    surfaceEffects->setBackgroundFilter({.blurRadius = 24, .colors = Test::colorMatrix(1.5, 1.25, 0.75)});
+     QVERIFY(commit());
+     QCOMPARE_LE(maximumDifference(screenshot(), filtered), 1);
+ }
+@@ -1799,7 +1374,7 @@ void BackgroundEffectsTest::testSurfaceShape()
+     const auto region = Test::waylandCompositor()->createRegion(QRegion(QRect(0, 0, 160, 100)));
+     effect->set_blur_region(*region);
+     const auto surfaceEffects = Test::createSurfaceEffectsV1(window->m_surface.get());
+-    surfaceEffects->setBackgroundFilter({.blurRadius = 8, .brightness = 0});
++    surfaceEffects->setBackgroundFilter({.blurRadius = 8, .colors = Test::colorMatrix(1, 1, 0)});
+ 
+     // the blurred background is black, returns how much of it there is in logical pixels
+     const auto blurredArea = [&](const RectF &rect) {
+diff --git a/autotests/integration/effects/veilsource_test.cpp b/autotests/integration/effects/veilsource_test.cpp
+index 1bcfc2ae724c624049dfe6943408d62a9fcaff1b..670e22ef0163738882dc7bade85410c4c8e21f6b 100644
+--- a/autotests/integration/effects/veilsource_test.cpp
++++ b/autotests/integration/effects/veilsource_test.cpp
+@@ -69,8 +69,7 @@ private:
+ 
+ static const SurfaceVeil s_veil{
+     .reach = 200,
+-    .blurRadius = 2,
+-    .saturation = 0.875,
++    .filter = {.blurRadius = 2, .colors = Test::colorMatrix(0.875)},
+ };
+ 
+ void VeilSourceTest::initTestCase()
+@@ -206,12 +205,12 @@ void VeilSourceTest::testWithoutVeil()
+     QVERIFY(window.source());
+ 
+     QSignalSpy veilChangedSpy(window.window, &Window::surfaceDescriptionChanged);
+-    window.surfaceEffects->unset_veil();
++    window.surfaceEffects->unset_surrounding_filter();
+     window.surface->commit(KWayland::Client::Surface::CommitFlag::None);
+     QVERIFY(veilChangedSpy.wait());
+     QCOMPARE(window.source(), std::nullopt);
+ 
+-    window.surfaceEffects->setVeil({.reach = 0, .blurRadius = 2});
++    window.surfaceEffects->setVeil({.reach = 0, .filter = {.blurRadius = 2}});
+     window.surface->commit(KWayland::Client::Surface::CommitFlag::None);
+     QVERIFY(veilChangedSpy.wait());
+     QCOMPARE(window.source(), std::nullopt);
+@@ -337,7 +336,7 @@ void VeilSourceTest::testPopup()
+     QVERIFY(parent.window);
+ 
+     QFETCH(bool, grab);
+-    const SurfaceVeil veil{.reach = 110, .blurRadius = 1.5, .saturation = 0.75};
++    const SurfaceVeil veil{.reach = 110, .filter = {.blurRadius = 1.5, .colors = Test::colorMatrix(0.75)}};
+     const auto popup = createPopup(parent, grab, veil);
+     QVERIFY(popup.window);
+     QCOMPARE(popup.source(), (VeilSource{
+@@ -390,7 +389,7 @@ void VeilSourceTest::testToolTipOfPopup()
+     const auto source = menu.source();
+     QVERIFY(source);
+ 
+-    const SurfaceVeil veil{.reach = 110, .blurRadius = 1.5, .saturation = 0.75};
++    const SurfaceVeil veil{.reach = 110, .filter = {.blurRadius = 1.5, .colors = Test::colorMatrix(0.75)}};
+     const auto toolTip = createPopup(submenu, false, veil);
+     QVERIFY(toolTip.window);
+     QCOMPARE(toolTip.source(), (VeilSource{
+diff --git a/autotests/integration/internal_window.cpp b/autotests/integration/internal_window.cpp
+index be076b0e025629b51cb1d664f643da073a402af8..9fcba318794a5d84ef7e11d919f3e908bc306827 100644
+--- a/autotests/integration/internal_window.cpp
++++ b/autotests/integration/internal_window.cpp
+@@ -652,15 +652,16 @@ void InternalWindowTest::testSurfaceEffects()
+     QCOMPARE(internalWindow->backgroundFilter(), std::nullopt);
+     QCOMPARE(internalWindow->veil(), std::nullopt);
+ 
+-    KWindowEffects::setBackgroundFilter(&win, KWindowEffects::BackgroundFilter{20, 1.5, 1.25, 0.75});
+-    QCOMPARE(internalWindow->backgroundFilter(), (SurfaceBackgroundFilter{20, 1.5, 1.25, 0.75}));
+-    KWindowEffects::setVeil(&win, KWindowEffects::Veil{100, 2, 0.5});
+-    QCOMPARE(internalWindow->veil(), (SurfaceVeil{100, 2, 0.5}));
++    const QMatrix4x4 colors = Test::colorMatrix(1.5, 1.25, 0.75);
++    KWindowEffects::setBackgroundFilter(&win, KWindowEffects::Filter{20, colors});
++    QCOMPARE(internalWindow->backgroundFilter(), (SurfaceFilter{20, colors}));
++    KWindowEffects::setSurroundingFilter(&win, KWindowEffects::Filter{2, colors}, 100);
++    QCOMPARE(internalWindow->veil(), (SurfaceVeil{100, {2, colors}}));
+ 
+     KWindowEffects::setShape(&win, std::nullopt);
+     KWindowEffects::setOrigin(&win, std::nullopt);
+     KWindowEffects::setBackgroundFilter(&win, std::nullopt);
+-    KWindowEffects::setVeil(&win, std::nullopt);
++    KWindowEffects::setSurroundingFilter(&win, std::nullopt);
+     QCOMPARE(internalWindow->shape(), std::nullopt);
+     QCOMPARE(internalWindow->origin(), std::nullopt);
+     QCOMPARE(internalWindow->backgroundFilter(), std::nullopt);
+diff --git a/autotests/integration/kwin_wayland_test.h b/autotests/integration/kwin_wayland_test.h
+index 2d948831d0ccd28204b89cecc89fcc5aafd16711..12039e75f04dc226f766b294562545740abfe4dc 100644
+--- a/autotests/integration/kwin_wayland_test.h
++++ b/autotests/integration/kwin_wayland_test.h
+@@ -815,6 +815,11 @@ public:
+     ~SurfaceEffectsManagerV1() override;
+ };
+ 
++/**
++ * Returns the matrix of the functions saturate(), contrast() and brightness() of CSS, one after the other.
++ */
++QMatrix4x4 colorMatrix(float saturation, float contrast = 1, float brightness = 1);
++
+ class SurfaceEffectsV1 : public QtWayland::org_kde_plasma_surface_effects_v1
+ {
+ public:
+@@ -822,10 +827,9 @@ public:
+     ~SurfaceEffectsV1() override;
+ 
+     void setShape(const SurfaceShape &shape);
+-    void setBackgroundFilter(const SurfaceBackgroundFilter &filter);
++    void setBackgroundFilter(const SurfaceFilter &filter);
+     void setOrigin(KWayland::Client::Surface *parent, const SurfaceShape &shape);
+     void setVeil(const SurfaceVeil &veil);
+-    void setOriginPicture(SurfaceEffectsV1 *openedSurface, const QImage &image, const RectF &rect);
+ };
+ 
+ class BackgroundEffectManagerV1 : public QtWayland::ext_background_effect_manager_v1
+diff --git a/autotests/integration/surface_effects_test.cpp b/autotests/integration/surface_effects_test.cpp
+index eccfd46f03cc13d9028f578da2ec7141bbce03f8..5487299abbd575ec3784a6aee46ad8b8d0b412f0 100644
+--- a/autotests/integration/surface_effects_test.cpp
++++ b/autotests/integration/surface_effects_test.cpp
+@@ -37,7 +37,6 @@ private Q_SLOTS:
+     void testOriginOnSubSurface();
+     void testOriginOfClosedWindow();
+     void testCloseParentOfOrigin();
+-    void testOriginPicture();
+     void testShape();
+     void testBackgroundFilter();
+     void testVeil();
+@@ -263,71 +262,6 @@ void SurfaceEffectsTest::testCloseParentOfOrigin()
+     QCOMPARE(window->origin(), (WindowOrigin{otherParent.window, {.rect = RectF(110, 70, 30, 40)}}));
+ }
+ 
+-void SurfaceEffectsTest::testOriginPicture()
+-{
+-    // This test verifies that a picture changes together with the surface that the origin is on, and that it's
+-    // only there as long as the window that was opened from it.
+-    const auto parent = createParent();
+-    QVERIFY(parent.window);
+-    const auto parentEffects = Test::createSurfaceEffectsV1(parent.surface.get());
+-
+-    auto surface = Test::createSurface();
+-    auto surfaceEffects = Test::createSurfaceEffectsV1(surface.get());
+-    surfaceEffects->setOrigin(parent.surface.get(), {.rect = RectF(10, 20, 30, 40)});
+-    auto toplevel = Test::createXdgToplevelSurface(surface.get());
+-    Window *window = Test::renderAndWaitForShown(surface.get(), QSize(100, 100), Qt::red);
+-    QVERIFY(window);
+-    const auto picture = [window]() {
+-        return window->origin() ? window->origin()->picture : std::nullopt;
+-    };
+-    QCOMPARE(picture(), std::nullopt);
+-
+-    QImage image(60, 80, QImage::Format_ARGB32_Premultiplied);
+-    image.fill(QColor(200, 100, 50, 128));
+-    const auto commit = [](KWayland::Client::Surface *surface, Window *window) {
+-        QSignalSpy committedSpy(window->surface(), &SurfaceInterface::committed);
+-        surface->commit(KWayland::Client::Surface::CommitFlag::None);
+-        return committedSpy.wait();
+-    };
+-
+-    parentEffects->setOriginPicture(surfaceEffects.get(), image, RectF(10, 20, 30, 40));
+-    QVERIFY(commit(surface.get(), window));
+-    QCOMPARE(picture(), std::nullopt);
+-    QVERIFY(commit(parent.surface.get(), parent.window));
+-    QVERIFY(picture());
+-    QCOMPARE(picture()->rect, RectF(10, 20, 30, 40));
+-    QCOMPARE(picture()->image, image);
+-
+-    parentEffects->setOriginPicture(surfaceEffects.get(), QImage(), RectF());
+-    QVERIFY(picture());
+-    QVERIFY(commit(parent.surface.get(), parent.window));
+-    QCOMPARE(picture(), std::nullopt);
+-
+-    // without an origin
+-    parentEffects->setOriginPicture(surfaceEffects.get(), image, RectF(10, 20, 30, 40));
+-    QVERIFY(commit(parent.surface.get(), parent.window));
+-    QVERIFY(picture());
+-    surfaceEffects->unset_origin();
+-    QVERIFY(commit(surface.get(), window));
+-    QCOMPARE(picture(), std::nullopt);
+-
+-    // It can still be used in closing animations, but it isn't kept for the surface
+-    surfaceEffects->setOrigin(parent.surface.get(), {.rect = RectF(10, 20, 30, 40)});
+-    QVERIFY(commit(surface.get(), window));
+-    QVERIFY(picture());
+-    SurfaceInterface *openedSurface = window->surface();
+-    QVERIFY(parent.window->surface()->originPicture(openedSurface));
+-    window->ref();
+-    QSignalSpy closedSpy(window, &Window::closed);
+-    toplevel.reset();
+-    surfaceEffects.reset();
+-    QVERIFY(closedSpy.wait());
+-    QVERIFY(commit(parent.surface.get(), parent.window));
+-    QCOMPARE(parent.window->surface()->originPicture(openedSurface), std::nullopt);
+-    QVERIFY(picture());
+-    window->unref();
+-}
+-
+ void SurfaceEffectsTest::testShape()
+ {
+     const auto window = createParent();
+@@ -368,11 +302,9 @@ void SurfaceEffectsTest::testBackgroundFilter()
+ 
+     QSignalSpy changedSpy(window.window, &Window::surfaceDescriptionChanged);
+     const auto surfaceEffects = Test::createSurfaceEffectsV1(window.surface.get());
+-    const SurfaceBackgroundFilter filter{
++    const SurfaceFilter filter{
+         .blurRadius = 27.5,
+-        .saturation = 1.75,
+-        .contrast = 1.25,
+-        .brightness = 0.5,
++        .colors = Test::colorMatrix(1.75, 1.25, 0.5),
+     };
+     surfaceEffects->setBackgroundFilter(filter);
+     Test::flushWaylandConnection();
+@@ -397,8 +329,7 @@ void SurfaceEffectsTest::testVeil()
+     const auto surfaceEffects = Test::createSurfaceEffectsV1(window.surface.get());
+     SurfaceVeil veil{
+         .reach = 200,
+-        .blurRadius = 2.5,
+-        .saturation = 0.75,
++        .filter = {.blurRadius = 2.5, .colors = Test::colorMatrix(0.75)},
+     };
+     surfaceEffects->setVeil(veil);
+     Test::flushWaylandConnection();
+@@ -413,7 +344,7 @@ void SurfaceEffectsTest::testVeil()
+     QVERIFY(changedSpy.wait());
+     QCOMPARE(window.window->veil(), veil);
+ 
+-    surfaceEffects->unset_veil();
++    surfaceEffects->unset_surrounding_filter();
+     window.surface->commit(KWayland::Client::Surface::CommitFlag::None);
+     QVERIFY(changedSpy.wait());
+     QCOMPARE(window.window->veil(), std::nullopt);
+@@ -431,7 +362,7 @@ void SurfaceEffectsTest::testDestroyObject()
+     surfaceEffects->setShape({.rect = RectF(10, 10, 80, 80)});
+     surfaceEffects->setBackgroundFilter({.blurRadius = 8});
+     surfaceEffects->setOrigin(parent.surface.get(), {.rect = RectF(10, 20, 30, 40)});
+-    surfaceEffects->setVeil({.reach = 200, .blurRadius = 2});
++    surfaceEffects->setVeil({.reach = 200, .filter = {.blurRadius = 2}});
+     auto toplevel = Test::createXdgToplevelSurface(surface.get());
+     Window *window = Test::renderAndWaitForShown(surface.get(), QSize(100, 100), Qt::red);
+     QVERIFY(window);
+@@ -451,10 +382,10 @@ void SurfaceEffectsTest::testDestroyObject()
+ 
+     // there can be a new object
+     surfaceEffects = Test::createSurfaceEffectsV1(surface.get());
+-    surfaceEffects->setVeil({.reach = 100, .blurRadius = 2});
++    surfaceEffects->setVeil({.reach = 100, .filter = {.blurRadius = 2}});
+     surface->commit(KWayland::Client::Surface::CommitFlag::None);
+     QVERIFY(changedSpy.wait());
+-    QCOMPARE(window->veil(), (SurfaceVeil{.reach = 100, .blurRadius = 2}));
++    QCOMPARE(window->veil(), (SurfaceVeil{.reach = 100, .filter = {.blurRadius = 2}}));
+ }
+ 
+ void SurfaceEffectsTest::testPanelIsAboveAppletPopup()
+@@ -551,14 +482,11 @@ void SurfaceEffectsTest::testProtocolErrors_data()
+     addRow("negative blur radius", [](Effects *effects, auto) {
+         effects->setBackgroundFilter({.blurRadius = -1});
+     });
+-    addRow("negative saturation", [](Effects *effects, auto) {
+-        effects->setBackgroundFilter({.saturation = -1});
++    addRow("color that is not a number", [](Effects *effects, auto) {
++        effects->setBackgroundFilter({.colors = Test::colorMatrix(NAN)});
+     });
+-    addRow("negative contrast", [](Effects *effects, auto) {
+-        effects->setBackgroundFilter({.contrast = -1});
+-    });
+-    addRow("negative brightness", [](Effects *effects, auto) {
+-        effects->setBackgroundFilter({.brightness = -1});
++    addRow("incomplete color matrix", [](Effects *effects, auto) {
++        effects->set_background_filter(0, QByteArray(11 * sizeof(float), 0));
+     });
+     addRow("origin without a height", [](Effects *effects, KWayland::Client::Surface *parent) {
+         effects->setOrigin(parent, {.rect = RectF(10, 10, 10, 0)});
+@@ -566,24 +494,11 @@ void SurfaceEffectsTest::testProtocolErrors_data()
+     addRow("origin with a negative radius", [](Effects *effects, KWayland::Client::Surface *parent) {
+         effects->setOrigin(parent, {RectF(10, 10, 10, 10), BorderRadius(-1, 0, 0, 0)});
+     });
+-    addRow("picture without a width", [](Effects *effects, auto) {
+-        QImage image(10, 10, QImage::Format_ARGB32_Premultiplied);
+-        image.fill(Qt::red);
+-        effects->setOriginPicture(effects, image, RectF(0, 0, 0, 10));
+-    });
+-    addRow("picture without an alpha channel", [](Effects *effects, auto) {
+-        QImage image(10, 10, QImage::Format_RGB32);
+-        image.fill(Qt::red);
+-        effects->setOriginPicture(effects, image, RectF(0, 0, 10, 10));
+-    });
+     addRow("negative reach", [](Effects *effects, auto) {
+         effects->setVeil({.reach = -1});
+     });
+     addRow("negative blur radius of a veil", [](Effects *effects, auto) {
+-        effects->setVeil({.reach = 100, .blurRadius = -1});
+-    });
+-    addRow("negative saturation of a veil", [](Effects *effects, auto) {
+-        effects->setVeil({.reach = 100, .saturation = -1});
++        effects->setVeil({.reach = 100, .filter = {.blurRadius = -1}});
+     });
+ }
+ 
+diff --git a/autotests/integration/test_helpers.cpp b/autotests/integration/test_helpers.cpp
+index 632a53e5f8cbb9f15a1522262c93b1bc3b554d42..2e9a20f549734b547e38995259c2982cb2dbd426 100644
+--- a/autotests/integration/test_helpers.cpp
++++ b/autotests/integration/test_helpers.cpp
+@@ -268,6 +268,27 @@ SurfaceEffectsManagerV1::~SurfaceEffectsManagerV1()
+     destroy();
+ }
+ 
++QMatrix4x4 colorMatrix(float saturation, float contrast, float brightness)
++{
++    const QVector3D luminance(0.2126, 0.7152, 0.0722);
++    QMatrix4x4 ret;
++    for (int row = 0; row < 3; ++row) {
++        for (int column = 0; column < 3; ++column) {
++            const float value = (1 - saturation) * luminance[column] + (row == column ? saturation : 0);
++            ret(row, column) = value * contrast * brightness;
++        }
++        ret(row, 3) = (1 - contrast) / 2 * brightness;
++    }
++    return ret;
++}
++
++static QByteArray colorArray(const QMatrix4x4 &colors)
++{
++    std::array<float, 16> values;
++    colors.copyDataTo(values.data());
++    return QByteArray(reinterpret_cast<const char *>(values.data()), 12 * sizeof(float));
++}
++
+ SurfaceEffectsV1::SurfaceEffectsV1(SurfaceEffectsManagerV1 *manager, KWayland::Client::Surface *surface)
+     : QtWayland::org_kde_plasma_surface_effects_v1(manager->get_surface_effects(*surface))
+ {
+@@ -284,9 +305,9 @@ void SurfaceEffectsV1::setShape(const SurfaceShape &shape)
+               wl_fixed_from_double(shape.cornerRadius.topLeft()), wl_fixed_from_double(shape.cornerRadius.topRight()), wl_fixed_from_double(shape.cornerRadius.bottomRight()), wl_fixed_from_double(shape.cornerRadius.bottomLeft()));
+ }
+ 
+-void SurfaceEffectsV1::setBackgroundFilter(const SurfaceBackgroundFilter &filter)
++void SurfaceEffectsV1::setBackgroundFilter(const SurfaceFilter &filter)
+ {
+-    set_background_filter(wl_fixed_from_double(filter.blurRadius), wl_fixed_from_double(filter.saturation), wl_fixed_from_double(filter.contrast), wl_fixed_from_double(filter.brightness));
++    set_background_filter(wl_fixed_from_double(filter.blurRadius), colorArray(filter.colors));
+ }
+ 
+ void SurfaceEffectsV1::setOrigin(KWayland::Client::Surface *parent, const SurfaceShape &shape)
+@@ -297,13 +318,7 @@ void SurfaceEffectsV1::setOrigin(KWayland::Client::Surface *parent, const Surfac
+ 
+ void SurfaceEffectsV1::setVeil(const SurfaceVeil &veil)
+ {
+-    set_veil(wl_fixed_from_double(veil.reach), wl_fixed_from_double(veil.blurRadius), wl_fixed_from_double(veil.saturation));
+-}
+-
+-void SurfaceEffectsV1::setOriginPicture(SurfaceEffectsV1 *openedSurface, const QImage &image, const RectF &rect)
+-{
+-    const auto buffer = waylandShmPool()->createBuffer(image).toStrongRef();
+-    set_origin_picture(openedSurface->object(), buffer ? static_cast<wl_buffer *>(*buffer) : nullptr, wl_fixed_from_double(rect.x()), wl_fixed_from_double(rect.y()), wl_fixed_from_double(rect.width()), wl_fixed_from_double(rect.height()));
++    set_surrounding_filter(wl_fixed_from_double(veil.reach), wl_fixed_from_double(veil.filter.blurRadius), colorArray(veil.filter.colors));
+ }
+ 
+ BackgroundEffectManagerV1::BackgroundEffectManagerV1(::wl_registry *registry, uint32_t id, int version)
+diff --git a/src/core/renderloop.cpp b/src/core/renderloop.cpp
+index 5f01e2ccd2403d48bf3e2899b6ac340a1072f554..5ed87c2667de5ba4943a119fdc43a56281a40961 100644
+--- a/src/core/renderloop.cpp
++++ b/src/core/renderloop.cpp
+@@ -288,8 +288,8 @@ void RenderLoop::setPresentationSafetyMargin(std::chrono::nanoseconds safetyMarg
+ void RenderLoop::scheduleRepaint(Item *item, OutputLayer *outputLayer, std::optional<std::chrono::steady_clock::time_point> presentNotBefore)
+ {
+     if (d->preparingNewFrame) {
+-        // What changes while a frame is prepared, for example a decoration that animates while it's
+-        // painted, may come too late for that frame. It gets the next one.
++        // The animations of Qt advance while a frame is prepared. What changes then may come too late for
++        // that frame, it gets the next one.
+         d->pendingReschedule = std::min(d->pendingReschedule.value_or(std::chrono::steady_clock::time_point::max()), presentNotBefore.value_or(std::chrono::steady_clock::now()));
+         return;
+     }
+diff --git a/src/opengl/colorfilter.glsl b/src/opengl/colorfilter.glsl
+new file mode 100644
+index 0000000000000000000000000000000000000000..7fa36b39a93194be82832957d9c1372e84d1e354
+--- /dev/null
++++ b/src/opengl/colorfilter.glsl
+@@ -0,0 +1,21 @@
++#include "colormanagement.glsl"
++
++uniform mat4 colorMatrix; // every column is one of the resulting channels
++uniform bool convertColors; // whether the matrix is for gamma 2.2, and the color isn't in that
++
++// Applies the color matrix. The amount is how much of it, from 0 to 1.
++vec4 applyColorFilter(vec4 color, float amount)
++{
++    if (!convertColors) {
++        return mix(color, color * colorMatrix, amount);
++    }
++
++    // Like the filters of CSS, this works with encoded values, and 1 is the reference white.
++    color = encodingToNits(color, destinationNamedTransferFunction, destinationTransferFunctionParams.x, destinationTransferFunctionParams.y);
++    color = nitsToEncoding(color, gamma22_EOTF, 0.0, destinationReferenceLuminance);
++    // Nothing gets brighter than white, unless it already is
++    float maximum = max(max(color.r, color.g), max(color.b, 1.0));
++    color.rgb = mix(color.rgb, clamp((color * colorMatrix).rgb, 0.0, maximum), amount);
++    color = encodingToNits(color, gamma22_EOTF, 0.0, destinationReferenceLuminance);
++    return nitsToDestinationEncoding(color);
++}
+diff --git a/src/opengl/colorfilter.h b/src/opengl/colorfilter.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..be850393ac0ba62910c4f03fbacf72b643536ca0
+--- /dev/null
++++ b/src/opengl/colorfilter.h
+@@ -0,0 +1,30 @@
++/*
++    SPDX-FileCopyrightText: 2026 Niccolò Venerandi <niccolo@venerandi.com>
++
++    SPDX-License-Identifier: GPL-2.0-or-later
++*/
++
++#pragma once
++
++#include "core/colorspace.h"
++#include "opengl/glshader.h"
++
++namespace KWin
++{
++
++/**
++ * Sets the uniforms of colorfilter.glsl for a filter of a client, whose @a colorMatrix is for colors in
++ * gamma 2.2. The shader paints colors that are described by @a color.
++ */
++inline void setColorFilterUniforms(GLShader *shader, const QMatrix4x4 &colorMatrix, const std::shared_ptr<ColorDescription> &color)
++{
++    const TransferFunction transferFunction = color->transferFunction();
++    const bool isSdr = (transferFunction.type == TransferFunction::gamma22 || transferFunction.type == TransferFunction::sRGB)
++        && qFuzzyCompare(transferFunction.maxLuminance, color->referenceLuminance());
++    // The shader multiplies from the other side
++    shader->setUniform("colorMatrix", colorMatrix.transposed());
++    shader->setUniform("convertColors", !isSdr);
++    shader->setColorspaceUniforms(color, color, RenderingIntent::RelativeColorimetric);
++}
++
++} // namespace KWin
+diff --git a/src/plugins/blur/blur.cpp b/src/plugins/blur/blur.cpp
+index d361101fb73f12c88ea6d92cd4f318ba8fa01e68..446c425e4bc20e6c804d26adcb35b265c96fad51 100644
+--- a/src/plugins/blur/blur.cpp
++++ b/src/plugins/blur/blur.cpp
+@@ -15,6 +15,7 @@
+ #include "core/rendertarget.h"
+ #include "core/renderviewport.h"
+ #include "effect/effecthandler.h"
++#include "opengl/colorfilter.h"
+ #include "opengl/glplatform.h"
+ #include "scene/backgroundeffectitem.h"
+ #include "scene/decorationitem.h"
+@@ -59,9 +60,10 @@ namespace KWin
+ 
+ static const QByteArray s_blurAtomName = QByteArrayLiteral("_KDE_NET_WM_BLUR_BEHIND_REGION");
+ 
+-static QMatrix4x4 colorTransformMatrix(qreal saturation)
++static QMatrix4x4 colorTransformMatrix(qreal saturation, qreal contrast)
+ {
+     QMatrix4x4 saturationMatrix;
++    QMatrix4x4 contrastMatrix;
+ 
+     if (!qFuzzyCompare(saturation, 1.0)) {
+         const qreal rval = (1.0 - saturation) * 0.2126;
+@@ -74,7 +76,16 @@ static QMatrix4x4 colorTransformMatrix(qreal saturation)
+                                       0.0, 0.0, 0.0, 1.0);
+     }
+ 
+-    return saturationMatrix;
++    if (!qFuzzyCompare(contrast, 1.0)) {
++        const float transl = (1.0 - contrast) / 2.0;
++
++        contrastMatrix = QMatrix4x4(contrast, 0.0, 0.0, 0.0,
++                                    0.0, contrast, 0.0, 0.0,
++                                    0.0, 0.0, contrast, 0.0,
++                                    transl, transl, transl, 1.0);
++    }
++
++    return contrastMatrix * saturationMatrix;
+ }
+ 
+ BlurEffect::BlurEffect()
+@@ -143,10 +154,6 @@ std::optional<BlurEffect::Passes> &BlurEffect::loadShaders(RenderDevice *device)
+     }
+     passes->m_onscreenPass.mvpMatrixLocation = passes->m_onscreenPass.shader->uniformLocation("modelViewProjectionMatrix");
+     passes->m_onscreenPass.colorMatrixLocation = passes->m_onscreenPass.shader->uniformLocation("colorMatrix");
+-    passes->m_onscreenPass.colorFilterLocation = passes->m_onscreenPass.shader->uniformLocation("colorFilter");
+-    passes->m_onscreenPass.convertColorsLocation = passes->m_onscreenPass.shader->uniformLocation("convertColors");
+-    passes->m_onscreenPass.contrastLocation = passes->m_onscreenPass.shader->uniformLocation("contrast");
+-    passes->m_onscreenPass.brightnessLocation = passes->m_onscreenPass.shader->uniformLocation("brightness");
+     passes->m_onscreenPass.offsetLocation = passes->m_onscreenPass.shader->uniformLocation("offset");
+     passes->m_onscreenPass.halfpixelLocation = passes->m_onscreenPass.shader->uniformLocation("halfpixel");
+ 
+@@ -160,10 +167,6 @@ std::optional<BlurEffect::Passes> &BlurEffect::loadShaders(RenderDevice *device)
+     }
+     passes->m_roundedOnscreenPass.mvpMatrixLocation = passes->m_roundedOnscreenPass.shader->uniformLocation("modelViewProjectionMatrix");
+     passes->m_roundedOnscreenPass.colorMatrixLocation = passes->m_roundedOnscreenPass.shader->uniformLocation("colorMatrix");
+-    passes->m_roundedOnscreenPass.colorFilterLocation = passes->m_roundedOnscreenPass.shader->uniformLocation("colorFilter");
+-    passes->m_roundedOnscreenPass.convertColorsLocation = passes->m_roundedOnscreenPass.shader->uniformLocation("convertColors");
+-    passes->m_roundedOnscreenPass.contrastLocation = passes->m_roundedOnscreenPass.shader->uniformLocation("contrast");
+-    passes->m_roundedOnscreenPass.brightnessLocation = passes->m_roundedOnscreenPass.shader->uniformLocation("brightness");
+     passes->m_roundedOnscreenPass.offsetLocation = passes->m_roundedOnscreenPass.shader->uniformLocation("offset");
+     passes->m_roundedOnscreenPass.halfpixelLocation = passes->m_roundedOnscreenPass.shader->uniformLocation("halfpixel");
+     passes->m_roundedOnscreenPass.boxLocation = passes->m_roundedOnscreenPass.shader->uniformLocation("box");
+@@ -271,7 +274,7 @@ void BlurEffect::reconfigure(ReconfigureFlags flags)
+         .offset = std::trunc(blurStrengthValues[blurStrength].offset), // the strengths only have whole offsets
+     };
+     m_noiseStrength = BlurConfig::noiseStrength();
+-    m_parameters.colorMatrix = colorTransformMatrix(BlurConfig::saturation() / 100.0);
++    m_parameters.colorMatrix = colorTransformMatrix(BlurConfig::saturation() / 100.0, 1.0);
+     for (auto &[window, data] : m_windows) {
+         updateBlurItem(window, data);
+         data.render.clear();
+@@ -327,9 +330,7 @@ void BlurEffect::updateBlurRegion(EffectWindow *w)
+     if (const auto filter = w->window()->backgroundFilter()) {
+         parameters = BlurParameters{
+             .kawase = KawaseParameters::fromRadius(filter->blurRadius),
+-            .colorMatrix = colorTransformMatrix(filter->saturation),
+-            .contrast = float(filter->contrast),
+-            .brightness = float(filter->brightness),
++            .colorMatrix = filter->colors,
+         };
+     }
+ 
+@@ -589,21 +590,13 @@ GLTexture *BlurEffect::ensureNoiseTexture(Passes &passes)
+ }
+ 
+ template<typename Pass>
+-void BlurEffect::setColorUniforms(const Pass &pass, const BlurParameters &parameters, const RenderTarget &renderTarget) const
++void BlurEffect::setColorUniforms(const Pass &pass, const BlurEffectData &data, const RenderTarget &renderTarget) const
+ {
+-    pass.shader->setUniform(pass.colorMatrixLocation, parameters.colorMatrix);
+-
+-    const bool colorFilter = parameters.contrast != 1 || parameters.brightness != 1;
+-    pass.shader->setUniform(pass.colorFilterLocation, colorFilter);
+-    if (colorFilter) {
+-        const auto &color = renderTarget.colorDescription();
+-        const TransferFunction transferFunction = color->transferFunction();
+-        const bool isSdr = (transferFunction.type == TransferFunction::gamma22 || transferFunction.type == TransferFunction::sRGB)
+-            && qFuzzyCompare(transferFunction.maxLuminance, color->referenceLuminance());
+-        pass.shader->setUniform(pass.contrastLocation, parameters.contrast);
+-        pass.shader->setUniform(pass.brightnessLocation, parameters.brightness);
+-        pass.shader->setUniform(pass.convertColorsLocation, !isSdr);
+-        pass.shader->setColorspaceUniforms(color, color, RenderingIntent::RelativeColorimetric);
++    if (data.parameters) {
++        setColorFilterUniforms(pass.shader.get(), data.parameters->colorMatrix, renderTarget.colorDescription());
++    } else {
++        pass.shader->setUniform(pass.colorMatrixLocation, m_parameters.colorMatrix);
++        pass.shader->setUniform("convertColors", false);
+     }
+ }
+ 
+@@ -898,7 +891,7 @@ void BlurEffect::blur(const RenderTarget &renderTarget, const RenderViewport &vi
+         }
+ 
+         passes->m_roundedOnscreenPass.shader->setUniform(passes->m_roundedOnscreenPass.mvpMatrixLocation, projectionMatrix);
+-        setColorUniforms(passes->m_roundedOnscreenPass, parameters, renderTarget);
++        setColorUniforms(passes->m_roundedOnscreenPass, blurInfo, renderTarget);
+         passes->m_roundedOnscreenPass.shader->setUniform(passes->m_roundedOnscreenPass.halfpixelLocation, halfpixel);
+         passes->m_roundedOnscreenPass.shader->setUniform(passes->m_roundedOnscreenPass.offsetLocation, parameters.kawase.offset);
+         passes->m_roundedOnscreenPass.shader->setUniform(passes->m_roundedOnscreenPass.boxLocation, QVector4D(nativeBox.horizontalCenter(), nativeBox.verticalCenter(), nativeBox.width() * 0.5, nativeBox.height() * 0.5));
+@@ -928,7 +921,7 @@ void BlurEffect::blur(const RenderTarget &renderTarget, const RenderViewport &vi
+                                   0.5 / read->colorAttachment()->height());
+ 
+         passes->m_onscreenPass.shader->setUniform(passes->m_onscreenPass.mvpMatrixLocation, projectionMatrix);
+-        setColorUniforms(passes->m_onscreenPass, parameters, renderTarget);
++        setColorUniforms(passes->m_onscreenPass, blurInfo, renderTarget);
+         passes->m_onscreenPass.shader->setUniform(passes->m_onscreenPass.halfpixelLocation, halfpixel);
+         passes->m_onscreenPass.shader->setUniform(passes->m_onscreenPass.offsetLocation, parameters.kawase.offset);
+ 
+diff --git a/src/plugins/blur/blur.h b/src/plugins/blur/blur.h
+index 8e43683aa331cf616c68405c9b4235a5219fd67d..c6e09e791ef4ed8c997ebd4f8bcd362262dc7e18 100644
+--- a/src/plugins/blur/blur.h
++++ b/src/plugins/blur/blur.h
+@@ -39,8 +39,6 @@ struct BlurParameters
+ {
+     KawaseParameters kawase;
+     QMatrix4x4 colorMatrix;
+-    float contrast = 1;
+-    float brightness = 1;
+ 
+     bool operator==(const BlurParameters &other) const = default;
+ };
+@@ -121,10 +119,6 @@ private:
+             std::unique_ptr<GLShader> shader;
+             int mvpMatrixLocation;
+             int colorMatrixLocation;
+-            int colorFilterLocation;
+-            int convertColorsLocation;
+-            int contrastLocation;
+-            int brightnessLocation;
+             int offsetLocation;
+             int halfpixelLocation;
+         } m_onscreenPass;
+@@ -134,10 +128,6 @@ private:
+             std::unique_ptr<GLShader> shader;
+             int mvpMatrixLocation;
+             int colorMatrixLocation;
+-            int colorFilterLocation;
+-            int convertColorsLocation;
+-            int contrastLocation;
+-            int brightnessLocation;
+             int offsetLocation;
+             int halfpixelLocation;
+             int boxLocation;
+@@ -175,7 +165,7 @@ private:
+ 
+     GLTexture *ensureNoiseTexture(Passes &passes);
+     template<typename Pass>
+-    void setColorUniforms(const Pass &pass, const BlurParameters &parameters, const RenderTarget &renderTarget) const;
++    void setColorUniforms(const Pass &pass, const BlurEffectData &data, const RenderTarget &renderTarget) const;
+     std::optional<Passes> &loadShaders(RenderDevice *device);
+ 
+     std::unordered_map<RenderDevice *, std::optional<Passes>> m_passes;
+diff --git a/src/plugins/blur/blur.qrc b/src/plugins/blur/blur.qrc
+index 82d610f48e0f9e844cf26d9661eddc10be8e3916..3f74f1d7a84deadd0f586ed12a539384317c6b4a 100644
+--- a/src/plugins/blur/blur.qrc
++++ b/src/plugins/blur/blur.qrc
+@@ -8,7 +8,4 @@
+   <file>shaders/upsample.frag</file>
+   <file>shaders/vertex.vert</file>
+ </qresource>
+-<qresource prefix="/opengl/">
+-  <file alias="colorfilter.glsl">shaders/colorfilter.glsl</file>
+-</qresource>
+ </RCC>
+diff --git a/src/plugins/blur/shaders/colorfilter.glsl b/src/plugins/blur/shaders/colorfilter.glsl
+deleted file mode 100644
+index 86a579a480d343ae2ef33c5b948dc60eedb4fd5a..0000000000000000000000000000000000000000
+--- a/src/plugins/blur/shaders/colorfilter.glsl
++++ /dev/null
+@@ -1,29 +0,0 @@
+-#include "colormanagement.glsl"
+-
+-uniform mat4 colorMatrix; // for the saturation
+-uniform bool colorFilter; // whether there is a contrast or brightness
+-uniform bool convertColors; // whether the color space is anything else than gamma 2.2
+-uniform float contrast;
+-uniform float brightness;
+-
+-// Applies the filters saturate(), contrast() and brightness() of CSS
+-vec4 applyColorFilter(vec4 color)
+-{
+-    if (!colorFilter) {
+-        return color * colorMatrix;
+-    }
+-
+-    // Like the filters of CSS, this works with encoded values, and 1 is the reference white.
+-    if (convertColors) {
+-        color = encodingToNits(color, destinationNamedTransferFunction, destinationTransferFunctionParams.x, destinationTransferFunctionParams.y);
+-        color = nitsToEncoding(color, gamma22_EOTF, 0.0, destinationReferenceLuminance);
+-    }
+-    color.rgb = clamp((color * colorMatrix).rgb, vec3(0.0), vec3(1.0));
+-    color.rgb = clamp((color.rgb - vec3(0.5)) * contrast + vec3(0.5), vec3(0.0), vec3(1.0));
+-    color.rgb = clamp(color.rgb * brightness, vec3(0.0), vec3(1.0));
+-    if (convertColors) {
+-        color = encodingToNits(color, gamma22_EOTF, 0.0, destinationReferenceLuminance);
+-        color = nitsToDestinationEncoding(color);
+-    }
+-    return color;
+-}
+diff --git a/src/plugins/blur/shaders/onscreen.frag b/src/plugins/blur/shaders/onscreen.frag
+index d39eafcbc052d321d1c54f74f1ee5d8cc9bd4055..d73dafee852de0384829409d7f543d8aad62b790 100644
+--- a/src/plugins/blur/shaders/onscreen.frag
++++ b/src/plugins/blur/shaders/onscreen.frag
+@@ -21,5 +21,5 @@ void main(void)
+     sum += texture(texUnit, uv + vec2(0.0, -halfpixel.y * 2.0) * offset);
+     sum += texture(texUnit, uv + vec2(-halfpixel.x, -halfpixel.y) * offset) * 2.0;
+ 
+-    fragColor = applyColorFilter(sum / 12.0);
++    fragColor = applyColorFilter(sum / 12.0, 1.0);
+ }
+diff --git a/src/plugins/blur/shaders/onscreen_rounded.frag b/src/plugins/blur/shaders/onscreen_rounded.frag
+index 4ba89e24ee045866ee535cf62bb692d2e20b7716..35306e8e8eb3404e439b4b387e28ed44e0d58ee8 100644
+--- a/src/plugins/blur/shaders/onscreen_rounded.frag
++++ b/src/plugins/blur/shaders/onscreen_rounded.frag
+@@ -26,7 +26,7 @@ void main(void)
+     sum += texture(texUnit, uv + vec2(0.0, -halfpixel.y * 2.0) * offset);
+     sum += texture(texUnit, uv + vec2(-halfpixel.x, -halfpixel.y) * offset) * 2.0;
+ 
+-    fragColor = applyColorFilter(sum / 12.0) * opacity;
++    fragColor = applyColorFilter(sum / 12.0, 1.0) * opacity;
+ 
+     float f = sdfRoundedBox(vertex, box.xy, box.zw, cornerRadius);
+     float df = fwidth(f);
+diff --git a/src/plugins/focusveil/focusveil.cpp b/src/plugins/focusveil/focusveil.cpp
+index 5de858bebdae9089c9a3ee8fa47c83953c137ed6..9d11c5d4575bce151a15ba070ca0fd6a7410662b 100644
+--- a/src/plugins/focusveil/focusveil.cpp
++++ b/src/plugins/focusveil/focusveil.cpp
+@@ -11,14 +11,11 @@
+ #include "core/renderviewport.h"
+ #include "effect/effecthandler.h"
+ #include "effect/effectwindow.h"
++#include "opengl/colorfilter.h"
+ #include "opengl/eglcontext.h"
+ #include "scene/backgroundeffectitem.h"
+-#include "scene/imageitem.h"
+-#include "scene/itemrenderer.h"
+ #include "scene/scene.h"
+-#include "scene/surfaceitem.h"
+ #include "scene/windowitem.h"
+-#include "scene/workspacescene.h"
+ #include "window.h"
+ 
+ #include <QLoggingCategory>
+@@ -69,7 +66,7 @@ static constexpr int s_aboveWindowZ = std::numeric_limits<int>::max() / 2;
+  */
+ static float blurVariance(const SurfaceVeil &veil, qreal scale)
+ {
+-    const qreal radius = std::min(veil.blurRadius, maxBlurRadius) * scale;
++    const qreal radius = std::min(veil.filter.blurRadius, maxBlurRadius) * scale;
+     return radius * radius;
+ }
+ 
+@@ -121,62 +118,6 @@ static RegionF veilRegion(EffectWindow *window, const RectF &box, qreal reach)
+     return ret;
+ }
+ 
+-/**
+- * Returns the sum of the positions of the @a item and its parents, up to the @a ancestor. The scene rounds
+- * every one of them to whole pixels.
+- */
+-static QPointF devicePosition(const Item *item, const Item *ancestor, qreal scale)
+-{
+-    QPointF ret;
+-    for (; item && item != ancestor; item = item->parentItem()) {
+-        ret += QPointF(std::round(item->position().x() * scale), std::round(item->position().y() * scale));
+-    }
+-    return ret;
+-}
+-
+-/**
+- * The OriginPictureItem is the picture of the item that a window was opened from. It isn't a part of the
+- * scene, but it's painted like the surface that the picture is on, with the same pixels.
+- */
+-class OriginPictureItem : public ImageItem
+-{
+-public:
+-    using ImageItem::releaseResources;
+-
+-    void setPicture(const OriginPicture &picture)
+-    {
+-        m_position = picture.rect.topLeft();
+-        setImage(picture.image);
+-        setSize(picture.rect.size());
+-        setColorDescription(picture.colorDescription);
+-        setRenderingIntent(picture.renderingIntent);
+-    }
+-
+-    /**
+-     * Has to be called before it's painted. Returns where that is, in the device pixels of the scene.
+-     */
+-    RectF moveTo(const WindowItem *window, const WindowPaintData &data, qreal scale)
+-    {
+-        const SurfaceItem *surface = window->surfaceItem();
+-        const QPointF windowPosition = devicePosition(window, nullptr, scale);
+-        const QPointF inWindow = devicePosition(surface, window, scale) + QPointF(std::round(m_position.x() * scale), std::round(m_position.y() * scale));
+-        // The paint data is applied in between
+-        setPosition(windowPosition / scale);
+-        setTransform(QTransform::fromTranslate(inWindow.x() / scale, inWindow.y() / scale));
+-
+-        qreal opacity = 1;
+-        for (const Item *item = surface; item; item = item->parentItem()) {
+-            opacity *= item->opacity();
+-        }
+-        setOpacity(opacity);
+-
+-        return RectF(data.toMatrix(scale).mapRect(QRectF(inWindow, size() * scale)).translated(windowPosition));
+-    }
+-
+-private:
+-    QPointF m_position;
+-};
+-
+ FocusVeilEffect::FocusVeilEffect()
+ {
+     m_updateTimer.setSingleShot(true);
+@@ -197,11 +138,6 @@ FocusVeilEffect::FocusVeilEffect()
+     connect(effects, &EffectsHandler::viewRemoved, this, &FocusVeilEffect::viewRemoved);
+     connect(GpuManager::self(), &GpuManager::renderDeviceRemoved, this, [this](RenderDevice *device) {
+         m_shaders.erase(device);
+-        for (const auto &veil : m_veils) {
+-            if (veil->originPicture) {
+-                veil->originPicture->releaseResources(device);
+-            }
+-        }
+     });
+ 
+     const auto stackingOrder = effects->stackingOrder();
+@@ -394,18 +330,6 @@ void FocusVeilEffect::updateVeil(Veil *veil, const VeilSource &source)
+     });
+     setLayers(veil, std::move(layers));
+     BackgroundEffectItem *item = veil->layers.front().item.get();
+-    const auto picture = std::ranges::find_if(source.items, [](const VeilSource::Item &item) {
+-        return item.picture.has_value();
+-    });
+-    if (picture == source.items.end()) {
+-        veil->originPicture.reset();
+-    } else {
+-        if (!veil->originPicture) {
+-            veil->originPicture = std::make_unique<OriginPictureItem>();
+-        }
+-        veil->originPicture->setPicture(*picture->picture);
+-    }
+-
+     if (previous.items.size() == source.items.size()) {
+         // Most of the time it's only one of the items, for example while the pointer is moved over it
+         for (int i = 0; i < source.items.size(); ++i) {
+@@ -413,9 +337,8 @@ void FocusVeilEffect::updateVeil(Veil *veil, const VeilSource &source)
+                 continue;
+             }
+             for (const VeilSource::Item &changed : {previous.items[i], source.items[i]}) {
+-                const RectF rect = changed.picture ? changed.picture->rect.translated(changed.window->window()->mapFromLocal(QPointF(0, 0))) : changed.shape.rect;
+                 const qreal radius = veil->sampleRadius;
+-                item->scheduleRepaint(rect.adjusted(-radius, -radius, radius, radius).translated(-source.anchor->frameGeometry().topLeft()));
++                item->scheduleRepaint(changed.shape.rect.adjusted(-radius, -radius, radius, radius).translated(-source.anchor->frameGeometry().topLeft()));
+             }
+         }
+         previous.items = source.items;
+@@ -690,109 +613,56 @@ static void bindTexture(GLShader *shader, const char *sampler, int unit, GLTextu
+ }
+ 
+ /**
+- * Paints everything that stays on top of the veil the way that the scene has painted it. The veil needs that
+- * to tell it from what's behind it. Returns nothing if there isn't anything within the @a bounds.
++ * Paints the shapes of everything that stays on top of the veil. Returns @c false if there isn't anything.
+  */
+-std::optional<FocusVeilEffect::PaintedPicture> FocusVeilEffect::paintPicture(const RenderTarget &renderTarget, const RenderViewport &viewport, const Rect &bounds, const Veil *veil, const Layer &layer, VeilRenderData &data)
++bool FocusVeilEffect::paintMask(const RenderViewport &viewport, const Veil *veil, const Layer &layer, ViewRenderData &data)
+ {
+-    const qreal scale = viewport.scale();
+-    const auto toView = [&](EffectWindow *window, const SurfaceShape &shape) {
+-        const SurfaceShape painted = paintedShape(window, shape);
+-        return SurfaceShape{
+-            // the scene paints windows at whole pixels
+-            .rect = RectF(viewport.mapToDeviceCoordinates(painted.rect).translated(-viewport.renderOffset()).rounded()),
+-            .cornerRadius = painted.cornerRadius.scaled(scale),
+-        };
+-    };
+-
+     const auto stackingOrder = effects->stackingOrder();
+     const auto below = stackingOrder.first(stackingOrder.indexOf(layer.neighbor) + (layer.isAboveNeighbor ? 1 : 0));
+-    RectF contents;
+-    for (const VeilSource::Item &item : veil->source.items) {
+-        if (!below.contains(item.window)) {
+-            continue;
+-        }
+-        if (item.picture) {
+-            contents |= veil->originPicture->moveTo(item.window->windowItem(), lastPaintData(item.window), scale).translated(-viewport.scaledRenderRect().topLeft());
+-        } else {
+-            contents |= toView(item.window, item.shape).rect;
+-        }
++    const bool hasItems = std::ranges::any_of(veil->source.items, [&below](const VeilSource::Item &item) {
++        return below.contains(item.window);
++    });
++    const QSize size = viewport.deviceSize();
++    if (!hasItems || !data.mask.ensure(size, GL_R8)) {
++        return false;
+     }
+-    PaintedPicture ret;
+-    ret.contents = contents.roundedOut() & bounds;
+-    if (ret.contents.isEmpty()) {
+-        return std::nullopt;
+-    }
+-    // One texel of the half resolution can reach that far beyond it, see downscale.frag
+-    const int margin = 4;
+-    ret.rect = ret.contents.adjusted(-margin, -margin, margin, margin) & Rect(QPoint(0, 0), viewport.deviceSize());
+ 
+-    if (!data.picture.ensure(ret.rect.size(), GL_RGBA16F) || !data.pictureBackground.ensure(ret.rect.size(), renderTarget.texture()->internalFormat())) {
+-        return std::nullopt;
+-    }
+-    // The veil is painted onto what it needs, so that has to be copied first
+-    const RenderViewport deviceViewport(RectF(QPointF(0, 0), viewport.deviceSize()), 1.0, renderTarget, viewport.renderOffset());
+-    data.pictureBackground.framebuffer->blitFromRenderTarget(renderTarget, deviceViewport, ret.rect, Rect(QPoint(0, 0), ret.rect.size()));
+-
+-    const RenderTarget pictureTarget(data.picture.framebuffer.get(), renderTarget.colorDescription());
+-    const RenderViewport pictureViewport(RectF(ret.rect.translated(viewport.scaledRenderRect().topLeft())).scaled(1 / scale), scale, pictureTarget, QPoint(0, 0));
+-    const auto paintShape = [&](const SurfaceShape &shape, ShaderTrait trait, GLenum sourceFactor) {
+-        const RectF rect = shape.rect.translated(-QPointF(ret.rect.topLeft()));
+-        // The rounded corners are antialiased with the derivative of the distance, which is twice as large at a
+-        // corner without a radius: its pixels would be cut. A rectangle in whole pixels doesn't need that at all.
+-        const bool isRounded = !shape.cornerRadius.isNull();
+-        ShaderBinder binder(isRounded ? trait | ShaderTrait::RoundedCorners : trait);
+-        GLShader *shader = binder.shader();
+-        QMatrix4x4 matrix;
+-        matrix.ortho(QRectF(QPointF(0, 0), ret.rect.size()));
+-        shader->setUniform(GLShader::Mat4Uniform::ModelViewProjectionMatrix, matrix);
+-        if (isRounded) {
+-            shader->setUniform(GLShader::Vec4Uniform::Box, QVector4D(rect.horizontalCenter(), rect.verticalCenter(), rect.width() / 2, rect.height() / 2));
+-            shader->setUniform(GLShader::Vec4Uniform::CornerRadius, shape.cornerRadius.toVector());
+-        }
+-        shader->setUniform(GLShader::ColorUniform::Color, QColor(Qt::black));
+-        const bool wasScissored = glIsEnabled(GL_SCISSOR_TEST);
+-        GLint scissor[4];
+-        glGetIntegerv(GL_SCISSOR_BOX, scissor);
+-        if (!isRounded) {
+-            const Rect pixels = rect.rounded() & Rect(QPoint(0, 0), ret.rect.size());
+-            glEnable(GL_SCISSOR_TEST);
+-            glScissor(pixels.x(), ret.rect.height() - pixels.y() - pixels.height(), pixels.width(), pixels.height());
+-        }
+-        glEnable(GL_BLEND);
+-        glBlendFunc(sourceFactor, GL_ONE_MINUS_SRC_ALPHA);
+-        data.pictureBackground.texture->render(ret.rect.size());
+-        glDisable(GL_BLEND);
+-        if (!isRounded) {
+-            glScissor(scissor[0], scissor[1], scissor[2], scissor[3]);
+-            if (!wasScissored) {
+-                glDisable(GL_SCISSOR_TEST);
+-            }
+-        }
++    ShaderBinder binder(ShaderTrait::UniformColor | ShaderTrait::RoundedCorners);
++    GLShader *shader = binder.shader();
++    QMatrix4x4 matrix;
++    matrix.ortho(QRectF(QPointF(0, 0), size));
++    shader->setUniform(GLShader::Mat4Uniform::ModelViewProjectionMatrix, matrix);
++    const auto paintShape = [&](EffectWindow *window, const SurfaceShape &shape, Qt::GlobalColor color) {
++        const SurfaceShape painted = paintedShape(window, shape);
++        // the scene paints windows at whole pixels
++        const Rect rect = viewport.mapToDeviceCoordinates(painted.rect).translated(-viewport.renderOffset()).rounded();
++        const RectF box(rect);
++        shader->setUniform(GLShader::Vec4Uniform::Box, QVector4D(box.horizontalCenter(), box.verticalCenter(), box.width() / 2, box.height() / 2));
++        shader->setUniform(GLShader::Vec4Uniform::CornerRadius, painted.cornerRadius.scaled(viewport.scale()).toVector());
++        shader->setUniform(GLShader::ColorUniform::Color, QColor(color));
++        data.mask.texture->render(rect & Rect(QPoint(0, 0), size), size);
+     };
+ 
+-    GLFramebuffer::pushFramebuffer(data.picture.framebuffer.get());
++    GLFramebuffer::pushFramebuffer(data.mask.framebuffer.get());
+     glClearColor(0, 0, 0, 0);
+     glClear(GL_COLOR_BUFFER_BIT);
++    glEnable(GL_BLEND);
++    glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+     for (EffectWindow *window : below) {
+         if (!window->windowItem()->isVisible()) {
+             continue;
+         }
+         // It covers what is below it
+-        paintShape(toView(window, windowOutline(window)), ShaderTrait::UniformColor, GL_ZERO);
++        paintShape(window, windowOutline(window), Qt::black);
+         for (const VeilSource::Item &item : veil->source.items) {
+-            if (item.window != window) {
+-                continue;
+-            }
+-            if (item.picture) {
+-                std::ignore = effects->scene()->renderer(m_currentView->renderDevice())->renderItem(pictureTarget, pictureViewport, veil->originPicture.get(), 0, Region::infinite(), lastPaintData(window), {}, {});
+-            } else {
+-                paintShape(toView(window, item.shape), ShaderTrait::MapTexture, GL_ONE);
++            if (item.window == window) {
++                paintShape(window, item.shape, Qt::white);
+             }
+         }
+     }
++    glDisable(GL_BLEND);
+     GLFramebuffer::popFramebuffer();
+-    return ret;
++    return true;
+ }
+ 
+ void FocusVeilEffect::paintVeil(const RenderTarget &renderTarget, const RenderViewport &viewport, const Veil *veil, Layer *layer, const Region &deviceRegion)
+@@ -846,14 +716,22 @@ void FocusVeilEffect::paintVeil(const RenderTarget &renderTarget, const RenderVi
+         viewData.context = EglContext::currentContext()->shared_from_this();
+     }
+ 
++    const bool wasBlending = glIsEnabled(GL_BLEND);
++    glDisable(GL_BLEND);
++    const bool hasMask = paintMask(viewport, veil, *layer, viewData);
++
+     const float variance = blurVariance(veil->source.veil, viewport.scale());
+-    // Where the item is that the window was opened from, and at the edge of a clip, the texels only have a
+-    // part of the weight
+-    const GLenum format = clip || !veil->source.items.isEmpty() ? GL_RGBA16F : renderTarget.texture()->internalFormat();
++    // Next to what stays on top of the veil, and at the edge of a clip, the texels only have a part of the weight
++    const GLenum targetFormat = renderTarget.texture()->internalFormat();
++    const GLenum format = clip || hasMask ? GL_RGBA16F : targetFormat;
+     ViewRenderData::Blur &blurData = viewData.blurs[format];
+     const Rect halfRect(0, 0, (viewRect.width() + 1) / 2, (viewRect.height() + 1) / 2);
+     bool backgroundLost = false;
+-    if (!veilData.background.ensure(halfRect.size(), format, &backgroundLost) || !blurData.horizontal.ensure(halfRect.size(), format) || !blurData.blurred.ensure(halfRect.size(), format)) {
++    if (!veilData.background.ensure(halfRect.size(), format, &backgroundLost) || !blurData.horizontal.ensure(halfRect.size(), format) || !blurData.blurred.ensure(halfRect.size(), format)
++        || !viewData.original.ensure(viewRect.size(), targetFormat)) {
++        if (wasBlending) {
++            glEnable(GL_BLEND);
++        }
+         return;
+     }
+ 
+@@ -862,11 +740,9 @@ void FocusVeilEffect::paintVeil(const RenderTarget &renderTarget, const RenderVi
+         layer->item->scheduleRepaint(m_currentView, RegionF(layer->item->boundingRect()));
+     }
+ 
+-    const bool wasBlending = glIsEnabled(GL_BLEND);
+-    glDisable(GL_BLEND);
+-
++    // The veil is painted onto what it needs, so that has to be copied first
+     const RenderViewport deviceViewport(RectF(viewRect), 1.0, renderTarget, viewport.renderOffset());
+-    const std::optional<PaintedPicture> picture = paintPicture(renderTarget, viewport, toView(veiled.boundingRect()).roundedOut(), veil, *layer, veilData);
++    viewData.original.framebuffer->blitFromRenderTarget(renderTarget, deviceViewport, viewRect, viewRect, region);
+ 
+     QList<GLVertex2D> vertices;
+     struct DrawCall
+@@ -913,13 +789,6 @@ void FocusVeilEffect::paintVeil(const RenderTarget &renderTarget, const RenderVi
+         return matrix.map(position * 2) / 2 + QPointF(0.5, 0.5);
+     };
+ 
+-    // the position in the textures of the picture, which start at the bottom
+-    const Rect pictureRect = picture ? picture->rect : Rect();
+-    const auto picturePosition = [&](const QPointF &position) {
+-        const QPointF inPicture = position * 2 - pictureRect.topLeft();
+-        return QPointF(inPicture.x() / pictureRect.width(), 1.0 - inPicture.y() / pictureRect.height());
+-    };
+-
+     // What hasn't been painted now may already have a veil, so the texels that would need such pixels
+     // keep their contents. What has changed is further away, see sampleRadius.
+     const int radius = blurReach(variance);
+@@ -927,18 +796,14 @@ void FocusVeilEffect::paintVeil(const RenderTarget &renderTarget, const RenderVi
+     // Nothing outside of the clip has a veil from this layer, or any weight.
+     const Region unpainted = Region(clip ? clip->rect.rounded() & viewRect : viewRect) - painted;
+     const Region unpaintedRegion = halfResolutionRegion(grownRegion(unpainted, 2, 2) & viewRect);
+-    const Region downscaleRegion = (neededRegion - unpaintedRegion) & halfRect;
+-    const Region pictureRegion = halfResolutionRegion(grownRegion(picture ? picture->contents : Rect(), 1, 1) & viewRect);
+-    const DrawCall downscaleCall = addRegion(downscaleRegion - pictureRegion, backgroundPosition);
+-    const DrawCall pictureDownscaleCall = addRegion(downscaleRegion & pictureRegion, picturePosition);
++    const DrawCall downscaleCall = addRegion((neededRegion - unpaintedRegion) & halfRect, backgroundPosition);
+ 
+     // The upscaling needs two texels on each side, and the vertical blur samples the horizontal one
+     const Region verticalRegion = halfResolutionRegion(grownRegion(region, 4, 4) & viewRect) & halfRect;
+     const Region horizontalRegion = grownRegion(verticalRegion, 0, radius) & halfRect;
+     const DrawCall horizontalCall = addRegion(horizontalRegion, halfBoxPosition);
+     const DrawCall verticalCall = addRegion(verticalRegion, halfBoxPosition);
+-    const DrawCall paintCall = addRegion(region - pictureRect, boxPosition);
+-    const DrawCall picturePaintCall = addRegion(region & pictureRect, boxPosition);
++    const DrawCall paintCall = addRegion(region, boxPosition);
+ 
+     GLVertexBuffer *vbo = GLVertexBuffer::streamingBuffer();
+     vbo->reset();
+@@ -963,7 +828,12 @@ void FocusVeilEffect::paintVeil(const RenderTarget &renderTarget, const RenderVi
+         return matrix;
+     };
+ 
+-    const auto setClipUniforms = [&](GLShader *shader) {
++    const auto setMaskUniforms = [&](GLShader *shader) {
++        shader->setUniform("viewSize", QVector2D(viewRect.width(), viewRect.height()));
++        shader->setUniform("masked", hasMask);
++        if (hasMask) {
++            bindTexture(shader, "mask", 1, viewData.mask.texture.get());
++        }
+         shader->setUniform("clipped", clip.has_value());
+         if (clip) {
+             shader->setUniform("clipBox", QVector4D(clip->rect.horizontalCenter(), clip->rect.verticalCenter(), clip->rect.width() / 2, clip->rect.height() / 2));
+@@ -979,19 +849,11 @@ void FocusVeilEffect::paintVeil(const RenderTarget &renderTarget, const RenderVi
+         ShaderBinder binder(shader);
+         shader->setUniform("modelViewProjectionMatrix", projectionMatrix(halfRect));
+         shader->setUniform("pixel", QVector2D(backgroundPosition(QPointF(0.5, 0.5)) - backgroundPosition(QPointF(0, 0))));
+-        setClipUniforms(shader);
+-        shader->setUniform("hasPicture", false);
++        setMaskUniforms(shader);
+         bindTexture(shader, "texUnit", 0, texture);
+ 
+         GLFramebuffer::pushFramebuffer(veilData.background.framebuffer.get());
+         vbo->draw(GL_TRIANGLES, downscaleCall.first, downscaleCall.count);
+-        if (picture) {
+-            shader->setUniform("pixel", QVector2D(1.0 / pictureRect.width(), -1.0 / pictureRect.height()));
+-            shader->setUniform("hasPicture", true);
+-            bindTexture(shader, "picture", 1, veilData.picture.texture.get());
+-            bindTexture(shader, "texUnit", 0, veilData.pictureBackground.texture.get());
+-            vbo->draw(GL_TRIANGLES, pictureDownscaleCall.first, pictureDownscaleCall.count);
+-        }
+         GLFramebuffer::popFramebuffer();
+ 
+         texture->setFilter(filter);
+@@ -1028,26 +890,16 @@ void FocusVeilEffect::paintVeil(const RenderTarget &renderTarget, const RenderVi
+         ShaderBinder binder(shader);
+         shader->setUniform("modelViewProjectionMatrix", deviceViewport.projectionMatrix());
+         setVeilUniforms(shader, 1);
+-        shader->setUniform("saturation", float(veil->source.veil.saturation));
++        setColorFilterUniforms(shader, veil->source.veil.filter.colors, renderTarget.colorDescription());
+         shader->setUniform("strength", float(strength));
+-        setClipUniforms(shader);
+-
++        setMaskUniforms(shader);
+         shader->setUniform("halfSize", halfSize);
+-
+-        shader->setUniform("hasPicture", false);
++        bindTexture(shader, "original", 2, viewData.original.texture.get());
+         bindTexture(shader, "blurred", 0, blurData.blurred.texture.get());
+ 
+         glEnable(GL_BLEND);
+         glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+         vbo->draw(GL_TRIANGLES, paintCall.first, paintCall.count);
+-        if (picture) {
+-            shader->setUniform("hasPicture", true);
+-            shader->setUniform("pictureRect", QVector4D(pictureRect.x(), pictureRect.y(), pictureRect.width(), pictureRect.height()));
+-            bindTexture(shader, "picture", 2, veilData.picture.texture.get());
+-            bindTexture(shader, "pictureBackground", 1, veilData.pictureBackground.texture.get());
+-            glActiveTexture(GL_TEXTURE0);
+-            vbo->draw(GL_TRIANGLES, picturePaintCall.first, picturePaintCall.count);
+-        }
+     }
+ 
+     if (!wasBlending) {
+diff --git a/src/plugins/focusveil/focusveil.h b/src/plugins/focusveil/focusveil.h
+index bd3bbe4f1d46057de401b3d3f94bda24e34b6476..8dbd4b0bcb966151224cbe9c2d6e19bf375a9998 100644
+--- a/src/plugins/focusveil/focusveil.h
++++ b/src/plugins/focusveil/focusveil.h
+@@ -21,11 +21,10 @@ namespace KWin
+ {
+ 
+ class BackgroundEffectItem;
+-class OriginPictureItem;
+ 
+ /**
+- * The FocusVeilEffect blurs and desaturates what's around windows that ask for it, see Window::veil().
+- * The effect falls off with the distance.
++ * The FocusVeilEffect applies the filter of Window::veil() to what's around the windows that ask for
++ * it. It falls off with the distance.
+  *
+  * A veil is painted right below its anchor window, over everything that has already been painted at
+  * that point. When it fades out, the windows that it has covered may already be above others that it
+@@ -64,17 +63,6 @@ private:
+         bool ensure(const QSize &size, GLenum format, bool *changed = nullptr);
+     };
+ 
+-    /**
+-     * Where the picture is that has been painted, in the device pixels of the view.
+-     */
+-    struct PaintedPicture
+-    {
+-        /// Everything that isn't transparent is in there.
+-        Rect contents;
+-        /// This is what the texture covers.
+-        Rect rect;
+-    };
+-
+     struct VeilRenderData
+     {
+         ~VeilRenderData();
+@@ -83,11 +71,6 @@ private:
+         /// What's below the veil, in half of the resolution. It's kept, as only the parts that have
+         /// changed are painted again.
+         OffscreenTexture background;
+-
+-        /// What stays on top of the veil, and everything that is on the screen there before the veil
+-        /// is painted.
+-        OffscreenTexture picture;
+-        OffscreenTexture pictureBackground;
+     };
+ 
+     struct ViewRenderData
+@@ -102,6 +85,10 @@ private:
+             OffscreenTexture blurred;
+         };
+         std::unordered_map<GLenum, Blur> blurs;
++        /// What's on the screen before the veil is painted.
++        OffscreenTexture original;
++        /// How much of every pixel belongs to something that stays on top of the veil.
++        OffscreenTexture mask;
+ 
+         /// What the other effects have done to the windows when they were painted the last time.
+         std::unordered_map<EffectWindow *, std::optional<WindowPaintData>> paintData;
+@@ -130,8 +117,6 @@ private:
+         /// The window that asks for the veil, or @c nullptr if it doesn't exist any more.
+         EffectWindow *window = nullptr;
+         VeilSource source;
+-        /// The picture of the item that the window was opened from, if there is one.
+-        std::unique_ptr<OriginPictureItem> originPicture;
+         /// Where the shape of the source is painted at the moment.
+         SurfaceShape shape;
+         /// The windows that were below the veil in the last frame in which its window was in focus.
+@@ -168,7 +153,7 @@ private:
+ 
+     WindowPaintData lastPaintData(EffectWindow *window) const;
+     SurfaceShape paintedShape(EffectWindow *window, const SurfaceShape &shape) const;
+-    std::optional<PaintedPicture> paintPicture(const RenderTarget &renderTarget, const RenderViewport &viewport, const Rect &bounds, const Veil *veil, const Layer &layer, VeilRenderData &data);
++    bool paintMask(const RenderViewport &viewport, const Veil *veil, const Layer &layer, ViewRenderData &data);
+     Shaders *ensureShaders(RenderDevice *device);
+     void paintVeil(const RenderTarget &renderTarget, const RenderViewport &viewport, const Veil *veil, Layer *layer, const Region &deviceRegion);
+ 
+diff --git a/src/plugins/focusveil/shaders/downscale.frag b/src/plugins/focusveil/shaders/downscale.frag
+index 3049c2604e54bc496d604290ad374e581fdc3071..0134e9387c0bd2beb67119c81596b57c329c23c3 100644
+--- a/src/plugins/focusveil/shaders/downscale.frag
++++ b/src/plugins/focusveil/shaders/downscale.frag
+@@ -9,8 +9,9 @@ uniform bool clipped;
+ uniform vec4 clipBox; // center and half of the size, in pixels
+ uniform vec4 clipRadius;
+ 
+-uniform bool hasPicture;
+-uniform sampler2D picture; // of what stays on top of the veil
++uniform bool masked;
++uniform sampler2D mask; // is 1 where something stays on top of the veil
++uniform vec2 viewSize; // of the mask, in pixels
+ 
+ in vec2 localPosition;
+ in vec2 pixelPosition; // in the texels of the smaller texture
+@@ -23,15 +24,14 @@ vec4 samplePixels(vec2 offset)
+     vec2 margin = 0.5 * abs(pixel);
+     vec2 position = clamp(localPosition + offset * pixel, margin, 1.0 - margin);
+     vec4 color = vec4(texture(texUnit, position).rgb, 1.0);
+-    if (hasPicture) {
+-        // What's behind it, with the weight that it has. An opaque item hides it entirely.
+-        vec4 item = texture(picture, position);
+-        color.a = 1.0 - item.a;
+-        color.rgb = clamp(color.rgb - item.rgb, 0.0, color.a);
++    vec2 viewPosition = pixelPosition * 2.0 + offset;
++    if (masked) {
++        // What is in there must not reach into the pixels next to it
++        color *= step(texture(mask, vec2(viewPosition.x, viewSize.y - viewPosition.y) / viewSize).r, 0.0);
+     }
+     if (clipped) {
+         // It must not reach into the pixels on the other side of the edge either
+-        color *= step(sdfRoundedBox(pixelPosition * 2.0 + offset, clipBox.xy, clipBox.zw, clipRadius), -0.5);
++        color *= step(sdfRoundedBox(viewPosition, clipBox.xy, clipBox.zw, clipRadius), -0.5);
+     }
+     return color;
+ }
+diff --git a/src/plugins/focusveil/shaders/veil.frag b/src/plugins/focusveil/shaders/veil.frag
+index a446cb0563bdf47ba4f42d88a45e3a1c723b9ad8..0cdb7cd324786b512dbeb082d8d5bd8ff83ad08c 100644
+--- a/src/plugins/focusveil/shaders/veil.frag
++++ b/src/plugins/focusveil/shaders/veil.frag
+@@ -1,16 +1,16 @@
+ #version 140
+ 
++#include "colorfilter.glsl"
+ #include "focusveil.glsl"
+ 
+ uniform sampler2D blurred; // has half of the resolution
+ uniform vec2 halfSize;
+-uniform float saturation; // next to the box
++uniform sampler2D original; // what is on the screen
++uniform vec2 viewSize;
+ uniform float strength; // the opacity of the veil
+ 
+-uniform bool hasPicture;
+-uniform sampler2D picture; // of what stays on top of the veil
+-uniform sampler2D pictureBackground; // everything that is already on the screen there
+-uniform vec4 pictureRect; // position and size, in pixels
++uniform bool masked;
++uniform sampler2D mask; // is 1 where something stays on top of the veil
+ 
+ uniform bool clipped;
+ uniform vec4 clipBox; // center and half of the size, in pixels
+@@ -47,30 +47,23 @@ vec4 upscaled()
+ void main(void)
+ {
+     float amount = amountAt(localPosition);
+-    // Scaling the background down and up blurs it already, a weaker blur is a mix with the original
+-    float opacity = min(amount * variance / scaleVariance, 1.0) * strength;
++    float opacity = strength;
++    vec2 viewPosition = vec2(pixelPosition.x, viewSize.y - pixelPosition.y) / viewSize;
++    if (masked) {
++        opacity *= 1.0 - texture(mask, viewPosition).r;
++    }
+     if (clipped) {
+         opacity *= clamp(0.5 - sdfRoundedBox(pixelPosition, clipBox.xy, clipBox.zw, clipRadius), 0.0, 1.0);
+     }
+ 
+-    if (opacity <= 0.0) {
++    if (amount <= 0.0 || opacity <= 0.0) {
+         discard;
+     }
+ 
+-    vec4 color = upscaled();
+-    // There may be no background at all in the middle of an opaque item
+-    color.rgb /= max(color.a, 0.001);
+-    float luminance = dot(color.rgb, vec3(0.2126, 0.7152, 0.0722));
+-    color.rgb = mix(vec3(luminance), color.rgb, pow(saturation, amount));
+-
+-    if (hasPicture) {
+-        vec2 position = vec2(pixelPosition.x - pictureRect.x, pictureRect.y + pictureRect.w - pixelPosition.y) / pictureRect.zw;
+-        vec4 item = texture(picture, position);
+-        float transparency = 1.0 - item.a;
+-        // Only the background of the item is replaced. Everything else stays as it is on the screen, also if
+-        // the picture is not up to date.
+-        vec3 screen = texture(pictureBackground, position).rgb;
+-        color.rgb = screen - clamp(screen - item.rgb, 0.0, transparency) + transparency * color.rgb;
+-    }
+-    fragColor = vec4(color.rgb, 1.0) * opacity;
++    vec4 background = upscaled();
++    // There may be no background at all in the middle of something that stays on top
++    background.rgb /= max(background.a, 0.001);
++    // Scaling the background down and up blurs it already, a weaker blur is a mix with the original
++    vec3 color = mix(texture(original, viewPosition).rgb, background.rgb, min(amount * variance / scaleVariance, 1.0));
++    fragColor = vec4(applyColorFilter(vec4(color, 1.0), amount).rgb, 1.0) * opacity;
+ }
+diff --git a/src/plugins/focusveil/veilsource.cpp b/src/plugins/focusveil/veilsource.cpp
+index 2253a0a9d29135660ce183522de126d1089c047d..fea9a91655af5870ea05c42c5b884051cefa621e 100644
+--- a/src/plugins/focusveil/veilsource.cpp
++++ b/src/plugins/focusveil/veilsource.cpp
+@@ -142,7 +142,6 @@ std::optional<VeilSource> VeilSource::forWindow(EffectWindow *window)
+         ret.items.append(Item{
+             .window = origin->window->effectWindow(),
+             .shape = origin->shape,
+-            .picture = origin->picture,
+         });
+     }
+ 
+diff --git a/src/plugins/focusveil/veilsource.h b/src/plugins/focusveil/veilsource.h
+index 8f081214b243c35f8e878b8153fa36728977d42a..a4554f36b1c03b1732f9db492e1995cb911a4946 100644
+--- a/src/plugins/focusveil/veilsource.h
++++ b/src/plugins/focusveil/veilsource.h
+@@ -40,8 +40,6 @@ struct VeilSource
+     {
+         EffectWindow *window = nullptr;
+         SurfaceShape shape;
+-        /// Without a picture, everything inside of the shape is a part of it.
+-        std::optional<OriginPicture> picture;
+ 
+         bool operator==(const Item &other) const = default;
+     };
+diff --git a/src/plugins/windowsystem/windoweffects.cpp b/src/plugins/windowsystem/windoweffects.cpp
+index 392e7eaab1f38ef96a24682cbfbe0324ed28fab6..c9897b8d57f62bce280481741ad2dc02782159b0 100644
+--- a/src/plugins/windowsystem/windoweffects.cpp
++++ b/src/plugins/windowsystem/windoweffects.cpp
+@@ -93,28 +93,28 @@ void WindowEffects::setShape(QWindow *window, const std::optional<KWindowEffects
+     });
+ }
+ 
+-void WindowEffects::setBackgroundFilter(QWindow *window, const std::optional<KWindowEffects::BackgroundFilter> &filter)
++static SurfaceFilter surfaceFilter(const KWindowEffects::Filter &filter)
++{
++    return SurfaceFilter{
++        .blurRadius = filter.blurRadius,
++        .colors = filter.colors,
++    };
++}
++
++void WindowEffects::setBackgroundFilter(QWindow *window, const std::optional<KWindowEffects::Filter> &filter)
+ {
+     changeDescription(window, [&filter](SurfaceDescription &description) {
+-        description.backgroundFilter = filter.transform([](const KWindowEffects::BackgroundFilter &filter) {
+-            return SurfaceBackgroundFilter{
+-                .blurRadius = filter.blurRadius,
+-                .saturation = filter.saturation,
+-                .contrast = filter.contrast,
+-                .brightness = filter.brightness,
+-            };
+-        });
++        description.backgroundFilter = filter.transform(surfaceFilter);
+     });
+ }
+ 
+-void WindowEffects::setVeil(QWindow *window, const std::optional<KWindowEffects::Veil> &veil)
++void WindowEffects::setSurroundingFilter(QWindow *window, const std::optional<KWindowEffects::Filter> &filter, qreal reach)
+ {
+-    changeDescription(window, [&veil](SurfaceDescription &description) {
+-        description.veil = veil.transform([](const KWindowEffects::Veil &veil) {
++    changeDescription(window, [&filter, reach](SurfaceDescription &description) {
++        description.veil = filter.transform([reach](const KWindowEffects::Filter &filter) {
+             return SurfaceVeil{
+-                .reach = veil.reach,
+-                .blurRadius = veil.blurRadius,
+-                .saturation = veil.saturation,
++                .reach = reach,
++                .filter = surfaceFilter(filter),
+             };
+         });
+     });
+@@ -125,9 +125,4 @@ void WindowEffects::setOrigin(QWindow *window, const std::optional<KWindowEffect
+     window->setProperty("kwin_origin", QVariant::fromValue(surfaceShape(origin.value_or(KWindowEffects::RoundedRect{}))));
+ }
+ 
+-void WindowEffects::setOriginPicture(QWindow *window, const QImage &picture, const QPointF &position)
+-{
+-    // KWin's own windows only tell their shape.
+-}
+-
+ }
+diff --git a/src/plugins/windowsystem/windoweffects.h b/src/plugins/windowsystem/windoweffects.h
+index 04e9cb5fa1bc2076774c0242b44aca776025d970..fedd0554143c8a92b6403eab5e16b105c0f53457 100644
+--- a/src/plugins/windowsystem/windoweffects.h
++++ b/src/plugins/windowsystem/windoweffects.h
+@@ -22,10 +22,9 @@ public:
+     void enableBlurBehind(QWindow *window, bool enable = true, const QRegion &region = QRegion()) override;
+     void enableBackgroundContrast(QWindow *window, bool enable = true, qreal contrast = 1, qreal intensity = 1, qreal saturation = 1, const QRegion &region = QRegion()) override;
+     void setShape(QWindow *window, const std::optional<KWindowEffects::RoundedRect> &shape) override;
+-    void setBackgroundFilter(QWindow *window, const std::optional<KWindowEffects::BackgroundFilter> &filter) override;
++    void setBackgroundFilter(QWindow *window, const std::optional<KWindowEffects::Filter> &filter) override;
+     void setOrigin(QWindow *window, const std::optional<KWindowEffects::RoundedRect> &origin) override;
+-    void setOriginPicture(QWindow *window, const QImage &picture, const QPointF &position) override;
+-    void setVeil(QWindow *window, const std::optional<KWindowEffects::Veil> &veil) override;
++    void setSurroundingFilter(QWindow *window, const std::optional<KWindowEffects::Filter> &filter, qreal reach) override;
+ };
+ 
+ }
+diff --git a/src/resources.qrc b/src/resources.qrc
+index 92bbe5242622e22b4f5603891074af4d4a6f68ff..bd1eaaef9ba7efc0ae23932d2d6906615cae1a4d 100644
+--- a/src/resources.qrc
++++ b/src/resources.qrc
+@@ -2,6 +2,7 @@
+ <qresource prefix="/">
+   <file>opengl/base.frag</file>
+   <file>opengl/base.vert</file>
++  <file>opengl/colorfilter.glsl</file>
+   <file>opengl/colormanagement.glsl</file>
+   <file>opengl/icc.frag</file>
+   <file>opengl/saturation.glsl</file>
+diff --git a/src/scene/surfacedescription.h b/src/scene/surfacedescription.h
+index 6ed1caa14a332f1b9dc2ce7ae9b4ceb7db53b2eb..0f893fb307e598084fdfdfd819fe22aea16f5f0a 100644
+--- a/src/scene/surfacedescription.h
++++ b/src/scene/surfacedescription.h
+@@ -6,11 +6,10 @@
+ 
+ #pragma once
+ 
+-#include "core/colorspace.h"
+ #include "core/rect.h"
+ #include "scene/borderradius.h"
+ 
+-#include <QImage>
++#include <QMatrix4x4>
+ 
+ #include <memory>
+ #include <optional>
+@@ -30,30 +29,27 @@ struct SurfaceShape
+ };
+ 
+ /**
+- * The SurfaceBackgroundFilter describes how the blurred background of a surface looks. The values
+- * have the meaning of the CSS filter functions with the same names, and are applied in this order.
++ * The SurfaceFilter describes how something that is behind or around a surface looks.
+  */
+-struct SurfaceBackgroundFilter
++struct SurfaceFilter
+ {
+-    /// In logical pixels.
++    /// The standard deviation of the blur, in logical pixels.
+     qreal blurRadius = 0;
+-    qreal saturation = 1;
+-    qreal contrast = 1;
+-    qreal brightness = 1;
++    /// Is applied to the encoded colors after the blur, where 1 is white. The last row isn't used.
++    QMatrix4x4 colors;
+ 
+-    bool operator==(const SurfaceBackgroundFilter &other) const = default;
++    bool operator==(const SurfaceFilter &other) const = default;
+ };
+ 
+ /**
+- * The SurfaceVeil describes how what is around a surface is blurred to take the emphasis off it.
++ * The SurfaceVeil describes how what is around a surface is changed to take the emphasis off it.
+  */
+ struct SurfaceVeil
+ {
+-    /// The distance at which there is no blur anymore, in logical pixels.
++    /// The distance at which it looks as usual, in logical pixels.
+     qreal reach = 0;
+-    /// The blur next to the shape of the surface, as in SurfaceBackgroundFilter.
+-    qreal blurRadius = 0;
+-    qreal saturation = 1;
++    /// How it looks next to the shape of the surface.
++    SurfaceFilter filter;
+ 
+     bool operator==(const SurfaceVeil &other) const = default;
+ };
+@@ -65,26 +61,10 @@ struct SurfaceVeil
+ struct SurfaceDescription
+ {
+     std::optional<SurfaceShape> shape;
+-    std::optional<SurfaceBackgroundFilter> backgroundFilter;
++    std::optional<SurfaceFilter> backgroundFilter;
+     std::optional<SurfaceVeil> veil;
+ 
+     bool operator==(const SurfaceDescription &other) const = default;
+ };
+ 
+-/**
+- * The OriginPicture shows the item that a surface was opened from, without what is behind the item.
+- */
+-struct OriginPicture
+-{
+-    /// Exactly what has been painted onto the surface that the item is on, with premultiplied alpha.
+-    QImage image;
+-    /// Where the image is, in the surface-local coordinates of the surface that the item is on.
+-    RectF rect;
+-    /// The colors of that surface.
+-    std::shared_ptr<ColorDescription> colorDescription = ColorDescription::sRGB;
+-    RenderingIntent renderingIntent = RenderingIntent::Perceptual;
+-
+-    bool operator==(const OriginPicture &other) const = default;
+-};
+-
+ } // namespace KWin
+diff --git a/src/shadow.cpp b/src/shadow.cpp
+index 68191f3d10435486aa2cf3d2de412544213b7bd1..12bf2235b7082ade27784caeee86a74dec78d8aa 100644
+--- a/src/shadow.cpp
++++ b/src/shadow.cpp
+@@ -227,13 +227,19 @@ bool Shadow::init(KDecoration3::Decoration *decoration)
+         return false;
+     }
+ 
+-    setOpacity(m_role == Role::Previous ? 1.0 - decoration->shadowOpacity() : decoration->shadowOpacity());
++    updateOpacity();
+ 
+     return true;
+ }
+ 
+-void Shadow::setOpacity(qreal opacity)
++void Shadow::updateOpacity()
+ {
++    if (!m_decorationShadow) {
++        return;
++    }
++    const KDecoration3::Decoration *decoration = m_window->decoration();
++    const qreal progress = decoration->shadowTransitionProgress();
++    const qreal opacity = decoration->shadowOpacity() * (m_role == Role::Previous ? 1.0 - progress : progress);
+     if (m_opacity != opacity) {
+         m_opacity = opacity;
+         Q_EMIT opacityChanged();
+diff --git a/src/shadow.h b/src/shadow.h
+index 09610f1cb69a08715cc120a0deffe8082e322ddb..4a4178c7d9fc06c455f025f0b511eb019382cd08 100644
+--- a/src/shadow.h
++++ b/src/shadow.h
+@@ -133,7 +133,11 @@ public:
+     {
+         return m_opacity;
+     }
+-    void setOpacity(qreal opacity);
++    /**
++     * Has to be called when the opacity of the shadow of the decoration changes, or how far it has replaced
++     * the previous one.
++     */
++    void updateOpacity();
+ 
+ Q_SIGNALS:
+     void offsetChanged();
+diff --git a/src/wayland/surface.cpp b/src/wayland/surface.cpp
+index ea44c0660b96d7825fb379c3cae61ab8f3f8bf2a..433cb8430b40f683d565abff91ab2d80b30afb52 100644
+--- a/src/wayland/surface.cpp
++++ b/src/wayland/surface.cpp
+@@ -601,7 +601,6 @@ void SurfaceState::mergeInto(SurfaceState *target)
+     target->blurRegion = blurRegion;
+     target->description = description;
+     target->origin = origin;
+-    target->originPictures = originPictures;
+     if (committed & SurfaceState::Field::PointerConfinementRegion) {
+         target->pointerConfinementRegion = pointerConfinementRegion;
+         target->confinementLifetime = confinementLifetime;
+@@ -641,7 +640,6 @@ void SurfaceInterfacePrivate::applyState(SurfaceState *next)
+     const bool blurChanged = (next->committed & SurfaceState::Field::Blur);
+     const bool descriptionChanged = (next->committed & SurfaceState::Field::Description) && (current->description != next->description);
+     const bool originChanged = (next->committed & SurfaceState::Field::Origin) && (current->origin != next->origin);
+-    const bool originPicturesChanged = (next->committed & SurfaceState::Field::OriginPictures);
+     const bool slideChanged = (next->committed & SurfaceState::Field::Slide);
+     const bool subsurfaceOrderChanged = (next->committed & SurfaceState::Field::SubsurfaceOrder);
+     const bool visibilityChanged = (next->committed & SurfaceState::Field::Buffer) && bool(current->buffer) != bool(next->buffer);
+@@ -747,9 +745,6 @@ void SurfaceInterfacePrivate::applyState(SurfaceState *next)
+     if (originChanged) {
+         Q_EMIT q->originChanged();
+     }
+-    if (originPicturesChanged) {
+-        Q_EMIT q->originPicturesChanged();
+-    }
+     if (slideChanged) {
+         Q_EMIT q->slideOnShowHideChanged();
+     }
+@@ -988,16 +983,6 @@ std::optional<SurfaceOrigin> SurfaceInterface::origin() const
+     return d->current->origin;
+ }
+ 
+-std::optional<OriginPicture> SurfaceInterface::originPicture(const SurfaceInterface *openedSurface) const
+-{
+-    for (const auto &[surface, picture] : std::as_const(d->current->originPictures)) {
+-        if (surface == openedSurface) {
+-            return picture;
+-        }
+-    }
+-    return std::nullopt;
+-}
+-
+ void SurfaceInterface::setDecorationBorders(const QMarginsF &borders)
+ {
+     if (d->decorationBorders == borders) {
+diff --git a/src/wayland/surface.h b/src/wayland/surface.h
+index 7242e7522405bf798baaef24112a4bc3278b9e0f..09dbc2e5aff392a106120a887ccd0a2ac245df5e 100644
+--- a/src/wayland/surface.h
++++ b/src/wayland/surface.h
+@@ -204,12 +204,6 @@ public:
+      */
+     std::optional<SurfaceOrigin> origin() const;
+ 
+-    /**
+-     * Returns what the item on this surface looks like that the @a openedSurface was opened from,
+-     * if the client has specified it. See origin().
+-     */
+-    std::optional<OriginPicture> originPicture(const SurfaceInterface *openedSurface) const;
+-
+     /**
+      * Tells the client how large the server-side decoration around the surface is. It should be
+      * called before the role of the surface gets the configure event that it belongs to.
+@@ -479,7 +473,6 @@ Q_SIGNALS:
+     void blurChanged();
+     void descriptionChanged();
+     void originChanged();
+-    void originPicturesChanged();
+     void slideOnShowHideChanged();
+     /**
+      * Emitted whenever a new child sub-surface @p subSurface is added.
+diff --git a/src/wayland/surface_p.h b/src/wayland/surface_p.h
+index b28487d20af6f1e26ea7a8c7f957071c3786464a..8ab1465bff34fd6bf7c38f7fa53992f08d826068 100644
+--- a/src/wayland/surface_p.h
++++ b/src/wayland/surface_p.h
+@@ -73,7 +73,6 @@ struct SurfaceState
+         PointerLockRegion = 1 << 19,
+         PointerConfinementRegion = 1 << 20,
+         Origin = 1 << 21,
+-        OriginPictures = 1 << 22,
+     };
+     Q_DECLARE_FLAGS(Fields, Field)
+ 
+@@ -111,8 +110,6 @@ struct SurfaceState
+     RegionF blurRegion;
+     SurfaceDescription description;
+     SurfaceOrigin origin;
+-    /// The items on this surface that others were opened from, together with what was opened.
+-    QList<std::pair<QPointer<SurfaceInterface>, OriginPicture>> originPictures;
+     std::optional<QPointF> pointerLockHint;
+     std::optional<RegionF> pointerLockRegion;
+     std::optional<RegionF> pointerConfinementRegion;
+diff --git a/src/wayland/surfaceeffects_v1.cpp b/src/wayland/surfaceeffects_v1.cpp
+index 34afead2a6a34c93e1158b5adeced608dc19d8b0..71a357184d504153f4ae0c936b758645024e1b60 100644
+--- a/src/wayland/surfaceeffects_v1.cpp
++++ b/src/wayland/surfaceeffects_v1.cpp
+@@ -5,8 +5,6 @@
+ */
+ 
+ #include "surfaceeffects_v1.h"
+-#include "core/graphicsbuffer.h"
+-#include "core/graphicsbufferview.h"
+ #include "display.h"
+ #include "surface.h"
+ #include "surface_p.h"
+@@ -15,8 +13,8 @@
+ #include "qwayland-server-org-kde-plasma-surface-effects-v1.h"
+ 
+ #include <algorithm>
+-
+-#include <drm_fourcc.h>
++#include <cmath>
++#include <span>
+ 
+ namespace KWin
+ {
+@@ -44,13 +42,12 @@ protected:
+     void org_kde_plasma_surface_effects_v1_destroy(Resource *resource) override;
+     void org_kde_plasma_surface_effects_v1_set_shape(Resource *resource, wl_fixed_t x, wl_fixed_t y, wl_fixed_t width, wl_fixed_t height, wl_fixed_t top_left, wl_fixed_t top_right, wl_fixed_t bottom_right, wl_fixed_t bottom_left) override;
+     void org_kde_plasma_surface_effects_v1_unset_shape(Resource *resource) override;
+-    void org_kde_plasma_surface_effects_v1_set_background_filter(Resource *resource, wl_fixed_t blur_radius, wl_fixed_t saturation, wl_fixed_t contrast, wl_fixed_t brightness) override;
++    void org_kde_plasma_surface_effects_v1_set_background_filter(Resource *resource, wl_fixed_t blur_radius, wl_array *color_matrix) override;
+     void org_kde_plasma_surface_effects_v1_unset_background_filter(Resource *resource) override;
+     void org_kde_plasma_surface_effects_v1_set_origin(Resource *resource, wl_resource *parent, wl_fixed_t x, wl_fixed_t y, wl_fixed_t width, wl_fixed_t height, wl_fixed_t top_left, wl_fixed_t top_right, wl_fixed_t bottom_right, wl_fixed_t bottom_left) override;
+     void org_kde_plasma_surface_effects_v1_unset_origin(Resource *resource) override;
+-    void org_kde_plasma_surface_effects_v1_set_veil(Resource *resource, wl_fixed_t reach, wl_fixed_t blur_radius, wl_fixed_t saturation) override;
+-    void org_kde_plasma_surface_effects_v1_unset_veil(Resource *resource) override;
+-    void org_kde_plasma_surface_effects_v1_set_origin_picture(Resource *resource, wl_resource *origin_of, wl_resource *buffer, wl_fixed_t x, wl_fixed_t y, wl_fixed_t width, wl_fixed_t height) override;
++    void org_kde_plasma_surface_effects_v1_set_surrounding_filter(Resource *resource, wl_fixed_t reach, wl_fixed_t blur_radius, wl_array *color_matrix) override;
++    void org_kde_plasma_surface_effects_v1_unset_surrounding_filter(Resource *resource) override;
+ 
+ private:
+     struct RoundedRect
+@@ -68,6 +65,10 @@ private:
+      * Returns the @a rect in logical pixels, or posts a protocol error and returns std::nullopt.
+      */
+     std::optional<SurfaceShape> shapeFrom(Resource *resource, const RoundedRect &rect) const;
++    /**
++     * Returns the filter in logical pixels, or posts a protocol error and returns std::nullopt.
++     */
++    std::optional<SurfaceFilter> filterFrom(Resource *resource, wl_fixed_t blurRadius, const wl_array *colorMatrix) const;
+ 
+     /**
+      * Returns the pending state of the surface after marking the given @a field as changed.
+@@ -105,28 +106,12 @@ SurfaceEffectsV1::SurfaceEffectsV1(SurfaceInterface *surface, wl_client *client,
+ {
+ }
+ 
+-static void removeOriginPicture(SurfaceState *state, const SurfaceInterface *openedSurface)
+-{
+-    state->originPictures.removeIf([openedSurface](const auto &item) {
+-        return !item.first || item.first == openedSurface;
+-    });
+-}
+-
+ SurfaceEffectsV1::~SurfaceEffectsV1()
+ {
+     if (m_surface) {
+         SurfaceInterfacePrivate::get(m_surface)->surfaceEffectsV1 = nullptr;
+         pendingDescription() = SurfaceDescription{};
+         pendingState(SurfaceState::Field::Origin)->origin = SurfaceOrigin{};
+-        pendingState(SurfaceState::Field::OriginPictures)->originPictures.clear();
+-
+-        // Nobody needs the picture of its origin anymore
+-        if (SurfaceInterface *parent = SurfaceInterfacePrivate::get(m_surface)->current->origin.parent) {
+-            SurfaceInterfacePrivate *parentPrivate = SurfaceInterfacePrivate::get(parent);
+-            for (SurfaceState *state : {parentPrivate->current.get(), parentPrivate->pending.get()}) {
+-                removeOriginPicture(state, m_surface);
+-            }
+-        }
+     }
+ }
+ 
+@@ -172,6 +157,30 @@ std::optional<SurfaceShape> SurfaceEffectsV1::shapeFrom(Resource *resource, cons
+     };
+ }
+ 
++std::optional<SurfaceFilter> SurfaceEffectsV1::filterFrom(Resource *resource, wl_fixed_t blurRadius, const wl_array *colorMatrix) const
++{
++    // The last row of the matrix is not a part of the request
++    const std::span<const float> values(static_cast<const float *>(colorMatrix->data), colorMatrix->size / sizeof(float));
++    const bool isValid = colorMatrix->size == 12 * sizeof(float) && std::ranges::all_of(values, [](float value) {
++        return std::isfinite(value);
++    });
++    if (blurRadius < 0 || !isValid) {
++        wl_resource_post_error(resource->handle, error_invalid_value, "a filter needs a blur radius that isn't negative and 12 finite numbers");
++        return std::nullopt;
++    }
++    if (!m_surface) {
++        return std::nullopt;
++    }
++    QMatrix4x4 colors;
++    for (int i = 0; i < 12; ++i) {
++        colors(i / 4, i % 4) = values[i];
++    }
++    return SurfaceFilter{
++        .blurRadius = wl_fixed_to_double(blurRadius) / m_surface->clientToCompositorScale(),
++        .colors = colors,
++    };
++}
++
+ void SurfaceEffectsV1::org_kde_plasma_surface_effects_v1_destroy_resource(Resource *resource)
+ {
+     delete this;
+@@ -196,19 +205,10 @@ void SurfaceEffectsV1::org_kde_plasma_surface_effects_v1_unset_shape(Resource *r
+     }
+ }
+ 
+-void SurfaceEffectsV1::org_kde_plasma_surface_effects_v1_set_background_filter(Resource *resource, wl_fixed_t blur_radius, wl_fixed_t saturation, wl_fixed_t contrast, wl_fixed_t brightness)
++void SurfaceEffectsV1::org_kde_plasma_surface_effects_v1_set_background_filter(Resource *resource, wl_fixed_t blur_radius, wl_array *color_matrix)
+ {
+-    if (blur_radius < 0 || saturation < 0 || contrast < 0 || brightness < 0) {
+-        wl_resource_post_error(resource->handle, error_invalid_value, "the values of a background filter must not be negative");
+-        return;
+-    }
+-    if (m_surface) {
+-        pendingDescription().backgroundFilter = SurfaceBackgroundFilter{
+-            .blurRadius = wl_fixed_to_double(blur_radius) / m_surface->clientToCompositorScale(),
+-            .saturation = wl_fixed_to_double(saturation),
+-            .contrast = wl_fixed_to_double(contrast),
+-            .brightness = wl_fixed_to_double(brightness),
+-        };
++    if (const auto filter = filterFrom(resource, blur_radius, color_matrix)) {
++        pendingDescription().backgroundFilter = filter;
+     }
+ }
+ 
+@@ -236,65 +236,27 @@ void SurfaceEffectsV1::org_kde_plasma_surface_effects_v1_unset_origin(Resource *
+     }
+ }
+ 
+-void SurfaceEffectsV1::org_kde_plasma_surface_effects_v1_set_veil(Resource *resource, wl_fixed_t reach, wl_fixed_t blur_radius, wl_fixed_t saturation)
++void SurfaceEffectsV1::org_kde_plasma_surface_effects_v1_set_surrounding_filter(Resource *resource, wl_fixed_t reach, wl_fixed_t blur_radius, wl_array *color_matrix)
+ {
+-    if (reach < 0 || blur_radius < 0 || saturation < 0) {
+-        wl_resource_post_error(resource->handle, error_invalid_value, "the values of a veil must not be negative");
++    if (reach < 0) {
++        wl_resource_post_error(resource->handle, error_invalid_value, "the reach of a filter must not be negative");
+         return;
+     }
+-    if (m_surface) {
++    if (const auto filter = filterFrom(resource, blur_radius, color_matrix)) {
+         pendingDescription().veil = SurfaceVeil{
+             .reach = wl_fixed_to_double(reach) / m_surface->clientToCompositorScale(),
+-            .blurRadius = wl_fixed_to_double(blur_radius) / m_surface->clientToCompositorScale(),
+-            .saturation = wl_fixed_to_double(saturation),
++            .filter = *filter,
+         };
+     }
+ }
+ 
+-void SurfaceEffectsV1::org_kde_plasma_surface_effects_v1_unset_veil(Resource *resource)
++void SurfaceEffectsV1::org_kde_plasma_surface_effects_v1_unset_surrounding_filter(Resource *resource)
+ {
+     if (m_surface) {
+         pendingDescription().veil.reset();
+     }
+ }
+ 
+-void SurfaceEffectsV1::org_kde_plasma_surface_effects_v1_set_origin_picture(Resource *resource, wl_resource *origin_of, wl_resource *buffer_resource, wl_fixed_t x, wl_fixed_t y, wl_fixed_t width, wl_fixed_t height)
+-{
+-    std::optional<OriginPicture> picture;
+-    if (buffer_resource) {
+-        if (width <= 0 || height <= 0) {
+-            wl_resource_post_error(resource->handle, error_invalid_size, "the size of a picture must be positive");
+-            return;
+-        }
+-        GraphicsBuffer *buffer = Display::bufferForResource(buffer_resource);
+-        const ShmAttributes *attributes = buffer ? buffer->shmAttributes() : nullptr;
+-        if (!attributes || attributes->format != DRM_FORMAT_ARGB8888) {
+-            wl_resource_post_error(resource->handle, error_invalid_buffer, "a picture needs a wl_shm buffer with the format argb8888");
+-            return;
+-        }
+-        const GraphicsBufferView view(buffer);
+-        if (view.isNull()) {
+-            wl_resource_post_error(resource->handle, error_invalid_buffer, "the buffer of a picture can't be read");
+-            return;
+-        }
+-        picture = OriginPicture{
+-            .image = view.image()->copy(),
+-            .rect = RectF(wl_fixed_to_double(x), wl_fixed_to_double(y), wl_fixed_to_double(width), wl_fixed_to_double(height)),
+-        };
+-    }
+-
+-    SurfaceInterface *openedSurface = resource_cast<SurfaceEffectsV1 *>(origin_of)->m_surface;
+-    if (!m_surface || !openedSurface) {
+-        return;
+-    }
+-    SurfaceState *state = pendingState(SurfaceState::Field::OriginPictures);
+-    removeOriginPicture(state, openedSurface);
+-    if (picture) {
+-        picture->rect = picture->rect.scaled(1.0 / m_surface->clientToCompositorScale());
+-        state->originPictures.emplaceBack(openedSurface, *picture);
+-    }
+-}
+-
+ SurfaceEffectsManagerV1::SurfaceEffectsManagerV1(Display *display, QObject *parent)
+     : QObject(parent)
+     , d(std::make_unique<SurfaceEffectsManagerV1Private>(display))
+diff --git a/src/waylandwindow.cpp b/src/waylandwindow.cpp
+index 342b9623844d537875155dcff6413211dadee847..8b1d71f02bb95ccff0a9af8403388c9fa37329ad 100644
+--- a/src/waylandwindow.cpp
++++ b/src/waylandwindow.cpp
+@@ -192,24 +192,20 @@ void WaylandWindow::updateOrigin()
+         // it keeps the last one until it's not painted anymore
+         return;
+     }
+-    disconnect(m_originPicturesConnection);
+ 
+     const std::optional<SurfaceOrigin> origin = surface()->origin();
+     Window *window = origin ? waylandServer()->findWindow(origin->parent->mainSurface()) : nullptr;
+     if (!window) {
+-        setOrigin(nullptr);
++        setDefaultOrigin();
+         return;
+     }
+-    m_originPicturesConnection = connect(origin->parent, &SurfaceInterface::originPicturesChanged, this, &WaylandWindow::updateOrigin);
+-
+     const QPointF offset = origin->parent->mapToMainSurface(QPointF(0, 0));
+-    std::optional<OriginPicture> picture = origin->parent->originPicture(surface());
+-    if (picture) {
+-        picture->rect.translate(offset);
+-        picture->colorDescription = origin->parent->colorDescription();
+-        picture->renderingIntent = origin->parent->renderingIntent();
+-    }
+-    setOrigin(window, SurfaceShape{.rect = origin->shape.rect.translated(offset), .cornerRadius = origin->shape.cornerRadius}, picture);
++    setOrigin(window, SurfaceShape{.rect = origin->shape.rect.translated(offset), .cornerRadius = origin->shape.cornerRadius});
++}
++
++void WaylandWindow::setDefaultOrigin()
++{
++    setOrigin(nullptr);
+ }
+ 
+ void WaylandWindow::updateCaption()
+diff --git a/src/waylandwindow.h b/src/waylandwindow.h
+index 5f020372321f1b7239195cbd4b848b6c70e40fc8..da606150614461a62417625747569f18fa4cee0e 100644
+--- a/src/waylandwindow.h
++++ b/src/waylandwindow.h
+@@ -42,18 +42,24 @@ protected:
+ 
+     void cleanGrouping();
+     void updateGeometry(const RectF &rect);
++    /**
++     * Takes the item that the window was opened from from the client, or the default one.
++     */
++    void updateOrigin();
++    /**
++     * This is called if the client doesn't say what the window was opened from.
++     */
++    virtual void setDefaultOrigin();
+     void markAsMapped();
+ 
+ private:
+     void updateResourceName();
+     void updateDescription();
+-    void updateOrigin();
+ 
+     QString m_captionNormal;
+     QString m_captionSuffix;
+     bool m_isScreenLocker = false;
+     const pid_t m_pid;
+-    QMetaObject::Connection m_originPicturesConnection;
+ };
+ 
+ } // namespace KWin
+diff --git a/src/window.cpp b/src/window.cpp
+index 459adb2854f1533cda3278d54ddc0313cd11d7a4..5f1e540ff288724351ffdf471c6612a25c565336 100644
+--- a/src/window.cpp
++++ b/src/window.cpp
+@@ -249,6 +249,15 @@ void Window::updatePreviousShadow()
+     Q_EMIT previousShadowChanged();
+ }
+ 
++void Window::updateShadowOpacity()
++{
++    for (Shadow *shadow : {m_shadow.get(), m_previousShadow.get()}) {
++        if (shadow && !isDeleted()) {
++            shadow->updateOpacity();
++        }
++    }
++}
++
+ void Window::updateShadow()
+ {
+     if (m_shadow) {
+@@ -427,19 +436,20 @@ std::optional<SurfaceShape> Window::shape() const
+     };
+ }
+ 
+-std::optional<SurfaceBackgroundFilter> Window::backgroundFilter() const
++static SurfaceFilter surfaceFilter(const KDecoration3::Filter &filter)
++{
++    return SurfaceFilter{
++        .blurRadius = filter.blurRadius,
++        .colors = filter.colors,
++    };
++}
++
++std::optional<SurfaceFilter> Window::backgroundFilter() const
+ {
+     if (m_clientSurfaceDescription.backgroundFilter || !isDecorated()) {
+         return m_clientSurfaceDescription.backgroundFilter;
+     }
+-    return decoration()->backgroundFilter().transform([](const KDecoration3::BackgroundFilter &filter) {
+-        return SurfaceBackgroundFilter{
+-            .blurRadius = filter.blurRadius,
+-            .saturation = filter.saturation,
+-            .contrast = filter.contrast,
+-            .brightness = filter.brightness,
+-        };
+-    });
++    return decoration()->backgroundFilter().transform(surfaceFilter);
+ }
+ 
+ std::optional<SurfaceVeil> Window::veil() const
+@@ -447,11 +457,10 @@ std::optional<SurfaceVeil> Window::veil() const
+     if (m_clientSurfaceDescription.veil || !isDecorated()) {
+         return m_clientSurfaceDescription.veil;
+     }
+-    return decoration()->veil().transform([](const KDecoration3::Veil &veil) {
++    return decoration()->surroundingFilter().transform([this](const KDecoration3::Filter &filter) {
+         return SurfaceVeil{
+-            .reach = veil.reach,
+-            .blurRadius = veil.blurRadius,
+-            .saturation = veil.saturation,
++            .reach = decoration()->surroundingFilterReach(),
++            .filter = surfaceFilter(filter),
+         };
+     });
+ }
+@@ -2338,18 +2347,16 @@ std::optional<WindowOrigin> Window::origin() const
+             .rect = rect,
+             .cornerRadius = m_origin.shape.cornerRadius,
+         },
+-        .picture = m_origin.picture,
+     };
+ }
+ 
+-void Window::setOrigin(Window *window, const SurfaceShape &shape, const std::optional<OriginPicture> &picture)
++void Window::setOrigin(Window *window, const SurfaceShape &shape)
+ {
+-    if (m_origin.window == window && m_origin.shape == shape && m_origin.picture == picture) {
++    if (m_origin.window == window && m_origin.shape == shape) {
+         return;
+     }
+     m_origin.window = window;
+     m_origin.shape = shape;
+-    m_origin.picture = picture;
+     if (readyForPainting()) {
+         updatePanelConstraint();
+     }
+@@ -2807,18 +2814,13 @@ void Window::setDecoration(std::shared_ptr<KDecoration3::Decoration> decoration)
+                 updateShadow();
+             }
+         });
+-        connect(decoration.get(), &KDecoration3::Decoration::shadowOpacityChanged, this, [this]() {
+-            if (!isDeleted() && m_shadow && m_shadow->hasDecorationShadow()) {
+-                m_shadow->setOpacity(this->decoration()->shadowOpacity());
+-            }
+-            if (!isDeleted() && m_previousShadow) {
+-                m_previousShadow->setOpacity(1.0 - this->decoration()->shadowOpacity());
+-            }
+-        });
+-        connect(decoration.get(), &KDecoration3::Decoration::previousShadowChanged, this, [this]() {
+-            if (!isDeleted()) {
++        connect(decoration.get(), &KDecoration3::Decoration::shadowOpacityChanged, this, &Window::updateShadowOpacity);
++        connect(decoration.get(), &KDecoration3::Decoration::shadowTransitionChanged, this, [this]() {
++            const auto previous = m_previousShadow ? m_previousShadow->decorationShadow().lock() : nullptr;
++            if (!isDeleted() && previous != this->decoration()->previousShadow()) {
+                 updatePreviousShadow();
+             }
++            updateShadowOpacity();
+         });
+         connect(decoration.get(), &KDecoration3::Decoration::bordersChanged, this, [this]() {
+             if (!isDeleted()) {
+@@ -2841,7 +2843,7 @@ void Window::setDecoration(std::shared_ptr<KDecoration3::Decoration> decoration)
+             }
+         });
+         connect(decoration.get(), &KDecoration3::Decoration::backgroundFilterChanged, this, &Window::surfaceDescriptionChanged);
+-        connect(decoration.get(), &KDecoration3::Decoration::veilChanged, this, &Window::surfaceDescriptionChanged);
++        connect(decoration.get(), &KDecoration3::Decoration::surroundingFilterChanged, this, &Window::surfaceDescriptionChanged);
+     }
+     m_decoration.decoration = decoration;
+     updateDecorationInputShape();
+diff --git a/src/window.h b/src/window.h
+index add8485539b6c5d0473508766d7282fff9f6dcb1..5c9868665939f71f4039ce28e6c006c7360f5fa1 100644
+--- a/src/window.h
++++ b/src/window.h
+@@ -108,11 +108,6 @@ struct WindowOrigin
+      * The shape of the item, in the global screen coordinates.
+      */
+     SurfaceShape shape;
+-    /*!
+-     * What the item looks like, if it's known. The rectangle is in the surface-local coordinates
+-     * of \a window, see Window::mapFromLocal().
+-     */
+-    std::optional<OriginPicture> picture;
+ 
+     bool operator==(const WindowOrigin &other) const = default;
+ };
+@@ -898,7 +893,7 @@ public:
+      * Returns how the blurred background of the window looks, if the client or else the decoration
+      * has specified it.
+      */
+-    std::optional<SurfaceBackgroundFilter> backgroundFilter() const;
++    std::optional<SurfaceFilter> backgroundFilter() const;
+ 
+     /*!
+      * Returns the veil that the client, or else the decoration, wants to have around the window.
+@@ -939,11 +934,10 @@ public:
+     std::optional<WindowOrigin> origin() const;
+ 
+     /*!
+-     * Sets the item that the window was opened from. The \a shape and the \a picture are in the
+-     * surface-local coordinates of \a window, see mapFromLocal(). If \a window is \c nullptr, there
+-     * is no item.
++     * Sets the item that the window was opened from. The \a shape is in the surface-local coordinates
++     * of \a window, see mapFromLocal(). If \a window is \c nullptr, there is no item.
+      */
+-    void setOrigin(Window *window, const SurfaceShape &shape = {}, const std::optional<OriginPicture> &picture = std::nullopt);
++    void setOrigin(Window *window, const SurfaceShape &shape = {});
+ 
+     /*!
+      * Keeps the popup of an applet below the panel that it was opened from, so that the shadow of
+@@ -2081,6 +2075,7 @@ protected:
+     void setDescription(const QString &description);
+ 
+     void updatePreviousShadow();
++    void updateShadowOpacity();
+ 
+     void finishInteractiveOutputChange(LogicalOutput *oldOutput);
+ 
+@@ -2149,7 +2144,6 @@ protected:
+     {
+         QPointer<Window> window;
+         SurfaceShape shape;
+-        std::optional<OriginPicture> picture;
+     } m_origin; // in the surface-local coordinates of the window that the item is on
+     QPointer<Window> m_panel;
+     QList<Window *> m_transients;
+

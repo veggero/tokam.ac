@@ -1,0 +1,147 @@
+From 26ca0abdb76621de8a1583ed35264dc8b00ac1fb Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Thu, 24 Dec 2026 17:59:09 +0000
+Subject: [PATCH] libtaskmanager: match launchers copied from installed apps to their windows
+
+A launcher pinned from a renamed copy of an app's .desktop file outside
+the application dirs kept its file URL and got a separate window task.
+Resolve such copies to the installed app, as for preferred:// launchers.
+
+BUG: 403983
+---
+diff --git a/libtaskmanager/autotests/launchertasksmodeltest.cpp b/libtaskmanager/autotests/launchertasksmodeltest.cpp
+index 9b70af78ac7a63bed846c444755d382f5e7b895c..c2a5e09bc71d5d17715aef679656046439901a4f 100644
+--- a/libtaskmanager/autotests/launchertasksmodeltest.cpp
++++ b/libtaskmanager/autotests/launchertasksmodeltest.cpp
+@@ -7,6 +7,7 @@
+ 
+ #include <QObject>
+ #include <QSignalSpy>
++#include <QTemporaryDir>
+ #include <QTest>
+ 
+ #include "launchertasksmodel.h"
+@@ -27,6 +28,7 @@ private Q_SLOTS:
+     void shouldRejectDuplicates();
+     void shouldAddRemoveLauncher();
+     void shouldReturnValidLauncherPositions();
++    void shouldMatchCopiedLauncher();
+     void shouldReturnValidData();
+     void shouldNotCrashRemovingLauncherBug472378();
+ 
+@@ -162,6 +164,25 @@ void LauncherTasksModelTest::shouldReturnValidLauncherPositions()
+     QCOMPARE(m.launcherPosition(QUrl(m_urlStrings.at(1))), 1);
+ }
+ 
++void LauncherTasksModelTest::shouldMatchCopiedLauncher()
++{
++    QTemporaryDir dir;
++    QVERIFY(dir.isValid());
++
++    const QString copy = dir.filePath(QStringLiteral("irc.desktop"));
++    QVERIFY(QFile::copy(QFINDTESTDATA("data/applications/org.kde.konversation.desktop"), copy));
++
++    const QUrl konversation(QStringLiteral("applications:org.kde.konversation.desktop"));
++
++    LauncherTasksModel m;
++    m.setLauncherList({m_urlStrings.at(0), QUrl::fromLocalFile(copy).toString()});
++
++    QCOMPARE(m.launcherPosition(konversation), 1);
++    QVERIFY(!m.requestAddLauncher(konversation));
++    QVERIFY(m.requestRemoveLauncher(konversation));
++    QCOMPARE(m.rowCount(), 1);
++}
++
+ void LauncherTasksModelTest::shouldReturnValidData()
+ {
+     // FIXME Reuse TaskToolsTest app link setup, then run URLs through model.
+diff --git a/libtaskmanager/autotests/tasktoolstest.cpp b/libtaskmanager/autotests/tasktoolstest.cpp
+index 0f325dd616c7bbc848ebb64621489dea8f84885f..2c6bb36e46ac88cb3fd11f38a8e10ceadd8a0e1b 100644
+--- a/libtaskmanager/autotests/tasktoolstest.cpp
++++ b/libtaskmanager/autotests/tasktoolstest.cpp
+@@ -13,6 +13,7 @@
+ #include <QDir>
+ #include <QIcon>
+ #include <QStandardPaths>
++#include <QTemporaryDir>
+ #include <QTest>
+ 
+ #include "tasktools.h"
+@@ -30,6 +31,7 @@ private Q_SLOTS:
+     void shouldFindApp();
+     void shouldFindApp_data();
+     void testApplicationsUrl();
++    void shouldResolveCopiedDesktopFile();
+     void shouldCompareLauncherUrls();
+     void testServiceFromMetadata();
+     void testServiceFromMetadata_data();
+@@ -129,6 +131,20 @@ void TaskToolsTest::testApplicationsUrl()
+     QCOMPARE(data.url, url);
+ }
+ 
++void TaskToolsTest::shouldResolveCopiedDesktopFile()
++{
++    QTemporaryDir dir;
++    QVERIFY(dir.isValid());
++
++    const QString copy = dir.filePath(u"files.desktop"_s);
++    QVERIFY(QFile::copy(QStandardPaths::locate(QStandardPaths::GenericDataLocation, u"applications/org.kde.dolphin.desktop"_s), copy));
++
++    const AppData &data = appDataFromUrl(QUrl::fromLocalFile(copy));
++
++    QCOMPARE(data.service->entryPath(), copy);
++    QCOMPARE(data.url, QUrl(u"applications:org.kde.dolphin.desktop"_s));
++}
++
+ void TaskToolsTest::shouldCompareLauncherUrls()
+ {
+     QUrl a(QLatin1String("file:///usr/share/applications/org.kde.dolphin.desktop"));
+diff --git a/libtaskmanager/launchertasksmodel.cpp b/libtaskmanager/launchertasksmodel.cpp
+index e86375e27aa67801b742f0c5e3086780aa5eedc3..ff85bd5d2aadd6f9b220bdf7eaae52d145121677 100644
+--- a/libtaskmanager/launchertasksmodel.cpp
++++ b/libtaskmanager/launchertasksmodel.cpp
+@@ -170,7 +170,7 @@ bool LauncherTasksModel::Private::requestAddLauncherToActivities(const QUrl &_ur
+     for (const QUrl &launcher : std::as_const(launchersOrder)) {
+         ++row;
+ 
+-        if (launcherUrlsMatch(url, launcher, IgnoreQueryItems)) {
++        if (launcherUrlsMatch(url, launcher, IgnoreQueryItems) || launcherUrlsMatch(url, appData(launcher).url, IgnoreQueryItems)) {
+             ActivitiesSet newActivities;
+ 
+             // Use the key we established equivalence to ('launcher').
+diff --git a/libtaskmanager/tasktools.cpp b/libtaskmanager/tasktools.cpp
+index d43ebaf2b97bfd077e7c353589eefc2844dc7be4..03597ed45e0f0f74ec3761afab857889dcb2411f 100644
+--- a/libtaskmanager/tasktools.cpp
++++ b/libtaskmanager/tasktools.cpp
+@@ -107,7 +107,29 @@ AppData appDataFromUrl(const QUrl &url, const QIcon &fallbackIcon)
+     const auto service = serviceForUrl(url);
+ 
+     if (service) {
+-        return appDataFromService(service, fallbackIcon);
++        AppData data = appDataFromService(service, fallbackIcon);
++
++        // A copy of an installed application's .desktop file outside the application
++        // dirs (e.g. on the desktop) refers to that application, like preferred:// URLs.
++        if (url.isLocalFile() && service->menuId().isEmpty() && service->isApplication() && !service->exec().isEmpty()) {
++            KService::Ptr installed = KService::serviceByDesktopName(service->desktopEntryName());
++
++            if (!installed) {
++                const KService::List sameExec = KApplicationTrader::query([&service](const KService::Ptr &app) {
++                    return app->exec() == service->exec();
++                });
++
++                if (sameExec.count() == 1) {
++                    installed = sameExec.first();
++                }
++            }
++
++            if (installed && installed->isApplication() && !installed->menuId().isEmpty()) {
++                data.url = QUrl(u"applications:" + installed->menuId());
++            }
++        }
++
++        return data;
+     }
+ 
+     return AppData{.icon = fallbackIcon, .url = url, .service = KService::Ptr(new KService(url.fileName(), QString(), fallbackIcon.name()))};
+

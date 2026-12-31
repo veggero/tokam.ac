@@ -1,0 +1,144 @@
+From 2ce51c17bb8188fb1dac2907ce643c62d076b175 Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Tue, 24 Nov 2026 23:04:18 +0000
+Subject: [PATCH] applets/notifications: add an option to not group the history by app
+
+The notification history always grouped notifications by application,
+so the newest one could be buried under older groups. A new "Group
+notifications by application" setting can now turn it into a plain list.
+
+BUG: 454070
+---
+diff --git a/applets/notifications/FullRepresentation.qml b/applets/notifications/FullRepresentation.qml
+index b25e9e466ad2344a615f38b4348df6afebcff55a..6b98356f21b79c8b45bcba91c0de8fca7438c0d6 100644
+--- a/applets/notifications/FullRepresentation.qml
++++ b/applets/notifications/FullRepresentation.qml
+@@ -327,7 +327,7 @@ PlasmaExtras.Representation {
+             }
+ 
+             section {
+-                property: "desktopEntry"
++                property: fullRepresentationRoot.historyModel.groupMode === NotificationManager.Notifications.GroupDisabled ? "notificationId" : "desktopEntry"
+                 criteria: ViewSection.FullString
+                 delegate: Item {
+                     width: list.width
+diff --git a/applets/notifications/main.qml b/applets/notifications/main.qml
+index 4c4496af59c18d8cd1a7582247a020839f32fe22..70a1ee7a40a1c517ad9c42bce947755a96cecb5e 100644
+--- a/applets/notifications/main.qml
++++ b/applets/notifications/main.qml
+@@ -177,7 +177,8 @@ PlasmoidItem {
+         showDismissed: true
+         showJobs: notificationSettings.jobsInNotifications
+         sortMode: NotificationManager.Notifications.SortByDate
+-        groupMode: NotificationManager.Notifications.GroupApplicationsFlat
++        groupMode: notificationSettings.groupHistoryByApplication ? NotificationManager.Notifications.GroupApplicationsFlat
++                                                                  : NotificationManager.Notifications.GroupDisabled
+         groupLimit: 2
+         expandUnread: true
+         ignoreBlacklistDuringInhibition: true
+diff --git a/kcms/notifications/ui/main.qml b/kcms/notifications/ui/main.qml
+index bf14441ed023633e7cb0516d6c304f665661874e..a25548ee005096acb927f0aea27350d052c460a1 100644
+--- a/kcms/notifications/ui/main.qml
++++ b/kcms/notifications/ui/main.qml
+@@ -377,6 +377,22 @@ KCM.SimpleKCM {
+                 }
+             }
+         }
++        Kirigami.FormGroup {
++            title: i18nc("@title:group", "History")
++            Kirigami.FormEntry {
++                contentItem: QtControls.CheckBox {
++                    text: i18nc("@option:check", "Group notifications by application")
++                    checked: kcm.notificationSettings.groupHistoryByApplication
++                    onClicked: kcm.notificationSettings.groupHistoryByApplication = checked
++
++                    KCM.SettingStateBinding {
++                        configObject: kcm.notificationSettings
++                        settingName: "GroupHistoryByApplication"
++                        extraEnabledConditions: root.notificationsAvailable
++                    }
++                }
++            }
++        }
+         Kirigami.FormGroup {
+             title: i18nc("@title:group", "Additional feedback")
+             Kirigami.FormEntry {
+diff --git a/libnotificationmanager/kcfg/notificationsettings.kcfg b/libnotificationmanager/kcfg/notificationsettings.kcfg
+index 2d5ef9081e1b40598edfa7724fa0af8b38dfb5b3..5a705ccb98dd9df2af4bfa67a3918959ffedb070 100644
+--- a/libnotificationmanager/kcfg/notificationsettings.kcfg
++++ b/libnotificationmanager/kcfg/notificationsettings.kcfg
+@@ -33,6 +33,9 @@
+         <entry name="ShowPopupTimeout" type="Bool">
+             <default>true</default>
+         </entry>
++        <entry name="GroupHistoryByApplication" type="Bool">
++            <default>true</default>
++        </entry>
+     </group>
+ 
+ </kcfg>
+diff --git a/libnotificationmanager/notifications.cpp b/libnotificationmanager/notifications.cpp
+index 5bb16ccb18d504f52ec719721d86a2774940cc7a..801d45db49f83d2c548c458df53a30bbc2511538 100644
+--- a/libnotificationmanager/notifications.cpp
++++ b/libnotificationmanager/notifications.cpp
+@@ -283,6 +283,7 @@ void Notifications::Private::initProxyModels()
+         sortModel->setSourceModel(filterModel);
+         limiterModel->setSourceModel(sortModel);
+         delete std::exchange(flattenModel, nullptr);
++        delete std::exchange(groupCollapsingModel, nullptr);
+         delete std::exchange(groupingModel, nullptr);
+     }
+ 
+diff --git a/libnotificationmanager/settings.cpp b/libnotificationmanager/settings.cpp
+index e1dcba0f8a8fd89ef52d2cfe7254bc1f4c691970..4fc4e6775f416e8aa0347d765676ae296eac5c46 100644
+--- a/libnotificationmanager/settings.cpp
++++ b/libnotificationmanager/settings.cpp
+@@ -566,6 +566,20 @@ void Settings::setShowPopupTimeout(bool show)
+     d->setDirty(true);
+ }
+ 
++bool Settings::groupHistoryByApplication() const
++{
++    return d->notificationSettings.groupHistoryByApplication();
++}
++
++void Settings::setGroupHistoryByApplication(bool group)
++{
++    if (this->groupHistoryByApplication() == group) {
++        return;
++    }
++    d->notificationSettings.setGroupHistoryByApplication(group);
++    d->setDirty(true);
++}
++
+ bool Settings::jobsInNotifications() const
+ {
+     return d->jobSettings.inNotifications();
+diff --git a/libnotificationmanager/settings.h b/libnotificationmanager/settings.h
+index 16e4c89e42e651d9ab4f05734c6d2279095430fb..dd2b7bf9ab00796f9b357feb91c98ef2b7055aa3 100644
+--- a/libnotificationmanager/settings.h
++++ b/libnotificationmanager/settings.h
+@@ -67,6 +67,12 @@ class NOTIFICATIONMANAGER_EXPORT Settings : public QObject
+      */
+     Q_PROPERTY(bool showPopupTimeout READ showPopupTimeout WRITE setShowPopupTimeout NOTIFY settingsChanged)
+ 
++    /**
++     * Whether notifications in the history are grouped by application.
++     * When disabled, the history is a plain chronological list.
++     */
++    Q_PROPERTY(bool groupHistoryByApplication READ groupHistoryByApplication WRITE setGroupHistoryByApplication NOTIFY settingsChanged)
++
+     /**
+      * Whether to show application jobs as notifications
+      */
+@@ -339,6 +345,9 @@ public:
+     bool showPopupTimeout() const;
+     void setShowPopupTimeout(bool show);
+ 
++    bool groupHistoryByApplication() const;
++    void setGroupHistoryByApplication(bool group);
++
+     bool jobsInNotifications() const;
+     void setJobsInNotifications(bool enable);
+ 
+

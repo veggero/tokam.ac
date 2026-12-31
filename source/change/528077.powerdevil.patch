@@ -1,0 +1,135 @@
+From 8c5f9d933fd5c4a7fbe029255fd5cde5e8f92073 Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Thu, 24 Dec 2026 17:20:27 +0000
+Subject: [PATCH] daemon: Keep DDC/CI displays after a failed brightness write
+
+A monitor that stopped answering DDC/CI for a while, like one set to
+another input, lost brightness control until powerdevil restarted. Keep
+it, and redetect displays when libddcutil has given up on its reference.
+
+BUG: 528077
+---
+diff --git a/daemon/controllers/ddcutildetector.cpp b/daemon/controllers/ddcutildetector.cpp
+index a5ce179692aed92c33193ed1aad783c7dd98a14b..28c68a873ce023c57e500c51799e52e7098de65e 100644
+--- a/daemon/controllers/ddcutildetector.cpp
++++ b/daemon/controllers/ddcutildetector.cpp
+@@ -186,10 +186,11 @@ void DDCutilPrivateSingleton::detect()
+         }
+         qCDebug(POWERDEVIL) << "[DDCutilDetector]: Created ID:" << id << "for display:" << display->label();
+ 
+-        // Now we'll keep it one way or another, make sure it disappears again if anything goes wrong.
+-        connect(display.get(), &DDCutilDisplay::supportsBrightnessChanged, this, [this, id](bool isSupported) {
++        // Now we'll keep it one way or another, make sure it gets replaced if its display reference stops working.
++        connect(display.get(), &DDCutilDisplay::supportsBrightnessChanged, this, [this](bool isSupported) {
+             if (!isSupported) {
+-                removeDisplay(id);
++                // queued, as redetecting deletes the display
++                QMetaObject::invokeMethod(this, &DDCutilPrivateSingleton::redetect, Qt::QueuedConnection);
+             }
+         });
+ 
+diff --git a/daemon/controllers/ddcutildisplay.cpp b/daemon/controllers/ddcutildisplay.cpp
+index 9d350817af890313d94575cbaeaddc95afd80916..a05aa63808b446a58cd892d102ae5f2f567bcfa8 100644
+--- a/daemon/controllers/ddcutildisplay.cpp
++++ b/daemon/controllers/ddcutildisplay.cpp
+@@ -343,9 +343,16 @@ void DDCutilDisplay::onSetBrightnessTimeout()
+     Q_EMIT ddcBrightnessChangeRequested(m_pendingBrightness.value(), this);
+ }
+ 
+-void DDCutilDisplay::ddcBrightnessChangeFinished(bool success)
++void DDCutilDisplay::ddcBrightnessChangeFinished(bool success, bool displayLost)
+ {
+     if (!success) {
++        if (displayLost) {
++            qCWarning(POWERDEVIL) << "[DDCutilDisplay]:" << m_label << "lost its DDC/CI connection";
++            m_pendingBrightness.reset();
++            m_supportsBrightness = false;
++            Q_EMIT supportsBrightnessChanged(false);
++            return;
++        }
+         if (m_retryCounter < s_backoffRetryIntervals.size()) {
+             m_timer->start(s_backoffRetryIntervals[m_retryCounter]);
+             ++m_retryCounter;
+@@ -355,8 +362,6 @@ void DDCutilDisplay::ddcBrightnessChangeFinished(bool success)
+         }
+         qCWarning(POWERDEVIL) << "[DDCutilDisplay]:" << m_label << "failed to set DDC/CI brightness";
+         m_pendingBrightness.reset();
+-        m_supportsBrightness = false;
+-        Q_EMIT supportsBrightnessChanged(false);
+         return;
+     }
+ 
+@@ -371,7 +376,9 @@ void BrightnessWorker::ddcSetBrightness(int value, DDCutilDisplay *display)
+ {
+ #ifdef WITH_DDCUTIL
+     qCDebug(POWERDEVIL) << "[DDCutilDisplay]:" << display->m_label << "setting brightness to" << value << "with temporary display handle";
+-    Q_EMIT ddcBrightnessChangeApplied(ddcSetVcpValue(display, BRIGHTNESS_VCP_FEATURE_CODE, value));
++    bool displayLost = false;
++    const bool success = ddcSetVcpValue(display, BRIGHTNESS_VCP_FEATURE_CODE, value, &displayLost);
++    Q_EMIT ddcBrightnessChangeApplied(success, displayLost);
+ #endif
+ }
+ 
+@@ -384,10 +391,11 @@ void BrightnessWorker::ddcSetContrast(int value, DDCutilDisplay *display)
+ }
+ 
+ #ifdef WITH_DDCUTIL
+-bool BrightnessWorker::ddcSetVcpValue(DDCutilDisplay *display, DDCA_Vcp_Feature_Code featureCode, int value)
++bool BrightnessWorker::ddcSetVcpValue(DDCutilDisplay *display, DDCA_Vcp_Feature_Code featureCode, int value, bool *isDisplayLost)
+ {
+     DDCA_Display_Handle displayHandle = nullptr;
+     DDCA_Status status = DDCRC_OK;
++    bool displayLost = false;
+ 
+     {
+         QMutexLocker locker(display->m_openDisplayMutex);
+@@ -396,6 +404,10 @@ bool BrightnessWorker::ddcSetVcpValue(DDCutilDisplay *display, DDCA_Vcp_Feature_
+             status = DDCRC_INVALID_DISPLAY;
+         } else if (status = ddca_open_display2(display->m_displayRef, true, &displayHandle); status != DDCRC_OK) {
+             qCWarning(POWERDEVIL) << "[DDCutilDisplay]: ddca_open_display2" << status;
++#if DDCUTIL_VERSION >= QT_VERSION_CHECK(2, 1, 0)
++            // libddcutil won't open a display reference again after it saw the display disconnected
++            displayLost = status == DDCRC_INVALID_DISPLAY || status == DDCRC_DISCONNECTED;
++#endif
+         } else {
+             int currentValue = -1;
+             DDCA_Non_Table_Vcp_Value vcpValue;
+@@ -423,6 +435,9 @@ bool BrightnessWorker::ddcSetVcpValue(DDCutilDisplay *display, DDCA_Vcp_Feature_
+         }
+     }
+ 
++    if (isDisplayLost) {
++        *isDisplayLost = displayLost;
++    }
+     return status == DDCRC_OK;
+ }
+ #endif
+diff --git a/daemon/controllers/ddcutildisplay.h b/daemon/controllers/ddcutildisplay.h
+index 387d05d003283cb4fbd685c39c4e4c91236049ae..c68b4b7a6de656b5ba2eac93be64ad9ca509e3bc 100644
+--- a/daemon/controllers/ddcutildisplay.h
++++ b/daemon/controllers/ddcutildisplay.h
+@@ -70,7 +70,7 @@ Q_SIGNALS:
+ 
+ private Q_SLOTS:
+     void onSetBrightnessTimeout();
+-    void ddcBrightnessChangeFinished(bool success);
++    void ddcBrightnessChangeFinished(bool success, bool displayLost);
+     void ddcContrastChangeFinished(int value, bool success);
+     void ddcBrightnessReadFinished(int value, std::chrono::milliseconds duration);
+ 
+@@ -119,12 +119,12 @@ private Q_SLOTS:
+     void ddcSetContrast(int value, DDCutilDisplay *display);
+     void ddcGetBrightness(DDCutilDisplay *display);
+ Q_SIGNALS:
+-    void ddcBrightnessChangeApplied(bool isSuccessful);
++    void ddcBrightnessChangeApplied(bool isSuccessful, bool isDisplayLost);
+     void ddcContrastChangeApplied(int value, bool isSuccessful);
+     void ddcBrightnessRead(int value, std::chrono::milliseconds duration);
+ 
+ private:
+ #ifdef WITH_DDCUTIL
+-    bool ddcSetVcpValue(DDCutilDisplay *display, DDCA_Vcp_Feature_Code featureCode, int value);
++    bool ddcSetVcpValue(DDCutilDisplay *display, DDCA_Vcp_Feature_Code featureCode, int value, bool *isDisplayLost = nullptr);
+ #endif
+ };
+

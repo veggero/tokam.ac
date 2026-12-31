@@ -1,0 +1,214 @@
+From 16772e66ddeddd0249ef385fb993da41ec13e0a7 Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Sat, 21 Nov 2026 17:59:39 +0000
+Subject: [PATCH] applet: add a "Connect automatically" checkbox for saved Wi-Fi networks
+
+Turning off automatic connection for a Wi-Fi network meant opening the
+connection editor in System Settings. Show a checkbox below the details
+of saved Wi-Fi networks that changes the connection's autoconnect flag.
+
+BUG: 528062
+---
+diff --git a/applet/ConnectionItem.qml b/applet/ConnectionItem.qml
+index 2bbaaaa251ff917baa7c092f96798309ea7ec296..e83bcdd1dd38fd6c6479d940ca44cb3a94193580 100644
+--- a/applet/ConnectionItem.qml
++++ b/applet/ConnectionItem.qml
+@@ -242,6 +242,14 @@ PlasmaExtras.ExpandableListItem {
+                 wrapMode: Text.Wrap
+             }
+ 
++            PlasmaComponents3.CheckBox {
++                anchors.horizontalCenter: parent.horizontalCenter
++                visible: connectionItem.model.Uuid !== "" && connectionItem.model.Type === PlasmaNM.Enums.Wireless
++                text: i18nc("@option:check", "Connect automatically")
++                checked: connectionItem.model.Autoconnect
++                onToggled: handler.setAutoconnect(connectionItem.model.ConnectionPath, checked)
++            }
++
+         }
+     }
+ 
+diff --git a/libs/handler.cpp b/libs/handler.cpp
+index 4228310d51b3ece0383da55521a043c303b7747d..0fb6fecbd3fd7a65cfa215e933c3184dec6952cc 100644
+--- a/libs/handler.cpp
++++ b/libs/handler.cpp
+@@ -843,6 +843,42 @@ QCoro::Task<> Handler::removeConnectionInternal(const QString &connection)
+     }
+ }
+ 
++void Handler::setAutoconnect(const QString &connection, bool autoconnect)
++{
++    setAutoconnectInternal(connection, autoconnect);
++}
++
++QCoro::Task<> Handler::setAutoconnectInternal(const QString &connection, bool autoconnect)
++{
++    NetworkManager::Connection::Ptr con = NetworkManager::findConnection(connection);
++
++    if (!con || con->uuid().isEmpty()) {
++        qCWarning(PLASMA_NM_LIBS_LOG) << "Not possible to change autoconnect of connection " << connection;
++        co_return;
++    }
++
++    NetworkManager::ConnectionSettings::Ptr settings = con->settings();
++    if (settings->autoconnect() == autoconnect) {
++        co_return;
++    }
++    settings->setAutoconnect(autoconnect);
++
++    QPointer<Handler> thisGuard(this);
++    QDBusReply<void> reply = co_await con->update(settings->toMap());
++    if (!thisGuard) {
++        co_return;
++    }
++
++    if (!reply.isValid()) {
++        KNotification *notification = new KNotification(QStringLiteral("FailedToUpdateConnection"), KNotification::CloseOnTimeout, this);
++        notification->setTitle(i18nc("@title", "Failed to update connection %1", con->name()));
++        notification->setComponentName(QStringLiteral("networkmanagement"));
++        notification->setText(reply.error().message());
++        notification->setIconName(QStringLiteral("dialog-warning"));
++        notification->sendEvent();
++    }
++}
++
+ QCoro::Task<> Handler::updateConnection(NetworkManager::Connection::Ptr connection, const NMVariantMapMap &map)
+ {
+     QPointer<Handler> thisGuard(this);
+diff --git a/libs/handler.h b/libs/handler.h
+index 938a2da81d36f0c4a4bb5f8fce25a9b43c8ea20b..99af35c5e8fe89a994ce993c179bd4e45d471f62 100644
+--- a/libs/handler.h
++++ b/libs/handler.h
+@@ -156,6 +156,12 @@ public Q_SLOTS:
+      * @connection - d-bus path of the connection you want to edit
+      */
+     void removeConnection(const QString &connection);
++    /**
++     * Sets whether given connection is activated automatically
++     * @connection - d-bus path of the connection you want to edit
++     * @autoconnect - whether the connection should connect automatically
++     */
++    void setAutoconnect(const QString &connection, bool autoconnect);
+     /**
+      * Updates given connection
+      * @connection - connection which should be updated
+@@ -201,6 +207,7 @@ private:
+     QCoro::Task<> deactivateConnectionInternal(const QString &connection, const QString &device);
+     QCoro::Task<> deactivateLimitedConnection(const QString &device, const QString &newConnectionUuid);
+     QCoro::Task<> removeConnectionInternal(const QString &connection);
++    QCoro::Task<> setAutoconnectInternal(const QString &connection, bool autoconnect);
+     QCoro::Task<> requestScanInternal(const QString &interface = QString());
+     QCoro::Task<> requestMonthlyDataUsageInternal(const QString &uuid);
+     QCoro::Task<> createHotspotInternal();
+diff --git a/libs/models/networkmodel.cpp b/libs/models/networkmodel.cpp
+index bcef2afe8e7222dca55c708b44f6322e891f14df..2513b341c6a4dc09812feefc63470fdb108b792e 100644
+--- a/libs/models/networkmodel.cpp
++++ b/libs/models/networkmodel.cpp
+@@ -102,6 +102,8 @@ QVariant NetworkModel::data(const QModelIndex &index, int role) const
+             return item->type() == NetworkManager::ConnectionSettings::Wireless && item->mode() == NetworkManager::WirelessSetting::Ap;
+         case DelayModelUpdatesRole:
+             return item->delayModelUpdates();
++        case AutoconnectRole:
++            return item->autoconnect();
+         case Qt::AccessibleDescriptionRole:
+             return item->accessibleDescription();
+         default:
+@@ -169,6 +171,7 @@ QHash<int, QByteArray> NetworkModel::roleNames() const
+     roles[StatisticsDevicePathRole] = "StatisticsDevicePath";
+     roles[IsHotspotRole] = "IsHotspot";
+     roles[DelayModelUpdatesRole] = "DelayModelUpdates";
++    roles[AutoconnectRole] = "Autoconnect";
+ 
+     return roles;
+ }
+@@ -531,6 +534,7 @@ void NetworkModel::addConnection(const NetworkManager::Connection::Ptr &connecti
+     item->setType(settings->connectionType());
+     item->setUuid(settings->uuid());
+     item->setSlave(settings->isSlave());
++    item->setAutoconnect(settings->autoconnect());
+ 
+     // Set device info if device is provided
+     if (device) {
+@@ -970,6 +974,7 @@ void NetworkModel::connectionRemoved(const QString &connection)
+                 item->setSlave(false);
+                 item->setTimestamp(QDateTime());
+                 item->setUuid(QString());
++                item->setAutoconnect(false);
+                 updateItem(item);
+                 qCDebug(PLASMA_NM_LIBS_LOG).nospace() << "Item " << item->name() << ": connection removed";
+             }
+@@ -1006,6 +1011,7 @@ void NetworkModel::connectionUpdated()
+         item->setTimestamp(settings->timestamp());
+         item->setType(settings->connectionType());
+         item->setUuid(settings->uuid());
++        item->setAutoconnect(settings->autoconnect());
+ 
+         if (item->type() == NetworkManager::ConnectionSettings::Wireless) {
+             NetworkManager::WirelessSetting::Ptr wirelessSetting;
+diff --git a/libs/models/networkmodel.h b/libs/models/networkmodel.h
+index db5b131eb09b1d2a3894da980b77355158f18c8a..aa27b5c69d6553d47cfecc1810329f544568704a 100644
+--- a/libs/models/networkmodel.h
++++ b/libs/models/networkmodel.h
+@@ -69,6 +69,7 @@ public:
+         IsHotspotRole,
+         // writable roles
+         DelayModelUpdatesRole,
++        AutoconnectRole,
+     };
+     Q_ENUM(ItemRole)
+ 
+diff --git a/libs/models/networkmodelitem.cpp b/libs/models/networkmodelitem.cpp
+index 793a58a8832f8902ba49f2129fe36c9168345385..2141e1f15236bc40cd4653915f0a0f12cdc8c3d3 100644
+--- a/libs/models/networkmodelitem.cpp
++++ b/libs/models/networkmodelitem.cpp
+@@ -47,6 +47,7 @@ NetworkModelItem::NetworkModelItem(QObject *parent)
+ NetworkModelItem::NetworkModelItem(const NetworkModelItem *item, QObject *parent)
+     : QObject(parent)
+     , m_activeConnectionPath()
++    , m_autoconnect(item->autoconnect())
+     , m_connectionPath(item->connectionPath())
+     , m_connectionState(NetworkManager::ActiveConnection::Deactivated)
+     , m_devicePath()
+@@ -574,6 +575,19 @@ void NetworkModelItem::setDelayModelUpdates(bool delay)
+     m_delayModelUpdates = delay;
+ }
+ 
++bool NetworkModelItem::autoconnect() const
++{
++    return m_autoconnect;
++}
++
++void NetworkModelItem::setAutoconnect(bool autoconnect)
++{
++    if (m_autoconnect != autoconnect) {
++        m_autoconnect = autoconnect;
++        m_changedRoles << NetworkModel::AutoconnectRole;
++    }
++}
++
+ bool NetworkModelItem::operator==(const NetworkModelItem *item) const
+ {
+     if (!item->uuid().isEmpty() && !uuid().isEmpty()) {
+diff --git a/libs/models/networkmodelitem.h b/libs/models/networkmodelitem.h
+index f04a028b25abc05bffdee7c20b9a96d4ae94c686..e0634c0499514a90461b53cc1af9d71c7852cd36 100644
+--- a/libs/models/networkmodelitem.h
++++ b/libs/models/networkmodelitem.h
+@@ -141,6 +141,9 @@ public:
+     bool delayModelUpdates() const;
+     void setDelayModelUpdates(bool delay);
+ 
++    bool autoconnect() const;
++    void setAutoconnect(bool autoconnect);
++
+     bool operator==(const NetworkModelItem *item) const;
+ 
+     QList<int> changedRoles() const
+@@ -159,6 +162,7 @@ private:
+     QString computeIcon() const;
+     void refreshIcon();
+     QString m_activeConnectionPath;
++    bool m_autoconnect = false;
+     QString m_connectionPath;
+     NetworkManager::ActiveConnection::State m_connectionState;
+     QString m_devicePath;
+

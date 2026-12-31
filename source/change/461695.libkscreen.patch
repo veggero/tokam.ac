@@ -1,0 +1,171 @@
+From 70ac6451b1d1e8b6c53fefd54600f0a0e2d6aedb Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Thu, 24 Dec 2026 20:18:20 +0000
+Subject: [PATCH] output: add the reduce refresh rate on battery setting
+
+KWin can lower an output's refresh rate while the system is on battery,
+but libkscreen had no way to read or change that setting. Add it to
+Output, with support in the Wayland backend.
+
+CCBUG: 461695
+---
+diff --git a/backends/kwayland/waylandconfig.cpp b/backends/kwayland/waylandconfig.cpp
+index 5cc9aeeba025b5a8f46754cbf7d460e0fcfeb621..4cb0002720663cb037995f185227d35392589705 100644
+--- a/backends/kwayland/waylandconfig.cpp
++++ b/backends/kwayland/waylandconfig.cpp
+@@ -29,7 +29,7 @@ using namespace KScreen;
+ 
+ WaylandConfig::WaylandConfig(QObject *parent)
+     : QObject(parent)
+-    , m_outputManagement(std::make_unique<WaylandOutputManagement>(22))
++    , m_outputManagement(std::make_unique<WaylandOutputManagement>(23))
+     , m_outputRegistry(std::make_unique<WaylandOutputDeviceRegistry>())
+     , m_blockSignals(false)
+     , m_kscreenConfig(new Config)
+diff --git a/backends/kwayland/waylandoutputdevice.cpp b/backends/kwayland/waylandoutputdevice.cpp
+index dc5b2d763ca979aea8460973988a367078be564a..6a660bbfacbc3e5c33712ad4cf716b140c7ea054 100644
+--- a/backends/kwayland/waylandoutputdevice.cpp
++++ b/backends/kwayland/waylandoutputdevice.cpp
+@@ -23,7 +23,7 @@
+ using namespace KScreen;
+ 
+ WaylandOutputDeviceRegistry::WaylandOutputDeviceRegistry()
+-    : QWaylandClientExtensionTemplate<WaylandOutputDeviceRegistry>(26)
++    : QWaylandClientExtensionTemplate<WaylandOutputDeviceRegistry>(27)
+ {
+     initialize();
+ }
+@@ -272,6 +272,7 @@ void WaylandOutputDevice::updateKScreenOutput(OutputPtr &output, const QMap<int,
+     output->setHdrIccProfilePath(m_hdrIccProfilePath);
+     output->setHdrColorProfileSource(Output::ColorProfileSource(m_hdrColorProfileSource));
+     output->setAbmLevel(m_abmLevel);
++    output->setReduceRefreshRateOnBattery(m_reduceRefreshRateOnBattery);
+ 
+     updateKScreenModes(output);
+ 
+@@ -491,6 +492,11 @@ bool WaylandOutputDevice::setWlConfig(WaylandOutputManagement *management,
+         wlConfig->set_abm_level(object(), output->abmLevel());
+         changed = true;
+     }
++    if (version >= KDE_OUTPUT_CONFIGURATION_V2_SET_REDUCE_REFRESH_RATE_ON_BATTERY_SINCE_VERSION
++        && m_reduceRefreshRateOnBattery != output->reduceRefreshRateOnBattery()) {
++        wlConfig->set_reduce_refresh_rate_on_battery(object(), output->reduceRefreshRateOnBattery());
++        changed = true;
++    }
+ 
+     return changed;
+ }
+@@ -717,6 +723,11 @@ void WaylandOutputDevice::kde_output_device_v2_abm_level(uint32_t level)
+     m_abmLevel = level;
+ }
+ 
++void WaylandOutputDevice::kde_output_device_v2_reduce_refresh_rate_on_battery(uint32_t enabled)
++{
++    m_reduceRefreshRateOnBattery = enabled;
++}
++
+ QByteArray WaylandOutputDevice::edid() const
+ {
+     return m_edid;
+diff --git a/backends/kwayland/waylandoutputdevice.h b/backends/kwayland/waylandoutputdevice.h
+index 668526d8294c63f9c5e9f451a4a615a65e869c06..d4da48b9c21e817b1cbc90a293e1c6e4a7112588 100644
+--- a/backends/kwayland/waylandoutputdevice.h
++++ b/backends/kwayland/waylandoutputdevice.h
+@@ -132,6 +132,7 @@ protected:
+     void kde_output_device_v2_hdr_icc_profile_path(const QString &profile_path) override;
+     void kde_output_device_v2_hdr_color_profile_source(uint32_t source) override;
+     void kde_output_device_v2_abm_level(uint32_t level) override;
++    void kde_output_device_v2_reduce_refresh_rate_on_battery(uint32_t enabled) override;
+ 
+ private:
+     QString modeName(const WaylandOutputDeviceMode *m) const;
+@@ -190,6 +191,7 @@ private:
+     QString m_hdrIccProfilePath;
+     uint32_t m_hdrColorProfileSource = color_profile_source_EDID;
+     uint32_t m_abmLevel = 0;
++    bool m_reduceRefreshRateOnBattery = false;
+ };
+ 
+ }
+diff --git a/src/output.cpp b/src/output.cpp
+index 32f5ff22fcddc455c213f3fac4cec89a5e04d219..2577c8597a24d17e9e8a69341febd357286f3905 100644
+--- a/src/output.cpp
++++ b/src/output.cpp
+@@ -91,6 +91,7 @@ public:
+         , customModes(other.customModes)
+         , automaticBrightness(other.automaticBrightness)
+         , abmLevel(other.abmLevel)
++        , reduceRefreshRateOnBattery(other.reduceRefreshRateOnBattery)
+     {
+         const auto otherModeList = other.modeList;
+         for (const ModePtr &otherMode : otherModeList) {
+@@ -162,6 +163,7 @@ public:
+     QList<ModeInfo> customModes;
+     bool automaticBrightness = false;
+     uint32_t abmLevel = 0;
++    bool reduceRefreshRateOnBattery = false;
+ };
+ 
+ bool Output::Private::compareModeList(const ModeList &before, const ModeList &after)
+@@ -1116,6 +1118,19 @@ void Output::setAbmLevel(uint32_t level)
+     }
+ }
+ 
++bool Output::reduceRefreshRateOnBattery() const
++{
++    return d->reduceRefreshRateOnBattery;
++}
++
++void Output::setReduceRefreshRateOnBattery(bool reduce)
++{
++    if (d->reduceRefreshRateOnBattery != reduce) {
++        d->reduceRefreshRateOnBattery = reduce;
++        Q_EMIT reduceRefreshRateOnBatteryChanged();
++    }
++}
++
+ void Output::apply(const OutputPtr &other)
+ {
+     typedef void (KScreen::Output::*ChangeSignal)();
+@@ -1312,6 +1327,10 @@ void Output::apply(const OutputPtr &other)
+         changes << &Output::abmLevelChanged;
+         setAbmLevel(other->d->abmLevel);
+     }
++    if (d->reduceRefreshRateOnBattery != other->d->reduceRefreshRateOnBattery) {
++        changes << &Output::reduceRefreshRateOnBatteryChanged;
++        setReduceRefreshRateOnBattery(other->d->reduceRefreshRateOnBattery);
++    }
+ 
+     // Non-notifyable changes
+     if (other->d->edid) {
+diff --git a/src/output.h b/src/output.h
+index f3fe7e33ab59ad70ec776d269f3481fea342fd85..422c4bf7980b03e6180b8829ac78a7bb7faef979 100755
+--- a/src/output.h
++++ b/src/output.h
+@@ -133,6 +133,7 @@ public:
+         HdrIccProfile = 1 << 15,
+         AbmLevel = 1 << 16,
+         Disable = 1 << 17,
++        ReduceRefreshRateOnBattery = 1 << 18,
+     };
+     Q_ENUM(Capability)
+     Q_DECLARE_FLAGS(Capabilities, Capability)
+@@ -622,6 +623,9 @@ public:
+     uint32_t abmLevel() const;
+     void setAbmLevel(uint32_t level);
+ 
++    bool reduceRefreshRateOnBattery() const;
++    void setReduceRefreshRateOnBattery(bool reduce);
++
+     void apply(const OutputPtr &other);
+ 
+ Q_SIGNALS:
+@@ -670,6 +674,7 @@ Q_SIGNALS:
+     void automaticBrightnessChanged();
+     void hdrIccProfilePathChanged();
+     void abmLevelChanged();
++    void reduceRefreshRateOnBatteryChanged();
+ 
+     /** The mode list changed.
+      *
+

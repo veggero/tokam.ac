@@ -1,0 +1,319 @@
+From 87be7aa669fcbe86fdfdef384b7d045f76c2f26d Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Sat, 21 Nov 2026 17:03:36 +0000
+Subject: [PATCH] daemon: optionally switch to Power Save at critical battery level
+
+The critical battery level only had a final action, so the power profile
+stayed the same until the battery ran out. Add an option that makes the
+power profile action hold power-saver while critical and on battery.
+
+BUG: 525875
+---
+diff --git a/PowerDevilGlobalSettings.kcfg b/PowerDevilGlobalSettings.kcfg
+index d8d2a0238eb785e5152d345ab609e22792a6fa6e..aef74b936ea9d223ec5d7ef7fb04f5d9bf449971 100644
+--- a/PowerDevilGlobalSettings.kcfg
++++ b/PowerDevilGlobalSettings.kcfg
+@@ -35,6 +35,9 @@
+         PowerDevil::GlobalDefaults::defaultBatteryCriticalAction(mParamCanSuspend, mParamCanHibernate)
+       </default>
+     </entry>
++    <entry name="BatteryCriticalPowerSaver" type="Bool">
++      <default>false</default>
++    </entry>
+     <entry name="PeripheralBatteryLowLevel" type="Int">
+       <default>10</default>
+     </entry>
+diff --git a/applets/batterymonitor/applicationdata_p.cpp b/applets/batterymonitor/applicationdata_p.cpp
+index c72a315c5cc60a659fac1d1b75ddaa818c0734e5..8c1745d3f0bc6dbccc8f692f95658f6819c49367 100644
+--- a/applets/batterymonitor/applicationdata_p.cpp
++++ b/applets/batterymonitor/applicationdata_p.cpp
+@@ -7,6 +7,7 @@
+ #include "applicationdata_p.h"
+ 
+ #include <QIcon>
++#include <QStandardPaths>
+ 
+ #include <KService>
+ 
+@@ -20,6 +21,14 @@ void ApplicationData::populateApplicationData(const QString &name, QString *pret
+         *icon = info.second;
+     } else {
+         KService::Ptr service = KService::serviceByStorageId(name + QLatin1String(".desktop"));
++        if (!service) {
++            // Background services such as PowerDevil itself only have an autostart file
++            const QString autostartFile =
++                QStandardPaths::locate(QStandardPaths::GenericConfigLocation, QLatin1String("autostart/") + name + QLatin1String(".desktop"));
++            if (!autostartFile.isEmpty()) {
++                service = KService::serviceByStorageId(autostartFile);
++            }
++        }
+         if (service) {
+             *prettyName = service->name(); // cannot be null
+             *icon = service->icon();
+diff --git a/daemon/actions/bundled/powerprofile.cpp b/daemon/actions/bundled/powerprofile.cpp
+index 7ba6855ec9d0b98b5b610617f28ac15806d41d0d..2ff0d592a8292e69293b5aad00db3a0aba1138aa 100644
+--- a/daemon/actions/bundled/powerprofile.cpp
++++ b/daemon/actions/bundled/powerprofile.cpp
+@@ -11,8 +11,10 @@
+ #include "powerprofileadaptor.h"
+ #include "properties_interface.h"
+ 
++#include <PowerDevilGlobalSettings.h>
+ #include <PowerDevilProfileSettings.h>
+ #include <powerdevil_debug.h>
++#include <powerdevilcore.h>
+ #include <powerdevilpolicyagent.h>
+ 
+ #include <KActionCollection>
+@@ -51,7 +53,13 @@ PowerProfile::PowerProfile(QObject *parent)
+             }
+             m_holdMap.erase(it);
+         }
++        if (cookie == m_criticalBatteryHoldCookie) {
++            m_criticalBatteryHoldCookie = 0;
++        }
+     });
++    connect(core(), &PowerDevil::Core::batteryCriticalChanged, this, &PowerProfile::updateCriticalBatteryHold);
++    connect(core(), &PowerDevil::Core::configurationReloaded, this, &PowerProfile::updateCriticalBatteryHold);
++    updateCriticalBatteryHold();
+ 
+     auto watcher = new QDBusPendingCallWatcher(m_powerProfilesPropertiesInterface->GetAll(m_powerProfilesInterface->interface()));
+     connect(watcher, &QDBusPendingCallWatcher::finished, this, [this, watcher] {
+@@ -84,7 +92,8 @@ PowerProfile::PowerProfile(QObject *parent)
+     // power-profiles-daemon refuses changes while no session is active, e.g. while NVIDIA's suspend scripts switch VTs
+     connect(PowerDevil::PolicyAgent::instance(), &PowerDevil::PolicyAgent::sessionActiveAgain, this, [this] {
+         if (std::exchange(m_profileLoadedWithoutActiveSession, false) && !m_configuredProfile.isEmpty()) {
+-            setProfile(m_configuredProfile);
++            // Goes through onProfileLoad() so the critical battery hold is applied again afterwards
++            onProfileLoad(QString(), QString());
+         }
+     });
+ }
+@@ -93,10 +102,65 @@ PowerProfile::~PowerProfile() = default;
+ 
+ void PowerProfile::onProfileLoad(const QString & /*previousProfile*/, const QString & /*newProfile*/)
+ {
+-    if (!m_configuredProfile.isEmpty()) {
+-        m_profileLoadedWithoutActiveSession = PowerDevil::PolicyAgent::instance()->noSessionActive();
+-        setProfile(m_configuredProfile);
++    if (m_configuredProfile.isEmpty()) {
++        return;
+     }
++    m_profileLoadedWithoutActiveSession = PowerDevil::PolicyAgent::instance()->noSessionActive();
++    ++m_pendingProfileSets;
++    auto watcher = new QDBusPendingCallWatcher(
++        m_powerProfilesPropertiesInterface->Set(m_powerProfilesInterface->interface(), activeProfileProperty, QDBusVariant(m_configuredProfile)));
++    connect(watcher, &QDBusPendingCallWatcher::finished, this, [this, watcher] {
++        watcher->deleteLater();
++        // Setting the profile releases all holds, so the critical battery one is applied only now
++        if (--m_pendingProfileSets == 0) {
++            applyCriticalBatteryHold();
++        }
++    });
++}
++
++void PowerProfile::updateCriticalBatteryHold()
++{
++    const bool hold = core()->isBatteryCritical() && core()->globalSettings()->batteryCriticalPowerSaver();
++    if (hold == m_criticalBatteryHold) {
++        return;
++    }
++    m_criticalBatteryHold = hold;
++    if (m_pendingProfileSets == 0) {
++        applyCriticalBatteryHold();
++    }
++}
++
++void PowerProfile::applyCriticalBatteryHold()
++{
++    if (m_criticalBatteryHold) {
++        holdPowerSaverForCriticalBattery();
++    } else if (m_criticalBatteryHoldCookie) {
++        m_powerProfilesInterface->ReleaseProfile(m_criticalBatteryHoldCookie);
++        m_criticalBatteryHoldCookie = 0;
++    }
++}
++
++void PowerProfile::holdPowerSaverForCriticalBattery()
++{
++    auto watcher = new QDBusPendingCallWatcher(
++        m_powerProfilesInterface->HoldProfile(QStringLiteral("power-saver"), i18n("Battery level is critical"), QStringLiteral("powerdevil")));
++    connect(watcher, &QDBusPendingCallWatcher::finished, this, [this, watcher] {
++        watcher->deleteLater();
++        QDBusPendingReply<unsigned int> reply = *watcher;
++        if (reply.isError()) {
++            qCWarning(POWERDEVIL) << "Failed to hold the power-saver profile at critical battery level:" << reply.error().message();
++            return;
++        }
++        if (!m_criticalBatteryHold) {
++            // The battery stopped being critical while waiting for the reply
++            m_powerProfilesInterface->ReleaseProfile(reply.value());
++            return;
++        }
++        if (m_criticalBatteryHoldCookie) {
++            m_powerProfilesInterface->ReleaseProfile(m_criticalBatteryHoldCookie);
++        }
++        m_criticalBatteryHoldCookie = reply.value();
++    });
+ }
+ 
+ bool PowerProfile::loadAction(const PowerDevil::ProfileSettings &profileSettings)
+diff --git a/daemon/actions/bundled/powerprofile.h b/daemon/actions/bundled/powerprofile.h
+index c2e8a2601d5caf39d45f963e516080be6871e439..9394efdd10275f1bb4fd78a414312b8d0ea953c8 100644
+--- a/daemon/actions/bundled/powerprofile.h
++++ b/daemon/actions/bundled/powerprofile.h
+@@ -62,6 +62,9 @@ private Q_SLOTS:
+ private:
+     void readProperties(const QVariantMap &properties);
+     void serviceUnregistered(const QString &name);
++    void updateCriticalBatteryHold();
++    void applyCriticalBatteryHold();
++    void holdPowerSaverForCriticalBattery();
+ 
+     OrgFreedesktopUPowerPowerProfilesInterface *m_powerProfilesInterface;
+     OrgFreedesktopDBusPropertiesInterface *m_powerProfilesPropertiesInterface;
+@@ -75,6 +78,10 @@ private:
+ 
+     QString m_configuredProfile;
+     bool m_profileLoadedWithoutActiveSession = false;
++
++    int m_pendingProfileSets = 0;
++    bool m_criticalBatteryHold = false;
++    unsigned int m_criticalBatteryHoldCookie = 0;
+ };
+ 
+ } // namespace PowerDevil::BundledActions
+diff --git a/daemon/powerdevilcore.cpp b/daemon/powerdevilcore.cpp
+index 1d7b3130861821d58a958917913e5f9703005ec2..0ca6cdcc8b0858d7e346f4be625544a0ba02507a 100644
+--- a/daemon/powerdevilcore.cpp
++++ b/daemon/powerdevilcore.cpp
+@@ -501,6 +501,8 @@ void Core::loadProfile(bool force)
+     if (m_lidController->isLidClosed() && (m_currentProfile != profileId || force)) {
+         Q_EMIT m_lidController->lidClosedChanged(true);
+     }
++
++    updateBatteryCritical();
+ }
+ 
+ void Core::onDeviceAdded(const QString &udi)
+@@ -568,6 +570,8 @@ void Core::onDeviceAdded(const QString &udi)
+         // This stops the timer, so for the notification we check if it was active before that.
+         cancelCriticalBatteryNotification();
+     }
++
++    updateBatteryCritical();
+ }
+ 
+ void Core::onDeviceRemoved(const QString &udi)
+@@ -590,6 +594,8 @@ void Core::onDeviceRemoved(const QString &udi)
+     m_peripheralBatteriesLevel.remove(udi);
+     m_settlingPeripheralBatteries.remove(udi);
+     m_batteriesCharged.remove(udi);
++
++    updateBatteryCritical();
+ }
+ 
+ void Core::emitRichNotification(const QString &evid, const QString &title, const QString &message)
+@@ -1098,6 +1104,21 @@ void Core::triggerCriticalBatteryAction()
+     }
+ }
+ 
++void Core::updateBatteryCritical()
++{
++    const bool critical = !m_batteriesPercent.isEmpty() && m_batteryController->acAdapterState() != BatteryController::Plugged
++        && currentChargePercent() <= m_globalSettings->batteryCriticalLevel();
++    if (m_batteryCritical != critical) {
++        m_batteryCritical = critical;
++        Q_EMIT batteryCriticalChanged(critical);
++    }
++}
++
++bool Core::isBatteryCritical() const
++{
++    return m_batteryCritical;
++}
++
+ void Core::cancelCriticalBatteryNotification()
+ {
+     m_criticalBatteryTimer->stop();
+@@ -1500,6 +1521,11 @@ BatteryController *Core::batteryController()
+     return m_batteryController.get();
+ }
+ 
++GlobalSettings *Core::globalSettings() const
++{
++    return m_globalSettings;
++}
++
+ Action *Core::action(const QString actionId)
+ {
+     const auto it = m_actionPool.find(actionId);
+diff --git a/daemon/powerdevilcore.h b/daemon/powerdevilcore.h
+index f0e230d1e440bce100b32a198c95b88bf6093794..10375a3e0978bdb3239c9a1dfe31427bacf75c06 100644
+--- a/daemon/powerdevilcore.h
++++ b/daemon/powerdevilcore.h
+@@ -88,6 +88,11 @@ public:
+ 
+     Action *action(const QString actionId);
+ 
++    /**
++     * Whether the system runs on battery power at or below the critical battery level
++     */
++    bool isBatteryCritical() const;
++
+     // More...
+ 
+ public Q_SLOTS:
+@@ -141,6 +146,7 @@ Q_SIGNALS:
+     void chargingFullyOnceChanged(bool enabled);
+     void batteryLowLevelChanged(int level);
+     void supportedActionsChanged();
++    void batteryCriticalChanged(bool critical);
+ 
+ private:
+     void loadAllInactiveActions(const QString &previousProfile, const QString &newProfile);
+@@ -157,6 +163,7 @@ private:
+     void cancelCriticalBatteryNotification();
+     void updateCriticalBatteryCountdown();
+     void checkNvidiaSuspendSetup();
++    void updateBatteryCritical();
+ 
+     void restoreChargeThreshold();
+     void readChargeThreshold();
+@@ -207,6 +214,7 @@ private:
+     QPointer<KNotification> m_criticalBatteryNotification;
+     QTimer *const m_batteryDropTimer;
+     int m_percentBeforeBatteryDrop = 0;
++    bool m_batteryCritical = false;
+     QPointer<KNotification> m_powerCordPluggedInNotification;
+     QPointer<KNotification> m_powerCordUnpluggedNotification;
+     QPointer<KNotification> m_overheatingNotification;
+diff --git a/kcm/ui/GlobalConfig.qml b/kcm/ui/GlobalConfig.qml
+index ad83ea4701e6db415b903f41d293717b408c5fce..1519a2ce819b2dc8ade497272298d608b420ed93 100644
+--- a/kcm/ui/GlobalConfig.qml
++++ b/kcm/ui/GlobalConfig.qml
+@@ -191,6 +191,23 @@ Kirigami.ScrollablePage {
+                 }
+             }
+ 
++            Kirigami.FormEntry {
++                visible: batteryCriticalSpin.visible && kcm.supportedActions["PowerProfile"] === true
++                clickEnabled: contentItem.enabled
++                contentItem: QQC2.CheckBox {
++                    id: batteryCriticalPowerSaverCheck
++                    text: i18nc("@option:check", "Switch to Power Save profile")
++                    Accessible.name: i18nc("@accessible:name:checkbox", "Switch to Power Save profile at critical battery level")
++
++                    KCM.SettingStateBinding {
++                        configObject: root.globalSettings
++                        settingName: "BatteryCriticalPowerSaver"
++                    }
++                    checked: root.globalSettings.batteryCriticalPowerSaver
++                    onToggled: root.globalSettings.batteryCriticalPowerSaver = checked
++                }
++            }
++
+             Kirigami.FormEntry {
+                 title: i18nc(
+                     "@label:spinbox Low battery level percentage for peripheral devices",
+

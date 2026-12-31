@@ -1,0 +1,520 @@
+From 62e949c8b3299daad5b3b8fc904e2e29724fee98 Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Thu, 24 Dec 2026 21:20:44 +0000
+Subject: [PATCH] klipper: Mark which entries the clipboard and the selection hold
+
+With the selection saved and not kept in sync, nothing showed which
+entry Ctrl+V and which middle-click would paste. SystemClipboard now
+remembers which entry each buffer holds and the popup marks both.
+
+BUG: 355841
+---
+diff --git a/klipper/declarative/qml/ClipboardItemDelegate.qml b/klipper/declarative/qml/ClipboardItemDelegate.qml
+index 58df3a6008c16e8c699f8d8fc11a9c3e3aae94d3..77751c1e56258dd238395f82e49b336edc1a2598 100644
+--- a/klipper/declarative/qml/ClipboardItemDelegate.qml
++++ b/klipper/declarative/qml/ClipboardItemDelegate.qml
+@@ -42,6 +42,7 @@ PlasmaComponents.ItemDelegate {
+     // or else the top-alignment doesn't look deliberate enough and people will think
+     // it's a bug
+     readonly property bool isTall: height > Math.round(Kirigami.Units.gridUnit * 2.5)
++    readonly property bool showsBufferMarks: menuItem.ListView.view.clipboardMenu.showsBufferMarks
+     readonly property bool shouldUseOverflowButton: Kirigami.Settings.tabletMode || Kirigami.Settings.hasTransientTouchInput
+     // When RTL and LTR scripts mix, text in the opposite direction to the UI starts at the tool buttons
+     readonly property bool textStartsAtButtons: {
+@@ -154,6 +155,7 @@ PlasmaComponents.ItemDelegate {
+         anchors {
+             left: parent.left
+             leftMargin: Math.ceil(Kirigami.Units.gridUnit / 2) - menuItem.listMargins.left
++                        + (menuItem.showsBufferMarks ? bufferMarks.width + Kirigami.Units.smallSpacing : 0)
+             right: parent.right
+             rightMargin: {
+                 let margin = expandButtonLoader.implicitWidth + expandButtonLoader.anchors.rightMargin
+@@ -181,6 +183,47 @@ PlasmaComponents.ItemDelegate {
+         ]
+     }
+ 
++    // Which buffers hold this entry. Every row reserves both places so that the text lines up.
++    Row {
++        id: bufferMarks
++        anchors.left: parent.left
++        anchors.leftMargin: Math.ceil(Kirigami.Units.gridUnit / 2) - menuItem.listMargins.left
++        anchors.verticalCenter: parent.verticalCenter
++        spacing: Kirigami.Units.smallSpacing
++        visible: menuItem.showsBufferMarks
++
++        Repeater {
++            model: [
++                {
++                    shown: menuItem.model?.inClipboard ?? false,
++                    icon: "edit-paste",
++                    tooltip: i18nd("klipper", "In the clipboard, paste it with Ctrl+V")
++                },
++                {
++                    shown: menuItem.model?.inSelection ?? false,
++                    icon: "input-mouse",
++                    tooltip: i18nd("klipper", "In the selection, paste it with the middle mouse button")
++                }
++            ]
++
++            delegate: Kirigami.Icon {
++                required property var modelData
++
++                opacity: modelData.shown ? 1 : 0
++                width: Kirigami.Units.iconSizes.smallMedium
++                height: Kirigami.Units.iconSizes.smallMedium
++                source: modelData.icon
++
++                HoverHandler {
++                    id: markHover
++                    enabled: modelData.shown
++                }
++                PlasmaComponents.ToolTip.text: modelData.tooltip
++                PlasmaComponents.ToolTip.delay: Kirigami.Units.toolTipDelay
++                PlasmaComponents.ToolTip.visible: markHover.hovered
++            }
++        }
++    }
+ 
+     // Reserve the same space and alignment as the real star ToolButton
+     Item {
+diff --git a/klipper/declarative/qml/ClipboardMenu.qml b/klipper/declarative/qml/ClipboardMenu.qml
+index 9cb588cfeacda673c223742410fff1bed2b42bff..0a2ce195842dce806bc08a07ed8638bebf5fce12 100644
+--- a/klipper/declarative/qml/ClipboardMenu.qml
++++ b/klipper/declarative/qml/ClipboardMenu.qml
+@@ -251,6 +251,8 @@ PlasmaComponents3.ScrollView {
+     // Exported metrics for delegates
+     readonly property int starMetricsImplicitWidth: metricsStarButton.implicitWidth
+     readonly property int starMetricsImplicitHeight: metricsStarButton.implicitHeight
++    // Whether delegates mark the entries held by the clipboard and the selection
++    readonly property bool showsBufferMarks: model.sourceModel.tracksBothBuffers
+ 
+     property PlasmaExtras.PlasmoidHeading header: PlasmaExtras.PlasmoidHeading {
+         bottomPadding: tabBar.visible ? 0 : metricsPlasmoidHeading.bottomPadding
+diff --git a/klipper/historymodel.cpp b/klipper/historymodel.cpp
+index 362bf0aa70820e9049925625966f5783d54fb898..0b22f4a9429ca8d41e13534a9e497bf1c7ac6f03 100644
+--- a/klipper/historymodel.cpp
++++ b/klipper/historymodel.cpp
+@@ -12,7 +12,6 @@
+ #include <zlib.h>
+ 
+ #include <QAction>
+-#include <QCryptographicHash>
+ #include <QDir>
+ #include <QFile>
+ #include <QImageReader>
+@@ -36,6 +35,7 @@
+ #include "systemclipboard.h"
+ #include "updateclipboardjob.h"
+ #include "urlgrabber.h"
++#include "utils.h"
+ 
+ using namespace std::chrono_literals;
+ using namespace Qt::StringLiterals;
+@@ -157,29 +157,11 @@ void migrateSettings()
+     }
+ }
+ 
+-QString computeUuid(const QMimeData *data)
+-{
+-    QCryptographicHash hash(QCryptographicHash::Sha1);
+-    if (data->hasText()) {
+-        hash.addData(data->text().toUtf8());
+-    }
+-    if (data->hasUrls()) {
+-        for (const auto urls = data->urls(); const QUrl &url : urls) {
+-            hash.addData(url.toEncoded());
+-        }
+-    }
+-    if (data->hasImage()) {
+-        const auto image = data->imageData().value<QImage>();
+-        hash.addData(QByteArrayView(reinterpret_cast<const char *>(image.constBits()), image.sizeInBytes()));
+-    }
+-    return QString::fromLatin1(hash.result().toHex());
+-}
+-
+ QString computeUuid(const QString &text)
+ {
+     QMimeData data;
+     data.setText(text);
+-    return computeUuid(&data);
++    return Utils::computeUuid(&data);
+ }
+ }
+ 
+@@ -263,6 +245,11 @@ HistoryModel::HistoryModel()
+     });
+ 
+     connect(m_clip.get(), &SystemClipboard::newClipData, this, &HistoryModel::checkClipData);
++    connect(m_clip.get(), &SystemClipboard::uuidChanged, this, [this](QClipboard::Mode mode) {
++        if (tracksBothBuffers()) {
++            bufferMarksChanged({mode == QClipboard::Selection ? InSelectionRole : InClipboardRole});
++        }
++    });
+ }
+ 
+ HistoryModel::~HistoryModel()
+@@ -536,6 +523,10 @@ QVariant HistoryModel::data(const QModelIndex &index, int role) const
+         return isItemStarred(item->uuid());
+     case HasActionRole:
+         return m_urlGrabber && m_urlGrabber->hasMatchingActions(item);
++    case InClipboardRole:
++        return tracksBothBuffers() && item->uuid() == m_clip->uuid(QClipboard::Clipboard);
++    case InSelectionRole:
++        return tracksBothBuffers() && item->uuid() == m_clip->uuid(QClipboard::Selection);
+     }
+     return {};
+ }
+@@ -776,7 +767,7 @@ bool HistoryModel::insert(const QMimeData *mimeData, qreal timestamp)
+         // special case - cannot insert any items
+         return false;
+     }
+-    QString uuid = computeUuid(mimeData);
++    QString uuid = Utils::computeUuid(mimeData);
+     if (uuid.size() != 40 /*SHA1*/) [[unlikely]] {
+         return false;
+     }
+@@ -951,6 +942,8 @@ bool HistoryModel::saveClipboardHistory()
+ 
+ void HistoryModel::loadSettings()
+ {
++    const bool trackedBothBuffers = tracksBothBuffers();
++
+     setMaxSize(KlipperSettings::maxClipItems());
+     m_bSaveImages = KlipperSettings::saveImages();
+     m_bSaveFiles = KlipperSettings::saveFiles();
+@@ -960,6 +953,11 @@ void HistoryModel::loadSettings()
+     m_bSynchronize = KlipperSettings::syncClipboards();
+     m_bActionOnSelection = KlipperSettings::actionOnSelection();
+ 
++    if (tracksBothBuffers() != trackedBothBuffers) {
++        bufferMarksChanged({InClipboardRole, InSelectionRole});
++        Q_EMIT tracksBothBuffersChanged();
++    }
++
+     if (m_bNoNullClipboard) {
+         connect(m_clip.get(), &SystemClipboard::receivedEmptyClipboard, this, &HistoryModel::slotReceivedEmptyClipboard, Qt::UniqueConnection);
+     } else {
+@@ -973,6 +971,18 @@ void HistoryModel::loadSettings()
+     }
+ }
+ 
++bool HistoryModel::tracksBothBuffers() const
++{
++    return m_bSaveSelection && !m_bSynchronize;
++}
++
++void HistoryModel::bufferMarksChanged(const QList<int> &roles)
++{
++    if (!m_items.empty()) {
++        Q_EMIT dataChanged(index(0), index(m_items.size() - 1), roles);
++    }
++}
++
+ int HistoryModel::pendingJobs() const
+ {
+     return m_pendingJobs;
+@@ -1052,6 +1062,8 @@ QHash<int, QByteArray> HistoryModel::roleNames() const
+     hash.insert(TypeIntRole, QByteArrayLiteral("type"));
+     hash.insert(StarredRole, QByteArrayLiteral("starred"));
+     hash.insert(HasActionRole, QByteArrayLiteral("hasAction"));
++    hash.insert(InClipboardRole, QByteArrayLiteral("inClipboard"));
++    hash.insert(InSelectionRole, QByteArrayLiteral("inSelection"));
+     return hash;
+ }
+ 
+@@ -1085,7 +1097,7 @@ void HistoryModel::checkClipData(QClipboard::Mode mode, const QMimeData *data)
+             clearHasPassword();
+         }
+         if (m_bActionOnSelection) {
+-            Q_EMIT selectionForAction(std::make_shared<HistoryItem>(computeUuid(data), data->formats(), textFromMimeData(data)));
++            Q_EMIT selectionForAction(std::make_shared<HistoryItem>(Utils::computeUuid(data), data->formats(), textFromMimeData(data)));
+         }
+         return;
+     }
+diff --git a/klipper/historymodel.h b/klipper/historymodel.h
+index a1f4cd3d88f51c112d15cbccae0ac0eb3c019675..f93116b2bfe0fc7bff0ace416cce7d2ce53899bb 100644
+--- a/klipper/historymodel.h
++++ b/klipper/historymodel.h
+@@ -28,6 +28,7 @@ class KLIPPER_EXPORT HistoryModel : public QAbstractListModel
+ 
+     Q_PROPERTY(bool clipboardHasPassword READ clipboardHasPassword NOTIFY hasPasswordChanged)
+     Q_PROPERTY(bool selectionHasPassword READ selectionHasPassword NOTIFY hasPasswordChanged)
++    Q_PROPERTY(bool tracksBothBuffers READ tracksBothBuffers NOTIFY tracksBothBuffersChanged)
+ 
+ public:
+     enum RoleType {
+@@ -38,7 +39,9 @@ public:
+         ImageUrlRole,
+         ImageSizeRole,
+         StarredRole,
+-        HasActionRole
++        HasActionRole,
++        InClipboardRole,
++        InSelectionRole,
+     };
+     Q_ENUM(RoleType)
+ 
+@@ -113,6 +116,11 @@ public:
+     [[nodiscard]] bool clipboardHasPassword() const;
+     [[nodiscard]] bool selectionHasPassword() const;
+ 
++    /**
++     * Whether the clipboard and the selection can hold different entries of the history
++     */
++    [[nodiscard]] bool tracksBothBuffers() const;
++
+     Q_INVOKABLE void clearPasswords();
+ 
+     void setURLGrabber(URLGrabber *grabber);
+@@ -125,6 +133,7 @@ Q_SIGNALS:
+     void selectionForAction(const std::shared_ptr<const HistoryItem> &item);
+ 
+     void hasPasswordChanged();
++    void tracksBothBuffersChanged();
+ 
+ private Q_SLOTS:
+     /**
+@@ -138,6 +147,8 @@ private Q_SLOTS:
+ private:
+     explicit HistoryModel();
+ 
++    void bufferMarksChanged(const QList<int> &roles);
++
+     static KCoreConfigSkeleton *settings();
+ 
+     void moveToTop(qsizetype row);
+diff --git a/klipper/systemclipboard.cpp b/klipper/systemclipboard.cpp
+index d110897a8a45dc9f974bea8b301300b4eddb26cb..f7cb89d3b3dcba880b9c32f576e81250f587ba51 100644
+--- a/klipper/systemclipboard.cpp
++++ b/klipper/systemclipboard.cpp
+@@ -31,6 +31,7 @@
+ #include "klipper_debug.h"
+ #include "mimetypes.h"
+ #include "updateclipboardjob.h"
++#include "utils.h"
+ #include <wayland-client-core.h>
+ 
+ using namespace std::chrono_literals;
+@@ -191,10 +192,14 @@ void SystemClipboard::checkClipData(QClipboard::Mode mode, const QMimeData *data
+         data = m_clip->mimeData(mode);
+     }
+ 
++    const SelectionMode selectionMode = mode == QClipboard::Selection ? Selection : Clipboard;
+     if (!data) {
++        setUuid(selectionMode, QString());
+         Q_EMIT receivedEmptyClipboard(mode);
+         return;
+-    } else if (data->formats().isEmpty()) {
++    }
++    setUuid(selectionMode, std::nullopt);
++    if (data->formats().isEmpty()) {
+         // The selection is valid but it has no data.
+         qCDebug(KLIPPER_LOG) << "Empty selection. Nothing to synchronize";
+         return;
+@@ -226,6 +231,7 @@ void SystemClipboard::clear(SelectionMode mode)
+         Ignore lock(m_clipboardLocklevel);
+         m_clip->clear(QClipboard::Clipboard);
+     }
++    setUuid(mode, QString());
+ }
+ 
+ void SystemClipboard::setMimeData(const HistoryItemConstPtr &data, SelectionMode mode, ClipboardUpdateReason updateReason)
+@@ -236,8 +242,8 @@ void SystemClipboard::setMimeData(const HistoryItemConstPtr &data, SelectionMode
+     }
+ 
+     auto job = new DatabaseRecordToMimeDataJob(this, data);
+-    connect(job, &KJob::finished, this, [this, job, mode, updateReason] {
+-        setMimeDataInternal(mode & Selection ? job->mimeData() : nullptr, mode & Clipboard ? job->mimeData() : nullptr, updateReason);
++    connect(job, &KJob::finished, this, [this, job, mode, updateReason, uuid = data->uuid()] {
++        setMimeDataInternal(mode & Selection ? job->mimeData() : nullptr, mode & Clipboard ? job->mimeData() : nullptr, uuid, updateReason);
+     });
+     job->start();
+ }
+@@ -275,7 +281,7 @@ void SystemClipboard::setMimeData(const QMimeData *data, SelectionMode mode, Cli
+         clipboardMimeData = setData();
+     }
+ 
+-    setMimeDataInternal(selectionMimeData, clipboardMimeData, updateReason);
++    setMimeDataInternal(selectionMimeData, clipboardMimeData, std::nullopt, updateReason);
+ }
+ 
+ bool SystemClipboard::isLocked(QClipboard::Mode mode)
+@@ -283,6 +289,29 @@ bool SystemClipboard::isLocked(QClipboard::Mode mode)
+     return mode == QClipboard::Selection ? m_selectionLocklevel : m_clipboardLocklevel;
+ }
+ 
++QString SystemClipboard::uuid(QClipboard::Mode mode)
++{
++    std::optional<QString> &uuid = mode == QClipboard::Selection ? m_selectionUuid : m_clipboardUuid;
++    if (!uuid) {
++        const QMimeData *data = m_clip->mimeData(mode);
++        const bool isPassword = data && data->data(QStringLiteral("x-kde-passwordManagerHint")) == QByteArrayView("secret");
++        uuid = data && !isPassword ? Utils::computeUuid(data) : QString();
++    }
++    return *uuid;
++}
++
++void SystemClipboard::setUuid(SelectionMode mode, const std::optional<QString> &uuid)
++{
++    if ((mode & Selection) && m_selectionUuid != uuid) {
++        m_selectionUuid = uuid;
++        Q_EMIT uuidChanged(QClipboard::Selection);
++    }
++    if ((mode & Clipboard) && m_clipboardUuid != uuid) {
++        m_clipboardUuid = uuid;
++        Q_EMIT uuidChanged(QClipboard::Clipboard);
++    }
++}
++
+ void SystemClipboard::slotClearOverflow()
+ {
+     m_overflowClearTimer.stop();
+@@ -299,7 +328,10 @@ void SystemClipboard::slotCheckPending()
+     checkClipData(QClipboard::Selection); // Always selection
+ }
+ 
+-void SystemClipboard::setMimeDataInternal(QMimeData *selectionMimeData, QMimeData *clipboardMimeData, ClipboardUpdateReason updateReason)
++void SystemClipboard::setMimeDataInternal(QMimeData *selectionMimeData,
++                                          QMimeData *clipboardMimeData,
++                                          const std::optional<QString> &uuid,
++                                          ClipboardUpdateReason updateReason)
+ {
+     Q_ASSERT(qGuiApp);
+     if (selectionMimeData) {
+@@ -312,6 +344,7 @@ void SystemClipboard::setMimeDataInternal(QMimeData *selectionMimeData, QMimeDat
+ 
+         qCDebug(KLIPPER_LOG) << "Setting selection to <" << (selectionMimeData->hasImage() ? u"image"_s : selectionMimeData->text()) << ">";
+         m_clip->setMimeData(selectionMimeData, QClipboard::Selection);
++        setUuid(Selection, uuid);
+     }
+     if (clipboardMimeData) {
+         if (updateReason == ClipboardUpdateReason::PreventEmptyClipboard) {
+@@ -322,10 +355,11 @@ void SystemClipboard::setMimeDataInternal(QMimeData *selectionMimeData, QMimeDat
+         }
+         QMetaObject::invokeMethod(
+             this,
+-            [this, clipboardMimeData]() {
++            [this, clipboardMimeData, uuid]() {
+                 Ignore lock(m_clipboardLocklevel);
+                 qCDebug(KLIPPER_LOG) << "Setting clipboard to <" << (clipboardMimeData->hasImage() ? u"image"_s : clipboardMimeData->text()) << ">";
+                 m_clip->setMimeData(clipboardMimeData, QClipboard::Clipboard);
++                setUuid(Clipboard, uuid);
+             },
+             updateReason == ClipboardUpdateReason::SyncSelection ? Qt::QueuedConnection : Qt::DirectConnection);
+     }
+diff --git a/klipper/systemclipboard.h b/klipper/systemclipboard.h
+index 129800fe2107dcce72183784b28aba2d658e9c09..cb6b598aa657ae2c6d19ecb12bec4bfef3da4dfa 100644
+--- a/klipper/systemclipboard.h
++++ b/klipper/systemclipboard.h
+@@ -12,6 +12,8 @@
+ #include <QObject>
+ #include <QTimer>
+ 
++#include <optional>
++
+ #include <KSystemClipboard>
+ 
+ #include "klipper_export.h"
+@@ -92,10 +94,17 @@ public:
+ 
+     bool isLocked(QClipboard::Mode mode);
+ 
++    /**
++     * The uuid a history entry holding the current contents of the buffer has,
++     * empty when the buffer is empty or holds a password
++     */
++    QString uuid(QClipboard::Mode mode);
++
+ Q_SIGNALS:
+     // Only emitted when data is valid
+     void newClipData(QClipboard::Mode mode, const QMimeData *data);
+     void receivedEmptyClipboard(QClipboard::Mode mode);
++    void uuidChanged(QClipboard::Mode mode);
+ 
+ private Q_SLOTS:
+     void slotClearOverflow();
+@@ -104,7 +113,12 @@ private Q_SLOTS:
+ private:
+     explicit SystemClipboard();
+ 
+-    void setMimeDataInternal(QMimeData *selection, QMimeData *clipboard, ClipboardUpdateReason updateReason = ClipboardUpdateReason::UpdateClipboard);
++    void setMimeDataInternal(QMimeData *selection,
++                             QMimeData *clipboard,
++                             const std::optional<QString> &uuid,
++                             ClipboardUpdateReason updateReason = ClipboardUpdateReason::UpdateClipboard);
++    // std::nullopt means the uuid is computed when it is first asked for
++    void setUuid(SelectionMode mode, const std::optional<QString> &uuid);
+ 
+     KSystemClipboard *m_clip = nullptr;
+ 
+@@ -121,4 +135,6 @@ private:
+     QTimer m_pendingCheckTimer;
+     bool m_pendingContentsCheck = false;
+     int m_pendingJobs = 0;
++    std::optional<QString> m_selectionUuid;
++    std::optional<QString> m_clipboardUuid;
+ };
+diff --git a/klipper/utils.cpp b/klipper/utils.cpp
+index b94e74a0beeafd5ff26422e4382969818de67073..4fb100e77c62b7bfd78e7f0ba2037bf60f38165c 100644
+--- a/klipper/utils.cpp
++++ b/klipper/utils.cpp
+@@ -6,6 +6,11 @@
+ 
+ #include "utils.h"
+ 
++#include <QCryptographicHash>
++#include <QImage>
++#include <QMimeData>
++#include <QUrl>
++
+ QString Utils::simplifiedText(const QString &text, int maxLength)
+ {
+     if (text.length() <= maxLength) {
+@@ -39,3 +44,21 @@ QString Utils::simplifiedText(const QString &text, int maxLength)
+ 
+     return simplifiedText;
+ }
++
++QString Utils::computeUuid(const QMimeData *data)
++{
++    QCryptographicHash hash(QCryptographicHash::Sha1);
++    if (data->hasText()) {
++        hash.addData(data->text().toUtf8());
++    }
++    if (data->hasUrls()) {
++        for (const auto urls = data->urls(); const QUrl &url : urls) {
++            hash.addData(url.toEncoded());
++        }
++    }
++    if (data->hasImage()) {
++        const auto image = data->imageData().value<QImage>();
++        hash.addData(QByteArrayView(reinterpret_cast<const char *>(image.constBits()), image.sizeInBytes()));
++    }
++    return QString::fromLatin1(hash.result().toHex());
++}
+diff --git a/klipper/utils.h b/klipper/utils.h
+index 90836a1aa2a6d7a0c8fcfb91bfc16bf47451db27..2170b9581088b1d9866b7eca7d409d66b778aa17 100644
+--- a/klipper/utils.h
++++ b/klipper/utils.h
+@@ -10,6 +10,8 @@
+ 
+ #include "klipper_export.h"
+ 
++class QMimeData;
++
+ class KLIPPER_EXPORT Utils
+ {
+ public:
+@@ -18,6 +20,11 @@ public:
+      */
+     static QString simplifiedText(const QString &text, int maxLength);
+ 
++    /**
++     * Returns the uuid of a history entry holding this data
++     */
++    static QString computeUuid(const QMimeData *data);
++
+     /**
+      * Find all of the given values in the range.
+      * Returns an std::array of iterators from the range.
+

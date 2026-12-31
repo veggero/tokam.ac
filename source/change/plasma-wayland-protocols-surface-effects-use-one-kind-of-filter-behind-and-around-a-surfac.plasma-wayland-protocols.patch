@@ -1,0 +1,223 @@
+From ffa79e54fd5a532cf97759947858bb1e8efeb746 Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Thu, 24 Dec 2026 12:02:05 +0000
+Subject: [PATCH] surface-effects: Use one kind of filter behind and around a surface
+
+A filter was a list of factors in a fixed order, and what is around a surface
+could only be blurred and desaturated. Every other color function, dimming or
+a tint would have needed another version of the protocol. Both are a blur and a
+color matrix now, which can express all of them.
+
+The picture of the origin is gone. It cost a lot in every client and in the
+compositor for a difference that is hard to see. Popups have an anchor
+rectangle already, so the origin is only needed for what that can't say.
+---
+diff --git a/src/protocols/org-kde-plasma-surface-effects-v1.xml b/src/protocols/org-kde-plasma-surface-effects-v1.xml
+index 8d6244810a72eecc864aca75d56cd1c3f543b958..273c56c2ce5096afa2777b2496e5f4807b77bdb1 100644
+--- a/src/protocols/org-kde-plasma-surface-effects-v1.xml
++++ b/src/protocols/org-kde-plasma-surface-effects-v1.xml
+@@ -55,8 +55,8 @@
+ 
+       - the shape that it visually has,
+       - the look of its blurred background,
+-      - its origin, which is the item that it was opened from,
+-      - a veil, which takes the emphasis off what is around the surface.
++      - the look of what is around it,
++      - its origin, which is the item that it was opened from.
+ 
+       All of them are unset initially and double-buffered, see wl_surface.commit.
+       Lengths are in surface-local coordinates.
+@@ -65,6 +65,22 @@
+       otherwise the invalid_size protocol error is raised. The compositor may
+       reduce the radii of the corners to what fits in the rectangle.
+ 
++      A filter always has the same two parts: a blur and, applied to its result, a
++      color matrix. The radius of the blur is its standard deviation, like in the
++      CSS function blur(). The color matrix can express every color function of
++      CSS, any combination of them, and mixing with a color. It's an array of 12
++      32-bit floating point numbers m in the native byte order, three rows of
++      four numbers:
++
++        red'   = m[0] * red + m[1] * green + m[2]  * blue + m[3]
++        green' = m[4] * red + m[5] * green + m[6]  * blue + m[7]
++        blue'  = m[8] * red + m[9] * green + m[10] * blue + m[11]
++
++      The colors are in the sRGB color space with its encoding, where 1 is the
++      reference white. The result is clamped to the range from 0 to 1. If the array
++      has another size or contains a number that isn't finite, the invalid_value
++      protocol error is raised.
++
+       If the surface is destroyed first, the surface effects object becomes
+       inert. It should be destroyed.
+     </description>
+@@ -73,9 +89,7 @@
+       <entry name="invalid_size" value="0"
+              summary="the width or height of a rectangle is zero or negative"/>
+       <entry name="invalid_value" value="1"
+-             summary="a radius, a reach or a factor is negative"/>
+-      <entry name="invalid_buffer" value="2"
+-             summary="a buffer isn't a wl_shm buffer, or has the wrong format"/>
++             summary="a radius or a reach is negative, or a color matrix isn't valid"/>
+     </enum>
+ 
+     <request name="destroy" type="destructor">
+@@ -124,23 +138,18 @@
+ 
+     <request name="set_background_filter">
+       <description summary="set how the blurred background looks">
+-        Set the filters that are applied to the background of the surface, in
+-        this order: blur, saturation, contrast and brightness. They have the
+-        meaning of the CSS filter functions with the same names. A saturation,
+-        contrast or brightness of 1 leaves the colors as they are.
++        Set the filter that is applied to the background of the surface.
+ 
+         This only describes what the background looks like, instead of what the
+         user has configured. Which part of the surface has a blurred background,
+         if any, is set with ext_background_effect_surface_v1.set_blur_region.
+ 
+-        None of the values may be negative, otherwise the invalid_value protocol
+-        error is raised.
++        If the radius is negative or the color matrix isn't valid, the
++        invalid_value protocol error is raised.
+       </description>
+       <arg name="blur_radius" type="fixed"
+            summary="standard deviation of the blur"/>
+-      <arg name="saturation" type="fixed" summary="factor for the saturation"/>
+-      <arg name="contrast" type="fixed" summary="factor for the contrast"/>
+-      <arg name="brightness" type="fixed" summary="factor for the brightness"/>
++      <arg name="color_matrix" type="array" summary="12 floating point numbers"/>
+     </request>
+ 
+     <request name="unset_background_filter">
+@@ -163,6 +172,9 @@
+         because that is not always possible, for example an xdg_toplevel can't be
+         a child of a panel.
+ 
++        An xdg_popup already has an anchor rectangle, which is usually the item
++        that it was opened from. The compositor may use it if there is no origin.
++
+         The origin moves with the parent; if the item moves on the parent, the
+         client should set it again. The part of the rectangle that is outside of
+         the parent is ignored. If the parent is destroyed, the origin is unset.
+@@ -184,95 +196,45 @@
+ 
+     <request name="unset_origin">
+       <description summary="unset the origin">
+-        Unset the origin, as if the surface had not been opened from any
+-        particular place.
++        Unset the origin. The compositor may use what it knows itself about where
++        the surface was opened from, see set_origin.
+       </description>
+     </request>
+ 
+-    <request name="set_veil">
+-      <description summary="take the emphasis off what is around the surface">
+-        Blur what is around the shape of the surface and below the surface. Next
+-        to the shape, the blur has the given radius and saturation. With the
+-        distance, the radius falls off linearly until there is no blur at the
+-        distance of the reach, and the saturation along with it.
++    <request name="set_surrounding_filter">
++      <description summary="set how what is around the surface looks">
++        Set a filter that is applied to what is around the shape of the surface and
++        below the surface, for example to take the emphasis off it. The filter has
++        its full strength next to the shape. With the distance, the radius of the
++        blur falls off linearly until there is nothing left of the filter at the
++        distance of the reach, and the color matrix changes to one that leaves the
++        colors as they are.
+ 
+-        The origin of the surface isn't covered by the veil.
++        The origin of the surface isn't affected by the filter.
+ 
+-        For an xdg_toplevel, the veil is there while it's activated. If it's a
+-        modal dialog, the veil is around its parent, and covers the parent too.
+-        The compositor decides about cases in which a veil has no use, for
+-        example if the surface is maximized, and about what stays above the veil,
+-        for example the panel that a popup was opened from.
++        For an xdg_toplevel, the filter is there while it's activated. If it's a
++        modal dialog, the filter is around its parent, and is applied to the
++        parent too. The compositor decides about cases in which the filter has no
++        use, for example if the surface is maximized, and about what isn't
++        affected, for example the panel that a popup was opened from.
+ 
+-        The veil doesn't change how the surface itself looks, and is independent
++        The filter doesn't change how the surface itself looks, and is independent
+         of its background.
+ 
+-        None of the values may be negative, otherwise the invalid_value protocol
+-        error is raised.
++        If the reach or the radius is negative or the color matrix isn't valid, the
++        invalid_value protocol error is raised.
+       </description>
+-      <arg name="reach" type="fixed" summary="how far the veil reaches"/>
++      <arg name="reach" type="fixed" summary="how far the filter reaches"/>
+       <arg name="blur_radius" type="fixed"
+            summary="standard deviation of the blur next to the shape"/>
+-      <arg name="saturation" type="fixed"
+-           summary="factor for the saturation next to the shape"/>
++      <arg name="color_matrix" type="array"
++           summary="12 floating point numbers, next to the shape"/>
+     </request>
+ 
+-    <request name="unset_veil">
+-      <description summary="unset the veil">
+-        Unset the veil. What is around the surface looks as usual.
++    <request name="unset_surrounding_filter">
++      <description summary="unset the filter around the surface">
++        Unset the filter. What is around the surface looks as usual.
+       </description>
+     </request>
+-
+-    <request name="set_origin_picture">
+-      <description summary="set what the item looks like that another surface was opened from">
+-        Set a picture of an item on this surface that another surface was opened
+-        from. The compositor needs it if it changes what is behind the item, for
+-        example if the item is on top of the veil of the other surface, while the
+-        background of the item is below it.
+-
+-        The origin_of argument names the other surface. The request is ignored if
+-        its origin isn't on this surface, see set_origin.
+-
+-        The picture has to be exactly what was blended onto the contents of this
+-        surface at that place, with the color c = p + (1 - a) * b for each pixel,
+-        where p is the premultiplied color of the picture, a its alpha, and b what
+-        is behind the item. That means:
+-
+-        - its format is argb8888 with premultiplied alpha, in the color space of
+-          this surface,
+-        - its pixels are the pixels of the buffer of this surface,
+-        - parts of the item that are clipped or covered by something else on this
+-          surface are transparent,
+-        - it doesn't contain any background that isn't a part of the item.
+-
+-        If that isn't possible, for example because the item is rotated, there
+-        should be no picture. Without a picture, everything inside the shape of
+-        the origin stays as it is, with its background.
+-
+-        The picture is double-buffered state of this surface, see
+-        wl_surface.commit. It may come with a later commit than the contents it
+-        shows, for example because the client reads it back from the GPU without
+-        waiting; the compositor uses the latest one it has. It should only be
+-        set again if the item is painted again.
+-
+-        The buffer has to be created from a wl_shm. The compositor copies it
+-        when it receives the request, and doesn't send wl_buffer.release. The
+-        client can destroy the buffer after the request. A null buffer unsets
+-        the picture, the rectangle is ignored then. The picture is also unset if
+-        either of the surface effects objects is destroyed.
+-
+-        If the width or height is not greater than zero, the invalid_size
+-        protocol error is raised. If the buffer isn't a wl_shm buffer in the right
+-        format, the invalid_buffer protocol error is raised.
+-      </description>
+-      <arg name="origin_of" type="object" interface="org_kde_plasma_surface_effects_v1"
+-           summary="the surface that was opened from the item"/>
+-      <arg name="buffer" type="object" interface="wl_buffer" allow-null="true"
+-           summary="the picture"/>
+-      <arg name="x" type="fixed" summary="x coordinate of the top left corner of the picture"/>
+-      <arg name="y" type="fixed" summary="y coordinate of the top left corner of the picture"/>
+-      <arg name="width" type="fixed" summary="width of the picture"/>
+-      <arg name="height" type="fixed" summary="height of the picture"/>
+-    </request>
+   </interface>
+ </protocol>
+

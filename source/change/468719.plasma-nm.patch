@@ -1,0 +1,236 @@
+From 4acd3ab2324b79a2f45d0c8a74b5693d5e0b3dc1 Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Tue, 24 Nov 2026 21:26:04 +0000
+Subject: [PATCH] kcms/hotspot: add a USB tethering switch
+
+On phones and other devices that act as a USB gadget, sharing the
+internet connection with the connected computer needed nmcli. Add a USB
+Tethering switch to the mobile Hotspot page when such a device exists.
+
+BUG: 468719
+---
+diff --git a/kcms/kcm_hotspot/ui/main.qml b/kcms/kcm_hotspot/ui/main.qml
+index d355b999e73d0ea89d0eacce1f1bc0b9fa72b4be..a8e2e5b4ff95a86387765dde226faaa0dd6e0715 100644
+--- a/kcms/kcm_hotspot/ui/main.qml
++++ b/kcms/kcm_hotspot/ui/main.qml
+@@ -89,6 +89,27 @@ SimpleKCM {
+                     }
+                 }
+             }
++
++            FormCard.FormDelegateSeparator {
++                visible: usbTetheringToggle.visible
++            }
++
++            FormCard.FormSwitchDelegate {
++                id: usbTetheringToggle
++                visible: handler.usbTetheringSupported
++                text: i18n("USB Tethering")
++                description: i18n("Share your internet connection with a computer connected over USB.")
++
++                checked: handler.usbTetheringActive
++
++                onToggled: {
++                    if (usbTetheringToggle.checked) {
++                        handler.createUsbTethering();
++                    } else {
++                        handler.stopUsbTethering();
++                    }
++                }
++            }
+         }
+ 
+         FormCard.FormHeader {
+diff --git a/libs/handler.cpp b/libs/handler.cpp
+index 98a2e975b5f0d660273990a75e6884b80dfa10ab..2f9a857b22099a5e522c7669e92cca4f6d9bfad9 100644
+--- a/libs/handler.cpp
++++ b/libs/handler.cpp
+@@ -115,6 +115,11 @@ Handler::Handler(QObject *parent)
+ 
+     m_hotspotSupported = checkHotspotSupported();
+ 
++    updateUsbTethering();
++    connect(NetworkManager::notifier(), &NetworkManager::Notifier::deviceAdded, this, &Handler::updateUsbTethering);
++    connect(NetworkManager::notifier(), &NetworkManager::Notifier::deviceRemoved, this, &Handler::updateUsbTethering);
++    connect(NetworkManager::notifier(), &NetworkManager::Notifier::activeConnectionsChanged, this, &Handler::updateUsbTethering);
++
+     if (NetworkManager::checkVersion(1, 16, 0)) {
+         connect(NetworkManager::notifier(), &NetworkManager::Notifier::primaryConnectionTypeChanged, this, &Handler::primaryConnectionTypeChanged);
+         connect(NetworkManager::notifier(), &NetworkManager::Notifier::wirelessEnabledChanged, this, &Handler::wirelessEnabledChanged);
+@@ -1049,6 +1054,105 @@ void Handler::stopHotspot()
+     Q_EMIT hotspotActiveChanged(m_hotspotActive);
+ }
+ 
++static bool isSharedConnection(const NetworkManager::Connection::Ptr &connection)
++{
++    if (!connection) {
++        return false;
++    }
++    const auto ipv4Setting = connection->settings()->setting(NetworkManager::Setting::Ipv4).dynamicCast<NetworkManager::Ipv4Setting>();
++    return ipv4Setting && ipv4Setting->method() == NetworkManager::Ipv4Setting::Shared;
++}
++
++void Handler::createUsbTethering()
++{
++    createUsbTetheringInternal();
++}
++
++QCoro::Task<> Handler::createUsbTetheringInternal()
++{
++    const NetworkManager::Device::Ptr device = usbGadgetDevice();
++
++    if (!device) {
++        qCWarning(PLASMA_NM_LIBS_LOG) << "Failed to enable USB tethering: missing USB gadget device";
++        co_return;
++    }
++
++    // Reuse a shared connection the user already made for this device
++    for (const NetworkManager::Connection::Ptr &connection : device->availableConnections()) {
++        if (isSharedConnection(connection)) {
++            activateConnection(connection->path(), device->uni(), QString());
++            co_return;
++        }
++    }
++
++    NetworkManager::ConnectionSettings::Ptr connectionSettings(new NetworkManager::ConnectionSettings(NetworkManager::ConnectionSettings::Wired));
++
++    NetworkManager::Ipv4Setting::Ptr ipv4Setting = connectionSettings->setting(NetworkManager::Setting::Ipv4).dynamicCast<NetworkManager::Ipv4Setting>();
++    ipv4Setting->setMethod(NetworkManager::Ipv4Setting::Shared);
++    ipv4Setting->setInitialized(true);
++
++    connectionSettings->setId(i18n("USB Tethering"));
++    connectionSettings->setAutoconnect(false);
++    connectionSettings->setUuid(NetworkManager::ConnectionSettings::createNewUuid());
++
++    const QVariantMap options = {{QLatin1String("persist"), QLatin1String("volatile")}};
++
++    QPointer<Handler> thisGuard(this);
++    QDBusPendingReply<QDBusObjectPath, QDBusObjectPath, QVariantMap> reply =
++        co_await NetworkManager::addAndActivateConnection2(connectionSettings->toMap(), device->uni(), QString(), options);
++    if (!thisGuard) {
++        co_return;
++    }
++
++    if (!reply.isValid()) {
++        KNotification *notification = new KNotification(QStringLiteral("FailedToActivateConnection"), KNotification::CloseOnTimeout, this);
++        notification->setTitle(i18n("Failed to enable USB tethering"));
++        notification->setComponentName(QStringLiteral("networkmanagement"));
++        notification->setText(reply.error().message());
++        notification->setIconName(QStringLiteral("dialog-warning"));
++        notification->sendEvent();
++    }
++}
++
++void Handler::stopUsbTethering()
++{
++    const NetworkManager::Device::Ptr device = usbGadgetDevice();
++    if (!device) {
++        return;
++    }
++
++    const NetworkManager::ActiveConnection::Ptr activeConnection = device->activeConnection();
++    if (activeConnection && isSharedConnection(activeConnection->connection())) {
++        NetworkManager::deactivateConnection(activeConnection->path());
++    }
++}
++
++NetworkManager::Device::Ptr Handler::usbGadgetDevice() const
++{
++    // All network functions of the Linux USB gadget stack report this driver, so this device is the USB peripheral, like a phone
++    for (const NetworkManager::Device::Ptr &device : NetworkManager::networkInterfaces()) {
++        if (device->type() == NetworkManager::Device::Ethernet && device->driver() == QLatin1String("g_ether")) {
++            return device;
++        }
++    }
++    return {};
++}
++
++void Handler::updateUsbTethering()
++{
++    const NetworkManager::Device::Ptr device = usbGadgetDevice();
++    const NetworkManager::ActiveConnection::Ptr activeConnection = device ? device->activeConnection() : nullptr;
++
++    const bool supported = !device.isNull();
++    const bool active = activeConnection && isSharedConnection(activeConnection->connection());
++
++    if (supported != m_usbTetheringSupported || active != m_usbTetheringActive) {
++        m_usbTetheringSupported = supported;
++        m_usbTetheringActive = active;
++        Q_EMIT usbTetheringChanged();
++    }
++}
++
+ bool Handler::checkRequestScanRateLimit(const NetworkManager::WirelessDevice::Ptr &wifiDevice)
+ {
+     QDateTime now = QDateTime::currentDateTime();
+diff --git a/libs/handler.h b/libs/handler.h
+index 405b62fc209df10f17b6260094c91748ce240e0e..f102e8c0b8552a2bf151a064c233d730e94c688e 100644
+--- a/libs/handler.h
++++ b/libs/handler.h
+@@ -43,6 +43,8 @@ public:
+     Q_PROPERTY(bool hotspotActive READ hotspotActive NOTIFY hotspotActiveChanged)
+     Q_PROPERTY(bool connectivityCheckAvailable READ connectivityCheckAvailable NOTIFY connectivityCheckAvailableChanged)
+     Q_PROPERTY(bool connectivityCheckEnabled READ connectivityCheckEnabled NOTIFY connectivityCheckEnabledChanged)
++    Q_PROPERTY(bool usbTetheringSupported READ usbTetheringSupported NOTIFY usbTetheringChanged)
++    Q_PROPERTY(bool usbTetheringActive READ usbTetheringActive NOTIFY usbTetheringChanged)
+ 
+     // Not scientifically correct, but a good estimation of whether a scanning is currently in progress.
+     Q_PROPERTY(bool scanning READ isScanning NOTIFY scanningChanged)
+@@ -61,6 +63,16 @@ public:
+         return m_hotspotActive;
+     }
+ 
++    bool usbTetheringSupported() const
++    {
++        return m_usbTetheringSupported;
++    }
++
++    bool usbTetheringActive() const
++    {
++        return m_usbTetheringActive;
++    }
++
+     bool isScanning() const
+     {
+         return m_ongoingScansCount != 0;
+@@ -150,6 +162,9 @@ public Q_SLOTS:
+     void createHotspot();
+     void stopHotspot();
+ 
++    void createUsbTethering();
++    void stopUsbTethering();
++
+ private Q_SLOTS:
+     void secretAgentError(const QString &connectionPath, const QString &message);
+     void primaryConnectionTypeChanged(NetworkManager::ConnectionSettings::ConnectionType type);
+@@ -162,6 +177,7 @@ Q_SIGNALS:
+     void hotspotActiveChanged(bool hotspotActive);
+     void connectivityCheckAvailableChanged();
+     void connectivityCheckEnabledChanged();
++    void usbTetheringChanged();
+     void scanningChanged();
+     void bluetoothOffChanged();
+     void wifiCodeReceived(const QString &data, const QString &ssid, const QString &password = QString());
+@@ -175,9 +191,12 @@ private:
+     QCoro::Task<> requestScanInternal(const QString &interface = QString());
+     QCoro::Task<> createHotspotInternal();
+     QCoro::Task<QString> turnOnBluetoothForConnection(QString bluetoothAddress);
++    QCoro::Task<> createUsbTetheringInternal();
+ 
+     bool m_hotspotSupported;
+     bool m_hotspotActive;
++    bool m_usbTetheringSupported = false;
++    bool m_usbTetheringActive = false;
+     bool m_tmpWirelessEnabled;
+     bool m_tmpWwanEnabled;
+     QString m_tmpConnectionPath;
+@@ -195,6 +214,8 @@ private:
+     void scanRequestFailed(const QString &interface);
+     bool checkRequestScanRateLimit(const NetworkManager::WirelessDevice::Ptr &wifiDevice);
+     bool checkHotspotSupported();
++    NetworkManager::Device::Ptr usbGadgetDevice() const;
++    void updateUsbTethering();
+     void scheduleRequestScan(const QString &interface, int timeout);
+     void incrementScansCount();
+     void decrementScansCount();
+

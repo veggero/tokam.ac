@@ -1,0 +1,245 @@
+diff --git a/src/device.cpp b/src/device.cpp
+index 87513bc19c6968ead24649b3ac339ce814d0b364..efa9a204b2b7c1c516ca5e453201e4b20b1bd6dc 100644
+--- a/src/device.cpp
++++ b/src/device.cpp
+@@ -90,6 +90,16 @@ void Device::setInstabilities(const QStringList &instabilities)
+     Q_EMIT instabilitiesChanged();
+ }
+ 
++SMART::Failures Device::instabilityFlags() const
++{
++    return m_instabilityFlags;
++}
++
++void Device::setInstabilityFlags(SMART::Failures flags)
++{
++    m_instabilityFlags = flags;
++}
++
+ QString Device::advancedReport() const
+ {
+     return m_advancedReport;
+diff --git a/src/device.h b/src/device.h
+index 346e55b21fab21e13ceedbd72a2eb8569a1e7e05..fe6f90f996bc65467526e2cdcab59f482a280277 100644
+--- a/src/device.h
++++ b/src/device.h
+@@ -5,6 +5,8 @@
+ 
+ #include <QObject>
+ 
++#include "smartfailure.h"
++
+ namespace Solid
+ {
+ class Device;
+@@ -60,6 +62,10 @@ public:
+     QStringList instabilities() const;
+     void setInstabilities(const QStringList &instabilities);
+ 
++    // The smartctl failure flags behind instabilities, set before them. Not exposed on D-Bus.
++    SMART::Failures instabilityFlags() const;
++    void setInstabilityFlags(SMART::Failures flags);
++
+     QString advancedReport() const;
+     void setAdvancedReport(const QString &report);
+     Q_SIGNAL void advancedReportChanged();
+@@ -74,6 +80,7 @@ private:
+     const QString m_product;
+     const QString m_path;
+     QStringList m_instabilities;
++    SMART::Failures m_instabilityFlags;
+     bool m_failed = false;
+     bool m_ignored = false;
+     QString m_advancedReport;
+diff --git a/src/instabilities.cpp b/src/instabilities.cpp
+index 3d1abd2ca2f2e92dcbd95a88f33291b5265e42f8..3a671f12582cdeaa94a7cce9deede8a79dee5c88 100644
+--- a/src/instabilities.cpp
++++ b/src/instabilities.cpp
+@@ -58,3 +58,16 @@ QStringList Instabilities::from(const SMARTData &data)
+     }
+     return list;
+ }
++
++SMART::Failures Instabilities::flagsFrom(const SMARTData &data)
++{
++    SMART::Failures flags;
++    const auto failureEnum = QMetaEnum::fromType<SMART::Failure>();
++    for (auto i = 0; i < failureEnum.keyCount(); ++i) {
++        const auto fail = static_cast<SMART::Failure>(failureEnum.value(i));
++        if (data.m_smartctl.failure().testFlag(fail) && !smartCtlDataFailureToInstabilityString(fail).isEmpty()) {
++            flags |= fail;
++        }
++    }
++    return flags;
++}
+diff --git a/src/instabilities.h b/src/instabilities.h
+index f846c209eafd2b076af9b5f9c020e828de13212d..f3619bd4bb66973b0731969958853f7d84d356a2 100644
+--- a/src/instabilities.h
++++ b/src/instabilities.h
+@@ -5,6 +5,8 @@
+ 
+ #include <QStringList>
+ 
++#include "smartfailure.h"
++
+ class SMARTData;
+ 
+ // Stringifies smartctl exit codes (= failures) into pretty strings fit for
+@@ -12,4 +14,5 @@ class SMARTData;
+ namespace Instabilities
+ {
+ QStringList from(const SMARTData &data);
++SMART::Failures flagsFrom(const SMARTData &data);
+ };
+diff --git a/src/smartctl.cpp b/src/smartctl.cpp
+index f052e4694e9fa5709599044a171e71483d242312..09b30ff2d8114faec7f6b33dbca31e67e7feb6ba 100644
+--- a/src/smartctl.cpp
++++ b/src/smartctl.cpp
+@@ -10,6 +10,8 @@
+ #include <QDebug>
+ #include <QFileInfo>
+ 
++#include <chrono>
++
+ #include "kded_debug.h"
+ #include "smartfailure.h"
+ 
+@@ -33,6 +35,10 @@ void SMARTCtl::run(const QString &devicePath)
+                                 "Read SMART report for storage device %1",
+                                 devicePath)}});
+     action.setHelperId(QStringLiteral("org.kde.kded.smart"));
++    // The helper may wait up to 135 seconds for smartctl. Don't let the call time out before that (D-Bus defaults to 25 seconds),
++    // the late reply would otherwise be taken as the reply to the next request in the queue.
++    using namespace std::chrono_literals;
++    action.setTimeout(std::chrono::milliseconds(150s).count());
+ 
+     // The helper only consumes names, ensure we fully resolve the name of the
+     // device to /dev/$name.
+diff --git a/src/smartmonitor.cpp b/src/smartmonitor.cpp
+index 681b3bca3340b6096a4f66d9c7ea3ec0e01acb4c..ca23f9813dbe631e633c5927e215ea216c4571df 100644
+--- a/src/smartmonitor.cpp
++++ b/src/smartmonitor.cpp
+@@ -96,12 +96,14 @@ void SMARTMonitor::onSMARTCtlFinished(const QString &devicePath, const QJsonDocu
+ 
+         Device *existing = *existingIt;
+         // update failure and call it a day. Notification is handled by the Device.
++        existing->setInstabilityFlags(Instabilities::flagsFrom(data));
+         existing->setInstabilities(Instabilities::from(data));
+         existing->setFailed(!data.m_status.m_passed);
+         existing->setAdvancedReport(textDocument);
+ 
+         return;
+     }
++    device->setInstabilityFlags(Instabilities::flagsFrom(data));
+     device->setInstabilities(Instabilities::from(data));
+     device->setFailed(!data.m_status.m_passed);
+     device->setAdvancedReport(textDocument);
+diff --git a/src/smartnotifier.cpp b/src/smartnotifier.cpp
+index 98b7c46066e4899921b1d4386584193a3732345f..0b0610d4090532c5a01e3998798f94cd070e53a4 100644
+--- a/src/smartnotifier.cpp
++++ b/src/smartnotifier.cpp
+@@ -3,10 +3,12 @@
+ 
+ #include "smartnotifier.h"
+ 
++#include <KConfigGroup>
+ #include <KIO/ApplicationLauncherJob>
+ #include <KLocalizedString>
+ #include <KNotification>
+ #include <KService>
++#include <KSharedConfig>
+ 
+ #include <QDebug>
+ 
+@@ -70,6 +72,7 @@ SMARTNotifier::SMARTNotifier(SMARTMonitor *monitor, QObject *parent)
+ {
+     connect(monitor, &SMARTMonitor::deviceAdded, this, [this](const Device *device) {
+         connect(device, &Device::failedChanged, this, &SMARTNotifier::onMaybeFailed);
++        connect(device, &Device::instabilitiesChanged, this, &SMARTNotifier::onMaybeFailed);
+         // The device may already be in failure state. Make sure we display it if applicable.
+         maybeFailed(device);
+     });
+@@ -81,19 +84,37 @@ void SMARTNotifier::onMaybeFailed()
+     maybeFailed(qobject_cast<Device *>(sender()));
+ }
+ 
++// Remembers which instabilities a device had and returns whether any of them are new. Instabilities that were already
++// there when we first saw the device are never notified on: they are mostly old log entries and raise false positives.
++// https://bugs.kde.org/show_bug.cgi?id=438539
++static bool hasNewInstabilities(const Device *device)
++{
++    auto config = KSharedConfig::openConfig(QStringLiteral("org.kde.kded.smart"));
++    KConfigGroup group = config->group(QStringLiteral("KnownInstabilities"));
++    const SMART::Failures flags = device->instabilityFlags();
++    const bool known = group.hasKey(device->udi());
++    const SMART::Failures knownFlags = SMART::Failures::fromInt(group.readEntry(device->udi(), 0));
++    if (known && flags == knownFlags) {
++        return false;
++    }
++    group.writeEntry(device->udi(), flags.toInt());
++    config->sync();
++    return known && (flags & ~knownFlags);
++}
++
+ void SMARTNotifier::maybeFailed(const Device *device)
+ {
+     Q_ASSERT(device);
+-    // NB: do not notify on instabilities in 5.22 it's shown to raise false positives or at least be annoying when
+-    //   failure seems unlikely. fixing it properly requires larger changes to the UI and strings
+-    // https://bugs.kde.org/show_bug.cgi?id=438539
+-    if ((!device->failed() /*&& device->instabilities().isEmpty()*/) || device->ignore()) {
++    const bool newInstabilities = hasNewInstabilities(device);
++    if ((!device->failed() && !newInstabilities) || device->ignore()) {
+         return;
+     }
+ 
+     new FailureNotification(device, this); // auto-deletes
+-    // once displayed we'll not want to trigger any more notifications
+-    device->disconnect(this);
++    if (device->failed()) {
++        // once a failure is displayed we'll not want to trigger any more notifications
++        device->disconnect(this);
++    }
+ }
+ 
+ #include "smartnotifier.moc"
+diff --git a/src/soliddevicenotifier.cpp b/src/soliddevicenotifier.cpp
+index 303653f1e29d648d17c1883c0c1721e87ebbf1f6..746690c58588a3821d2eb453265db71c3280b20a 100644
+--- a/src/soliddevicenotifier.cpp
++++ b/src/soliddevicenotifier.cpp
+@@ -6,6 +6,7 @@
+ #include <Solid/Block>
+ #include <Solid/DeviceInterface>
+ #include <Solid/DeviceNotifier>
++#include <Solid/GenericInterface>
+ #include <Solid/StorageDrive>
+ #include <Solid/StorageVolume>
+ 
+@@ -33,6 +34,15 @@ void SolidDeviceNotifier::checkUDI(const QString &udi)
+     checkSolidDevice(Solid::Device(udi));
+ }
+ 
++static bool isUnpartitionedDisk(const Solid::Device &device)
++{
++    const Solid::Device parent = device.parent();
++    if (!parent.is<Solid::StorageDrive>() || parent.as<Solid::StorageDrive>()->driveType() != Solid::StorageDrive::HardDisk) {
++        return false;
++    }
++    return !device.as<Solid::GenericInterface>()->propertyExists(QStringLiteral("Table"));
++}
++
+ void SolidDeviceNotifier::checkSolidDevice(const Solid::Device &device)
+ {
+     qCDebug(KDED) << "!!!! " << device.udi();
+@@ -59,6 +69,11 @@ void SolidDeviceNotifier::checkSolidDevice(const Solid::Device &device)
+     case Solid::StorageVolume::Other:
+         Q_FALLTHROUGH();
+     case Solid::StorageVolume::Raid:
++        // A disk used without a partition table (e.g. encrypted as a whole)
++        // is still a device, as long as the volume isn't a partition.
++        if (isUnpartitionedDisk(device)) {
++            break;
++        }
+         qCDebug(KDED) << "   bad type" << device.as<Solid::StorageVolume>()->usage();
+         return;
+     case Solid::StorageVolume::PartitionTable:

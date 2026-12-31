@@ -1,0 +1,246 @@
+From eaa627de46f0c3b5778aa6869e1cf392f25c269a Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Thu, 24 Dec 2026 06:21:34 +0000
+Subject: [PATCH] libkworkspace: notify the user when a session or power action fails
+
+Logging out, shutting down, restarting, sleeping, locking or switching
+user dropped the D-Bus error, so a failure looked like nothing at all.
+Now an error notification says what failed, unless auth was cancelled.
+
+BUG: 500867
+---
+diff --git a/libkworkspace/CMakeLists.txt b/libkworkspace/CMakeLists.txt
+index 315aaeb0c4aa5fcf9c8d46657a6206c7aedd92c6..7107f6ad0be82f10f7ef10daec841f5f56fef46b 100644
+--- a/libkworkspace/CMakeLists.txt
++++ b/libkworkspace/CMakeLists.txt
+@@ -53,6 +53,7 @@ target_link_libraries(kworkspace
+         Qt::DBus
+         Qt::WaylandClient
+         KF6::I18n
++        KF6::Notifications
+         KF6::WindowSystem
+         KF6::KIOCore
+         KF6::Notifications
+diff --git a/libkworkspace/sessionmanagement.cpp b/libkworkspace/sessionmanagement.cpp
+index 8834a07ca839e7b49e6594d23284afd3b24858e3..446287222396e50bb5d1ae213b5604b0bf1916ec 100644
+--- a/libkworkspace/sessionmanagement.cpp
++++ b/libkworkspace/sessionmanagement.cpp
+@@ -27,7 +27,7 @@
+ 
+ using namespace Qt::StringLiterals;
+ 
+-static void lockQuitUntilFinished(QDBusPendingCall pendingCall)
++static void lockQuitUntilFinished(QDBusPendingCall pendingCall, const QString &errorTitle)
+ {
+     auto watcher = new QDBusPendingCallWatcher(pendingCall);
+     QEventLoopLocker eventLoopLocker;
+@@ -37,8 +37,11 @@ static void lockQuitUntilFinished(QDBusPendingCall pendingCall)
+     // If the recipient is dbus activated and the sender quits before the target is up
+     // the method may not be dispatched.
+     // See https://gitlab.freedesktop.org/dbus/dbus/-/issues/72
+-    QObject::connect(watcher, &QDBusPendingCallWatcher::finished, watcher, [watcher, eventLoopLocker = std::move(eventLoopLocker)]() {
++    QObject::connect(watcher, &QDBusPendingCallWatcher::finished, watcher, [watcher, errorTitle, eventLoopLocker = std::move(eventLoopLocker)]() {
+         watcher->deleteLater();
++        if (watcher->isError()) {
++            SessionBackend::notifyError(errorTitle, watcher->error());
++        }
+     });
+ }
+ 
+@@ -198,7 +201,7 @@ void SessionManagement::requestLogoutPrompt()
+         // not; if this function was invoked, it means they do want to see the logout
+         // prompt right now
+         LogoutPromptIface iface;
+-        lockQuitUntilFinished(iface.promptAll());
++        lockQuitUntilFinished(iface.promptAll(), i18nc("@title:notification", "Could not show the logout screen"));
+     }
+ }
+ 
+@@ -219,11 +222,11 @@ void SessionManagement::requestShutdown(ConfirmationMode confirmationMode)
+     }
+     if (confirm) {
+         LogoutPromptIface iface;
+-        lockQuitUntilFinished(iface.promptShutDown());
++        lockQuitUntilFinished(iface.promptShutDown(), i18nc("@title:notification", "Could not shut down"));
+ 
+     } else {
+         ShutdownIface iface;
+-        lockQuitUntilFinished(iface.logoutAndShutdown());
++        lockQuitUntilFinished(iface.logoutAndShutdown(), i18nc("@title:notification", "Could not shut down"));
+     }
+ }
+ 
+@@ -244,10 +247,10 @@ void SessionManagement::requestReboot(ConfirmationMode confirmationMode)
+     }
+     if (confirm) {
+         LogoutPromptIface iface;
+-        lockQuitUntilFinished(iface.promptReboot());
++        lockQuitUntilFinished(iface.promptReboot(), i18nc("@title:notification", "Could not restart"));
+     } else {
+         ShutdownIface iface;
+-        lockQuitUntilFinished(iface.logoutAndReboot());
++        lockQuitUntilFinished(iface.logoutAndReboot(), i18nc("@title:notification", "Could not restart"));
+     }
+ }
+ 
+@@ -262,10 +265,10 @@ void SessionManagement::requestLogout(ConfirmationMode confirmationMode)
+     }
+     if (confirm) {
+         LogoutPromptIface iface;
+-        lockQuitUntilFinished(iface.promptLogout());
++        lockQuitUntilFinished(iface.promptLogout(), i18nc("@title:notification", "Could not log out"));
+     } else {
+         ShutdownIface iface;
+-        lockQuitUntilFinished(iface.logout());
++        lockQuitUntilFinished(iface.logout(), i18nc("@title:notification", "Could not log out"));
+     }
+ }
+ 
+@@ -307,7 +310,7 @@ void SessionManagement::lock()
+         return;
+     }
+     OrgFreedesktopScreenSaverInterface iface(QStringLiteral("org.freedesktop.ScreenSaver"), QStringLiteral("/ScreenSaver"), QDBusConnection::sessionBus());
+-    iface.Lock();
++    lockQuitUntilFinished(iface.Lock(), i18nc("@title:notification", "Could not lock the screen"));
+ }
+ 
+ void SessionManagement::switchUser()
+@@ -332,7 +335,7 @@ void SessionManagement::switchUser()
+     connect(watcher, &QDBusPendingCallWatcher::finished, watcher, &QObject::deleteLater);
+     connect(watcher, &QDBusPendingCallWatcher::finished, this, [](QDBusPendingCallWatcher *watcher) {
+         if (watcher->isError()) {
+-            qCWarning(LIBKWORKSPACE_DEBUG) << "Failed to lock screen before switching user:" << watcher->error().message();
++            SessionBackend::notifyError(i18nc("@title:notification", "Could not switch user"), watcher->error());
+             return;
+         }
+         QDBusMessage switchToGreeterMessage = QDBusMessage::createMethodCall(QStringLiteral("org.freedesktop.DisplayManager"),
+@@ -340,7 +343,13 @@ void SessionManagement::switchUser()
+                                                                              QStringLiteral("org.freedesktop.DisplayManager.Seat"),
+                                                                              u"SwitchToGreeter"_s);
+ 
+-        QDBusConnection::systemBus().asyncCall(switchToGreeterMessage);
++        auto switchWatcher = new QDBusPendingCallWatcher(QDBusConnection::systemBus().asyncCall(switchToGreeterMessage));
++        QObject::connect(switchWatcher, &QDBusPendingCallWatcher::finished, switchWatcher, [](QDBusPendingCallWatcher *switchWatcher) {
++            switchWatcher->deleteLater();
++            if (switchWatcher->isError()) {
++                SessionBackend::notifyError(i18nc("@title:notification", "Could not switch user"), switchWatcher->error());
++            }
++        });
+     });
+ }
+ 
+diff --git a/libkworkspace/sessionmanagementbackend.cpp b/libkworkspace/sessionmanagementbackend.cpp
+index 19d7b5daadb90d1ad3960e840f279107fa3215a5..315f682f982128a1388f0c13907586ab6ae15cae 100644
+--- a/libkworkspace/sessionmanagementbackend.cpp
++++ b/libkworkspace/sessionmanagementbackend.cpp
+@@ -16,10 +16,13 @@
+ #include <QDBusMetaType>
+ #include <QDBusPendingCallWatcher>
+ #include <QDBusVariant>
++#include <QEventLoopLocker>
+ #include <QRegularExpression>
+ #include <QTimer>
+ 
+ #include <KConfigGroup>
++#include <KLocalizedString>
++#include <KNotification>
+ #include <algorithm>
+ #include <iostream>
+ #include <iterator>
+@@ -27,6 +30,7 @@
+ 
+ #include <unistd.h>
+ 
++#include "libkworkspace_debug.h"
+ #include "login1_manager_interface.h"
+ 
+ using namespace Qt::StringLiterals;
+@@ -102,8 +106,36 @@ void warnOnError(const QDBusPendingCall &call, const char *what)
+         qWarning() << what << call.error().name() << call.error().message();
+     }
+ }
++
++void notifyIfFailed(QDBusPendingCall call, const QString &title)
++{
++    call.waitForFinished();
++    if (call.isError()) {
++        SessionBackend::notifyError(title, call.error());
++    }
++}
+ } // namespace
+ 
++void SessionBackend::notifyError(const QString &title, const QDBusError &error)
++{
++    // the user cancelled the authentication dialog
++    if (error.type() == QDBusError::AccessDenied || error.name() == "org.freedesktop.DBus.Error.InteractiveAuthorizationRequired"_L1) {
++        return;
++    }
++    qCWarning(LIBKWORKSPACE_DEBUG) << title << error.name() << error.message();
++
++    // errors raised by the service itself explain what went wrong, generic D-Bus errors mean the service is missing or broken
++    const QString text = error.type() == QDBusError::Other || error.type() == QDBusError::Failed
++        ? error.message()
++        : i18nc("@info", "The service that handles this is not running or did not respond.");
++    auto notification = KNotification::event(KNotification::Error, title, text);
++    // callers like the logout screen quit right after this, keep them running until the notification is gone
++    auto eventLoopLocker = new QEventLoopLocker;
++    QObject::connect(notification, &QObject::destroyed, [eventLoopLocker] {
++        delete eventLoopLocker;
++    });
++}
++
+ SessionBackend *SessionBackend::self()
+ {
+     static QMutex mutex;
+@@ -441,22 +473,22 @@ void LogindSessionBackend::suspend()
+ {
+     // these need to be synchronous as well - ksmserver-logout-greeter specifically calls these
+     // and will quit immediately after
+-    m_login1->Suspend(true).waitForFinished();
++    notifyIfFailed(m_login1->Suspend(true), i18nc("@title:notification", "Could not go to sleep"));
+ }
+ 
+ void LogindSessionBackend::hybridSuspend()
+ {
+-    m_login1->HybridSleep(true).waitForFinished();
++    notifyIfFailed(m_login1->HybridSleep(true), i18nc("@title:notification", "Could not go to sleep"));
+ }
+ 
+ void LogindSessionBackend::hibernate()
+ {
+-    m_login1->Hibernate(true).waitForFinished();
++    notifyIfFailed(m_login1->Hibernate(true), i18nc("@title:notification", "Could not hibernate"));
+ }
+ 
+ void LogindSessionBackend::suspendThenHibernate()
+ {
+-    m_login1->SuspendThenHibernate(true).waitForFinished();
++    notifyIfFailed(m_login1->SuspendThenHibernate(true), i18nc("@title:notification", "Could not go to sleep"));
+ }
+ 
+ bool LogindSessionBackend::canShutdown() const
+diff --git a/libkworkspace/sessionmanagementbackend.h b/libkworkspace/sessionmanagementbackend.h
+index 7d3427e4c9fe1fd1d30beaea1a61dc1e7d9d6843..318e6bca727a6160654a1c7ccc751957b66518d8 100644
+--- a/libkworkspace/sessionmanagementbackend.h
++++ b/libkworkspace/sessionmanagementbackend.h
+@@ -18,6 +18,7 @@
+ #include "sessionmanagement.h"
+ 
+ class OrgFreedesktopLogin1ManagerInterface;
++class QDBusError;
+ 
+ struct ShutdownInhibition {
+     bool inhibited = false;
+@@ -70,6 +71,11 @@ public:
+ 
+     bool confirmLogout() const;
+ 
++    /**
++     * Show a notification that a session or power action failed, unless the user cancelled authentication.
++     */
++    static void notifyError(const QString &title, const QDBusError &error);
++
+ Q_SIGNALS:
+     void stateChanged();
+     void canShutdownChanged();
+

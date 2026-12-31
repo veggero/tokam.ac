@@ -1,0 +1,507 @@
+diff --git a/autotests/core/partmodeltest.cpp b/autotests/core/partmodeltest.cpp
+index 04c28b6fea49df89bcfccb868ad0d58dcf2b087b..e37ccc8a475d9e0596a56c0beb161eaad2f392d0 100644
+--- a/autotests/core/partmodeltest.cpp
++++ b/autotests/core/partmodeltest.cpp
+@@ -80,11 +80,35 @@ private Q_SLOTS:
+         QCOMPARE(
+             partModel->data(partModel->index(0, 0), PartModel::ContentRole).toString(),
+             QStringLiteral("<!DOCTYPE HTML PUBLIC \"-//W3C//DTD HTML 4.01 Transitional//EN\" "
+-                           "\"http://www.w3.org/TR/html4/loose.dtd\">\n<html><head><title></title><style>\nbody {\n  overflow:hidden;\n  font-family: \"Noto "
++                           "\"http://www.w3.org/TR/html4/loose.dtd\">\n<html><head><title></title><meta http-equiv=\"Content-Security-Policy\" "
++                           "content=\"default-src 'none'; img-src data:; style-src 'unsafe-inline'\"><style>\nbody {\n  overflow:hidden;\n  font-family: \"Noto "
+                            "Sans\" ! important;\n  color: #31363b ! important;\n  background-color: #fcfcfc ! important\n}\nblockquote { \n  border-left: 2px "
+                            "solid #bdc3c7 ! important;\n}\n</style></head>\n<body>\n<html><body><p><span>HTML</span> text</p></body></html></body></html>"));
+     }
+ 
++    void testExternalContent()
++    {
++        MessageParser messageParser;
++        messageParser.setMessage(readMailFromFile(QLatin1StringView("htmlonlyexternal.mbox")));
++
++        auto partModel = messageParser.parts();
++        const auto isBlocked = [partModel] {
++            return partModel->data(partModel->index(0, 0), PartModel::IsExternalContentBlockedRole).toBool();
++        };
++        QVERIFY(!isBlocked());
++
++        // Never shown in a rich text view, which would load the image
++        partModel->setShowHtml(true);
++        QCOMPARE(partModel->data(partModel->index(0, 0), PartModel::TypeRole).value<PartModel::Types>(), PartModel::Types::Html);
++        QVERIFY(isBlocked());
++        QVERIFY(partModel->data(partModel->index(0, 0), PartModel::ContentRole).toString().contains("img-src data:;"_L1));
++
++        partModel->setLoadExternalContent(true);
++        QCOMPARE(partModel->data(partModel->index(0, 0), PartModel::TypeRole).value<PartModel::Types>(), PartModel::Types::Html);
++        QVERIFY(!isBlocked());
++        QVERIFY(partModel->data(partModel->index(0, 0), PartModel::ContentRole).toString().contains("img-src data: http: https:;"_L1));
++    }
++
+     void testIndexToPart()
+     {
+         MessageParser messageParser;
+diff --git a/src/core/partmodel.cpp b/src/core/partmodel.cpp
+index b780c1b3c8d39645e7b491d5fa194780fec754b3..000b084a5a45b7c99f70cb308c6423acf885b092 100644
+--- a/src/core/partmodel.cpp
++++ b/src/core/partmodel.cpp
+@@ -19,6 +19,8 @@
+ #include <QRegularExpression>
+ #include <QStringLiteral>
+ #include <QTextDocument>
++#include <QTextFormat>
++#include <QUrl>
+ 
+ #include <gpgme++/verificationresult.h>
+ using namespace Qt::Literals::StringLiterals;
+@@ -64,7 +66,43 @@ std::pair<QString, bool> PartModel::trim(const QString &text)
+     return {text, false};
+ }
+ 
+-static QString addCss(const QString &s)
++// Finds out whether a rich text view would load something from the network. The html is parsed the way the view does it, so that nothing gets past this.
++class ExternalContentFinder : public QTextDocument
++{
++public:
++    explicit ExternalContentFinder(const QString &html)
++    {
++        setHtml(html);
++        const auto formats = allFormats();
++        for (const auto &format : formats) {
++            if (format.isImageFormat()) {
++                check(QUrl(format.toImageFormat().name()));
++            }
++        }
++    }
++
++    [[nodiscard]] bool found() const
++    {
++        return mFound;
++    }
++
++protected:
++    QVariant loadResource(int, const QUrl &name) override
++    {
++        check(name);
++        return {};
++    }
++
++private:
++    void check(const QUrl &url)
++    {
++        mFound = mFound || url.scheme() == "http"_L1 || url.scheme() == "https"_L1;
++    }
++
++    bool mFound = false;
++};
++
++static QString addCss(const QString &s, bool loadExternalContent)
+ {
+     // Get the default font from QApplication
+     static const QString fontFamily = QFont{}.family();
+@@ -83,10 +121,15 @@ static QString addCss(const QString &s)
+                          "}\n")
+         + u"</style>"_s;
+ 
++    // Scripts are never allowed
++    const QString policy = loadExternalContent
++        ? u"default-src 'none'; img-src data: http: https:; media-src http: https:; font-src data: http: https:; style-src 'unsafe-inline' http: https:"_s
++        : u"default-src 'none'; img-src data:; style-src 'unsafe-inline'"_s;
++
+     const QString header = QLatin1StringView(
+                                "<!DOCTYPE HTML PUBLIC \"-//W3C//DTD HTML 4.01 Transitional//EN\" \"http://www.w3.org/TR/html4/loose.dtd\">\n"
+                                "<html><head><title></title>")
+-        + css + QLatin1StringView("</head>\n<body>\n");
++        + u"<meta http-equiv=\"Content-Security-Policy\" content=\"%1\">"_s.arg(policy) + css + QLatin1StringView("</head>\n<body>\n");
+     return header + s + u"</body></html>"_s;
+ }
+ 
+@@ -157,7 +200,11 @@ public:
+         };
+ 
+         if (showHtml && messagePart->isHtml()) {
+-            return addCss(mParser->resolveCidLinks(messagePart->text()));
++            const auto html = addCss(mParser->resolveCidLinks(messagePart->text()), loadExternalContent);
++            if (ExternalContentFinder(html).found()) {
++                mPartsWithExternalContent.insert(messagePart);
++            }
++            return html;
+         }
+ 
+         if (auto node = messagePart->node(); node && mMimeTypeCache[messagePart] == "text/calendar"_ba) {
+@@ -179,6 +226,7 @@ public:
+         mParts.clear();
+         mParents.clear();
+         mContents.clear();
++        mPartsWithExternalContent.clear();
+         containsHtmlAndPlain = false;
+         isTrimmed = false;
+ 
+@@ -224,11 +272,13 @@ public:
+     QHash<MimeTreeParser::Core::MessagePart *, QList<QSharedPointer<MimeTreeParser::Core::MessagePart>>> mEncapsulatedParts;
+     QHash<MimeTreeParser::Core::MessagePart *, MimeTreeParser::Core::MessagePart *> mParents;
+     QMap<MimeTreeParser::Core::MessagePart *, QVariant> mContents;
++    QSet<MimeTreeParser::Core::MessagePart *> mPartsWithExternalContent;
+     std::shared_ptr<MimeTreeParser::Core::ObjectTreeParser> mParser;
+     bool showHtml{false};
+     bool containsHtmlAndPlain{false};
+     bool trimMail{false};
+     bool isTrimmed{false};
++    bool loadExternalContent{false};
+ };
+ 
+ PartModel::PartModel(std::shared_ptr<MimeTreeParser::Core::ObjectTreeParser> parser, QObject *parent)
+@@ -276,6 +326,22 @@ bool PartModel::isTrimmed() const
+     return d->isTrimmed;
+ }
+ 
++void PartModel::setLoadExternalContent(bool load)
++{
++    if (d->loadExternalContent != load) {
++        beginResetModel();
++        d->loadExternalContent = load;
++        d->collectContents();
++        endResetModel();
++        Q_EMIT loadExternalContentChanged();
++    }
++}
++
++bool PartModel::loadExternalContent() const
++{
++    return d->loadExternalContent;
++}
++
+ bool PartModel::containsHtml() const
+ {
+     return d->containsHtmlAndPlain;
+@@ -293,6 +359,7 @@ QHash<int, QByteArray> PartModel::roleNames() const
+         {IsErrorRole, "error"_ba},
+         {SenderRole, "sender"_ba},
+         {DateRole, "date"_ba},
++        {IsExternalContentBlockedRole, "isExternalContentBlocked"_ba},
+     };
+ }
+ 
+@@ -466,6 +533,10 @@ QVariant PartModel::data(const QModelIndex &index, int role) const
+             // For simple html we don't need a browser
+             auto complexHtml = [&] {
+                 if (messagePart->isHtml()) {
++                    // Only the browser can be told not to load it
++                    if (d->mPartsWithExternalContent.contains(messagePart)) {
++                        return true;
++                    }
+                     const auto text = messagePart->htmlContent();
+                     if (text.contains(u"<!DOCTYPE html PUBLIC"_s)) {
+                         // We can probably deal with this if it adheres to the strict dtd
+@@ -508,6 +579,8 @@ QVariant PartModel::data(const QModelIndex &index, int role) const
+             const auto attachmentParent = encapsulatingPart(messagePart);
+             return QVariant::fromValue(getAttachmentChildParts(attachmentParent));
+         }
++        case IsExternalContentBlockedRole:
++            return !d->loadExternalContent && d->mPartsWithExternalContent.contains(messagePart);
+         case SignatureInfoRole: {
+             return QVariant::fromValue(signatureDetails(messagePart));
+         }
+diff --git a/src/core/partmodel.h b/src/core/partmodel.h
+index 824cf3c6836082aaa187146b5b8e918b417fb8d5..1abdc3ee54390d8af774e9b72576e48c01fc7daf 100644
+--- a/src/core/partmodel.h
++++ b/src/core/partmodel.h
+@@ -38,6 +38,7 @@ class MIMETREEPARSER_CORE_EXPORT PartModel : public QAbstractItemModel
+     Q_PROPERTY(bool containsHtml READ containsHtml NOTIFY containsHtmlChanged)
+     Q_PROPERTY(bool trimMail READ trimMail WRITE setTrimMail NOTIFY trimMailChanged)
+     Q_PROPERTY(bool isTrimmed READ isTrimmed NOTIFY trimMailChanged)
++    Q_PROPERTY(bool loadExternalContent READ loadExternalContent WRITE setLoadExternalContent NOTIFY loadExternalContentChanged)
+ public:
+     /*!
+      * \brief Constructs a PartModel
+@@ -79,6 +80,7 @@ public:
+         SenderRole,
+         DateRole,
+         AssociatedAttachmentsRole, // Attachments that "belong" to this content part; QList<QSharedPointer<MessagePart>>
++        IsExternalContentBlockedRole,
+     };
+ 
+     /// This enum maps directly to color displayed in the UI for the following elements:
+@@ -152,6 +154,19 @@ public:
+      * \return True if the content has been trimmed
+      */
+     [[nodiscard]] bool isTrimmed() const;
++    /*!
++     * \brief Sets whether HTML content may load images and other resources from the network
++     *
++     * This is off by default, because it tells the sender that the message was opened.
++     *
++     * \param load True to allow HTML content to use the network
++     */
++    void setLoadExternalContent(bool load);
++    /*!
++     * \brief Returns whether HTML content may load images and other resources from the network
++     * \return True if HTML content may use the network
++     */
++    [[nodiscard]] bool loadExternalContent() const;
+ 
+     /*!
+      * \brief Returns the signature details for a message part
+@@ -173,6 +188,10 @@ Q_SIGNALS:
+      * \brief Emitted when the message content changes with respect to HTML presence
+      */
+     void containsHtmlChanged();
++    /*!
++     * \brief Emitted when it changes whether external content may be loaded
++     */
++    void loadExternalContentChanged();
+ 
+ private:
+     std::unique_ptr<PartModelPrivate> d;
+diff --git a/src/quick/qml/MailViewer.qml b/src/quick/qml/MailViewer.qml
+index ff08e1eab0581360673a8cd3b7c778ad5b511878..0db18c4872d8dffc10c4d00964b2d355ff15372a 100644
+--- a/src/quick/qml/MailViewer.qml
++++ b/src/quick/qml/MailViewer.qml
+@@ -2,10 +2,11 @@
+ // SPDX-FileCopyrightText: 2022 Devin Lin <espidev@gmail.com>
+ // SPDX-License-Identifier: LGPL-2.1-only OR LGPL-3.0-only OR LicenseRef-KDE-Accepted-LGPL
+ 
++import QtCore
+ import QtQuick
++import QtQuick.Dialogs
+ import QtQuick.Layouts
+ import QtQuick.Controls as QQC2
+-import Qt.labs.platform as QLP
+ 
+ import org.kde.pim.mimetreeparser
+ import org.kde.kirigami as Kirigami
+@@ -216,11 +217,12 @@ Kirigami.ScrollablePage {
+                     onClicked: mailPartView.attachmentModel.openAttachment(index)
+                     onPublicKeyImport: mailPartView.attachmentModel.importPublicKey(index)
+                     onExecute: {
++                        const row = index;
+                         const dialog = saveFileDialog.createObject(applicationWindow(), {
+                             fileName: name,
+                         });
+                         dialog.onAccepted.connect(() => {
+-                            mailPartView.attachmentModel.saveAttachmentToPath(0, dialog.file.toString().slice(7))
++                            mailPartView.attachmentModel.saveAttachmentToPath(row, decodeURIComponent(dialog.selectedFile.toString().slice(7)))
+                         });
+                         dialog.open();
+                     }
+@@ -232,13 +234,12 @@ Kirigami.ScrollablePage {
+     Component {
+         id: saveFileDialog
+ 
+-        QLP.FileDialog {
++        FileDialog {
+             required property string fileName
+ 
+             title: i18ndc("mimetreeparser", "@window:title", "Save Attachment As")
+-            currentFile: QLP.StandardPaths.writableLocation(QLP.StandardPaths.DownloadLocation) + '/' + fileName
+-            folder: QLP.StandardPaths.writableLocation(QLP.StandardPaths.DownloadLocation)
+-            fileMode: QLP.FileDialog.SaveFile
++            selectedFile: StandardPaths.writableLocation(StandardPaths.DownloadLocation) + '/' + encodeURIComponent(fileName)
++            fileMode: FileDialog.SaveFile
+         }
+     }
+ 
+diff --git a/src/quick/qml/private/AttachmentDelegate.qml b/src/quick/qml/private/AttachmentDelegate.qml
+index 142caebcd05b31486e73395dac420a42b5cef2c7..041ece67e98058f1e851401715509fd5b8835e63 100644
+--- a/src/quick/qml/private/AttachmentDelegate.qml
++++ b/src/quick/qml/private/AttachmentDelegate.qml
+@@ -21,14 +21,16 @@ QQC2.AbstractButton {
+     Kirigami.Theme.colorSet: Kirigami.Theme.Button
+     Kirigami.Theme.inherit: false
+ 
+-    background: Rectangle {
+-        id: background
++    background: Kirigami.ShadowedRectangle {
+         color: Kirigami.Theme.backgroundColor
+-        border.color: Kirigami.Theme.disabledTextColor
+-        radius: 3
++        border {
++            width: 1
++            color: Kirigami.ColorUtils.linearInterpolation(Kirigami.Theme.backgroundColor, Kirigami.Theme.textColor, Kirigami.Theme.frameContrast)
++        }
++        radius: Kirigami.Units.cornerRadius
+     }
+ 
+-    leftPadding: Kirigami.Units.smallSpacing
++    leftPadding: Kirigami.Units.largeSpacing
+     rightPadding: Kirigami.Units.smallSpacing
+     topPadding: Kirigami.Units.smallSpacing
+     bottomPadding: Kirigami.Units.smallSpacing
+@@ -36,16 +38,10 @@ QQC2.AbstractButton {
+         id: content
+         spacing: Kirigami.Units.smallSpacing
+ 
+-        Rectangle {
+-            color: Kirigami.Theme.backgroundColor
+-            Layout.preferredHeight: Kirigami.Units.gridUnit
+-            Layout.preferredWidth: Kirigami.Units.gridUnit
+-            Kirigami.Icon {
+-                anchors.verticalCenter: parent.verticalCenter
+-                height: Kirigami.Units.gridUnit
+-                width: Kirigami.Units.gridUnit
+-                source: root.icon.name
+-            }
++        Kirigami.Icon {
++            Layout.preferredHeight: Kirigami.Units.iconSizes.smallMedium
++            Layout.preferredWidth: Kirigami.Units.iconSizes.smallMedium
++            source: root.icon.name
+         }
+         QQC2.Label {
+             text: root.name
+diff --git a/src/quick/qml/private/ErrorPart.qml b/src/quick/qml/private/ErrorPart.qml
+index 691fbe8643cd18f639d427d19afa04d3ac2571b5..88d9acaa29dd8b9f34f46176dce3a74564c4bb5e 100644
+--- a/src/quick/qml/private/ErrorPart.qml
++++ b/src/quick/qml/private/ErrorPart.qml
+@@ -10,7 +10,6 @@ Item {
+     id: root
+     property string errorString
+     property string searchString
+-    property bool autoLoadImages: false
+     height: partListView.height
+     width: parent.width
+ 
+diff --git a/src/quick/qml/private/HtmlPart.qml b/src/quick/qml/private/HtmlPart.qml
+index 45630a2efea8d2799be151c5411eba3454865df0..17ec7c1a61b723b3bda9d3e34ef19ebe624dc33d 100644
+--- a/src/quick/qml/private/HtmlPart.qml
++++ b/src/quick/qml/private/HtmlPart.qml
+@@ -24,7 +24,7 @@ Item {
+         htmlView.findText(searchString)
+     }
+     onContentChanged: {
+-        htmlView.loadHtml(content, "file:///");
++        htmlView.loadHtml(content, "about:blank");
+     }
+ 
+     Flickable {
+@@ -40,7 +40,7 @@ Item {
+             objectName: "htmlView"
+             anchors.fill: parent
+ 
+-            Component.onCompleted: loadHtml(content, "file:///")
++            Component.onCompleted: loadHtml(content, "about:blank")
+             onLoadingChanged: loadingInfo => {
+                 if (loadingInfo.status === WebEngineView.LoadFailedStatus) {
+                     console.warn("Failed to load html content.")
+@@ -63,6 +63,9 @@ Item {
+                 if (request.navigationType === WebEngineNavigationRequest.LinkClickedNavigation) {
+                     Qt.openUrlExternally(request.url)
+                     request.action = WebEngineNavigationRequest.IgnoreRequest
++                } else if (!/^(data|about):/.test(request.url.toString())) {
++                    // A mail can only show itself, and not redirect to a page on the internet
++                    request.action = WebEngineNavigationRequest.IgnoreRequest
+                 }
+             }
+             settings {
+diff --git a/src/quick/qml/private/ICalPart.qml b/src/quick/qml/private/ICalPart.qml
+index 11727294e0d31f19cd5d20feb9bff2c824a879db..de5c4804d19cecdde5e0a1a7ec09f93d75c4a259 100644
+--- a/src/quick/qml/private/ICalPart.qml
++++ b/src/quick/qml/private/ICalPart.qml
+@@ -12,7 +12,6 @@ ColumnLayout {
+     id: root
+ 
+     property string content
+-    property bool autoLoadImages: false
+ 
+     property string searchString
+     property int contentHeight: childrenRect.height
+diff --git a/src/quick/qml/private/MailPart.qml b/src/quick/qml/private/MailPart.qml
+index f10068106f80f70913db97ec613a41b45a7e9333..03341f8e177dae0be9664be935b1206982c2c951 100644
+--- a/src/quick/qml/private/MailPart.qml
++++ b/src/quick/qml/private/MailPart.qml
+@@ -13,7 +13,6 @@ Item {
+     property alias rootIndex: visualModel.rootIndex
+     property alias model: visualModel.model
+     property alias searchString: visualModel.searchString
+-    property alias autoLoadImages: visualModel.autoLoadImages
+     required property var urlHandler
+     property variant sender
+     property variant date
+diff --git a/src/quick/qml/private/MailPartModel.qml b/src/quick/qml/private/MailPartModel.qml
+index bb37e38b6af8333ec4080769bc6bd93344c14924..d69c0263dd988dcd22a2858dc7c436cbe3eef2e0 100644
+--- a/src/quick/qml/private/MailPartModel.qml
++++ b/src/quick/qml/private/MailPartModel.qml
+@@ -13,7 +13,6 @@ DelegateModel {
+     id: root
+ 
+     property string searchString: ""
+-    property bool autoLoadImages: false
+     property int padding: Kirigami.Units.largeSpacing
+     property url icalCustomComponent
+     required property var urlHandler
+@@ -32,6 +31,7 @@ DelegateModel {
+         required property var encryptionInfo
+         required property var signatureInfo
+         required property var errorInfo
++        required property bool isExternalContentBlocked
+ 
+         readonly property bool isEncrypted: encryptionInfo.securityLevel !== PartModel.Unknown
+         readonly property bool isSigned: signatureInfo.securityLevel !== PartModel.Unknown
+@@ -110,6 +110,17 @@ DelegateModel {
+                 Layout.fillWidth: true
+             }
+ 
++            Banner {
++                visible: partDelegate.isExternalContentBlocked
++                text: i18ndc("mimetreeparser", "@info", "External content like images was not loaded, to protect your privacy.")
++                actions: Kirigami.Action {
++                    text: i18ndc("mimetreeparser", "@action:button", "Load External Content")
++                    onTriggered: root.model.loadExternalContent = true
++                }
++
++                Layout.fillWidth: true
++            }
++
+             Loader {
+                 id: partLoader
+ 
+@@ -127,6 +138,7 @@ DelegateModel {
+                         case PartModel.Html:
+                             partLoader.setSource("HtmlPart.qml", {
+                                 content: partDelegate.content,
++                                autoLoadImages: root.model.loadExternalContent,
+                             })
+                             break;
+                         case PartModel.Error:
+@@ -157,12 +169,6 @@ DelegateModel {
+                     value: root.searchString
+                     when: partLoader.status === Loader.Ready
+                 }
+-                Binding {
+-                    target: partLoader.item
+-                    property: "autoLoadImages"
+-                    value: root.autoLoadImages
+-                    when: partLoader.status === Loader.Ready
+-                }
+             }
+         }
+     }
+diff --git a/src/quick/qml/private/MailPartView.qml b/src/quick/qml/private/MailPartView.qml
+index e4b52ad5eb1f03b1a18a2fe5e4dafe7bd1356aca..49365f1296a144ba7ec8f0d178d694a2cc8b8961 100644
+--- a/src/quick/qml/private/MailPartView.qml
++++ b/src/quick/qml/private/MailPartView.qml
+@@ -3,6 +3,7 @@
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ 
+ import QtQuick
++import QtQuick.Controls as QQC2
+ import QtQuick.Layouts
+ import org.kde.kirigami as Kirigami
+ import org.kde.pim.mimetreeparser
+@@ -24,7 +25,6 @@ ListView {
+     property alias rootIndex: visualModel.rootIndex
+     property alias padding: visualModel.padding
+     property alias searchString: visualModel.searchString
+-    property alias autoLoadImages: visualModel.autoLoadImages
+     property var attachmentModel: messageParser.attachments
+ 
+     property url icalCustomComponent
+diff --git a/src/quick/qml/private/TextPart.qml b/src/quick/qml/private/TextPart.qml
+index 95ff204a29f3713324a5ed6c0e013b2a42145ed1..ecfa976443c90428758c7b2eac749a25884e01f8 100644
+--- a/src/quick/qml/private/TextPart.qml
++++ b/src/quick/qml/private/TextPart.qml
+@@ -13,7 +13,6 @@ Item {
+ 
+     property string content
+     property bool embedded: true
+-    property bool autoLoadImages: false
+ 
+     property string searchString
+     property int contentHeight: textEdit.height

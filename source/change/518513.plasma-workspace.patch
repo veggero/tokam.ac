@@ -1,0 +1,215 @@
+From 658fabf2fa4b09d2333a5bf336530c9164199937 Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Sat, 21 Nov 2026 19:28:26 +0000
+Subject: [PATCH] components/batterycontrol: number batteries of the same device
+
+Devices like earbuds or split keyboards now show up with one battery per
+part, but all of them got the same name in the Power and Battery widget.
+Batteries that share both name and serial now get a "Battery N" suffix.
+
+BUG: 518513
+---
+diff --git a/components/batterycontrol/autotests/batterycontroltest.cpp b/components/batterycontrol/autotests/batterycontroltest.cpp
+index 6ffe3711beeb473a724f36883efeb9a424ddfeee..9258e84ac1a495c334d7b47f55d0ff566ab33881 100644
+--- a/components/batterycontrol/autotests/batterycontroltest.cpp
++++ b/components/batterycontrol/autotests/batterycontroltest.cpp
+@@ -286,6 +286,7 @@ private Q_SLOTS:
+     void testRemovingWhileLoading();
+     void testRoles();
+     void testNames();
++    void testSameDeviceNames();
+     void testPropertyChanges();
+     void testChangeRightAfterInitialRead();
+     void testChangeDuringInitialRead();
+@@ -636,6 +637,54 @@ void BatteryControlTest::testNames()
+     QCOMPARE(roleValue(model, 4, BatteryControlModel::PrettyName).toString(), u"Battery 2"_s);
+ }
+ 
++void BatteryControlTest::testSameDeviceNames()
++{
++    QVariantMap keyboard = battery(UP_DEVICE_KIND_KEYBOARD);
++    keyboard[u"PowerSupply"_s] = false;
++    keyboard[u"Vendor"_s] = u"ZMK"_s;
++    keyboard[u"Model"_s] = u"Corne"_s;
++    keyboard[u"Serial"_s] = u"dc:a2:15:09:12:e4"_s;
++    m_mock->addDevice(devicePath(u"battery_hid_dc_battery_10"_s), keyboard, false);
++    m_mock->addDevice(devicePath(u"battery_hid_dc_battery_2"_s), keyboard, false);
++
++    QVariantMap controller = battery(UP_DEVICE_KIND_GAMING_INPUT);
++    controller[u"PowerSupply"_s] = false;
++    controller[u"Vendor"_s] = u"Sony"_s;
++    controller[u"Model"_s] = u"DualSense"_s;
++    controller[u"Serial"_s] = u"aa:aa:aa:aa:aa:01"_s;
++    m_mock->addDevice(devicePath(u"gaming_input_dev_01"_s), controller, false);
++    controller[u"Serial"_s] = u"aa:aa:aa:aa:aa:02"_s;
++    m_mock->addDevice(devicePath(u"gaming_input_dev_02"_s), controller, false);
++
++    QVariantMap mouse = battery(UP_DEVICE_KIND_MOUSE);
++    mouse[u"PowerSupply"_s] = false;
++    mouse[u"Vendor"_s] = u"Acme"_s;
++    mouse[u"Model"_s] = u"Pointer"_s;
++    m_mock->addDevice(devicePath(u"mouse_0"_s), mouse, false);
++    m_mock->addDevice(devicePath(u"mouse_1"_s), mouse, false);
++
++    BatteryControlModel model;
++    QTRY_COMPARE(model.rowCount({}), 6);
++
++    QCOMPARE(roleValue(model, 0, BatteryControlModel::PrettyName).toString(), u"ZMK Corne (Battery 2)"_s);
++    QCOMPARE(roleValue(model, 1, BatteryControlModel::PrettyName).toString(), u"ZMK Corne (Battery 1)"_s);
++    QCOMPARE(roleValue(model, 2, BatteryControlModel::PrettyName).toString(), u"Sony DualSense"_s);
++    QCOMPARE(roleValue(model, 3, BatteryControlModel::PrettyName).toString(), u"Sony DualSense"_s);
++    QCOMPARE(roleValue(model, 4, BatteryControlModel::PrettyName).toString(), u"Acme Pointer"_s);
++    QCOMPARE(roleValue(model, 5, BatteryControlModel::PrettyName).toString(), u"Acme Pointer"_s);
++
++    QSignalSpy dataChanged(&model, &QAbstractItemModel::dataChanged);
++    m_mock->removeDevice(devicePath(u"battery_hid_dc_battery_2"_s));
++    QTRY_COMPARE(model.rowCount({}), 5);
++    QVERIFY(!dataChanged.isEmpty());
++    QCOMPARE(roleValue(model, 0, BatteryControlModel::PrettyName).toString(), u"ZMK Corne"_s);
++
++    m_mock->addDevice(devicePath(u"battery_hid_dc_battery_2"_s), keyboard, true);
++    QTRY_COMPARE(model.rowCount({}), 6);
++    QCOMPARE(roleValue(model, 0, BatteryControlModel::PrettyName).toString(), u"ZMK Corne (Battery 2)"_s);
++    QCOMPARE(roleValue(model, 5, BatteryControlModel::PrettyName).toString(), u"ZMK Corne (Battery 1)"_s);
++}
++
+ void BatteryControlTest::testPropertyChanges()
+ {
+     m_mock->addDevice(devicePath(u"battery_BAT0"_s), battery(), false);
+diff --git a/components/batterycontrol/batterycontrol.cpp b/components/batterycontrol/batterycontrol.cpp
+index fb6f764e6107809ad05b0b5e79bd7b9d7e064659..f94d4fc1772ea86d23d8325a7b5a205b88f24962 100644
+--- a/components/batterycontrol/batterycontrol.cpp
++++ b/components/batterycontrol/batterycontrol.cpp
+@@ -8,6 +8,7 @@
+ 
+ #include "batterycontrol_debug.h"
+ 
++#include <QCollator>
+ #include <QDBusConnectionInterface>
+ #include <QDBusInterface>
+ #include <QDBusMetaType>
+@@ -334,7 +335,7 @@ QVariant BatteryControlModel::data(const QModelIndex &index, int role) const
+     case ChargeState:
+         return QVariant::fromValue(updateBatteryState(battery));
+     case PrettyName:
+-        return QVariant::fromValue(m_namesMonitor->updateBatteryName(*battery));
++        return QVariant::fromValue(batteryName(battery));
+     case Type:
+         return QVariant::fromValue(batteryTypeToString(battery));
+     case ChargeStopThreshold:
+@@ -345,6 +346,39 @@ QVariant BatteryControlModel::data(const QModelIndex &index, int role) const
+     return {};
+ }
+ 
++QString BatteryControlModel::batteryName(const UPowerBattery *battery) const
++{
++    const QString name = m_namesMonitor->updateBatteryName(*battery);
++    if (battery->serial().isEmpty()) {
++        return name;
++    }
++
++    QStringList sameDeviceUdis;
++    for (const auto &[udi, otherBattery] : m_batteries) {
++        if (otherBattery->serial() == battery->serial() && m_namesMonitor->updateBatteryName(*otherBattery) == name) {
++            sameDeviceUdis.append(udi);
++        }
++    }
++    if (sameDeviceUdis.size() < 2) {
++        return name;
++    }
++
++    QCollator collator;
++    collator.setNumericMode(true);
++    std::ranges::sort(sameDeviceUdis, collator);
++    return i18nc("@label %1 is the name of a device with several batteries, %2 is the number of one of them",
++                 "%1 (Battery %2)",
++                 name,
++                 sameDeviceUdis.indexOf(battery->udi()) + 1);
++}
++
++void BatteryControlModel::updateBatteryNames()
++{
++    if (!m_batterySources.isEmpty()) {
++        Q_EMIT dataChanged(index(0), index(m_batterySources.size() - 1), {PrettyName});
++    }
++}
++
+ QHash<int, QByteArray> BatteryControlModel::roleNames() const
+ {
+     QHash<int, QByteArray> roles;
+@@ -447,6 +481,7 @@ void BatteryControlModel::addBattery(std::unique_ptr<UPowerBattery> newBattery)
+ 
+     m_hasBatteries = true;
+ 
++    updateBatteryNames();
+     updateOverallBattery();
+ }
+ 
+@@ -494,6 +529,8 @@ void BatteryControlModel::deviceRemoved(const QString &udi)
+     m_batteries.erase(udi);
+     m_batteryOrder.remove(udi);
+ 
++    updateBatteryNames();
++
+     if (wasInternal) {
+         updateOverallBattery();
+     }
+diff --git a/components/batterycontrol/batterycontrol.h b/components/batterycontrol/batterycontrol.h
+index 03baf20f6137460136c39070e5587b839fd193c5..daec70d81e0afd270a7650a68577cb2da0c2a542 100644
+--- a/components/batterycontrol/batterycontrol.h
++++ b/components/batterycontrol/batterycontrol.h
+@@ -94,6 +94,8 @@ private:
+     int batteryChargeStopThreshold(const UPowerBattery *battery) const;
+     void batteryChargeStopThresholdsChanged();
+     QString batteryTypeToString(const UPowerBattery *battery) const;
++    QString batteryName(const UPowerBattery *battery) const;
++    void updateBatteryNames();
+ 
+     void addBattery(std::unique_ptr<UPowerBattery> newBattery);
+     void onBatteryChanged(const QString &udi, const QList<int> &roles, bool overallChanged);
+diff --git a/components/batterycontrol/upowerbattery_p.cpp b/components/batterycontrol/upowerbattery_p.cpp
+index 20cd974c15b55ef00e5bae9038e8f6ea3b53cf69..6830d74900d49caeb6099ecd869a16c801b0ed54 100644
+--- a/components/batterycontrol/upowerbattery_p.cpp
++++ b/components/batterycontrol/upowerbattery_p.cpp
+@@ -170,6 +170,11 @@ QString UPowerBattery::product() const
+     return vendor();
+ }
+ 
++QString UPowerBattery::serial() const
++{
++    return m_properties.serial;
++}
++
+ UPowerBattery::Type UPowerBattery::type() const
+ {
+     switch (m_properties.kind) {
+@@ -260,6 +265,8 @@ void UPowerBattery::Properties::update(const QVariantMap &changedProperties)
+             vendor = value.toString();
+         } else if (name == "Model"_L1) {
+             model = value.toString();
++        } else if (name == "Serial"_L1) {
++            serial = value.toString();
+         } else if (name == "Technology"_L1) {
+             technology = static_cast<UpDeviceTechnology>(value.toUInt());
+         } else if (name == "IsPresent"_L1) {
+diff --git a/components/batterycontrol/upowerbattery_p.h b/components/batterycontrol/upowerbattery_p.h
+index e358afe067f03ba708e06a5481f8b2aaeaf0a1fe..fb1ed2ddba80a8bb5c4f1d1751b6c964340ca044 100644
+--- a/components/batterycontrol/upowerbattery_p.h
++++ b/components/batterycontrol/upowerbattery_p.h
+@@ -76,6 +76,7 @@ public:
+     QString nativePath() const;
+     QString vendor() const;
+     QString product() const;
++    QString serial() const;
+     Type type() const;
+     bool isPresent() const;
+     bool isPowerSupply() const;
+@@ -100,6 +101,7 @@ private:
+         QString nativePath;
+         QString vendor;
+         QString model;
++        QString serial;
+         UpDeviceTechnology technology = UP_DEVICE_TECHNOLOGY_UNKNOWN;
+         bool isPresent = false;
+         bool isPowerSupply = false;
+

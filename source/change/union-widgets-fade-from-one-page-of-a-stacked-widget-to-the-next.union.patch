@@ -1,0 +1,818 @@
+From a614654d2d7e90bcc2b964bbb5fcc2909f322655 Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Tue, 22 Dec 2026 12:27:01 +0000
+Subject: [PATCH] Widgets: Fade from one page of a stacked widget to the next
+
+Breeze's QStyle does that for all stacked widgets, like those of
+configuration dialogs. It paints the old page on top of the new one, which
+only works if both are opaque. Mix both pages instead. The style says for
+"stackedwidget" how long that takes.
+
+Nothing fades when the first page is shown or while the widget is not
+visible. Pages with contents that are not painted with a QPainter change
+at once.
+---
+diff --git a/autotests/output/widgets/CMakeLists.txt b/autotests/output/widgets/CMakeLists.txt
+index ccf1bb47b5379271f749cdb34e92dc80f86a5896..4ef6d3cd8116805cd12ac4a065922f9c72179c6b 100644
+--- a/autotests/output/widgets/CMakeLists.txt
++++ b/autotests/output/widgets/CMakeLists.txt
+@@ -13,4 +13,12 @@ if (BUILD_INPUT_CSS)
+         UNION_WIDGETS_STYLE_PLUGIN="$<TARGET_FILE:UnionWidgetsStyle>"
+     )
+     add_dependencies(TestWidgets UnionWidgetsStyle)
++
++    # Pictures of widgets should have the pixels of the screen.
++    foreach(scale 1.25 2)
++        add_test(NAME TestPageFade-${scale} COMMAND TestWidgets testPageFade testNoPageFade)
++        set_tests_properties(TestPageFade-${scale} PROPERTIES
++            ENVIRONMENT "UNION_DISABLE_STYLE_CACHE=1;QT_QPA_PLATFORM=offscreen;QT_SCALE_FACTOR=${scale}"
++        )
++    endforeach()
+ endif()
+diff --git a/autotests/output/widgets/TestWidgets.cpp b/autotests/output/widgets/TestWidgets.cpp
+index 124a1818b7467256b8394eae6f6b1edaea7d8ba9..f7ef15857c55a4cd63fff3bbc7cc7ac3c30746e6 100644
+--- a/autotests/output/widgets/TestWidgets.cpp
++++ b/autotests/output/widgets/TestWidgets.cpp
+@@ -1,14 +1,17 @@
+ // SPDX-License-Identifier: LGPL-2.1-only OR LGPL-3.0-only OR LicenseRef-KDE-Accepted-LGPL
+ // SPDX-FileCopyrightText: 2026 Niccolò Venerandi <niccolo@venerandi.com>
+ 
++#include <algorithm>
+ #include <cmath>
+ #include <functional>
+ #include <memory>
+ #include <numbers>
++#include <optional>
+ 
+ #include <QAbstractButton>
+ #include <QAction>
+ #include <QActionGroup>
++#include <QBackingStore>
+ #include <QButtonGroup>
+ #include <QCheckBox>
+ #include <QComboBox>
+@@ -16,6 +19,7 @@
+ #include <QCompleter>
+ #include <QElapsedTimer>
+ #include <QGraphicsOpacityEffect>
++#include <QLabel>
+ #include <QLineEdit>
+ #include <QListWidget>
+ #include <QMainWindow>
+@@ -23,9 +27,12 @@
+ #include <QMenuBar>
+ #include <QPainter>
+ #include <QPluginLoader>
++#include <QProxyStyle>
+ #include <QPushButton>
++#include <QRhiWidget>
+ #include <QScreen>
+ #include <QSpinBox>
++#include <QStackedWidget>
+ #include <QStyleOptionViewItem>
+ #include <QStylePlugin>
+ #include <QTabBar>
+@@ -76,6 +83,31 @@ protected:
+     }
+ };
+ 
++// The style, but with another speed of animations.
++class SpeedStyle : public QProxyStyle
++{
++public:
++    explicit SpeedStyle(int duration)
++        : QProxyStyle(createStyle())
++        , m_duration(duration)
++    {
++    }
++
++    static QStyle *createStyle()
++    {
++        QPluginLoader loader{QStringLiteral(UNION_WIDGETS_STYLE_PLUGIN)};
++        return qobject_cast<QStylePlugin *>(loader.instance())->create(u"Union"_s);
++    }
++
++    int styleHint(StyleHint hint, const QStyleOption *option, const QWidget *widget, QStyleHintReturn *returnData) const override
++    {
++        return hint == SH_Widget_Animation_Duration ? m_duration : QProxyStyle::styleHint(hint, option, widget, returnData);
++    }
++
++private:
++    const int m_duration;
++};
++
+ class TestWidgets : public QObject
+ {
+     Q_OBJECT
+@@ -532,6 +564,235 @@ private Q_SLOTS:
+         QCOMPARE(lightness(), 255);
+     }
+ 
++    void testPageFade_data()
++    {
++        QTest::addColumn<bool>("translucent");
++
++        QTest::newRow("opaque") << false;
++        QTest::newRow("translucent") << true;
++    }
++
++    void testPageFade()
++    {
++        QFETCH(bool, translucent);
++
++        // Slow enough to look at it.
++        SpeedStyle style{1000};
++        QWidget window;
++        window.setPalette(QColor{0, 0, 200});
++        window.setAttribute(Qt::WA_TranslucentBackground, translucent);
++        window.resize(220, 220);
++        const auto stack = new QStackedWidget{&window};
++        stack->setStyle(&style);
++        stack->setGeometry(11, 7, 200, 200);
++
++        // Everything that is painted in a special way: something that is around a widget, items on
++        // top of an opaque viewport, and places without anything.
++        const auto addPage = [stack](const QColor &color, const QPoint &position) {
++            const auto page = new QWidget;
++            const auto contents = new QWidget{page};
++            contents->setPalette(color);
++            contents->setAutoFillBackground(true);
++            contents->setGeometry(0, 0, 200, 50);
++            const auto checkBox = new QCheckBox{page};
++            checkBox->setChecked(true);
++            checkBox->move(position);
++            const auto list = new QListWidget{page};
++            list->addItems({color.name(), u"Item"_s});
++            list->setGeometry(20, 110, 160, 80);
++            stack->addWidget(page);
++        };
++        addPage(QColor{200, 0, 0}, QPoint{30, 70});
++        addPage(QColor{0, 200, 0}, QPoint{120, 75});
++
++        const auto grab = [&window]() {
++            // QScreen::grabWindow() only has a part of it if the offscreen platform is scaled.
++            const auto image = static_cast<const QImage *>(window.backingStore()->paintDevice());
++            return image->convertToFormat(QImage::Format_ARGB32_Premultiplied).copy();
++        };
++        const auto isFading = [stack]() {
++            const auto children = stack->findChildren<QWidget *>(Qt::FindDirectChildrenOnly);
++            return std::ranges::any_of(children, [stack](const QWidget *child) {
++                return child->isVisible() && stack->indexOf(child) == -1;
++            });
++        };
++        // How much of the first image is left, or nothing if an image is not a mix of the others.
++        const auto opacityOf = [](const QImage &image, const QImage &from, const QImage &to) -> std::optional<qreal> {
++            const QPoint position{image.width() / 2, qRound(30 * image.devicePixelRatio())};
++            const qreal opacity = image.pixelColor(position).red() / 200.0;
++            for (int y = 0; y < image.height(); ++y) {
++                const auto line = image.constScanLine(y);
++                const auto fromLine = from.constScanLine(y);
++                const auto toLine = to.constScanLine(y);
++                for (int i = 0; i < image.width() * 4; ++i) {
++                    if (std::abs(line[i] - std::lerp(qreal(toLine[i]), qreal(fromLine[i]), opacity)) > 3.0) {
++                        qWarning() << "Wrong at" << i / 4 << y << line[i] << fromLine[i] << toLine[i] << opacity;
++                        return std::nullopt;
++                    }
++                }
++            }
++            return opacity;
++        };
++
++        // Nothing was visible before.
++        stack->setCurrentIndex(1);
++        QVERIFY(!isFading());
++        window.show();
++        QVERIFY(QTest::qWaitForWindowExposed(&window));
++        QTest::qWait(50);
++        const auto green = grab();
++        QCOMPARE(green.hasAlphaChannel() && green.pixelColor(2, 2).alpha() < 255, translucent);
++
++        stack->setCurrentIndex(0);
++        QVERIFY(isFading());
++        QCOMPARE(grab(), green);
++        QTRY_VERIFY(!isFading());
++        QCoreApplication::processEvents();
++        const auto red = grab();
++        QCOMPARE_NE(red, green);
++        QCOMPARE(red.size(), window.size() * window.devicePixelRatio());
++
++        const auto checkFade = [&](const QImage &from, const QImage &to) {
++            auto last = 1.0;
++            auto steps = 0;
++            while (isFading()) {
++                const auto opacity = opacityOf(grab(), from, to);
++                QVERIFY(opacity);
++                const auto left = from == red ? opacity.value() : 1.0 - opacity.value();
++                QCOMPARE_LE(left, last + 0.02);
++                steps += left < last;
++                last = left;
++                QTest::qWait(5);
++            }
++            QCOMPARE_GT(steps, 3);
++            QCoreApplication::processEvents();
++            QCOMPARE(grab(), to);
++        };
++        stack->setCurrentIndex(1);
++        checkFade(red, green);
++
++        // Continue with what is visible if it changes back in the meantime.
++        const auto halfway = [&]() {
++            const auto opacity = opacityOf(grab(), red, green).value_or(0.0);
++            return opacity > 0.2 && opacity < 0.8;
++        };
++        stack->setCurrentIndex(0);
++        QTRY_VERIFY(halfway());
++        const auto mixed = grab();
++        stack->setCurrentIndex(1);
++        QCOMPARE(grab(), mixed);
++        QTRY_VERIFY(!isFading());
++        QCoreApplication::processEvents();
++        QCOMPARE(grab(), green);
++
++        // The new page is not a picture, it gets clicks and shows what changes.
++        const auto list = stack->widget(0)->findChild<QListWidget *>();
++        stack->setCurrentIndex(0);
++        QTRY_VERIFY(halfway());
++        const auto position = list->viewport()->mapTo(&window, list->visualItemRect(list->item(0)).center());
++        QTest::mouseClick(window.windowHandle(), Qt::LeftButton, {}, position);
++        QCOMPARE(list->currentRow(), 0);
++        QVERIFY(isFading());
++        stack->widget(0)->findChild<QCheckBox *>()->hide();
++        QTRY_VERIFY(!isFading());
++        QCoreApplication::processEvents();
++        QCOMPARE_NE(grab(), red);
++    }
++
++    void testNoPageFade()
++    {
++        QWidget window;
++        window.resize(200, 200);
++        const auto stack = new QStackedWidget{&window};
++        stack->resize(window.size());
++        for (int i = 0; i < 3; ++i) {
++            stack->addWidget(new QLabel{QString::number(i)});
++        }
++        const auto next = [stack]() {
++            stack->setCurrentIndex((stack->currentIndex() + 1) % stack->count());
++        };
++        const auto children = [stack]() {
++            const auto widgets = stack->findChildren<QWidget *>(Qt::FindDirectChildrenOnly);
++            return std::ranges::count_if(widgets, &QWidget::isVisible);
++        };
++
++        window.show();
++        QVERIFY(QTest::qWaitForWindowExposed(&window));
++        stack->update();
++        QTest::qWait(50);
++        next();
++        QCOMPARE(children(), 2);
++
++        // The picture would not fit any more.
++        stack->resize(200, 150);
++        QCOMPARE(children(), 1);
++        next();
++        QCOMPARE(children(), 1);
++        QTest::qWait(50);
++        next();
++        QCOMPARE(children(), 2);
++
++        // Nobody sees it.
++        window.hide();
++        next();
++        QCOMPARE(children(), 0);
++        window.show();
++        QCOMPARE(children(), 1);
++        QVERIFY(QTest::qWaitForWindowExposed(&window));
++        stack->update();
++        QTest::qWait(50);
++
++        // The speed of animations is set to instantaneous.
++        SpeedStyle style{0};
++        stack->setStyle(&style);
++        stack->update();
++        QTest::qWait(50);
++        next();
++        QCOMPARE(children(), 1);
++        stack->setStyle(nullptr);
++        stack->update();
++        QTest::qWait(50);
++        next();
++        QCOMPARE(children(), 2);
++        QTRY_COMPARE(children(), 1);
++
++        // It does not matter whether the last page is still there, but what it was.
++        class SurfaceWidget : public QRhiWidget
++        {
++        public:
++            SurfaceWidget()
++            {
++                setApi(Api::Null);
++            }
++            void initialize(QRhiCommandBuffer * /*commandBuffer*/) override
++            {
++            }
++            void render(QRhiCommandBuffer * /*commandBuffer*/) override
++            {
++            }
++        };
++        QTest::qWait(50);
++        delete stack->currentWidget();
++        QCOMPARE(children(), 2);
++        QTRY_COMPARE(children(), 1);
++        const auto surface = new SurfaceWidget;
++        stack->addWidget(surface);
++        stack->setCurrentWidget(surface);
++        QCOMPARE(children(), 1);
++        stack->update();
++        QTest::qWait(50);
++        delete surface;
++        QCOMPARE(children(), 1);
++        stack->update();
++        QTest::qWait(50);
++
++        // Nothing can be painted on top of a native widget.
++        stack->currentWidget()->setAttribute(Qt::WA_DontCreateNativeAncestors);
++        stack->currentWidget()->setAttribute(Qt::WA_NativeWindow);
++        next();
++        QCOMPARE(children(), 1);
++    }
++
+     // The new text needs a new layout, also if the button keeps its size.
+     void testChangedText()
+     {
+diff --git a/doc/elements.qdoc b/doc/elements.qdoc
+index e762d6ab82b32f333d00b5ae5542aadabb114ece..bf121e4e31d7078702a5d8545e1c0d9860bd15fd 100644
+--- a/doc/elements.qdoc
++++ b/doc/elements.qdoc
+@@ -3039,6 +3039,26 @@ A stack of pages with the top-most page visible.
+ 
+ 
+ 
++\section2 StackedWidget
++
++A stack of pages in QtWidgets.
++
++The only thing that is used is the \c{transition} of \c{opacity}. The last page fades out
++on top of the current one.
++
++
++\table
++\row
++    \li \b{Type}
++    \li{2, 1} StackedWidget
++
++
++
++
++\endtable
++
++
++
+ \section2 SwipeView
+ 
+ A view of multiple elements that allows swiping between those elements.
+diff --git a/src/output/qtwidgets/CMakeLists.txt b/src/output/qtwidgets/CMakeLists.txt
+index 43645b21b5f1697b2a8ee3b626c42c9adcf7ae7c..c68014cd5104edee23ab3d4db63e1d5e9bc965d0 100644
+--- a/src/output/qtwidgets/CMakeLists.txt
++++ b/src/output/qtwidgets/CMakeLists.txt
+@@ -15,6 +15,7 @@ target_sources(UnionWidgetsStyle PRIVATE
+         BackdropTracker.cpp
+         DragEventFilter.cpp
+         Layout.cpp
++        PageFade.cpp
+         PaintedItem.cpp
+         PointerLight.cpp
+         ShadowRenderer.cpp
+@@ -78,6 +79,7 @@ target_sources(UnionWidgetsStyle PUBLIC
+         BackdropTracker.h
+         DragEventFilter.h
+         Layout.h
++        PageFade.h
+         PaintedBoxes.h
+         PaintedItem.h
+         PointerLight.h
+diff --git a/src/output/qtwidgets/PageFade.cpp b/src/output/qtwidgets/PageFade.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..7727530515c081a5f17d3b854debe5aae387ce9f
+--- /dev/null
++++ b/src/output/qtwidgets/PageFade.cpp
+@@ -0,0 +1,215 @@
++// SPDX-License-Identifier: LGPL-2.1-only OR LGPL-3.0-only OR LicenseRef-KDE-Accepted-LGPL
++// SPDX-FileCopyrightText: 2026 Niccolò Venerandi <niccolo@venerandi.com>
++
++#include "PageFade.h"
++
++#include <algorithm>
++
++#include <QBackingStore>
++#include <QEvent>
++#include <QGraphicsEffect>
++#include <QPainter>
++#include <QStackedWidget>
++#include <QWindow>
++
++#include <ElementQuery.h>
++#include <PlatformPlugin.h>
++#include <StyleRegistry.h>
++#include <Transition.h>
++
++#include "SharedNames.h"
++#include "StyleUtils.h"
++
++using namespace Union::Widgets;
++
++FadingPicture *FadingPicture::create(QWidget *widget, int duration, const QEasingCurve &easing)
++{
++    // This still has everything that was visible the last time the window was painted. That is
++    // exact, and unlike painting the widget again, it takes no time.
++    const auto store = widget->window()->backingStore();
++    const auto device = store ? store->paintDevice() : nullptr;
++    if (!device || device->devType() != QInternal::Image) {
++        return nullptr;
++    }
++
++    const auto &image = *static_cast<const QImage *>(device);
++    const auto scale = image.devicePixelRatio();
++    const QRectF rect{QPointF{widget->mapTo(widget->window(), QPoint{})} * scale, QSizeF{widget->size()} * scale};
++    const auto pixels = rect.toAlignedRect() & image.rect();
++    if (pixels.isEmpty()) {
++        return nullptr;
++    }
++
++    const auto picture = new FadingPicture{widget, image.copy(pixels), (pixels.topLeft() - rect.topLeft()) / scale};
++    picture->m_opacity.setDuration(duration);
++    picture->m_opacity.setEasingCurve(easing);
++    picture->resize(widget->size());
++    picture->show();
++    return picture;
++}
++
++FadingPicture::FadingPicture(QWidget *parent, const QImage &picture, const QPointF &position)
++    : QWidget(parent)
++    , m_picture(picture)
++    , m_position(position)
++{
++    setAttribute(Qt::WA_TransparentForMouseEvents);
++    setAttribute(Qt::WA_NoSystemBackground);
++
++    m_opacity.setStartValue(1.0);
++    m_opacity.setEndValue(0.0);
++    connect(&m_opacity, &QVariantAnimation::valueChanged, this, qOverload<>(&QWidget::update));
++    connect(&m_opacity, &QVariantAnimation::finished, this, [this]() {
++        hide();
++        deleteLater();
++    });
++}
++
++void FadingPicture::paintEvent(QPaintEvent * /*event*/)
++{
++    // Everything can be translucent, so this mixes the picture with what is below it, rather than
++    // painting it on top. That includes the alpha channel.
++    QPainter painter{this};
++    painter.setCompositionMode(QPainter::CompositionMode_Source);
++    painter.setOpacity(m_opacity.currentValue().toReal());
++    painter.drawImage(m_position, m_picture);
++
++    // It may take a while until something is painted for the first time.
++    if (m_opacity.state() == QAbstractAnimation::Stopped) {
++        m_opacity.start();
++    }
++}
++
++// Whether something isn't painted by the window, so that nothing can be painted on top of it.
++static bool hasOwnSurface(const QWidget *widget)
++{
++    if (widget->testAttribute(Qt::WA_NativeWindow) || rendersItself(widget)) {
++        return true;
++    }
++    return std::ranges::any_of(widget->findChildren<QWidget *>(Qt::FindDirectChildrenOnly), [](const QWidget *child) {
++        return !child->isWindow() && hasOwnSurface(child);
++    });
++}
++
++PageFade::PageFade(QStackedWidget *widget)
++    : QObject(widget)
++    , m_widget(widget)
++    , m_page(widget->currentWidget())
++{
++    connect(widget, &QStackedWidget::currentChanged, this, &PageFade::changePage);
++    widget->installEventFilter(this);
++    waitForPaint();
++}
++
++PageFade::~PageFade()
++{
++    delete m_picture;
++}
++
++void PageFade::install(QStackedWidget *widget)
++{
++    if (!widget->findChild<PageFade *>(Qt::FindDirectChildrenOnly)) {
++        new PageFade{widget};
++    }
++}
++
++void PageFade::remove(QStackedWidget *widget)
++{
++    delete widget->findChild<PageFade *>(Qt::FindDirectChildrenOnly);
++}
++
++bool PageFade::eventFilter(QObject *watched, QEvent *event)
++{
++    switch (event->type()) {
++    case QEvent::Resize:
++    case QEvent::Hide:
++    case QEvent::DevicePixelRatioChange:
++        if (watched == m_widget) {
++            removePicture();
++        }
++        [[fallthrough]];
++    case QEvent::Move:
++    case QEvent::Show:
++        if (watched == m_widget) {
++            m_hasPicture = false;
++            waitForPaint();
++        }
++        break;
++    case QEvent::UpdateRequest:
++        // The window is painted right after this.
++        if (watched == m_widget->window()) {
++            m_hasPicture = m_page && !hasOwnSurface(m_page);
++            if (watched != m_widget) {
++                watched->removeEventFilter(this);
++            }
++        }
++        break;
++    default:
++        break;
++    }
++    return QObject::eventFilter(watched, event);
++}
++
++static Union::Transition pageTransition()
++{
++    const auto element = Union::Element::create();
++    element->setType(ElementNames::StackedWidget);
++    Union::ElementQuery query{Union::StyleRegistry::instance()->defaultStyle()};
++    query.setElements({element});
++    query.execute();
++    return Union::Transition::find(query.properties().get(), "opacity");
++}
++
++void PageFade::changePage()
++{
++    // The last page may be gone already, or something in between may never have been visible. What
++    // counts is what was painted.
++    const auto previous = std::exchange(m_page, m_widget->currentWidget());
++    if (previous && hasOwnSurface(previous)) {
++        m_hasPicture = false;
++    }
++
++    const auto transition = pageTransition();
++    const auto duration = qRound(transition.duration.count() * transition.easing.end() * StyleRegistry::instance()->platform()->animationSpeedMultiplier());
++
++    // If the last change is not done yet, what is visible is a part of the new picture.
++    const auto picture = duration > 0 && canFade() ? FadingPicture::create(m_widget, duration, transition.easing.toEasingCurve()) : nullptr;
++    removePicture();
++    m_picture = picture;
++    waitForPaint();
++}
++
++void PageFade::waitForPaint()
++{
++    m_widget->window()->installEventFilter(this);
++}
++
++void PageFade::removePicture()
++{
++    if (m_picture) {
++        m_picture->hide();
++        m_picture->deleteLater();
++        m_picture = nullptr;
++    }
++}
++
++bool PageFade::canFade() const
++{
++    if (!m_hasPicture || !m_page) {
++        return false;
++    }
++
++    const auto window = m_widget->window()->windowHandle();
++    if (!m_widget->isVisible() || !window || !window->isExposed()) {
++        return false;
++    }
++
++    for (const QWidget *widget = m_widget; !widget->isWindow(); widget = widget->parentWidget()) {
++        if (widget->testAttribute(Qt::WA_NativeWindow) || widget->graphicsEffect()) {
++            return false;
++        }
++    }
++    return !hasOwnSurface(m_page);
++}
++
++#include "moc_PageFade.cpp"
+diff --git a/src/output/qtwidgets/PageFade.h b/src/output/qtwidgets/PageFade.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..e657a9ec97e55240a4012ef6ea135dddd83acc56
+--- /dev/null
++++ b/src/output/qtwidgets/PageFade.h
+@@ -0,0 +1,77 @@
++// SPDX-License-Identifier: LGPL-2.1-only OR LGPL-3.0-only OR LicenseRef-KDE-Accepted-LGPL
++// SPDX-FileCopyrightText: 2026 Niccolò Venerandi <niccolo@venerandi.com>
++
++#pragma once
++
++#include <QImage>
++#include <QPointer>
++#include <QVariantAnimation>
++#include <QWidget>
++
++class QStackedWidget;
++
++namespace Union
++{
++namespace Widgets
++{
++
++/*!
++ * A still picture of what a widget and everything below it looked like.
++ *
++ * It covers the widget and fades out, while the widget goes on as usual.
++ */
++class FadingPicture : public QWidget
++{
++    Q_OBJECT
++
++public:
++    /*!
++     * Returns nullptr if it is not known what \a widget looks like.
++     */
++    static FadingPicture *create(QWidget *widget, int duration, const QEasingCurve &easing);
++
++protected:
++    void paintEvent(QPaintEvent *event) override;
++
++private:
++    FadingPicture(QWidget *parent, const QImage &picture, const QPointF &position);
++
++    const QImage m_picture;
++    const QPointF m_position;
++    QVariantAnimation m_opacity;
++};
++
++/*!
++ * Fades from one page of a stacked widget to the next one.
++ */
++class PageFade : public QObject
++{
++    Q_OBJECT
++
++public:
++    static void install(QStackedWidget *widget);
++    static void remove(QStackedWidget *widget);
++
++    ~PageFade() override;
++
++protected:
++    bool eventFilter(QObject *watched, QEvent *event) override;
++
++private:
++    explicit PageFade(QStackedWidget *widget);
++
++    void changePage();
++    void removePicture();
++    void waitForPaint();
++    bool canFade() const;
++
++    QStackedWidget *const m_widget;
++    QPointer<QWidget> m_page;
++    QPointer<FadingPicture> m_picture;
++    // Whether the window has a picture of what is visible: it was painted since the widget is where it
++    // is now, and nothing in it is painted by something else.
++    bool m_hasPicture = false;
++};
++
++}
++}
+diff --git a/src/output/qtwidgets/SharedNames.h b/src/output/qtwidgets/SharedNames.h
+index 7163ab9e66c6b94bb0253f79bd8f425add723274..7b199c8ff35aba1d2d58d567fbee0b24dbf492e8 100644
+--- a/src/output/qtwidgets/SharedNames.h
++++ b/src/output/qtwidgets/SharedNames.h
+@@ -45,6 +45,7 @@ static const QString SizeGrip = u"SizeGrip"_s;
+ static const QString Slider = u"Slider"_s;
+ static const QString SpinBox = u"SpinBox"_s;
+ static const QString Splitter = u"Splitter"_s;
++static const QString StackedWidget = u"StackedWidget"_s;
+ static const QString StatusBar = u"StatusBar"_s;
+ static const QString Tab = u"TabButton"_s;
+ static const QString TabBar = u"TabBar"_s;
+diff --git a/src/output/qtwidgets/StyleUtils.cpp b/src/output/qtwidgets/StyleUtils.cpp
+index f0544d053671fd81893914f4ff9e934a2d3876d2..eb712eb9f0e09db788c91d966039b965894211ff 100644
+--- a/src/output/qtwidgets/StyleUtils.cpp
++++ b/src/output/qtwidgets/StyleUtils.cpp
+@@ -225,6 +225,13 @@ QWidget *Union::Widgets::topLevelWidgetAtPointer()
+     return widget == widgets.cend() ? nullptr : *widget;
+ }
+ 
++bool Union::Widgets::rendersItself(const QWidget *widget)
++{
++    // By name, as the libraries of these do not need to be loaded otherwise.
++    return widget->testAttribute(Qt::WA_PaintOnScreen) || widget->inherits("QOpenGLWidget") || widget->inherits("QQuickWidget")
++        || widget->inherits("QRhiWidget");
++}
++
+ bool Union::Widgets::isExclusive(const QWidget *widget)
+ {
+     const auto button = qobject_cast<const QAbstractButton *>(widget);
+@@ -275,4 +282,4 @@ QSize Union::Widgets::iconSizeForSize(QSizeF size, const QIcon &icon)
+     } else {
+         return *smallest;
+     }
+-}
++}
+\ No newline at end of file
+diff --git a/src/output/qtwidgets/StyleUtils.h b/src/output/qtwidgets/StyleUtils.h
+index bbdb1cc9aef5cb1288be16113f7f246d72506880..bba834e08593cbb838b013e95a0cf4e379cf1045 100644
+--- a/src/output/qtwidgets/StyleUtils.h
++++ b/src/output/qtwidgets/StyleUtils.h
+@@ -15,6 +15,7 @@
+ #include "qtwidgets_logging.h"
+ 
+ class QStyleOption;
++class QWidget;
+ 
+ namespace Union
+ {
+@@ -53,6 +54,13 @@ int textFlagsFromProperties(const Union::StylePropertyGroupPtr &properties);
+  */
+ QWidget *topLevelWidgetAtPointer();
+ 
++/*!
++ * \brief Whether a widget renders itself to a texture or a surface of its own.
++ *
++ * It is not a part of the picture of its window then, and nothing else can paint on it.
++ */
++bool rendersItself(const QWidget *widget);
++
+ /*!
+  * \brief Whether a widget is a button that is one of several choices, of which only one can be checked.
+  */
+diff --git a/src/output/qtwidgets/UnionStyle.cpp b/src/output/qtwidgets/UnionStyle.cpp
+index ff1ec4f9209d0c2538893183fcc9fb02df93074a..b9c0dd863e6bd7134458e3fb6a8f47f354466a98 100644
+--- a/src/output/qtwidgets/UnionStyle.cpp
++++ b/src/output/qtwidgets/UnionStyle.cpp
+@@ -15,9 +15,11 @@
+ #include <QMainWindow>
+ #include <QMenu>
+ #include <QScrollBar>
++#include <QStackedWidget>
+ 
+ #include <StyleRegistry.h>
+ 
++#include "PageFade.h"
+ #include "SharedNames.h"
+ #include "StyleUtils.h"
+ #include "UnionGraphicsEffect.h"
+@@ -584,6 +586,9 @@ void UnionStyle::polish(QWidget *widget)
+     if (qobject_cast<QMenu *>(widget)) {
+         widget->setAttribute(Qt::WA_TranslucentBackground);
+     }
++    if (const auto stack = qobject_cast<QStackedWidget *>(widget)) {
++        PageFade::install(stack);
++    }
+ 
+     QCommonStyle::polish(widget);
+ }
+@@ -593,6 +598,9 @@ void UnionStyle::unpolish(QWidget *widget)
+     m_dragFilter->uninstallWidget(widget);
+     m_elements.remove(widget);
+     UnionGraphicsEffect::remove(widget);
++    if (const auto stack = qobject_cast<QStackedWidget *>(widget)) {
++        PageFade::remove(stack);
++    }
+     QCommonStyle::unpolish(widget);
+ }
+ 
+diff --git a/tools/elementdocgenerator/05_application.yml b/tools/elementdocgenerator/05_application.yml
+index 3617c326b71438513245c0eeb3716389b7a4d514..fca0789ed2b109857e5472af99e0308d1e09ac33 100644
+--- a/tools/elementdocgenerator/05_application.yml
++++ b/tools/elementdocgenerator/05_application.yml
+@@ -434,6 +434,16 @@
+     -   VisualFocus
+     -   Enabled
+ 
++-   name: StackedWidget
++    group: Application Structure
++    description: |
++        A stack of pages in QtWidgets.
++
++        The only thing that is used is the \c{transition} of \c{opacity}. The last page fades out
++        on top of the current one.
++
++    type: StackedWidget
++
+ -   name: SwipeView
+     group: Application Structure
+     description: A view of multiple elements that allows swiping between those elements.
+

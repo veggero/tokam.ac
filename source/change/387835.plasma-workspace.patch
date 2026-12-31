@@ -1,0 +1,398 @@
+From 5e564f08f9778351025d24c949c742447f3eade5 Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Thu, 26 Nov 2026 19:42:09 +0000
+Subject: [PATCH] libtaskmanager: add a manual group mode
+
+Tasks could only be grouped by the program backing them, so windows of
+different programs could never share a group. The new GroupManual mode
+only groups tasks when asked to through the new request methods.
+
+BUG: 387835
+---
+diff --git a/libtaskmanager/taskgroupingproxymodel.cpp b/libtaskmanager/taskgroupingproxymodel.cpp
+index baeb3cd5256f3e01b15b0a01a3c670a5630a54cb..464095438028bd43e68d5e8ab49a4defc6d93474 100644
+--- a/libtaskmanager/taskgroupingproxymodel.cpp
++++ b/libtaskmanager/taskgroupingproxymodel.cpp
+@@ -31,6 +31,9 @@ public:
+     QSet<QString> blacklistedAppIds;
+     QSet<QString> blacklistedLauncherUrls;
+ 
++    QHash<QString, int> manualGroups;
++    int nextManualGroup = 0;
++
+     bool isGroup(int row);
+     bool any(const QModelIndex &parent, int role);
+     bool all(const QModelIndex &parent, int role);
+@@ -45,11 +48,15 @@ public:
+     void sourceLayoutChanged();
+     void sourceDataChanged(QModelIndex topLeft, QModelIndex bottomRight, const QList<int> &roles = QList<int>());
+     void adjustMap(int anchor, int delta);
++    void removeSourceRow(int sourceRow);
++    void insertSourceRow(int sourceRow);
+ 
+     void rebuildMap();
+     bool shouldGroupTasks();
+     void checkGrouping(bool silent = false);
+     bool isBlacklisted(const QModelIndex &sourceIndex);
++    QString manualGroupKey(const QModelIndex &sourceIndex);
++    bool tasksMatch(const QModelIndex &a, const QModelIndex &b);
+     bool tryToGroup(const QModelIndex &sourceIndex, bool silent = false);
+     void formGroupFor(const QModelIndex &index);
+     void breakGroupFor(const QModelIndex &index, bool silent = false);
+@@ -140,40 +147,7 @@ void TaskGroupingProxyModel::Private::sourceRowsAboutToBeRemoved(const QModelInd
+     }
+ 
+     for (int i = first; i <= last; ++i) {
+-        for (int j = 0; j < rowMap.count(); ++j) {
+-            const QList<int> *sourceRows = rowMap.at(j);
+-            const int mapIndex = sourceRows->indexOf(i);
+-
+-            if (mapIndex != -1) {
+-                // Remove top-level item.
+-                if (sourceRows->count() == 1) {
+-                    q->beginRemoveRows(QModelIndex(), j, j);
+-                    delete rowMap.takeAt(j);
+-                    q->endRemoveRows();
+-                    // Dissolve group.
+-                } else if (sourceRows->count() == 2) {
+-                    const QModelIndex parent = q->index(j, 0);
+-                    q->beginRemoveRows(parent, 0, 1);
+-                    rowMap[j]->remove(mapIndex);
+-                    q->endRemoveRows();
+-
+-                    // We're no longer a group parent.
+-                    Q_EMIT q->dataChanged(parent, parent);
+-                    // Remove group member.
+-                } else {
+-                    const QModelIndex parent = q->index(j, 0);
+-                    q->beginRemoveRows(parent, mapIndex, mapIndex);
+-                    rowMap[j]->remove(mapIndex);
+-                    q->endRemoveRows();
+-
+-                    // Various roles of the parent evaluate child data, and the
+-                    // child list has changed.
+-                    Q_EMIT q->dataChanged(parent, parent);
+-                }
+-
+-                break;
+-            }
+-        }
++        removeSourceRow(i);
+     }
+ }
+ 
+@@ -265,6 +239,53 @@ void TaskGroupingProxyModel::Private::adjustMap(int anchor, int delta)
+     }
+ }
+ 
++void TaskGroupingProxyModel::Private::removeSourceRow(int sourceRow)
++{
++    for (int j = 0; j < rowMap.count(); ++j) {
++        const QList<int> *sourceRows = rowMap.at(j);
++        const int mapIndex = sourceRows->indexOf(sourceRow);
++
++        if (mapIndex != -1) {
++            // Remove top-level item.
++            if (sourceRows->count() == 1) {
++                q->beginRemoveRows(QModelIndex(), j, j);
++                delete rowMap.takeAt(j);
++                q->endRemoveRows();
++                // Dissolve group.
++            } else if (sourceRows->count() == 2) {
++                const QModelIndex parent = q->index(j, 0);
++                q->beginRemoveRows(parent, 0, 1);
++                rowMap[j]->remove(mapIndex);
++                q->endRemoveRows();
++
++                // We're no longer a group parent.
++                Q_EMIT q->dataChanged(parent, parent);
++                // Remove group member.
++            } else {
++                const QModelIndex parent = q->index(j, 0);
++                q->beginRemoveRows(parent, mapIndex, mapIndex);
++                rowMap[j]->remove(mapIndex);
++                q->endRemoveRows();
++
++                // Various roles of the parent evaluate child data, and the
++                // child list has changed.
++                Q_EMIT q->dataChanged(parent, parent);
++            }
++
++            return;
++        }
++    }
++}
++
++void TaskGroupingProxyModel::Private::insertSourceRow(int sourceRow)
++{
++    if (!tryToGroup(q->sourceModel()->index(sourceRow, 0))) {
++        q->beginInsertRows(QModelIndex(), rowMap.count(), rowMap.count());
++        rowMap.append(new QList<int>{sourceRow});
++        q->endInsertRows();
++    }
++}
++
+ void TaskGroupingProxyModel::Private::rebuildMap()
+ {
+     qDeleteAll(rowMap);
+@@ -287,6 +308,10 @@ bool TaskGroupingProxyModel::Private::shouldGroupTasks()
+         return false;
+     }
+ 
++    if (groupMode == TasksModel::GroupManual) {
++        return true;
++    }
++
+     if (windowTasksThreshold != -1) {
+         // We're going to check the number of window tasks in the source model
+         // against the grouping threshold. In practice that means we're ignoring
+@@ -355,6 +380,25 @@ bool TaskGroupingProxyModel::Private::isBlacklisted(const QModelIndex &sourceInd
+     return false;
+ }
+ 
++QString TaskGroupingProxyModel::Private::manualGroupKey(const QModelIndex &sourceIndex)
++{
++    const QVariantList winIds = sourceIndex.data(AbstractTasksModel::WinIdList).toList();
++
++    return winIds.isEmpty() ? QString() : winIds.constFirst().toString();
++}
++
++bool TaskGroupingProxyModel::Private::tasksMatch(const QModelIndex &a, const QModelIndex &b)
++{
++    if (groupMode != TasksModel::GroupManual) {
++        return appsMatch(a, b);
++    }
++
++    const QString keyA = manualGroupKey(a);
++    const QString keyB = manualGroupKey(b);
++
++    return !keyA.isEmpty() && !keyB.isEmpty() && manualGroups.contains(keyA) && manualGroups.value(keyA) == manualGroups.value(keyB, -1);
++}
++
+ bool TaskGroupingProxyModel::Private::tryToGroup(const QModelIndex &sourceIndex, bool silent)
+ {
+     // NOTE: We only group window tasks at this time. If this ever changes, the
+@@ -373,7 +417,7 @@ bool TaskGroupingProxyModel::Private::tryToGroup(const QModelIndex &sourceIndex,
+     }
+ 
+     // Blacklist checks.
+-    if (isBlacklisted(sourceIndex)) {
++    if (groupMode != TasksModel::GroupManual && isBlacklisted(sourceIndex)) {
+         return false;
+     }
+ 
+@@ -392,7 +436,7 @@ bool TaskGroupingProxyModel::Private::tryToGroup(const QModelIndex &sourceIndex,
+             continue;
+         }
+ 
+-        if (appsMatch(sourceIndex, groupRep)) {
++        if (tasksMatch(sourceIndex, groupRep)) {
+             const QModelIndex parent = q->index(i, 0);
+ 
+             if (!silent) {
+@@ -434,7 +478,7 @@ void TaskGroupingProxyModel::Private::formGroupFor(const QModelIndex &index)
+     for (int i = (rowMap.count() - 1); i >= 0; --i) {
+         const QModelIndex &sourceIndex = q->sourceModel()->index(rowMap.at(i)->constFirst(), 0);
+ 
+-        if (!appsMatch(sourceTarget, sourceIndex)) {
++        if (!tasksMatch(sourceTarget, sourceIndex)) {
+             continue;
+         }
+ 
+@@ -844,6 +888,16 @@ TasksModel::GroupMode TaskGroupingProxyModel::groupMode() const
+ void TaskGroupingProxyModel::setGroupMode(TasksModel::GroupMode mode)
+ {
+     if (d->groupMode != mode) {
++        // Groups formed by application and manual groups don't carry over
++        // between modes.
++        if (d->groupMode == TasksModel::GroupManual || mode == TasksModel::GroupManual) {
++            for (int i = d->rowMap.count() - 1; i >= 0; --i) {
++                d->breakGroupFor(index(i, 0));
++            }
++
++            d->manualGroups.clear();
++        }
++
+         d->groupMode = mode;
+ 
+         d->checkGrouping();
+@@ -1321,6 +1375,76 @@ void TaskGroupingProxyModel::requestToggleGrouping(const QModelIndex &index)
+     Q_EMIT blacklistedLauncherUrlsChanged();
+ }
+ 
++void TaskGroupingProxyModel::requestAddToGroup(const QModelIndex &index, const QModelIndex &target)
++{
++    if (d->groupMode != TasksModel::GroupManual || !index.isValid() || index.model() != this || !target.isValid() || target.model() != this) {
++        return;
++    }
++
++    const QModelIndex groupIndex = target.parent().isValid() ? target.parent() : target;
++
++    if (index == groupIndex || index.parent() == groupIndex) {
++        return;
++    }
++
++    if (!index.data(AbstractTasksModel::IsWindow).toBool() || !groupIndex.data(AbstractTasksModel::IsWindow).toBool()) {
++        return;
++    }
++
++    const QList<int> groupRows = *d->rowMap.at(groupIndex.row());
++    const QList<int> movingRows = index.parent().isValid() ? QList<int>{mapToSource(index).row()} : *d->rowMap.at(index.row());
++
++    int group = d->manualGroups.value(d->manualGroupKey(sourceModel()->index(groupRows.constFirst(), 0)), -1);
++
++    if (group == -1) {
++        group = d->nextManualGroup++;
++    }
++
++    for (int row : groupRows) {
++        d->manualGroups.insert(d->manualGroupKey(sourceModel()->index(row, 0)), group);
++    }
++
++    for (int row : movingRows) {
++        d->manualGroups.insert(d->manualGroupKey(sourceModel()->index(row, 0)), group);
++        d->removeSourceRow(row);
++        d->insertSourceRow(row);
++    }
++}
++
++void TaskGroupingProxyModel::requestRemoveFromGroup(const QModelIndex &index)
++{
++    if (d->groupMode != TasksModel::GroupManual || !index.isValid() || index.model() != this) {
++        return;
++    }
++
++    if (!index.parent().isValid()) {
++        if (!d->isGroup(index.row())) {
++            return;
++        }
++
++        for (int row : *d->rowMap.at(index.row())) {
++            d->manualGroups.remove(d->manualGroupKey(sourceModel()->index(row, 0)));
++        }
++
++        d->breakGroupFor(index);
++
++        return;
++    }
++
++    const QList<int> members = *d->rowMap.at(index.parent().row());
++
++    if (members.count() == 2) {
++        requestRemoveFromGroup(index.parent());
++
++        return;
++    }
++
++    const int row = mapToSource(index).row();
++
++    d->manualGroups.remove(d->manualGroupKey(sourceModel()->index(row, 0)));
++    d->removeSourceRow(row);
++    d->insertSourceRow(row);
++}
+ }
+ 
+ #include "moc_taskgroupingproxymodel.cpp"
+diff --git a/libtaskmanager/taskgroupingproxymodel.h b/libtaskmanager/taskgroupingproxymodel.h
+index d93eaf78a497b8cfa16ff900745ad3ccd01d55de..0318d6213eb6244bb387c5c5c31ff54a5277b340 100644
+--- a/libtaskmanager/taskgroupingproxymodel.h
++++ b/libtaskmanager/taskgroupingproxymodel.h
+@@ -391,6 +391,28 @@ public:
+      **/
+     void requestToggleGrouping(const QModelIndex &index);
+ 
++    /**
++     * Request adding the task at the given index to the group of the task at
++     * the target index, forming a new group if the target task isn't grouped
++     * yet. If the index is a group parent, all of its members are added.
++     *
++     * This only has an effect when the group mode is TasksModel::GroupManual.
++     *
++     * @param index An index in this tasks model.
++     * @param target An index in this tasks model.
++     **/
++    void requestAddToGroup(const QModelIndex &index, const QModelIndex &target);
++
++    /**
++     * Request removing the task at the given index from its group. If the
++     * index is a group parent, the group is broken apart.
++     *
++     * This only has an effect when the group mode is TasksModel::GroupManual.
++     *
++     * @param index An index in this tasks model.
++     **/
++    void requestRemoveFromGroup(const QModelIndex &index);
++
+ Q_SIGNALS:
+     void groupModeChanged() const;
+     void groupDemandingAttentionChanged() const;
+diff --git a/libtaskmanager/tasksmodel.cpp b/libtaskmanager/tasksmodel.cpp
+index 09e0294aef4f8f54bae6ee25eb4f703cc29f0b24..96a0ba43f2f1fe91b5705bd1999df4a45c688d1c 100644
+--- a/libtaskmanager/tasksmodel.cpp
++++ b/libtaskmanager/tasksmodel.cpp
+@@ -1655,6 +1655,23 @@ void TasksModel::requestToggleGrouping(const QModelIndex &index)
+     }
+ }
+ 
++void TasksModel::requestAddToGroup(const QModelIndex &index, const QModelIndex &target)
++{
++    if (index.isValid() && index.model() == this && target.isValid() && target.model() == this) {
++        const QModelIndex &sourceIndex = (d->flattenGroupsProxyModel ? d->flattenGroupsProxyModel->mapToSource(mapToSource(index)) : mapToSource(index));
++        const QModelIndex &sourceTarget = (d->flattenGroupsProxyModel ? d->flattenGroupsProxyModel->mapToSource(mapToSource(target)) : mapToSource(target));
++        d->groupingProxyModel->requestAddToGroup(sourceIndex, sourceTarget);
++    }
++}
++
++void TasksModel::requestRemoveFromGroup(const QModelIndex &index)
++{
++    if (index.isValid() && index.model() == this) {
++        const QModelIndex &target = (d->flattenGroupsProxyModel ? d->flattenGroupsProxyModel->mapToSource(mapToSource(index)) : mapToSource(index));
++        d->groupingProxyModel->requestRemoveFromGroup(target);
++    }
++}
++
+ bool TasksModel::move(int row, int newPos, const QModelIndex &parent)
+ {
+     /*
+diff --git a/libtaskmanager/tasksmodel.h b/libtaskmanager/tasksmodel.h
+index fa7c6a3f3e8d981d973bdc2c8ebb3a153731eb83..a58f0fd27618acb71d5353c3b26e9d1b89e3b12b 100644
+--- a/libtaskmanager/tasksmodel.h
++++ b/libtaskmanager/tasksmodel.h
+@@ -104,6 +104,7 @@ public:
+     enum GroupMode {
+         GroupDisabled = 0, /**< No grouping is done. */
+         GroupApplications, /**< Tasks are grouped by the application backing them. */
++        GroupManual, /**< Tasks are only grouped with requestAddToGroup(). */
+     };
+     Q_ENUM(GroupMode)
+ 
+@@ -963,6 +964,28 @@ public:
+      **/
+     Q_INVOKABLE void requestToggleGrouping(const QModelIndex &index);
+ 
++    /**
++     * Request adding the task at the given index to the group of the task at
++     * the target index, forming a new group if the target task isn't grouped
++     * yet. If the index is a group parent, all of its members are added.
++     *
++     * This only has an effect when the group mode is TasksModel::GroupManual.
++     *
++     * @param index An index in this tasks model.
++     * @param target An index in this tasks model.
++     **/
++    Q_INVOKABLE void requestAddToGroup(const QModelIndex &index, const QModelIndex &target);
++
++    /**
++     * Request removing the task at the given index from its group. If the
++     * index is a group parent, the group is broken apart.
++     *
++     * This only has an effect when the group mode is TasksModel::GroupManual.
++     *
++     * @param index An index in this tasks model.
++     **/
++    Q_INVOKABLE void requestRemoveFromGroup(const QModelIndex &index);
++
+     /**
+      * Moves a task to a new position in the list. The insert position is
+      * is bounded to the list start and end.
+

@@ -1,0 +1,216 @@
+From 2da86d19e65831a6ad971f91b4a41645706594d6 Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Sun, 22 Nov 2026 00:12:40 +0000
+Subject: [PATCH] shell: open tray entry settings on top of the tray settings
+
+Opening an entry's settings from the System Tray settings, in a panel or
+on the desktop, replaced that window and lost its unapplied changes. The
+settings of an applet inside the configured one now open in a new window.
+
+BUG: 484710
+---
+diff --git a/shell/CMakeLists.txt b/shell/CMakeLists.txt
+index 1622c23887ce70c3e68eb00c61dcdef5befc6caf..3f0ec10c015aadf1e99cbac388d6a1f357f1aa45 100644
+--- a/shell/CMakeLists.txt
++++ b/shell/CMakeLists.txt
+@@ -42,6 +42,7 @@ set (plasma_shell_SRCS
+     currentcontainmentactionsmodel.cpp
+     desktopview.cpp
+     editmodehistory.cpp
++    nestedconfigview.cpp
+     panelview.cpp
+     panelconfigview.cpp
+     panelshadows.cpp
+diff --git a/shell/autotests/CMakeLists.txt b/shell/autotests/CMakeLists.txt
+index e4e09f6a4798e24fec951391ff650106dee81869..4910f23faa9cb1ffbb616b1ede27ff9f952fbb10 100644
+--- a/shell/autotests/CMakeLists.txt
++++ b/shell/autotests/CMakeLists.txt
+@@ -26,6 +26,7 @@ MACRO(PLASMASHELL_UNIT_TESTS)
+                     ../panelshadows.cpp
+                     ../desktopview.cpp
+                     ../editmodehistory.cpp
++                    ../nestedconfigview.cpp
+                     ${CMAKE_CURRENT_BINARY_DIR}/../screenpool-debug.cpp
+ 		    ../autohidescreenedge.cpp
+                         )
+diff --git a/shell/desktopview.cpp b/shell/desktopview.cpp
+index 8de5d3d429459ac2b5b017dde7cb814b192df27c..62815993848c6051f0b15464666d1cb17e1a9d06 100644
+--- a/shell/desktopview.cpp
++++ b/shell/desktopview.cpp
+@@ -475,6 +475,15 @@ void DesktopView::showConfigurationInterface(Plasma::Applet *applet)
+         configView->requestActivate();
+         return;
+     }
++    PlasmaQuick::ConfigView *parentView = nullptr;
++    for (QObject *parent = applet->parent(); parent && !parentView; parent = parent->parent()) {
++        if (PlasmaQuick::ConfigView *view = m_configViews.value(qobject_cast<Plasma::Applet *>(parent)); view && view->isVisible()) {
++            parentView = view;
++        }
++    }
++    if (m_nestedConfigView.show(parentView, applet)) {
++        return;
++    }
+ 
+     applet->containment()->corona()->setEditMode(false);
+ 
+diff --git a/shell/desktopview.h b/shell/desktopview.h
+index 3776d54617bb9cf15105c49ca167115011277a85..5a14b5de9532bfc707275e9f1d09bb202ea9c079 100644
+--- a/shell/desktopview.h
++++ b/shell/desktopview.h
+@@ -15,6 +15,7 @@
+ #include <QUrl>
+ 
+ #include "config-workspace.h"
++#include "nestedconfigview.h"
+ #include "panelview.h"
+ 
+ namespace LayerShellQt
+@@ -127,6 +128,7 @@ private:
+ 
+     std::optional<QColor> m_accentColor;
+     QHash<Plasma::Applet *, QPointer<PlasmaQuick::ConfigView>> m_configViews;
++    NestedConfigView m_nestedConfigView;
+     QUrl m_pendingConfigPage;
+     QPointer<QScreen> m_screenToFollow;
+     QString m_virtualDesktop;
+diff --git a/shell/nestedconfigview.cpp b/shell/nestedconfigview.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..7004be0224c57fcc4b294204375d5dc8d857e956
+--- /dev/null
++++ b/shell/nestedconfigview.cpp
+@@ -0,0 +1,54 @@
++/*
++    SPDX-FileCopyrightText: 2026 Niccolò Venerandi <niccolo@venerandi.com>
++
++    SPDX-License-Identifier: LGPL-2.0-or-later
++*/
++
++#include "nestedconfigview.h"
++
++#include <Plasma/Containment>
++
++static bool isInside(Plasma::Applet *applet, Plasma::Applet *outer)
++{
++    // Applets of a top-level containment get their own settings window, as before
++    if (applet == outer || outer->containment() == outer) {
++        return false;
++    }
++    for (QObject *parent = applet->parent(); parent; parent = parent->parent()) {
++        if (parent == outer) {
++            return true;
++        }
++    }
++    return false;
++}
++
++NestedConfigView::~NestedConfigView()
++{
++    close();
++}
++
++bool NestedConfigView::show(PlasmaQuick::ConfigView *parentView, Plasma::Applet *applet)
++{
++    if (m_view && m_view->applet() == applet) {
++        m_view->requestActivate();
++        return true;
++    }
++    if (!applet || !parentView || !isInside(applet, parentView->applet())) {
++        return false;
++    }
++
++    close();
++    m_view = new PlasmaQuick::ConfigView(applet);
++    m_view->init();
++    m_view->setTransientParent(parentView);
++    m_view->show();
++    m_view->requestActivate();
++    return true;
++}
++
++void NestedConfigView::close()
++{
++    if (m_view) {
++        m_view->deleteLater();
++    }
++}
+diff --git a/shell/nestedconfigview.h b/shell/nestedconfigview.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..b9c639d9d69e67e1dc83986f08c3959f60702697
+--- /dev/null
++++ b/shell/nestedconfigview.h
+@@ -0,0 +1,33 @@
++/*
++    SPDX-FileCopyrightText: 2026 Niccolò Venerandi <niccolo@venerandi.com>
++
++    SPDX-License-Identifier: LGPL-2.0-or-later
++*/
++
++#pragma once
++
++#include <PlasmaQuick/ConfigView>
++
++#include <QPointer>
++
++/**
++ * The settings window of an applet inside the applet whose settings are open,
++ * such as an entry of the System Tray. It opens on top of that window instead
++ * of replacing it, so its unapplied changes are kept.
++ */
++class NestedConfigView
++{
++public:
++    ~NestedConfigView();
++
++    /**
++     * Shows the settings of @p applet if they are already open here, or if
++     * @p applet is inside the applet configured by @p parentView.
++     * @returns whether the settings of @p applet are now shown
++     */
++    bool show(PlasmaQuick::ConfigView *parentView, Plasma::Applet *applet);
++    void close();
++
++private:
++    QPointer<PlasmaQuick::ConfigView> m_view;
++};
+diff --git a/shell/panelview.cpp b/shell/panelview.cpp
+index d6e11231cb8e8dfc20b9de5173d50e2b3cc222db..bf8ee9e9564223abfbb6e829b4ac29b7ec6afec6 100644
+--- a/shell/panelview.cpp
++++ b/shell/panelview.cpp
+@@ -994,6 +994,15 @@ void PanelView::showConfigurationInterface(Plasma::Applet *applet)
+             configView->requestActivate();
+             return;
+         }
++        PlasmaQuick::ConfigView *parentView = nullptr;
++        for (QObject *parent = applet->parent(); parent && !parentView; parent = parent->parent()) {
++            if (PlasmaQuick::ConfigView *view = m_appletConfigViews.value(qobject_cast<Plasma::Applet *>(parent)); view && view->isVisible()) {
++                parentView = view;
++            }
++        }
++        if (m_nestedAppletConfigView.show(parentView, applet)) {
++            return;
++        }
+         auto *configView = new PlasmaQuick::ConfigView(applet);
+         m_appletConfigViews.insert(applet, configView);
+         connect(configView, &QObject::destroyed, this, [this, applet] {
+diff --git a/shell/panelview.h b/shell/panelview.h
+index 4959bf7b86309055f6bda55352a83155a28c381c..82ef21562a968ae67d58ba6aade36d4818d35d9a 100644
+--- a/shell/panelview.h
++++ b/shell/panelview.h
+@@ -18,6 +18,8 @@
+ #include <PlasmaQuick/ContainmentView>
+ #include <PlasmaQuick/PopupPlasmaWindow>
+ 
++#include "nestedconfigview.h"
++
+ class AutoHideScreenEdge;
+ class ShellCorona;
+ 
+@@ -386,6 +388,7 @@ private:
+     bool m_wantsToBeHidden = false;
+     Qt::Alignment m_alignment;
+     QHash<Plasma::Applet *, QPointer<PlasmaQuick::ConfigView>> m_appletConfigViews;
++    NestedConfigView m_nestedAppletConfigView;
+     QPointer<PlasmaQuick::PopupPlasmaWindow> m_panelConfigView;
+     ShellCorona *m_corona;
+     QTimer m_strutsTimer;
+

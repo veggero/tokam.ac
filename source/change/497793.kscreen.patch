@@ -1,0 +1,306 @@
+From 4c85541a007f6f91c6f2469ec3a767b02b5503c8 Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Tue, 24 Nov 2026 17:56:09 +0000
+Subject: [PATCH] plasmoid: add screen rotation buttons
+
+Rotating a screen meant opening System Settings or using kscreen-doctor.
+The Display Configuration widget now has a Screen Rotation section for
+the screens that don't rotate by themselves, with a picker for several.
+
+BUG: 497793
+---
+diff --git a/plasmoid/CMakeLists.txt b/plasmoid/CMakeLists.txt
+index 6acffc9509aa2c801d8cc0ad22f4dcb1e9947f8d..5bf18e4ba5356ffeedc8d0bc08e810911ca5998f 100644
+--- a/plasmoid/CMakeLists.txt
++++ b/plasmoid/CMakeLists.txt
+@@ -7,6 +7,7 @@ plasma_add_applet(org.kde.kscreen
+     PresentationModeItem.qml
+     ScreenLayoutSelection.qml
+     TabletModeItem.qml
++    ScreenRotationSelection.qml
+   CPP_SOURCES
+     kscreenapplet.cpp
+ )
+diff --git a/plasmoid/ScreenRotationSelection.qml b/plasmoid/ScreenRotationSelection.qml
+new file mode 100644
+index 0000000000000000000000000000000000000000..7fbf65824b9a0d76351345bec240779db8536458
+--- /dev/null
++++ b/plasmoid/ScreenRotationSelection.qml
+@@ -0,0 +1,101 @@
++/*
++    SPDX-FileCopyrightText: 2026 Niccolò Venerandi <niccolo@venerandi.com>
++
++    SPDX-License-Identifier: GPL-2.0-only OR GPL-3.0-only OR LicenseRef-KDE-Accepted-GPL
++*/
++
++pragma ComponentBehavior: Bound
++
++import QtQuick
++import QtQuick.Layouts
++import QtQuick.Templates as T
++
++import org.kde.kirigami as Kirigami
++import org.kde.plasma.components as PlasmaComponents3
++import org.kde.plasma.plasmoid
++
++ColumnLayout {
++    id: root
++
++    // Enabled outputs that don't rotate automatically.
++    //
++    // type: [{
++    //  id: int,
++    //  name: string,
++    //  label: string,
++    //  rotation: enum<KScreen::Output::Rotation>,
++    // }]
++    property var outputs
++
++    // Name of the screen the applet is on, selected by default
++    property string screenName
++
++    property int selectedOutputId: -1
++
++    readonly property var selectedOutput: {
++        const selected = outputs.find(output => output.id === selectedOutputId);
++        return selected ?? outputs.find(output => output.name === screenName) ?? outputs[0];
++    }
++
++    spacing: Kirigami.Units.smallSpacing * 2
++
++    Kirigami.Heading {
++        Layout.fillWidth: true
++        level: 3
++        text: i18n("Screen Rotation")
++    }
++
++    PlasmaComponents3.ComboBox {
++        Layout.fillWidth: true
++        visible: root.outputs.length > 1
++        model: root.outputs
++        textRole: "label"
++        currentIndex: root.outputs.findIndex(output => output.id === root.selectedOutput?.id)
++        onActivated: index => root.selectedOutputId = root.outputs[index].id
++    }
++
++    RowLayout {
++        Layout.fillWidth: true
++        spacing: Kirigami.Units.smallSpacing
++        uniformCellSizes: true
++
++        Repeater {
++            model: [
++                // KScreen::Output::Rotation values
++                { rotation: 1, angle: 0, label: i18n("No Rotation") },
++                { rotation: 2, angle: 90, label: i18n("90° Clockwise") },
++                { rotation: 4, angle: 180, label: i18n("Upside Down") },
++                { rotation: 8, angle: 270, label: i18n("90° Counterclockwise") },
++            ]
++
++            PlasmaComponents3.ToolButton {
++                id: rotationDelegate
++
++                required property var modelData
++
++                Layout.fillWidth: true
++                checkable: true
++                checked: root.selectedOutput?.rotation === rotationDelegate.modelData.rotation
++                text: modelData.label
++                display: T.Button.IconOnly
++
++                contentItem: Kirigami.Icon {
++                    implicitWidth: Kirigami.Units.iconSizes.medium
++                    implicitHeight: Kirigami.Units.iconSizes.medium
++                    source: "tv"
++                    rotation: rotationDelegate.modelData.angle
++                }
++
++                onClicked: {
++                    // Show the new rotation only once it has been applied
++                    checked = Qt.binding(() => root.selectedOutput?.rotation === rotationDelegate.modelData.rotation);
++                    Plasmoid.setRotation(root.selectedOutput.id, rotationDelegate.modelData.rotation); // qmllint disable missing-property
++                }
++
++                Accessible.name: text
++                Accessible.role: Accessible.RadioButton
++                PlasmaComponents3.ToolTip { text: rotationDelegate.text }
++            }
++        }
++    }
++}
+diff --git a/plasmoid/kscreenapplet.cpp b/plasmoid/kscreenapplet.cpp
+index f6c8aa5f8b72ab1959419d65d5fee4a2049e4eb2..2b1055846a014288d129a38be3fb6c352394db36 100644
+--- a/plasmoid/kscreenapplet.cpp
++++ b/plasmoid/kscreenapplet.cpp
+@@ -22,6 +22,8 @@
+ #include <KScreen/Output>
+ #include <KScreen/SetConfigOperation>
+ 
++#include "common/utils.h"
++
+ #include <algorithm>
+ 
+ K_PLUGIN_CLASS_WITH_JSON(KScreenApplet, "metadata.json")
+@@ -101,6 +103,47 @@ void KScreenApplet::checkTabletMode()
+     }
+ }
+ 
++QVariantList KScreenApplet::outputs() const
++{
++    return m_outputs;
++}
++
++void KScreenApplet::setRotation(int outputId, int rotation)
++{
++    if (!m_screenConfiguration) {
++        return;
++    }
++
++    const KScreen::ConfigPtr config = m_screenConfiguration->clone();
++    const KScreen::OutputPtr output = config->output(outputId);
++    if (!output || !output->isEnabled() || output->rotation() == rotation) {
++        return;
++    }
++
++    const QRect oldGeometry(output->pos(), config->logicalSizeForOutputInt(*output));
++    output->setRotation(static_cast<KScreen::Output::Rotation>(rotation));
++    const QSize newSize = config->logicalSizeForOutputInt(*output);
++    output->setExplicitLogicalSize(newSize);
++
++    // Keep the screens to the right of and below the rotated one next to it
++    const QSize delta = newSize - oldGeometry.size();
++    for (const KScreen::OutputPtr &other : config->outputs()) {
++        if (other == output || !other->isEnabled()) {
++            continue;
++        }
++        QPoint pos = other->pos();
++        if (pos.x() >= oldGeometry.x() + oldGeometry.width()) {
++            pos.rx() += delta.width();
++        }
++        if (pos.y() >= oldGeometry.y() + oldGeometry.height()) {
++            pos.ry() += delta.height();
++        }
++        other->setPos(pos);
++    }
++
++    new KScreen::SetConfigOperation(config);
++}
++
+ void KScreenApplet::checkOutputs()
+ {
+     if (!m_screenConfiguration) {
+@@ -123,6 +166,44 @@ void KScreenApplet::checkOutputs()
+         m_currentLayoutPreset = currentLayoutPreset;
+         Q_EMIT currentLayoutPresetChanged();
+     }
++
++    // List the screens that don't rotate by themselves from left to right, as they are arranged
++    const bool tabletMode = m_screenConfiguration->tabletModeEngaged();
++    QList<KScreen::OutputPtr> sortedOutputs;
++    std::copy_if(outputs.begin(), outputs.end(), std::back_inserter(sortedOutputs), [tabletMode](const KScreen::OutputPtr &output) {
++        if (!output->isEnabled()) {
++            return false;
++        }
++        if (!(output->capabilities() & KScreen::Output::Capability::AutoRotation)) {
++            return true;
++        }
++        switch (output->autoRotatePolicy()) {
++        case KScreen::Output::AutoRotatePolicy::Never:
++            return true;
++        case KScreen::Output::AutoRotatePolicy::InTabletMode:
++            return !tabletMode;
++        case KScreen::Output::AutoRotatePolicy::Always:
++            return false;
++        }
++        return true;
++    });
++    std::ranges::sort(sortedOutputs, [](const KScreen::OutputPtr &left, const KScreen::OutputPtr &right) {
++        return std::pair(left->pos().x(), left->pos().y()) < std::pair(right->pos().x(), right->pos().y());
++    });
++
++    QVariantList enabledOutputs;
++    for (const KScreen::OutputPtr &output : std::as_const(sortedOutputs)) {
++        enabledOutputs.append(QVariantMap{
++            {QStringLiteral("id"), output->id()},
++            {QStringLiteral("name"), output->name()},
++            {QStringLiteral("label"), Utils::outputName(output)},
++            {QStringLiteral("rotation"), static_cast<int>(output->rotation())},
++        });
++    }
++    if (enabledOutputs != m_outputs) {
++        m_outputs = enabledOutputs;
++        emit outputsChanged();
++    }
+ }
+ 
+ QVariant KScreenApplet::availableActions()
+diff --git a/plasmoid/kscreenapplet.h b/plasmoid/kscreenapplet.h
+index e682ef2c72b5685deb29eb55d87499f5dee8c1d5..0302127756c67d1d7aeaef7a740d88fb1b49184d 100644
+--- a/plasmoid/kscreenapplet.h
++++ b/plasmoid/kscreenapplet.h
+@@ -41,6 +41,10 @@ class KScreenApplet : public Plasma::Applet
+      * Whether Tablet Mode is set to always on or always off instead of automatic
+      */
+     Q_PROPERTY(bool tabletModeForced READ isTabletModeForced NOTIFY tabletModeForcedChanged FINAL)
++    /**
++     * The enabled outputs, with their rotation
++     */
++    Q_PROPERTY(QVariantList outputs READ outputs NOTIFY outputsChanged FINAL)
+ 
+ public:
+     explicit KScreenApplet(QObject *parent, const KPluginMetaData &data, const QVariantList &args);
+@@ -50,8 +54,10 @@ public:
+ 
+     int connectedOutputCount() const;
+     KScreen::OsdAction::Action currentLayoutPreset() const;
++    QVariantList outputs() const;
+ 
+     Q_INVOKABLE void applyLayoutPreset(KScreen::OsdAction::Action action);
++    Q_INVOKABLE void setRotation(int outputId, int rotation);
+ 
+     QVariant availableActions();
+ 
+@@ -62,6 +68,7 @@ Q_SIGNALS:
+     void connectedOutputCountChanged();
+     void currentLayoutPresetChanged();
+     void tabletModeForcedChanged();
++    void outputsChanged();
+ 
+ private:
+     void checkOutputs();
+@@ -72,4 +79,5 @@ private:
+     KScreen::OsdAction::Action m_currentLayoutPreset = KScreen::OsdAction::NoAction;
+     KConfigWatcher::Ptr m_kwinConfigWatcher;
+     bool m_tabletModeForced = false;
++    QVariantList m_outputs;
+ };
+diff --git a/plasmoid/main.qml b/plasmoid/main.qml
+index 14297d483020f06eedc10fd1263c99ed3720de67..d3534c61e0a73f8e6477428e6b929f4e4b03b7a8 100644
+--- a/plasmoid/main.qml
++++ b/plasmoid/main.qml
+@@ -9,6 +9,7 @@ pragma ComponentBehavior: Bound
+ 
+ import QtQuick
+ import QtQuick.Layouts
++import QtQuick.Window
+ 
+ import org.kde.config as KConfig
+ import org.kde.kcmutils as KCMUtils
+@@ -64,6 +65,16 @@ PlasmoidItem {
+             screenLayouts: Plasmoid.availableActions // qmllint disable missing-property
+         }
+ 
++        ScreenRotationSelection {
++            Layout.fillWidth: true
++            Layout.topMargin: Kirigami.Units.smallSpacing * 2
++            Layout.leftMargin: Kirigami.Units.smallSpacing
++            Layout.rightMargin: Kirigami.Units.smallSpacing
++            visible: outputs.length > 0
++            outputs: Plasmoid.outputs // qmllint disable missing-property
++            screenName: root.Screen.name
++        }
++
+         PresentationModeItem {
+             Layout.fillWidth: true
+             Layout.topMargin: Kirigami.Units.smallSpacing * 2
+

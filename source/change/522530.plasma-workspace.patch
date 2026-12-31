@@ -1,0 +1,129 @@
+From 6a13e243bbf13fb5de4969a21ab81db801c46e58 Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Thu, 24 Dec 2026 15:11:25 +0000
+Subject: [PATCH] ksplash: Let splash themes hold the exit until they are done
+
+On fast machines ksplash quits a second or less after starting, so a
+theme's animations get cut off. Themes can now set holdExit on their root
+item and ksplash waits for it to become false, for at most 3 seconds.
+
+BUG: 522530
+---
+diff --git a/ksplash/ksplashqml/splashapp.cpp b/ksplash/ksplashqml/splashapp.cpp
+index 62f3be9cc8310394bfa33a2bee22283aec32597b..a8bd87a5a0eb0cb5cc5462c4b0ffe5a2bb4b8797 100644
+--- a/ksplash/ksplashqml/splashapp.cpp
++++ b/ksplash/ksplashqml/splashapp.cpp
+@@ -17,6 +17,8 @@
+ 
+ #include <QLoggingCategory>
+ #include <QPixmap>
++#include <QQmlProperty>
++#include <QQuickItem>
+ #include <QScreen>
+ #include <QTimer>
+ 
+@@ -29,6 +31,7 @@
+ #include <PlasmaQuick/PlasmaQuick>
+ 
+ #define STEP_INTERVAL 200
++#define EXIT_HOLD_LIMIT 3000
+ 
+ /**
+  * There are 6 stages in ksplash
+@@ -74,11 +77,7 @@ SplashApp::SplashApp(int &argc, char **argv)
+ 
+     if (!m_testing) {
+         QDBusServiceWatcher* watcher = new QDBusServiceWatcher(QStringLiteral("org.kde.PlasmaLoading"), QDBusConnection::sessionBus(), QDBusServiceWatcher::WatchForUnregistration, this);
+-        connect(watcher, &QDBusServiceWatcher::serviceUnregistered, this, [this]() {
+-            if (m_stage < 6) {
+-                setStage(6);
+-            }
+-        });
++        connect(watcher, &QDBusServiceWatcher::serviceUnregistered, this, &SplashApp::finish);
+         if (!QDBusConnection::sessionBus().interface()->isServiceRegistered(QStringLiteral("org.kde.PlasmaLoading"))) {
+             qGuiApp->quit();
+         }
+@@ -103,9 +102,10 @@ void SplashApp::timerEvent(QTimerEvent *event)
+     if (event->timerId() == m_timer.timerId()) {
+         m_timer.stop();
+ 
+-        setStage(m_stage + 1);
+-
+-        if (m_stage < 6) {
++        if (m_stage == 5) {
++            finish();
++        } else {
++            setStage(m_stage + 1);
+             m_timer.start(STEP_INTERVAL, this);
+         }
+     }
+@@ -117,13 +117,37 @@ void SplashApp::setStage(int stage)
+     for (SplashWindow *w : std::as_const(m_windows)) {
+         w->setStage(stage);
+     }
++}
++
++void SplashApp::finish()
++{
+     if (m_stage == 6) {
+-        m_timer.stop();
+-        // Give the theme time to animate out before the windows go away
+-        QTimer::singleShot(STEP_INTERVAL, this, [] {
+-            QGuiApplication::exit(EXIT_SUCCESS);
+-        });
++        return;
+     }
++    m_timer.stop();
++    setStage(6);
++
++    // A theme may hold the exit, e.g. until its animations are done, but not forever
++    QTimer::singleShot(EXIT_HOLD_LIMIT, this, [] {
++        QGuiApplication::exit(EXIT_SUCCESS);
++    });
++    quitIfReleased();
++}
++
++void SplashApp::quitIfReleased()
++{
++    if (m_stage < 6) {
++        return;
++    }
++    for (SplashWindow *w : std::as_const(m_windows)) {
++        if (w->rootObject() && w->rootObject()->property("holdExit").toBool()) {
++            return;
++        }
++    }
++    // Give the theme time to animate out before the windows go away
++    QTimer::singleShot(STEP_INTERVAL, this, [] {
++        QGuiApplication::exit(EXIT_SUCCESS);
++    });
+ }
+ 
+ void SplashApp::adoptScreen(QScreen *screen)
+@@ -136,6 +160,7 @@ void SplashApp::adoptScreen(QScreen *screen)
+     w->setStage(m_stage);
+     w->setVisible(true);
+     m_windows << w;
++    QQmlProperty(w->rootObject(), QStringLiteral("holdExit")).connectNotifySignal(this, SLOT(quitIfReleased()));
+ 
+     connect(screen, &QObject::destroyed, w, [this, w]() {
+         m_windows.removeAll(w);
+diff --git a/ksplash/ksplashqml/splashapp.h b/ksplash/ksplashqml/splashapp.h
+index 37601b1136e87ac800fd4d1bc088cd8838614db7..6f24e0f4966e0e463b00ea89ef2d8c39090d204a 100644
+--- a/ksplash/ksplashqml/splashapp.h
++++ b/ksplash/ksplashqml/splashapp.h
+@@ -24,6 +24,7 @@ public:
+ protected:
+     void timerEvent(QTimerEvent *event) override;
+     void setStage(int stage);
++    void finish();
+ 
+ private:
+     int m_stage;
+@@ -37,4 +38,5 @@ private:
+ 
+ private Q_SLOTS:
+     void adoptScreen(QScreen *);
++    void quitIfReleased();
+ };
+

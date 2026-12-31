@@ -1,0 +1,3878 @@
+From eb56520db75c3ba1a23ba8c9b81fb09454413344 Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Tue, 22 Dec 2026 10:35:20 +0000
+Subject: [PATCH] Keep the items of lists and check them against a real syntax
+
+All values of a property ended up in a single list. Whether there was a comma
+between two of them was forgotten, so whatever uses the parser had to guess where
+each item starts, and "red blue" was the same as "red, blue". The syntax could
+only describe the most basic values, so many properties had none at all.
+
+Now a value is a list of items that each have a list of values, for properties,
+variables and the arguments of functions. The parser for syntaxes supports most
+of CSS's value definition syntax: nested groups, "&&" and "||", all multipliers,
+commas, ranges, functions with their arguments, <time>, <gradient>, <position>
+and others. Integers are numbers, and zero is a length without a unit but not an
+angle or a time, like the specification says. As the grammar is recursive now, it
+is parsed by hand and nom is not needed any more.
+
+Functions no longer need to be known to the parser. Those that it does not
+evaluate are returned with their arguments, and only the syntax of a property
+decides which of them are valid.
+
+Errors say what was expected and point to the value that is wrong rather than to
+the end of the declaration.
+
+This changes the API: Property has items(), and values() are those of the first
+item. Value::get() converts integers to a Dimension, so there is only one case
+for numbers.
+---
+diff --git a/cpp/CssParser.cpp b/cpp/CssParser.cpp
+index a0dacabef32880c7d097f55c988cf39361f92fe0..ce03d0848a14ec127dc8489a04da8138e3683eb0 100644
+--- a/cpp/CssParser.cpp
++++ b/cpp/CssParser.cpp
+@@ -3,8 +3,9 @@
+ 
+ #include "CssParser.h"
+ 
+-#include <iostream>
++#include <algorithm>
+ #include <fstream>
++#include <iostream>
+ 
+ #include "ffi.rs.h"
+ 
+@@ -12,20 +13,20 @@ using namespace std::string_literals;
+ 
+ using namespace cssparser;
+ 
+-Property::Property(const std::string &name, const std::vector<Value> &values)
++Property::Property(const std::string &name, const std::vector<std::vector<Value>> &items)
+     : m_name(name)
+-    , m_values(values)
++    , m_items(items)
+ {
+ }
+ 
+ Property Property::fromRust(const rust::Property &rustData)
+ {
+-    std::vector<Value> values;
+-    for (const auto &rustValue : rustData.values()) {
+-        values.push_back(Value::fromRust(rustValue));
++    std::vector<std::vector<Value>> items(rustData.item_count());
++    for (std::size_t i = 0; i < items.size(); ++i) {
++        std::ranges::transform(rustData.item(i), std::back_inserter(items[i]), &Value::fromRust);
+     }
+ 
+-    return Property{std::string(rustData.name()), values};
++    return Property{std::string(rustData.name()), items};
+ }
+ 
+ Rule::Rule()
+diff --git a/cpp/CssParser.h b/cpp/CssParser.h
+index c7cfc52051c16ab6e0e6a178a8d98a482bf111aa..5467ffd85b2606b6bc1caf9564fabf1d7d684228 100644
+--- a/cpp/CssParser.h
++++ b/cpp/CssParser.h
+@@ -29,9 +29,9 @@ public:
+     /*!
+      * Constructor.
+      *
+-     * Constructs a new Property with  \a name as name and \a values as values.
++     * Constructs a new Property with \a name as name and \a items as items.
+      */
+-    Property(const std::string &name, const std::vector<Value> &values);
++    Property(const std::string &name, const std::vector<std::vector<Value>> &items);
+     /*!
+      * Returns the name of this Property.
+      */
+@@ -40,26 +40,41 @@ public:
+         return m_name;
+     }
+     /*!
+-     * Returns a view on the values of this Property.
++     * Returns the values of each of the items of this Property.
++     *
++     * The items of a property that is a list, like the shadows of
++     * \c{box-shadow}, are separated by commas. Everything else is a single
++     * item. A property without any value has no items.
++     */
++    inline std::span<const std::vector<Value>> items() const
++    {
++        return m_items;
++    }
++    /*!
++     * Returns a view on the values of the first item of this Property.
++     *
++     * Unless this property is a list, these are all of its values.
++     *
++     * \sa items()
+      */
+     inline std::span<const Value> values() const
+     {
+-        return std::span<const Value>(m_values.cbegin(), m_values.cend());
++        return m_items.empty() ? std::span<const Value>() : std::span<const Value>(m_items.front());
+     }
+     /*!
+-     * Returns the value at \a index as type T.
++     * Returns the value at \a index of values() as type T.
+      */
+     template<typename T>
+     inline T value(std::size_t index = 0) const
+     {
+-        return m_values.at(index).get<T>();
++        return m_items.at(0).at(index).get<T>();
+     }
+     /*!
+-     * Returns the value at \a index.
++     * Returns the value at \a index of values().
+      */
+     inline Value value(std::size_t index = 0) const
+     {
+-        return m_values.at(index);
++        return m_items.at(0).at(index);
+     }
+ 
+     // Internal. Convert from a rust Property to a C++ Property.
+@@ -67,7 +82,7 @@ public:
+ 
+ private:
+     std::string m_name;
+-    std::vector<Value> m_values;
++    std::vector<std::vector<Value>> m_items;
+ };
+ 
+ /*!
+diff --git a/cpp/Value.cpp b/cpp/Value.cpp
+index 541bc074541ff2b66a7f4a236ee55e9d54ea11a4..abdc130f72611214bda3441d99b9a031fd596c0d 100644
+--- a/cpp/Value.cpp
++++ b/cpp/Value.cpp
+@@ -3,6 +3,7 @@
+ 
+ #include "Value.h"
+ 
++#include <algorithm>
+ #include <format>
+ 
+ #include "ffi.rs.h"
+@@ -215,11 +216,7 @@ Value Value::fromRust(const rust::Value &rustData)
+         auto function = std::make_shared<cssparser::Function>();
+         function->name = std::string(rustData.to_function_name());
+         for (std::size_t i = 0; i < rustData.function_argument_count(); ++i) {
+-            std::vector<Value> values;
+-            for (const auto &value : rustData.function_argument(i)) {
+-                values.push_back(Value::fromRust(value));
+-            }
+-            function->arguments.push_back(std::move(values));
++            std::ranges::transform(rustData.function_argument(i), std::back_inserter(function->arguments.emplace_back()), &Value::fromRust);
+         }
+         result.m_data = function;
+         break;
+diff --git a/cpp/Value.h b/cpp/Value.h
+index a688ac715d1eb6da9c2019f5a8df1faa2f9c36b8..6813adf82f5d5990f5276ef2c3c0eecbe0987313 100644
+--- a/cpp/Value.h
++++ b/cpp/Value.h
+@@ -156,8 +156,8 @@ public:
+      *      An integer.
+      * \value Function
+      *      A function that the parser does not evaluate, as a shared pointer to
+-     *      a Function. This is used for \c{linear-gradient()},
+-     *      \c{radial-gradient()} and \c{cubic-bezier()}.
++     *      a Function. This is used for every function that is a value by itself,
++     *      like \c{linear-gradient()} or \c{cubic-bezier()}.
+      */
+     enum class Type {
+         Empty,
+@@ -188,19 +188,28 @@ public:
+     /*!
+      * Conversion operator to T.
+      *
+-     * Returns the T stored in this value.
++     * Returns the T stored in this value, like get().
+      */
+     template<typename T>
+     inline operator T() const
+     {
+-        return std::get<T>(m_data);
++        return get<T>();
+     }
+     /*!
+      * Returns the T stored in this value.
++     *
++     * An integer can also be read as a Dimension without a unit, as every
++     * integer is a number in CSS. "1" and "1.0" are the same for everything that
++     * accepts a number.
+      */
+     template<typename T>
+     inline T get() const
+     {
++        if constexpr (std::is_same_v<T, Dimension>) {
++            if (const auto integer = std::get_if<int>(&m_data)) {
++                return Dimension{Dimension::Unit::Number, float(*integer)};
++            }
++        }
+         return std::get<T>(m_data);
+     }
+     /*!
+diff --git a/examples/main.cpp b/examples/main.cpp
+index 3aeb23ba6be1e3508b54d368b3b8ad9ddb15f3d7..2880e529b097ba4cc9ee8d75c2eed4cb0a728813 100644
+--- a/examples/main.cpp
++++ b/examples/main.cpp
+@@ -159,15 +159,16 @@ int main(int argc, char **argv)
+             std::cout << "\n";
+ 
+             for (const auto &property : entry.properties()) {
+-                if (property.values().size() == 1) {
+-                    std::cout << "  " << property.name() << ": " << value_to_string(property.values().front()) << "\n";
+-                } else {
+-                    std::cout << "\n";
+-                    std::cout << "  " << property.name() << ":\n";
+-                    for (const auto &value : property.values()) {
+-                        std::cout << "    " << value_to_string(value) << "\n";
++                std::cout << "  " << property.name() << ": ";
++                for (std::size_t i = 0; i < property.items().size(); ++i) {
++                    if (i > 0) {
++                        std::cout << ", ";
++                    }
++                    for (const auto &value : property.items()[i]) {
++                        std::cout << value_to_string(value) << " ";
+                     }
+                 }
++                std::cout << "\n";
+             }
+         } else {
+             std::cout << "  Selector {\n";
+@@ -178,17 +179,15 @@ int main(int argc, char **argv)
+             std::cout << "  }\n\n";
+ 
+             for (const auto &property : entry.properties()) {
+-                if (property.values().size() == 1) {
+-                    std::cout << "  Property(name: " << property.name() << ", value: " << property.values().front().toString() << "\n";
+-                } else {
+-                    std::cout << "  Property {\n";
+-                    std::cout << "    name: " << property.name() << "\n";
++                std::cout << "  Property {\n";
++                std::cout << "    name: " << property.name() << "\n";
++                for (const auto &item : property.items()) {
+                     std::cout << "    values:\n";
+-                    for (const auto &value : property.values()) {
++                    for (const auto &value : item) {
+                         std::cout << "    - " << value.toString() << "\n";
+                     }
+-                    std::cout << "  }\n";
+                 }
++                std::cout << "  }\n";
+             }
+         }
+ 
+diff --git a/rust/Cargo.lock b/rust/Cargo.lock
+index b3ba851a85bbaa238f2c5ed194664494a4c1a487..7ece13c077b8e818e022cc19fb305d2e9a8de5af 100644
+--- a/rust/Cargo.lock
++++ b/rust/Cargo.lock
+@@ -131,7 +131,6 @@ dependencies = [
+  "cssparser-color",
+  "cxx",
+  "cxx-build",
+- "nom",
+  "precomputed-hash",
+  "selectors",
+ ]
+@@ -265,27 +264,12 @@ version = "0.4.34"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "f9f8bd3e56ce4dfc153cf470fffbfa98c7620958b312ca5c3a4b8d5181fd13c6"
+ 
+-[[package]]
+-name = "memchr"
+-version = "2.8.3"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
+-
+ [[package]]
+ name = "new_debug_unreachable"
+ version = "1.0.6"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "650eef8c711430f1a879fdd01d4745a7deea475becfb90269c06775983bbf086"
+ 
+-[[package]]
+-name = "nom"
+-version = "8.0.0"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "df9761775871bdef83bee530e60050f7e54b1105350d6884eb0fb4f46c2f9405"
+-dependencies = [
+- "memchr",
+-]
+-
+ [[package]]
+ name = "phf"
+ version = "0.13.1"
+diff --git a/rust/Cargo.toml b/rust/Cargo.toml
+index 2b1ef33452f919a2a9b30ddbcf487d3fc38b091d..d0fb15969b3fb605f1626d09a3559d8f7ff035e7 100644
+--- a/rust/Cargo.toml
++++ b/rust/Cargo.toml
+@@ -12,7 +12,6 @@ cssparser = "0.37"
+ cssparser-color = "0.5"
+ selectors = "0.40.0"
+ precomputed-hash = "0.1.1"
+-nom = "8.0.0"
+ 
+ [build-dependencies]
+ cxx-build = "1.0"
+diff --git a/rust/src/details/mod.rs b/rust/src/details/mod.rs
+index c9a3cd4b3e7ff60caa0283ae3d52e08f1e7a8509..834d668a23cc5b1f3d48d7f826c54f4016d64915 100644
+--- a/rust/src/details/mod.rs
++++ b/rust/src/details/mod.rs
+@@ -7,22 +7,17 @@ pub mod selectorparser;
+ 
+ pub mod property;
+ 
++use cssparser::ToCss;
++
+ use crate::parseerror::{ParseError, ParseErrorKind, SourceLocation};
+ 
+ pub fn parse_error<'i, 't, R>(parser: &cssparser::Parser<'i, 't>, kind: ParseErrorKind, message: String) -> Result<R, cssparser::ParseError<'i, ParseError>> {
+-    Err(parser.new_custom_error(ParseError{ kind, message, location: SourceLocation::from_file_location(parser.current_source_url().unwrap_or("").to_string(), parser.current_source_location())}))
++    parse_error_at(parser, parser.current_source_location(), kind, message)
+ }
+ 
+-pub fn unwrap_parse_error<'i, 't, R>(error: &'t Result<R, cssparser::ParseError<'i, ParseError>>) -> Option<&'t ParseError> {
+-    if let Err(parse_error) = error {
+-        if let cssparser::ParseErrorKind::Custom(custom_error) = &parse_error.kind {
+-            Some(custom_error)
+-        } else {
+-            None
+-        }
+-    } else {
+-        None
+-    }
++pub fn parse_error_at<'i, 't, R>(parser: &cssparser::Parser<'i, 't>, location: cssparser::SourceLocation, kind: ParseErrorKind, message: String) -> Result<R, cssparser::ParseError<'i, ParseError>> {
++    let file = parser.current_source_url().unwrap_or("").to_string();
++    Err(location.new_custom_error(ParseError{ kind, message, location: SourceLocation::from_file_location(file, location) }))
+ }
+ 
+ pub(crate) fn parse_error_from_cssparser_error<'i, E>(value: &cssparser::ParseError<'i, E>, file: String) -> ParseError
+@@ -48,11 +43,11 @@ impl ToParseError for cssparser::BasicParseErrorKind<'_> {
+     fn to_parse_error(&self, file: String, location: cssparser::SourceLocation) -> ParseError {
+         let location = SourceLocation::from_file_location(file, location);
+         match self {
+-            cssparser::BasicParseErrorKind::UnexpectedToken(token) => ParseError{ kind: ParseErrorKind::UnexpectedToken, message: format!("{:?}", token), location },
+-            cssparser::BasicParseErrorKind::EndOfInput => ParseError{ kind: ParseErrorKind::UnexpectedEndOfInput, message: String::new(), location },
++            cssparser::BasicParseErrorKind::UnexpectedToken(token) => ParseError{ kind: ParseErrorKind::UnexpectedToken, message: format!("Unexpected {}", token.to_css_string()), location },
++            cssparser::BasicParseErrorKind::EndOfInput => ParseError{ kind: ParseErrorKind::UnexpectedEndOfInput, message: String::from("Unexpected end of input"), location },
+             cssparser::BasicParseErrorKind::AtRuleInvalid(at_rule) => ParseError{ kind: ParseErrorKind::InvalidAtRule, message: at_rule.to_string(), location },
+             cssparser::BasicParseErrorKind::AtRuleBodyInvalid => ParseError{ kind: ParseErrorKind::InvalidAtRule, message: String::from("Invalid @-rule body"), location },
+-            cssparser::BasicParseErrorKind::QualifiedRuleInvalid => ParseError{ kind:ParseErrorKind::InvalidQualifiedRule, message: String::new(), location },
++            cssparser::BasicParseErrorKind::QualifiedRuleInvalid => ParseError{ kind: ParseErrorKind::InvalidQualifiedRule, message: String::from("Invalid rule"), location },
+         }
+     }
+ }
+diff --git a/rust/src/details/property/definitionparser.rs b/rust/src/details/property/definitionparser.rs
+index 47292011282ecc169de9e5ff89cb65d6b3d6658d..70a5ece7604a180eae5560ec883948df8405cc35 100644
+--- a/rust/src/details/property/definitionparser.rs
++++ b/rust/src/details/property/definitionparser.rs
+@@ -1,14 +1,14 @@
+ // SPDX-License-Identifier: LGPL-2.1-only OR LGPL-3.0-only OR LicenseRef-KDE-Accepted-LGPL
+ // SPDX-FileCopyrightText: 2025 Arjen Hiemstra <ahiemstra@heimr.nl>
+ 
+-use crate::details::{parse_error, ParseError, ParseErrorKind, SourceLocation};
++use crate::details::{parse_error, parse_error_at, ParseError, ParseErrorKind, SourceLocation};
+ 
+ use super::syntax::{parse_syntax, ParsedPropertySyntax};
+ use super::value::parse_values;
+ use super::function::property_function;
+ 
+ use crate::property::{PropertyDefinition, PropertyDefinitions};
+-use crate::value::ValueData;
++use crate::value::{Value, ValueData};
+ 
+ struct PropertyDefinitionParser<'a> {
+     definitions: &'a PropertyDefinitions,
+@@ -48,14 +48,9 @@ impl<'i> cssparser::DeclarationParser<'i> for PropertyDefinitionParser<'_> {
+                                 var_function(parser, self.definitions)
+                             });
+                             if let Ok(values) = result {
+-                                if values.len() == 1 {
+-                                    if let ValueData::String(string) = &values.first().unwrap().data {
+-                                        string.clone()
+-                                    } else {
+-                                        return parse_error(input, ParseErrorKind::InvalidPropertyDefinition, format!("Expected a string value for property syntax, got {:?}", values.first().unwrap()))
+-                                    }
+-                                } else {
+-                                    return parse_error(input, ParseErrorKind::InvalidPropertyDefinition, format!("Expected exactly one value for property syntax, got {:?}", values))
++                                match values.concat().as_slice() {
++                                    [Value { data: ValueData::String(string) }] => string.clone(),
++                                    _ => return parse_error(input, ParseErrorKind::InvalidPropertyDefinition, String::from("Expected exactly one string for property syntax")),
+                                 }
+                             } else {
+                                 return result.map(|_| ());
+@@ -67,29 +62,24 @@ impl<'i> cssparser::DeclarationParser<'i> for PropertyDefinitionParser<'_> {
+                     _ => String::from("*"),
+                 };
+ 
+-                let parsed = parse_syntax(&syntax, location);
+-                if let Ok(syntax) = parsed {
+-                    self.definition.syntax = syntax;
+-                } else {
+-                    return parse_error(input, ParseErrorKind::InvalidPropertyDefinition, String::from("Expected string for property syntax"));
++                match parse_syntax(&syntax, location) {
++                    Ok(syntax) => self.definition.syntax = syntax,
++                    Err(error) => return Err(input.new_custom_error(error)),
+                 }
+             },
+             "inherits" => {
++                input.skip_whitespace();
++                let location = input.current_source_location();
+                 let value_string = input.expect_ident()?.to_string();
+ 
+                 match value_string.to_lowercase().as_str() {
+                     "true" => self.definition.inherit = true,
+                     "false" => self.definition.inherit = false,
+-                    _ => return parse_error(input, ParseErrorKind::InvalidPropertyDefinition, String::from("Unexpected value for inherit")),
++                    _ => return parse_error_at(input, location, ParseErrorKind::InvalidPropertyDefinition, format!("Expected true or false for inherits, got {}", value_string)),
+                 }
+             },
+             "initial-value" => {
+-                let value_result = parse_values(&self.definition.syntax, input, self.definitions);
+-                if let Ok(values) = value_result {
+-                    self.definition.initial = values.into();
+-                } else {
+-                    return Err(value_result.err().unwrap())
+-                }
++                self.definition.initial = parse_values(&self.definition.syntax, input, self.definitions)?;
+             }
+             _ => (),
+         }
+diff --git a/rust/src/details/property/function.rs b/rust/src/details/property/function.rs
+index dabc6945fc9fee7919214fc78820ca89755ea021..ad82603d9ddb32c293c52d9a6017ec6918ccea30 100644
+--- a/rust/src/details/property/function.rs
++++ b/rust/src/details/property/function.rs
+@@ -1,82 +1,41 @@
+ // SPDX-License-Identifier: LGPL-2.1-only OR LGPL-3.0-only OR LicenseRef-KDE-Accepted-LGPL
+ // SPDX-FileCopyrightText: 2025 Arjen Hiemstra <ahiemstra@heimr.nl>
+ 
+-use std::sync::{RwLock, OnceLock};
+-use std::collections::hash_map::HashMap;
++use std::sync::LazyLock;
+ 
+ use crate::property::PropertyDefinitions;
+-use crate::value::{channel_from_float, Value, ValueData, Color, ColorOperation, Dimension, Function, RelativeColorChannel, RelativeColorSpace, Unit};
++use crate::value::{channel_from_float, Color, ColorOperation, RelativeColorChannel, RelativeColorSpace, Unit, Value, ValueData, ValueList};
+ 
+-use crate::details::{parse_error, ParseError, ParseErrorKind, SourceLocation};
++use crate::details::{parse_error, parse_error_at, ParseError, ParseErrorKind};
+ 
+-use super::syntax::{ParsedPropertySyntax, parse_syntax};
+-use super::value::{parse_value_component, parse_values};
++use super::syntax::{built_in_syntax, ParsedPropertySyntax};
++use super::value::{parse_single_value, parse_values};
+ 
+-pub type PropertyFunctionResult<'i> = Result<Vec<Value>, cssparser::ParseError<'i, ParseError>>;
++pub type PropertyFunctionResult<'i> = Result<ValueList, cssparser::ParseError<'i, ParseError>>;
+ pub type PropertyFunction = for<'a, 'i, 't> fn(
+     &'a mut cssparser::Parser<'i, 't>,
+     &PropertyDefinitions,
+ ) -> PropertyFunctionResult<'i>;
+ 
+-fn property_functions() -> &'static RwLock<HashMap<String, PropertyFunction>> {
+-    static FUNCTIONS: OnceLock<RwLock<HashMap<String, PropertyFunction>>> = OnceLock::new();
+-    FUNCTIONS.get_or_init(|| {
+-        let mut map: HashMap<String, PropertyFunction> = HashMap::new();
+-        map.insert(String::from("var"), var);
+-        map.insert(String::from("mix"), mix);
+-        map.insert(String::from("custom-color"), custom_color);
+-        map.insert(String::from("modify-color"), modify_color);
+-        map.insert(String::from("light-dark"), light_dark);
++/// The functions that are replaced by other values.
++pub fn property_function(name: &str) -> Option<PropertyFunction> {
++    match name {
++        "var" => Some(var),
++        "url" => Some(url),
++        "mix" => Some(mix),
++        "custom-color" => Some(custom_color),
++        "modify-color" => Some(modify_color),
++        "light-dark" => Some(light_dark),
+         // Absolute colors are handled by cssparser_color, so these are only
+         // called for functions which it could not parse.
+-        map.insert(String::from("rgb"), relative_rgb);
+-        map.insert(String::from("rgba"), relative_rgb);
+-        map.insert(String::from("hsl"), relative_hsl);
+-        map.insert(String::from("hsla"), relative_hsl);
+-        // These describe a value by themselves, so what they mean is up to
+-        // whatever uses the value.
+-        map.insert(String::from("linear-gradient"), linear_gradient);
+-        map.insert(String::from("radial-gradient"), radial_gradient);
+-        map.insert(String::from("cubic-bezier"), cubic_bezier);
+-        RwLock::new(map)
+-    })
++        "rgb" | "rgba" => Some(relative_rgb),
++        "hsl" | "hsla" => Some(relative_hsl),
++        _ => None,
++    }
+ }
+ 
+-pub fn property_function(name: &str) -> Option<PropertyFunction> {
+-    if let Ok(functions) = property_functions().read() {
+-        if let Some(function) = functions.get(name) {
+-            return Some(*function);
+-        }
+-    }
+-
+-    None{}
+-}
+-
+-#[allow(dead_code)]
+-pub fn add_property_function(name: &str, function: PropertyFunction) -> bool {
+-    if let Ok(mut functions) = property_functions().write() {
+-        if functions.get(name).is_some() {
+-            return false;
+-        }
+-
+-        functions.insert(name.to_string(), function);
+-    }
+-
+-    true
+-}
+-
+-// Helper function to parse function arguments based on a CSS property syntax
+-fn parse_arguments<'i, 't>(
+-    syntax: &str,
+-    parser: &mut cssparser::Parser<'i, 't>,
+-    definitions: &PropertyDefinitions,
+-) -> PropertyFunctionResult<'i> {
+-    let syntax_result = parse_syntax(syntax, SourceLocation::from_file("inline"));
+-    if let Err(error) = syntax_result {
+-        return Err(parser.new_custom_error(error));
+-    }
+-
+-    parse_values(syntax_result.as_ref().unwrap(), parser, definitions)
++fn single_value(value: impl Into<Value>) -> ValueList {
++    vec![vec![value.into()]]
+ }
+ 
+ // Parse `var(<custom-property-name>, <declaration-value>?)`
+@@ -84,34 +43,51 @@ fn var<'i, 't>(
+     parser: &mut cssparser::Parser<'i, 't>,
+     definitions: &PropertyDefinitions,
+ ) -> PropertyFunctionResult<'i> {
++    parser.skip_whitespace();
++    let location = parser.current_source_location();
+     let var_name = parser.expect_ident()?.to_string();
+-    let property_definition = definitions.get(var_name.as_str());
+-    if let Some(definition) = property_definition {
++
++    let has_fallback = !parser.is_exhausted();
++    if has_fallback {
++        parser.expect_comma()?;
++    }
++
++    if let Some(definition) = definitions.get(var_name.as_str()) {
++        // The fallback can use variables that do not exist, so do not parse it
++        // if it is not needed.
++        while parser.next().is_ok() {}
+         return Ok(definition.initial.clone());
+     }
+ 
+-    if parser.is_exhausted() {
+-        return parse_error(parser, ParseErrorKind::UnknownProperty, format!("No custom property {} was defined", var_name));
++    if !has_fallback {
++        return parse_error_at(parser, location, ParseErrorKind::UnknownProperty, format!("No custom property {} was defined", var_name));
+     }
+ 
+-    parser.expect_comma()?;
+     parse_values(&ParsedPropertySyntax::Universal, parser, definitions)
+ }
+ 
++// Parse `url(<string>)`. Without quotes, it is not a function but a single token.
++fn url<'i, 't>(
++    parser: &mut cssparser::Parser<'i, 't>,
++    _definitions: &PropertyDefinitions,
++) -> PropertyFunctionResult<'i> {
++    let url = parser.expect_string()?;
++    Ok(single_value(Value::new_url(url.as_ref())))
++}
++
+ // Parse `mix(<color>, <color>, <number>)`
+ fn mix<'i, 't>(
+     parser: &mut cssparser::Parser<'i, 't>,
+     definitions: &PropertyDefinitions,
+ ) -> PropertyFunctionResult<'i> {
+-    let values = parse_arguments("<color>, <color>, <number>", parser, definitions)?;
++    static SYNTAX: LazyLock<ParsedPropertySyntax> = LazyLock::new(|| built_in_syntax("<color>, <color>, <number>"));
++    let values = parse_values(&SYNTAX, parser, definitions)?;
+ 
+-    let first_color: Color = values[0].clone().into();
+-    let second_color: Box<Color> = Box::new(values[1].clone().into());
+-    let amount: Dimension = values[2].clone().into();
++    let first: Color = values[0][0].clone().into();
++    let second: Color = values[1][0].clone().into();
++    let amount = values[2][0].number();
+ 
+-    let mixed = Color::modified(&first_color, ColorOperation::mix(&second_color, amount.value));
+-
+-    Ok(vec![Value::from(mixed)])
++    Ok(single_value(Color::modified(&first, ColorOperation::mix(&second, amount))))
+ }
+ 
+ // Parse `custom-color(<string>, <string>#)`
+@@ -119,13 +95,13 @@ fn custom_color<'i, 't>(
+     parser: &mut cssparser::Parser<'i, 't>,
+     definitions: &PropertyDefinitions,
+ ) -> PropertyFunctionResult<'i> {
+-    let values = parse_arguments("<string>, <string>#", parser, definitions)?;
++    static SYNTAX: LazyLock<ParsedPropertySyntax> = LazyLock::new(|| built_in_syntax("<string>, <string>#"));
++    let values = parse_values(&SYNTAX, parser, definitions)?;
+ 
+-    let (source, args) = values.split_first().unwrap();
++    let mut strings = values.iter().map(|item| item[0].to_string());
++    let source = strings.next().unwrap();
+ 
+-    let string_args = args.iter().map(|v| v.to_string()).collect();
+-
+-    Ok(vec![Value::from(Color::custom(source.to_string(), string_args))])
++    Ok(single_value(Color::custom(source, strings.collect())))
+ }
+ 
+ // Parse `modify-color(<color> (add | subtract | multiply | set-alpha) (<color> | <number>))
+@@ -133,32 +109,21 @@ fn modify_color<'i, 't>(
+     parser: &mut cssparser::Parser<'i, 't>,
+     definitions: &PropertyDefinitions,
+ ) -> PropertyFunctionResult<'i> {
+-    let values = parse_arguments(
+-        "<color> (((add | subtract | multiply) <color>) | (set-alpha <number>))",
+-        parser,
+-        definitions,
+-    )?;
+-    let color: Color = values[0].clone().into();
+-    let operation: String = values[1].to_string();
+-    let data: Value = values[2].clone();
++    static SYNTAX: LazyLock<ParsedPropertySyntax> =
++        LazyLock::new(|| built_in_syntax("<color> (((add | subtract | multiply) <color>) | (set-alpha <number>))"));
++    let values = parse_values(&SYNTAX, parser, definitions)?;
+ 
+-    let result = match operation.as_str() {
+-        "add" => Color::modified(&color, ColorOperation::add(&data.into())),
+-        "subtract" => Color::modified(&color, ColorOperation::subtract(&data.into())),
+-        "multiply" => Color::modified(&color, ColorOperation::multiply(&data.into())),
+-        "set-alpha" => {
+-            let alpha = match data.data {
+-                ValueData::Dimension(dimension) => {
+-                    Some(channel_from_float(dimension.value))
+-                }
+-                _ => None,
+-            };
+-            Color::modified(&color, ColorOperation::set(None, None, None, alpha))
+-        },
+-        _ => return parse_error(parser, ParseErrorKind::Unknown, String::from("Unexpected modifiy-color argument")),
++    let color: Color = values[0][0].clone().into();
++    let data = &values[0][2];
++
++    let operation = match values[0][1].to_string().to_ascii_lowercase().as_str() {
++        "add" => ColorOperation::add(&data.clone().into()),
++        "subtract" => ColorOperation::subtract(&data.clone().into()),
++        "multiply" => ColorOperation::multiply(&data.clone().into()),
++        _ => ColorOperation::set(None, None, None, Some(channel_from_float(data.number()))),
+     };
+ 
+-    Ok(vec![Value::from(result)])
++    Ok(single_value(Color::modified(&color, operation)))
+ }
+ 
+ // Parse `light-dark(<color>, <color>)`
+@@ -166,12 +131,13 @@ fn light_dark<'i, 't>(
+     parser: &mut cssparser::Parser<'i, 't>,
+     definitions: &PropertyDefinitions,
+ ) -> PropertyFunctionResult<'i> {
+-    let values = parse_arguments("<color>, <color>", parser, definitions)?;
++    static SYNTAX: LazyLock<ParsedPropertySyntax> = LazyLock::new(|| built_in_syntax("<color>, <color>"));
++    let values = parse_values(&SYNTAX, parser, definitions)?;
+ 
+-    let light: Color = values[0].clone().into();
+-    let dark: Color = values[1].clone().into();
++    let light: Color = values[0][0].clone().into();
++    let dark: Color = values[1][0].clone().into();
+ 
+-    Ok(vec![Value::from(Color::modified(&light, ColorOperation::light_dark(&dark)))])
++    Ok(single_value(Color::modified(&light, ColorOperation::light_dark(&dark))))
+ }
+ 
+ // Parse a single channel of a relative color, which is either the name of a
+@@ -182,33 +148,32 @@ fn relative_channel<'i, 't>(
+     names: &[&str; 4],
+     reference: f32,
+ ) -> Result<RelativeColorChannel, cssparser::ParseError<'i, ParseError>> {
+-    let values = parse_value_component(parser, definitions)?;
++    let (value, location) = parse_single_value(parser, definitions)?;
+ 
+-    if let [value] = values.as_slice() {
+-        match &value.data {
+-            ValueData::String(name) => {
+-                if name == "none" {
+-                    return Ok(RelativeColorChannel::Value(0.0));
+-                }
+-                if let Some(index) = names.iter().position(|n| n == name) {
+-                    return Ok(RelativeColorChannel::Channel(index as u8));
+-                }
+-            },
+-            ValueData::Integer(integer) => return Ok(RelativeColorChannel::Value(*integer as f32)),
+-            ValueData::Dimension(dimension) => {
+-                match dimension.unit {
+-                    Unit::Number => return Ok(RelativeColorChannel::Value(dimension.value)),
+-                    Unit::Percent => return Ok(RelativeColorChannel::Value(dimension.value * reference)),
+-                    Unit::Degrees => return Ok(RelativeColorChannel::Value(dimension.value)),
+-                    Unit::Radians => return Ok(RelativeColorChannel::Value(dimension.value.to_degrees())),
+-                    _ => (),
+-                }
+-            },
+-            _ => (),
+-        }
++    match &value.data {
++        ValueData::String(name) => {
++            if name.eq_ignore_ascii_case("none") {
++                return Ok(RelativeColorChannel::Value(0.0));
++            }
++            if let Some(index) = names.iter().position(|n| n.eq_ignore_ascii_case(name)) {
++                return Ok(RelativeColorChannel::Channel(index as u8));
++            }
++        },
++        ValueData::Integer(integer) => return Ok(RelativeColorChannel::Value(*integer as f32)),
++        ValueData::Dimension(dimension) => {
++            match dimension.unit {
++                Unit::Number => return Ok(RelativeColorChannel::Value(dimension.value)),
++                Unit::Percent => return Ok(RelativeColorChannel::Value(dimension.value * reference)),
++                Unit::Degrees => return Ok(RelativeColorChannel::Value(dimension.value)),
++                Unit::Radians => return Ok(RelativeColorChannel::Value(dimension.value.to_degrees())),
++                _ => (),
++            }
++        },
++        _ => (),
+     }
+ 
+-    parse_error(parser, ParseErrorKind::InvalidPropertyValue, format!("Expected a number, a percentage or one of {}", names.join(", ")))
++    let message = format!("Expected a number, a percentage or one of {}, got {}", names.join(", "), value);
++    parse_error_at(parser, location, ParseErrorKind::InvalidPropertyValue, message)
+ }
+ 
+ // Parse the part between the brackets of `rgb(from <color> <channel>{3} [/ <channel>]?)`
+@@ -220,12 +185,12 @@ fn relative_color<'i, 't>(
+     references: [f32; 4],
+ ) -> PropertyFunctionResult<'i> {
+     if parser.try_parse(|parser| parser.expect_ident_matching("from")).is_err() {
+-        return parse_error(parser, ParseErrorKind::InvalidPropertyValue, String::from("Input could not be parsed as color"));
++        return parse_error(parser, ParseErrorKind::InvalidPropertyValue, String::from("The arguments are neither those of a color nor start with from"));
+     }
+ 
+-    let color = match parse_value_component(parser, definitions)?.as_slice() {
+-        [Value { data: ValueData::Color(color) }] => color.clone(),
+-        _ => return parse_error(parser, ParseErrorKind::InvalidPropertyValue, String::from("Expected a color after from")),
++    let (value, location) = parse_single_value(parser, definitions)?;
++    let ValueData::Color(color) = value.data else {
++        return parse_error_at(parser, location, ParseErrorKind::InvalidPropertyValue, format!("Expected a color after from, got {}", value));
+     };
+ 
+     let mut channels = [RelativeColorChannel::Channel(0), RelativeColorChannel::Channel(1), RelativeColorChannel::Channel(2), RelativeColorChannel::Channel(3)];
+@@ -236,7 +201,7 @@ fn relative_color<'i, 't>(
+         channels[3] = relative_channel(parser, definitions, &names, references[3])?;
+     }
+ 
+-    Ok(vec![Value::from(Color::modified(&color, ColorOperation::relative(space, channels)))])
++    Ok(single_value(Color::modified(&color, ColorOperation::relative(space, channels))))
+ }
+ 
+ fn relative_rgb<'i, 't>(
+@@ -252,41 +217,3 @@ fn relative_hsl<'i, 't>(
+ ) -> PropertyFunctionResult<'i> {
+     relative_color(parser, definitions, RelativeColorSpace::Hsl, ["h", "s", "l", "alpha"], [360.0, 100.0, 100.0, 1.0])
+ }
+-
+-// Parse the comma separated arguments of a function that is passed on as is.
+-fn function_value<'i, 't>(
+-    name: &str,
+-    parser: &mut cssparser::Parser<'i, 't>,
+-    definitions: &PropertyDefinitions,
+-) -> PropertyFunctionResult<'i> {
+-    let arguments = parser.parse_comma_separated(|parser| {
+-        let mut values = parse_value_component(parser, definitions)?;
+-        while !parser.is_exhausted() {
+-            values.extend(parse_value_component(parser, definitions)?);
+-        }
+-        Ok(values)
+-    })?;
+-
+-    Ok(vec![Value::from(Function { name: name.to_string(), arguments })])
+-}
+-
+-fn linear_gradient<'i, 't>(
+-    parser: &mut cssparser::Parser<'i, 't>,
+-    definitions: &PropertyDefinitions,
+-) -> PropertyFunctionResult<'i> {
+-    function_value("linear-gradient", parser, definitions)
+-}
+-
+-fn radial_gradient<'i, 't>(
+-    parser: &mut cssparser::Parser<'i, 't>,
+-    definitions: &PropertyDefinitions,
+-) -> PropertyFunctionResult<'i> {
+-    function_value("radial-gradient", parser, definitions)
+-}
+-
+-fn cubic_bezier<'i, 't>(
+-    parser: &mut cssparser::Parser<'i, 't>,
+-    definitions: &PropertyDefinitions,
+-) -> PropertyFunctionResult<'i> {
+-    function_value("cubic-bezier", parser, definitions)
+-}
+diff --git a/rust/src/details/property/syntax.rs b/rust/src/details/property/syntax.rs
+index 45c86e7eea282bc201d9504ab3650989a0339a99..99b28cb61e2ab091efe2c37068324d4b0de02596 100644
+--- a/rust/src/details/property/syntax.rs
++++ b/rust/src/details/property/syntax.rs
+@@ -1,60 +1,14 @@
+ // SPDX-License-Identifier: LGPL-2.1-only OR LGPL-3.0-only OR LicenseRef-KDE-Accepted-LGPL
+ // SPDX-FileCopyrightText: 2025 Arjen Hiemstra <ahiemstra@heimr.nl>
++// SPDX-FileCopyrightText: 2026 Niccolò Venerandi <niccolo@venerandi.com>
+ 
+-use nom::{
+-    IResult,
+-    Parser,
+-    branch::alt,
+-    bytes::complete::tag,
+-    combinator::recognize,
+-    character::complete::{char, satisfy, space0, digit1},
+-    error::ErrorKind,
+-    multi::{many0_count, many1},
+-    sequence::{delimited, pair, preceded, terminated, separated_pair},
+-};
++use std::cell::RefCell;
++use std::sync::LazyLock;
+ 
+ use crate::details::{ParseError, ParseErrorKind, SourceLocation};
+-use super::value::ParseValuesResult;
++use crate::value::{Dimension, Unit, Value, ValueData};
+ 
+-use crate::value::{Value, ValueData};
+-
+-struct SyntaxParseError<I>(I, String);
+-
+-impl<I> std::fmt::Debug for SyntaxParseError<I> {
+-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+-        f.debug_struct("SyntaxParseError")
+-         .field("message", &self.1)
+-         .finish()
+-    }
+-}
+-
+-impl<I> nom::error::ParseError<I> for SyntaxParseError<I> {
+-    fn from_error_kind(input: I, kind: ErrorKind) -> Self {
+-        match kind {
+-            ErrorKind::Tag => SyntaxParseError(input, String::from("Input did not match a tag")),
+-            _ => SyntaxParseError(input, String::from(kind.description()))
+-        }
+-    }
+-
+-    fn append(input: I, kind: ErrorKind, _other: Self) -> Self {
+-        match kind {
+-            ErrorKind::Alt => SyntaxParseError(input, String::from("Input matched none of the alternatives")),
+-            _ => SyntaxParseError(input, String::from("Multiple errors"))
+-        }
+-    }
+-}
+-
+-type SyntaxParseResult<I, O> = IResult<I, O, SyntaxParseError<I>>;
+-
+-fn make_error<I, O>(input: I, message: String) -> SyntaxParseResult<I, O> {
+-    Err(nom::Err::Error(SyntaxParseError(input, message)))
+-}
+-
+-fn make_failure<I, O>(input: I, message: String) -> SyntaxParseResult<I, O> {
+-    Err(nom::Err::Failure(SyntaxParseError(input, message)))
+-}
+-
+-#[derive(Debug, PartialEq, Clone)]
++#[derive(Debug, PartialEq, Clone, Copy)]
+ pub enum DataType {
+     Length,
+     Number,
+@@ -64,612 +18,632 @@ pub enum DataType {
+     Color,
+     Url,
+     Image,
++    Gradient,
++    Position,
+     Integer,
++    Zero,
+     Angle,
+     Time,
+-    Resolution,
+-    TransformFunction,
+     CustomIdent,
+ }
+ 
+-impl std::fmt::Display for DataType {
+-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
++impl DataType {
++    const ALL: [(&'static str, DataType); 15] = [
++        ("length", DataType::Length),
++        ("number", DataType::Number),
++        ("percentage", DataType::Percentage),
++        ("length-percentage", DataType::LengthPercentage),
++        ("string", DataType::String),
++        ("color", DataType::Color),
++        ("url", DataType::Url),
++        ("image", DataType::Image),
++        ("gradient", DataType::Gradient),
++        ("position", DataType::Position),
++        ("integer", DataType::Integer),
++        ("zero", DataType::Zero),
++        ("angle", DataType::Angle),
++        ("time", DataType::Time),
++        ("custom-ident", DataType::CustomIdent),
++    ];
++
++    fn from_name(name: &str) -> Option<DataType> {
++        Self::ALL.iter().find(|entry| entry.0 == name).map(|entry| entry.1)
++    }
++
++    fn name(&self) -> &'static str {
++        Self::ALL.iter().find(|entry| entry.1 == *self).unwrap().0
++    }
++
++    fn is_numeric(&self) -> bool {
++        matches!(self, Self::Length | Self::Number | Self::Percentage | Self::LengthPercentage | Self::Integer | Self::Angle | Self::Time)
++    }
++
++    /// The syntax of data types that consist of other ones.
++    fn definition(&self) -> Option<&'static Syntax> {
++        static IMAGE: LazyLock<Syntax> = LazyLock::new(|| built_in("<url> | <gradient>"));
++        static POSITION: LazyLock<Syntax> = LazyLock::new(|| {
++            built_in(
++                "((left | right) <length-percentage> && (top | bottom) <length-percentage>)
++                | ((left | center | right | <length-percentage>) (top | center | bottom | <length-percentage>))
++                | ((left | center | right) || (top | center | bottom)) | <length-percentage>",
++            )
++        });
++        // Hints between two colors and the interpolation method are missing.
++        static GRADIENT: LazyLock<Syntax> = LazyLock::new(|| {
++            built_in(
++                "linear-gradient(((<angle> | <zero> | to ((left | right) || (top | bottom))) ,)? (<color> && <length-percentage>{0,2})#{2,})
++                | radial-gradient((
++                    (((circle || <length [0,∞]>)
++                    | (ellipse || <length-percentage [0,∞]>{2})
++                    | ((circle | ellipse) || (closest-side | closest-corner | farthest-side | farthest-corner)))
++                    (at <position>)?
++                    | at <position>) ,)?
++                    (<color> && <length-percentage>{0,2})#{2,})",
++            )
++        });
++
+         match self {
+-            Self::Length => write!(f, "length"),
+-            Self::Number => write!(f, "number"),
+-            Self::Percentage => write!(f, "percentage"),
+-            Self::LengthPercentage => write!(f, "length-percentage"),
+-            Self::String => write!(f, "string"),
+-            Self::Color => write!(f, "color"),
+-            Self::Url => write!(f, "url"),
+-            Self::Image => write!(f, "image"),
+-            Self::Integer => write!(f, "integer"),
+-            Self::Angle => write!(f, "angle"),
+-            Self::Time => write!(f, "time"),
+-            Self::Resolution => write!(f, "resolution"),
+-            Self::TransformFunction => write!(f, "transform-function"),
+-            Self::CustomIdent => write!(f, "custom-ident"),
++            Self::Image => Some(&IMAGE),
++            Self::Position => Some(&POSITION),
++            Self::Gradient => Some(&GRADIENT),
++            _ => None,
++        }
++    }
++
++    fn accepts(&self, value: &Value) -> bool {
++        // As in CSS, zero needs no unit if it is a length, but it does for everything else.
++        let is_zero = match &value.data {
++            ValueData::Integer(integer) => *integer == 0,
++            ValueData::Dimension(dimension) => dimension.is_number() && dimension.value == 0.0,
++            _ => false,
++        };
++        let dimension = |check: fn(&Dimension) -> bool| matches!(&value.data, ValueData::Dimension(dimension) if check(dimension));
++
++        match self {
++            Self::Length => is_zero || dimension(Dimension::is_length),
++            Self::Number => matches!(value.data, ValueData::Integer(_)) || dimension(Dimension::is_number),
++            Self::Percentage => dimension(Dimension::is_percent),
++            Self::LengthPercentage => is_zero || dimension(Dimension::is_length) || dimension(Dimension::is_percent),
++            Self::Integer => matches!(value.data, ValueData::Integer(_)),
++            Self::Zero => is_zero,
++            Self::Angle => dimension(Dimension::is_angle),
++            Self::Time => dimension(Dimension::is_time),
++            // There is no difference between a quoted string and an identifier in a value.
++            Self::String | Self::CustomIdent => matches!(value.data, ValueData::String(_)),
++            Self::Color => matches!(value.data, ValueData::Color(_)),
++            Self::Url => matches!(value.data, ValueData::Url(_)),
++            // These are matched through their definition.
++            Self::Image | Self::Gradient | Self::Position => false,
+         }
+     }
+ }
+ 
++/// The values a number is allowed to have, in the unit it is written in.
++#[derive(Debug, PartialEq, Clone, Copy)]
++pub struct Range {
++    pub minimum: f32,
++    pub maximum: f32,
++}
++
++impl Range {
++    fn contains(&self, value: &Value) -> bool {
++        let number = match &value.data {
++            ValueData::Integer(integer) => *integer as f32,
++            ValueData::Dimension(dimension) if dimension.unit == Unit::Percent => dimension.value * 100.0,
++            ValueData::Dimension(dimension) => dimension.value,
++            _ => return false,
++        };
++        number >= self.minimum && number <= self.maximum
++    }
++}
++
++impl std::fmt::Display for Range {
++    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
++        let bound = |value: f32| if value.is_infinite() { String::from(if value < 0.0 { "-∞" } else { "∞" }) } else { value.to_string() };
++        write!(f, "[{},{}]", bound(self.minimum), bound(self.maximum))
++    }
++}
++
+ #[derive(Debug, PartialEq, Clone)]
+-pub enum SyntaxComponent {
+-    DataType(DataType),
++pub enum Syntax {
++    /// `<name>` or `<name [minimum,maximum]>`
++    DataType(DataType, Option<Range>),
++    /// `name`
+     Keyword(String),
+-    SpaceSeparatedList(DataType),
+-    CommaSeparatedList(DataType),
+-    Repeat{data_type: DataType, minimum: usize, maximum: usize},
++    /// `name(...)`
++    Function(String, Box<Syntax>),
++    /// `,`
+     Comma,
+-}
+-
+-impl std::fmt::Display for SyntaxComponent {
+-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+-        match self {
+-            Self::DataType(data_type) => write!(f, "<{}>", data_type),
+-            Self::Keyword(keyword) => write!(f, "{}", keyword),
+-            Self::SpaceSeparatedList(data_type) => write!(f, "<{}>+", data_type),
+-            Self::CommaSeparatedList(data_type) => write!(f, "<{}>#", data_type),
+-            Self::Repeat { data_type, minimum, maximum } => write!(f, "<{}>{{{}, {}}}", data_type, minimum, maximum),
+-            Self::Comma => write!(f, ",")
+-        }
+-    }
+-}
+-
+-#[derive(Debug, PartialEq, Clone)]
+-pub enum SyntaxGroup {
+-    Component(SyntaxComponent),
+-    Expression(Vec<SyntaxAlternatives>),
+-}
+-
+-impl std::fmt::Display for SyntaxGroup {
+-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+-        match self {
+-            Self::Component(component) => write!(f, "{}", component),
+-            Self::Expression(expression) => write!(f, "({})", expression_to_string(expression, " ")),
+-        }
+-    }
+-}
+-
+-#[derive(Debug, PartialEq, Clone)]
+-pub enum SyntaxAlternatives {
+-    Component(SyntaxComponent),
+-    Group(SyntaxGroup),
+-    Alternatives(Vec<SyntaxGroup>),
+-}
+-
+-impl std::fmt::Display for SyntaxAlternatives {
+-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+-        match self {
+-            Self::Component(component) => write!(f, "{}", component),
+-            Self::Group(group) => write!(f, "{}", group),
+-            Self::Alternatives(alternatives) => write!(f, "{}", expression_to_string(alternatives, " | ")),
+-        }
+-    }
++    /// `a b`, all of them in this order.
++    Sequence(Vec<Syntax>),
++    /// `a && b`, all of them in any order.
++    All(Vec<Syntax>),
++    /// `a || b`, at least one of them, in any order.
++    Any(Vec<Syntax>),
++    /// `a | b`, exactly one of them.
++    Alternatives(Vec<Syntax>),
++    /// `a?`, `a*`, `a+`, `a{2,4}`, or `a#` and `a#{2,4}` with commas in between.
++    Repeat { syntax: Box<Syntax>, minimum: usize, maximum: usize, comma_separated: bool },
+ }
+ 
+ #[derive(Debug, Default, PartialEq, Clone)]
+ pub enum ParsedPropertySyntax {
+     #[default] Empty,
+     Universal,
+-    Expression(Vec<SyntaxAlternatives>),
+-}
+-
+-
+-fn expression_to_string<T>(expression: &[T], separator: &str) -> String
+-    where T: std::fmt::Display {
+-    expression.iter().map(|a| { format!("{}", a)}).collect::<Vec<String>>().join(separator).to_string()
++    Expression(Syntax),
+ }
+ 
+ /*
+- * This implements an extended version of the custom property syntax, according
+- * to the following EBNF:
++ * This parses the value definition syntax of CSS, which is described in
++ * https://drafts.csswg.org/css-values/#value-defs. In addition to that, groups
++ * can also use parentheses instead of square brackets, and a comma always needs
++ * to be there, even if what is next to it is optional and left out.
+  *
+- * custom_ident_start ::= [A-Z] | [a-z] | "_" | (a range of unicode symbols)
+- * custom_ident ::= custom_ident_start | [0-9] | "-"
+- * keyword ::= custom_ident_start custom_ident*
+- * data_type_name ::= "length-percentage" | "length" | (several other support data types)
+- * data_type ::= "<" data_type_name ">"
+- * space_separated_list ::= data_type "+"
+- * comma_separated_list ::= data_type "#"
+- * repeats ::= data_type "{" [0-9]+ "," [0-9]+ "}"
+- * component ::= data_type | keyword | space_separated | comma_separated | repeats
+- * group ::= component | ("(" expression ")")
+- * alternatives ::= group (" | " group)*
+- * expression ::= alternatives (" " alternatives)*
++ * alternatives ::= any ("|" any)*
++ * any ::= all ("||" all)*
++ * all ::= sequence ("&&" sequence)*
++ * sequence ::= (component multiplier*)+
++ * component ::= "<" name range? ">" | name | name "(" alternatives? ")" | "," | "(" alternatives ")" | "[" alternatives "]"
++ * range ::= "[" bound "," bound "]"
++ * multiplier ::= "?" | "*" | "+" | count | "#" count?
++ * count ::= "{" number ("," number?)? "}"
++ *
++ * There can be no whitespace between a component and its multiplier, or between
++ * the name of a function and its parenthesis.
+  */
+-
+-fn custom_ident_start(input: char) -> bool {
+-    match input {
+-        'a'..='z' => true,
+-        'A'..='Z' => true,
+-        '_' => true,
+-        '\u{00B7}' => true,
+-        '\u{00CD}'..='\u{00D7}' => true,
+-        '\u{00D8}'..='\u{00F6}' => true,
+-        '\u{00F8}'..='\u{037D}' => true,
+-        '\u{037F}'..='\u{1FFF}' => true,
+-        '\u{200C}' => true,
+-        '\u{200D}' => true,
+-        '\u{203F}' => true,
+-        '\u{2040}' => true,
+-        '\u{2070}'..='\u{218F}' => true,
+-        '\u{2C00}'..='\u{2FEF}' => true,
+-        '\u{3001}'..='\u{D7FF}' => true,
+-        '\u{F900}'..='\u{FDCF}' => true,
+-        '\u{FDF0}'..='\u{FFFD}' => true,
+-        '\u{10000}'..='\u{10FFFF}' => true,
+-        _ => false,
+-    }
++struct SyntaxParser<'a> {
++    input: &'a str,
++    position: usize,
+ }
+ 
+-fn custom_ident(input: char) -> bool {
+-    if custom_ident_start(input) || input.is_numeric() || input == '-' {
+-        true
+-    } else {
+-        false
++type SyntaxResult<T> = Result<T, String>;
++
++impl<'a> SyntaxParser<'a> {
++    fn remaining(&self) -> &'a str {
++        &self.input[self.position..]
+     }
+-}
+ 
+-fn keyword(input: &str) -> SyntaxParseResult<&str, SyntaxComponent> {
+-    let result = recognize(
+-        pair(
+-            satisfy(custom_ident_start),
+-            many0_count::<&str, SyntaxParseError<&str>, _>(satisfy(custom_ident))
+-        )
+-    ).parse(input);
+-
+-    if let Ok((remain, keyword)) = result {
+-        Ok((remain, SyntaxComponent::Keyword(keyword.to_string())))
+-    } else {
+-        make_error(input, String::from("Input is not a keyword"))
++    fn skip_whitespace(&mut self) {
++        self.position = self.input.len() - self.remaining().trim_start().len();
+     }
+-}
+ 
+-fn data_type_name(input: &str) -> SyntaxParseResult<&str, &str> {
+-    let result = alt((
+-        tag::<&str, &str, SyntaxParseError<_>>("length-percentage"),
+-        tag("length"),
+-        tag("number"),
+-        tag("percentage"),
+-        tag("string"),
+-        tag("color"),
+-        tag("url"),
+-        tag("image"),
+-        tag("integer"),
+-        tag("angle"),
+-        tag("time"),
+-        tag("resolution"),
+-        tag("transform-function"),
+-        tag("custom-ident"),
+-    )).parse(input);
+-
+-    if let Ok((remain, name)) = result {
+-        Ok((remain, name))
+-    } else {
+-        make_error(input, String::from("Input is not a valid data type name"))
+-    }
+-}
+-
+-fn data_type(input: &str) -> SyntaxParseResult<&str, SyntaxComponent> {
+-    let result = delimited(char('<'), data_type_name, char('>')).parse(input);
+-
+-    if let Ok((remain, name)) = result {
+-        let data_type = match name {
+-            "length-percentage" => DataType::LengthPercentage,
+-            "length" => DataType::Length,
+-            "number" => DataType::Number,
+-            "percentage" => DataType::Percentage,
+-            "string" => DataType::String,
+-            "color" => DataType::Color,
+-            "url" => DataType::Url,
+-            "image" => DataType::Image,
+-            "integer" => DataType::Integer,
+-            "angle" => DataType::Angle,
+-            "time" => DataType::Time,
+-            "resolution" => DataType::Resolution,
+-            "transform-function" => DataType::TransformFunction,
+-            "custom-ident" => DataType::CustomIdent,
+-            _ => return make_failure(input, String::from("Invalid data type"))
+-        };
+-        Ok((remain, SyntaxComponent::DataType(data_type)))
+-    } else {
+-        make_error(input, String::from("Input is not a data type"))
+-    }
+-}
+-
+-fn space_separated_list(input: &str) -> SyntaxParseResult<&str, SyntaxComponent> {
+-    let (remain, data_type) = terminated(data_type, char('+')).parse(input)?;
+-    if let SyntaxComponent::DataType(data_type_name) = data_type {
+-        Ok((remain, SyntaxComponent::SpaceSeparatedList(data_type_name)))
+-    } else {
+-        make_error(input, String::from("Input is not a space separated list"))
+-    }
+-}
+-
+-fn comma_separated_list(input: &str) -> SyntaxParseResult<&str, SyntaxComponent> {
+-    let (remain, data_type) = terminated(data_type, char('#')).parse(input)?;
+-    if let SyntaxComponent::DataType(data_type_name) = data_type {
+-        Ok((remain, SyntaxComponent::CommaSeparatedList(data_type_name)))
+-    } else {
+-        make_error(input, String::from("Input is not a comma separated list"))
+-    }
+-}
+-
+-fn repeat(input: &str) -> SyntaxParseResult<&str, SyntaxComponent> {
+-    let result = pair(
+-        data_type,
+-        delimited(
+-            char('{'),
+-            separated_pair(digit1, char(','), digit1),
+-            char('}'),
+-        )
+-    ).parse(input);
+-
+-    if let Ok((remain, (data_type, (minimum, maximum)))) = result {
+-        if let SyntaxComponent::DataType(type_name) = data_type {
+-            let min: usize = minimum.parse().unwrap();
+-            let max: usize = maximum.parse().unwrap();
+-            return Ok((remain, SyntaxComponent::Repeat{data_type: type_name, minimum: min, maximum: max}));
++    fn accept(&mut self, token: &str) -> bool {
++        let found = self.remaining().starts_with(token);
++        if found {
++            self.position += token.len();
+         }
++        found
+     }
+ 
+-    make_error(input, String::from("Input is not a valid repeat pattern"))
+-}
+-
+-fn comma(input: &str) -> SyntaxParseResult<&str, SyntaxComponent> {
+-    char(',').parse(input).map(|r| (r.0, SyntaxComponent::Comma))
+-}
+-
+-fn component(input: &str) -> SyntaxParseResult<&str, SyntaxComponent> {
+-    let result = delimited(
+-        space0,
+-        alt((
+-            repeat,
+-            space_separated_list,
+-            comma_separated_list,
+-            data_type,
+-            keyword,
+-            comma,
+-        )),
+-        space0
+-    ).parse(input);
+-
+-    if let Ok((remain, component)) = result {
+-        Ok((remain, component))
+-    } else {
+-        make_error(input, String::from("Input did not match any syntax component"))
+-    }
+-}
+-
+-fn group(input: &str) -> SyntaxParseResult<&str, SyntaxGroup> {
+-    let expression = delimited(
+-        delimited(space0, char('('), space0),
+-        expression,
+-        delimited(space0, char(')'), space0),
+-    ).parse(input);
+-    if let Ok((remain, result)) = expression {
+-        if let ParsedPropertySyntax::Expression(exp) = result {
+-            return Ok((remain, SyntaxGroup::Expression(exp)));
+-        }
+-    }
+-
+-    let component = component.parse(input);
+-    if let Ok((remain, comp)) = component {
+-        Ok((remain, SyntaxGroup::Component(comp)))
+-    } else {
+-        make_error(input, String::from("Input did not match a group"))
+-    }
+-}
+-
+-fn alternatives(input: &str) -> SyntaxParseResult<&str, SyntaxAlternatives> {
+-    let alternatives = pair(group, many1(preceded(char('|'), group))).parse(input);
+-    if let Ok((remain, result)) = alternatives {
+-        let mut output = Vec::new();
+-        output.push(result.0);
+-        output.extend(result.1);
+-        return Ok((remain, SyntaxAlternatives::Alternatives(output)));
+-    }
+-
+-    let group = group.parse(input);
+-    if let Ok((remain, group_data)) = group {
+-        if let SyntaxGroup::Component(comp) = group_data {
+-            Ok((remain, SyntaxAlternatives::Component(comp)))
++    fn error<T>(&self, expected: &str) -> SyntaxResult<T> {
++        let remaining = self.remaining().trim();
++        if remaining.is_empty() {
++            Err(format!("Expected {} at the end of \"{}\"", expected, self.input))
+         } else {
+-            Ok((remain, SyntaxAlternatives::Group(group_data)))
++            Err(format!("Expected {} before \"{}\"", expected, remaining))
+         }
+-    } else {
+-        make_error(input, String::from("Input did not match an alternatives block"))
++    }
++
++    fn expect(&mut self, token: &str) -> SyntaxResult<()> {
++        self.skip_whitespace();
++        if self.accept(token) { Ok(()) } else { self.error(token) }
++    }
++
++    fn take_while(&mut self, check: fn(char) -> bool) -> &'a str {
++        let remaining = self.remaining();
++        let end = remaining.find(|c| !check(c)).unwrap_or(remaining.len());
++        self.position += end;
++        &remaining[..end]
++    }
++
++    fn name(&mut self) -> &'a str {
++        self.take_while(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || !c.is_ascii())
++    }
++
++    fn integer(&mut self) -> SyntaxResult<usize> {
++        self.skip_whitespace();
++        match self.take_while(|c| c.is_ascii_digit()).parse() {
++            Ok(number) => Ok(number),
++            Err(_) => self.error("a number"),
++        }
++    }
++
++    // Parse one or more of `parse` with `operator` in between.
++    fn combination(
++        &mut self,
++        operator: &str,
++        parse: fn(&mut Self) -> SyntaxResult<Syntax>,
++        combine: fn(Vec<Syntax>) -> Syntax,
++    ) -> SyntaxResult<Syntax> {
++        let first = parse(self)?;
++        let mut all = vec![first];
++        loop {
++            // The matcher has a bit for each of the elements that can be in any order.
++            if operator != "|" && all.len() > usize::BITS as usize {
++                return Err(format!("There are too many values with {} in between", operator));
++            }
++            self.skip_whitespace();
++            // A | is not the first half of a ||.
++            if self.remaining().starts_with("||") && operator == "|" || !self.accept(operator) {
++                break;
++            }
++            all.push(parse(self)?);
++        }
++        Ok(if all.len() == 1 { all.remove(0) } else { combine(all) })
++    }
++
++    fn alternatives(&mut self) -> SyntaxResult<Syntax> {
++        self.combination("|", Self::any, Syntax::Alternatives)
++    }
++
++    fn any(&mut self) -> SyntaxResult<Syntax> {
++        self.combination("||", Self::all, Syntax::Any)
++    }
++
++    fn all(&mut self) -> SyntaxResult<Syntax> {
++        self.combination("&&", Self::sequence, Syntax::All)
++    }
++
++    fn sequence(&mut self) -> SyntaxResult<Syntax> {
++        let mut all = Vec::new();
++        loop {
++            self.skip_whitespace();
++            if self.remaining().is_empty() || self.remaining().starts_with(['|', '&', ')', ']']) {
++                break;
++            }
++            let component = self.component()?;
++            all.push(self.multipliers(component)?);
++        }
++        match all.len() {
++            0 => self.error("a value"),
++            1 => Ok(all.remove(0)),
++            _ => Ok(Syntax::Sequence(all)),
++        }
++    }
++
++    fn component(&mut self) -> SyntaxResult<Syntax> {
++        if self.accept("<") {
++            return self.data_type();
++        }
++        if self.accept(",") {
++            return Ok(Syntax::Comma);
++        }
++        for (start, end) in [("(", ")"), ("[", "]")] {
++            if self.accept(start) {
++                let group = self.alternatives()?;
++                self.expect(end)?;
++                return Ok(group);
++            }
++        }
++
++        let name = self.name();
++        if name.is_empty() {
++            return self.error("a value");
++        }
++        if !self.accept("(") {
++            return Ok(Syntax::Keyword(name.to_string()));
++        }
++
++        self.skip_whitespace();
++        let arguments = if self.remaining().starts_with(')') { Syntax::Sequence(Vec::new()) } else { self.alternatives()? };
++        self.expect(")")?;
++        Ok(Syntax::Function(name.to_ascii_lowercase(), Box::new(arguments)))
++    }
++
++    fn data_type(&mut self) -> SyntaxResult<Syntax> {
++        let name = self.name();
++        let Some(data_type) = DataType::from_name(name) else {
++            return Err(format!("<{}> is not a data type that is supported", name));
++        };
++
++        self.skip_whitespace();
++        let mut range = None;
++        if data_type.is_numeric() && self.accept("[") {
++            let minimum = self.bound()?;
++            self.expect(",")?;
++            let maximum = self.bound()?;
++            self.expect("]")?;
++            range = Some(Range { minimum, maximum });
++        }
++        self.expect(">")?;
++        Ok(Syntax::DataType(data_type, range))
++    }
++
++    fn bound(&mut self) -> SyntaxResult<f32> {
++        self.skip_whitespace();
++        let sign = if self.accept("-") { -1.0 } else { 1.0 };
++        if self.accept("∞") {
++            return Ok(sign * f32::INFINITY);
++        }
++        match self.take_while(|c| c.is_ascii_digit() || c == '.').parse::<f32>() {
++            Ok(number) => Ok(sign * number),
++            Err(_) => self.error("a number"),
++        }
++    }
++
++    fn multipliers(&mut self, mut syntax: Syntax) -> SyntaxResult<Syntax> {
++        loop {
++            let comma_separated = self.accept("#");
++            let (minimum, maximum) = if self.remaining().starts_with('{') {
++                self.count()?
++            } else if comma_separated {
++                (1, usize::MAX)
++            } else if self.accept("?") {
++                (0, 1)
++            } else if self.accept("*") {
++                (0, usize::MAX)
++            } else if self.accept("+") {
++                (1, usize::MAX)
++            } else {
++                return Ok(syntax);
++            };
++            syntax = Syntax::Repeat { syntax: Box::new(syntax), minimum, maximum, comma_separated };
++        }
++    }
++
++    fn count(&mut self) -> SyntaxResult<(usize, usize)> {
++        self.expect("{")?;
++        let minimum = self.integer()?;
++        let mut maximum = minimum;
++        self.skip_whitespace();
++        if self.accept(",") {
++            self.skip_whitespace();
++            maximum = if self.remaining().starts_with('}') { usize::MAX } else { self.integer()? };
++        }
++        self.expect("}")?;
++        if maximum < minimum || maximum == 0 {
++            return Err(format!("{{{},{}}} can never match", minimum, maximum));
++        }
++        Ok((minimum, maximum))
+     }
+ }
+ 
+-fn expression(input: &str) ->SyntaxParseResult<&str, ParsedPropertySyntax> {
+-    let result = many1(alternatives).parse(input);
+-
+-    if let Ok((remain, alternatives)) = result {
+-        Ok((remain, ParsedPropertySyntax::Expression(alternatives)))
+-    } else {
+-        make_error(input, String::from("Input did not match an expression"))
+-    }
++fn parse(input: &str) -> SyntaxResult<Syntax> {
++    let mut parser = SyntaxParser { input, position: 0 };
++    let syntax = parser.alternatives()?;
++    if parser.remaining().is_empty() { Ok(syntax) } else { parser.error("the end") }
+ }
+ 
+-fn universal(input: &str) -> SyntaxParseResult<&str, ParsedPropertySyntax> {
+-    let result = delimited(space0::<&str, SyntaxParseError<&str>>, char('*'), space0).parse(input);
++fn built_in(input: &str) -> Syntax {
++    parse(input).unwrap()
++}
+ 
+-    if let Ok((remain, _)) = result {
+-        Ok((remain, ParsedPropertySyntax::Universal))
+-    } else {
+-        make_error(input, String::from("Input did not match the universal syntax"))
+-    }
++/// A syntax that is a part of the parser, so it is known to be valid.
++pub(super) fn built_in_syntax(input: &str) -> ParsedPropertySyntax {
++    ParsedPropertySyntax::Expression(built_in(input))
+ }
+ 
+ pub fn parse_syntax(input: &str, location: SourceLocation) -> Result<ParsedPropertySyntax, ParseError> {
+-    let result = alt((
+-        universal,
+-        expression,
+-    )).parse(input);
++    if input.trim() == "*" {
++        return Ok(ParsedPropertySyntax::Universal);
++    }
+ 
+-    if let Ok((_, syntax)) = result {
+-        Ok(syntax)
+-    } else {
+-        match result.err().unwrap() {
+-            nom::Err::Incomplete(_) => Err(ParseError{ kind: ParseErrorKind::InvalidPropertySyntax, message: String::from("Incomplete input"), location}),
+-            nom::Err::Error(error) | nom::Err::Failure(error) => {
+-                let message = format!("Input {} encountered error: {}", error.0, error.1);
+-                Err(ParseError{ kind: ParseErrorKind::InvalidPropertySyntax, message, location})
+-            }
+-        }
+-    }
+-}
+-
+-struct SyntaxValidateError(String);
+-
+-fn validate_datatype<'a>(datatype: &DataType, values: &'a [Value]) -> Result<&'a [Value], SyntaxValidateError> {
+-    if let Some((value, remain)) = values.split_first() {
+-        match datatype {
+-            DataType::Length => {
+-                if let ValueData::Dimension(dimension) = &value.data {
+-                    if dimension.is_length() {
+-                        return Ok(remain)
+-                    }
+-                }
+-                Err(SyntaxValidateError(format!("Expected Length, got {}", value)))
+-            },
+-            DataType::Number => {
+-                if let ValueData::Dimension(dimension) = &value.data {
+-                    if dimension.is_number() {
+-                        return Ok(remain)
+-                    }
+-                }
+-                Err(SyntaxValidateError(format!("Expected Number, got {}", value)))
+-            },
+-            DataType::Percentage => {
+-                if let ValueData::Dimension(dimension) = &value.data {
+-                    if dimension.is_percent() {
+-                        return Ok(remain)
+-                    }
+-                }
+-                Err(SyntaxValidateError(format!("Expected Percentage, got {}", value)))
+-            },
+-            DataType::LengthPercentage => {
+-                if let ValueData::Dimension(dimension) = &value.data {
+-                    if dimension.is_length() || dimension.is_percent() {
+-                        return Ok(remain)
+-                    }
+-                }
+-                Err(SyntaxValidateError(format!("Expected Length or Percentage, got {}", value)))
+-            },
+-            DataType::String => {
+-                if let ValueData::String(_) = value.data {
+-                    Ok(remain)
+-                } else {
+-                    Err(SyntaxValidateError(format!("Expected String, got {}", value)))
+-                }
+-            },
+-            DataType::Color => {
+-                if let ValueData::Color(_) = value.data {
+-                    Ok(remain)
+-                } else {
+-                    Err(SyntaxValidateError(format!("Expected Color, got {}", value)))
+-                }
+-            },
+-            DataType::Angle => {
+-                if let ValueData::Dimension(dimension) = &value.data {
+-                    if dimension.is_angle() {
+-                        return Ok(remain);
+-                    }
+-                }
+-                Err(SyntaxValidateError(format!("Expected Angle, got {}", value)))
+-            },
+-            DataType::Integer => {
+-                if let ValueData::Integer(_) = &value.data {
+-                    return Ok(remain);
+-                }
+-                Err(SyntaxValidateError(format!("Expected Integer, got {}", value)))
+-            },
+-            DataType::Url => {
+-                if let ValueData::Url(_) = &value.data {
+-                    return Ok(remain);
+-                }
+-                Err(SyntaxValidateError(format!("Expected URL, got {}", value)))
+-            },
+-            DataType::Image => {
+-                match &value.data {
+-                    ValueData::Url(_) => return Ok(remain),
+-                    ValueData::Function(function) if function.is_image() => return Ok(remain),
+-                    _ => (),
+-                }
+-                Err(SyntaxValidateError(format!("Expected Image, got {}", value)))
+-            },
+-            _ => {
+-                Err(SyntaxValidateError(format!("Unhandled data type {:?}", datatype)))
+-            }
+-        }
+-    } else {
+-        Err(SyntaxValidateError(String::from("Expected a datatype")))
+-    }
+-}
+-
+-fn validate_keyword<'a>(keyword: &String, values: &'a [Value]) -> Result<&'a [Value], SyntaxValidateError> {
+-    if let Some((value, remain)) = values.split_first() {
+-        if let ValueData::String(data) = &value.data {
+-            if data == keyword {
+-                Ok(remain)
+-            } else {
+-                Err(SyntaxValidateError(format!("Unexpected keyword {}", data)))
+-            }
+-        } else {
+-            Err(SyntaxValidateError(format!("{:?} is not a keyword", value)))
+-        }
+-    } else {
+-        Err(SyntaxValidateError(String::from("Expected a keyword")))
+-    }
+-}
+-
+-fn validate_list<'a>(datatype: &DataType, values: &'a [Value], minimum: usize, maximum: usize) -> Result<&'a [Value], SyntaxValidateError> {
+-    let mut count = 0;
+-    let mut remain = values;
+-    while !remain.is_empty() {
+-        let result = validate_datatype(datatype, remain);
+-        if let Ok(validate_remain) = result {
+-            count += 1;
+-            remain = validate_remain;
+-
+-            if count == maximum {
+-                break
+-            }
+-        } else {
+-            return result;
+-        }
+-    }
+-
+-    if count < minimum {
+-        Err(SyntaxValidateError(format!("Expected at least {} values of type {:?}", minimum, datatype)))
+-    } else if count > maximum {
+-        Err(SyntaxValidateError(format!("Expected at most {} values of type {:?}", maximum, datatype)))
+-    } else {
+-        Ok(remain)
++    match parse(input) {
++        Ok(syntax) => Ok(ParsedPropertySyntax::Expression(syntax)),
++        Err(message) => Err(ParseError { kind: ParseErrorKind::InvalidPropertySyntax, message, location }),
+     }
+ }
+ 
++/// The reason why values do not match a syntax.
+ #[derive(Debug, PartialEq)]
+-enum ListType {
+-    NotAList,
+-    SpaceSeparated,
+-    CommaSeparated,
++pub(super) struct Mismatch {
++    /// The index of the value that is wrong, counting commas as values. It is
++    /// the number of values if there are too few.
++    pub index: usize,
++    pub message: String,
+ }
+ 
+-fn validate_component<'a>(component: &SyntaxComponent, values: &'a [Value], list_type: &ListType) -> Result<&'a [Value], SyntaxValidateError> {
+-    match component {
+-        SyntaxComponent::DataType(datatype) => validate_datatype(datatype, values),
+-        SyntaxComponent::Keyword(keyword) => validate_keyword(keyword, values),
+-        SyntaxComponent::Comma => Ok(values),
+-        SyntaxComponent::SpaceSeparatedList(datatype) => {
+-            if list_type == &ListType::CommaSeparated {
+-                return Err(SyntaxValidateError(format!("Expected space separated list, got comma separated")))
+-            }
++enum Token<'a> {
++    Value(&'a Value),
++    Comma,
++}
+ 
+-            validate_list(datatype, values, 0, usize::max_value())
+-        },
+-        SyntaxComponent::CommaSeparatedList(datatype) => {
+-            if list_type == &ListType::SpaceSeparated {
+-                return Err(SyntaxValidateError(format!("Expected comma separated list, got space separated")))
+-            }
++#[derive(Default)]
++struct Failure {
++    index: usize,
++    expected: Vec<String>,
++    // What is wrong inside of a function.
++    nested: Option<String>,
++}
+ 
+-            validate_list(datatype, values, 0, usize::max_value())
+-        },
+-        SyntaxComponent::Repeat { data_type, minimum, maximum } => {
+-            if list_type == &ListType::CommaSeparated {
+-                return Err(SyntaxValidateError(format!("Expected space separated list, got comma separated")))
++type Next<'a> = &'a mut dyn FnMut(usize) -> bool;
++
++/*
++ * Tries to match values with a syntax. All functions return whether there is a
++ * way to match the values from an index on, with whatever comes afterwards in
++ * the syntax being matched by `next`. So if something that comes later does not
++ * match, the other possibilities are tried as well.
++ */
++struct Matcher<'a> {
++    tokens: Vec<Token<'a>>,
++    // The failure at the last value that something got to. This is only set if
++    // it is needed, because it is slow.
++    failure: Option<RefCell<Failure>>,
++}
++
++impl<'a> Matcher<'a> {
++    fn new(items: &'a [Vec<Value>], explain: bool) -> Self {
++        let mut tokens = Vec::with_capacity(items.iter().map(|item| item.len() + 1).sum());
++        for (index, item) in items.iter().enumerate() {
++            if index > 0 {
++                tokens.push(Token::Comma);
+             }
+-            validate_list(data_type, values, *minimum, *maximum)
+-        },
++            tokens.extend(item.iter().map(Token::Value));
++        }
++        Matcher { tokens, failure: explain.then(RefCell::default) }
+     }
+-}
+ 
+-fn validate_group<'a>(group: &SyntaxGroup, values: &'a [Value], list_type: &ListType) -> Result<&'a [Value], SyntaxValidateError> {
+-    match group {
+-        SyntaxGroup::Component(component) => validate_component(component, values, list_type),
+-        SyntaxGroup::Expression(expression) => validate_expression(expression, values, list_type),
++    fn matches_all(&self, syntax: &Syntax) -> bool {
++        self.matches(syntax, 0, &mut |index| index == self.tokens.len() || self.fail(index, || None))
+     }
+-}
+ 
+-fn validate_alternatives<'a>(alternatives: &SyntaxAlternatives, values: &'a [Value], list_type: &ListType) -> Result<&'a [Value], SyntaxValidateError> {
+-    match alternatives {
+-        SyntaxAlternatives::Component(component) => validate_component(component, values, list_type),
+-        SyntaxAlternatives::Group(group) => validate_group(group, values, list_type),
+-        SyntaxAlternatives::Alternatives(alternatives) => {
+-            for group in alternatives {
+-                if let Ok(remain) = validate_group(group, values, list_type) {
+-                    return Ok(remain);
++    fn matches(&self, syntax: &Syntax, index: usize, next: Next) -> bool {
++        match syntax {
++            Syntax::DataType(data_type, range) => {
++                if let Some(definition) = data_type.definition() {
++                    return self.matches(definition, index, next);
++                }
++                match self.tokens.get(index) {
++                    Some(Token::Value(value)) if data_type.accepts(value) && range.map_or(true, |range| range.contains(value)) => next(index + 1),
++                    _ => self.fail(index, || {
++                        let range = range.map(|range| format!(" {}", range)).unwrap_or_default();
++                        Some(format!("<{}{}>", data_type.name(), range))
++                    }),
+                 }
+             }
+-            Err(SyntaxValidateError(format!("None of the alternatives matched")))
++            Syntax::Keyword(keyword) => match self.tokens.get(index) {
++                Some(Token::Value(Value { data: ValueData::String(string) })) if string.eq_ignore_ascii_case(keyword) => next(index + 1),
++                _ => self.fail(index, || Some(keyword.clone())),
++            },
++            Syntax::Function(name, arguments) => match self.tokens.get(index) {
++                Some(Token::Value(Value { data: ValueData::Function(function) })) if function.name == *name => {
++                    let matcher = Matcher::new(&function.arguments, self.failure.is_some());
++                    if matcher.matches_all(arguments) {
++                        next(index + 1)
++                    } else {
++                        self.fail_nested(index, || format!("{} in {}()", matcher.message(), name))
++                    }
++                }
++                _ => self.fail(index, || Some(format!("{}()", name))),
++            },
++            Syntax::Comma => match self.tokens.get(index) {
++                Some(Token::Comma) => next(index + 1),
++                _ => self.fail(index, || Some(String::from("a comma"))),
++            },
++            Syntax::Sequence(all) => self.sequence(all, index, next),
++            Syntax::All(all) => self.any_order(all, true, 0, index, next),
++            Syntax::Any(all) => self.any_order(all, false, 0, index, next),
++            Syntax::Alternatives(all) => all.iter().any(|syntax| self.matches(syntax, index, next)),
++            Syntax::Repeat { .. } => self.repeat(syntax, 0, index, &RefCell::default(), next),
++        }
++    }
++
++    fn sequence(&self, all: &[Syntax], index: usize, next: Next) -> bool {
++        match all.split_first() {
++            Some((first, remaining)) => self.matches(first, index, &mut |index| self.sequence(remaining, index, next)),
++            None => next(index),
++        }
++    }
++
++    // `used` has a bit for each element of `all` that was matched already.
++    fn any_order(&self, all: &[Syntax], needs_all: bool, used: usize, index: usize, next: Next) -> bool {
++        let is_complete = if needs_all { used.count_ones() as usize == all.len() } else { used != 0 };
++        let matches_more = all
++            .iter()
++            .enumerate()
++            .filter(|(i, _)| used & (1 << i) == 0)
++            .any(|(i, syntax)| self.matches(syntax, index, &mut |index| self.any_order(all, needs_all, used | (1 << i), index, next)));
++        matches_more || (is_complete && next(index))
++    }
++
++    // `failed` has the count and index of everything that is known not to work,
++    // as there can be several ways to get there.
++    fn repeat(&self, repeat: &Syntax, count: usize, index: usize, failed: &RefCell<Vec<(usize, usize)>>, next: Next) -> bool {
++        let Syntax::Repeat { syntax, minimum, maximum, comma_separated } = repeat else {
++            return false;
++        };
++        if failed.borrow().contains(&(count, index)) {
++            return false;
++        }
++
++        if count < *maximum {
++            let mut matches_from = |start: usize| {
++                self.matches(syntax, start, &mut |end| {
++                    if end == start {
++                        // This matches nothing, which can be repeated as often as necessary.
++                        count < *minimum && next(end)
++                    } else {
++                        self.repeat(repeat, count + 1, end, failed, next)
++                    }
++                })
++            };
++            let matched = if count > 0 && *comma_separated {
++                self.matches(&Syntax::Comma, index, &mut matches_from)
++            } else {
++                matches_from(index)
++            };
++            if matched {
++                return true;
++            }
++        }
++
++        if count >= *minimum && next(index) {
++            return true;
++        }
++
++        failed.borrow_mut().push((count, index));
++        false
++    }
++
++    // Always returns false, so it can be used as a result.
++    fn fail(&self, index: usize, expected: impl FnOnce() -> Option<String>) -> bool {
++        if let Some(mut failure) = self.failure_at(index) {
++            if let Some(expected) = expected() {
++                if !failure.expected.contains(&expected) {
++                    failure.expected.push(expected);
++                }
++            }
++        }
++        false
++    }
++
++    fn fail_nested(&self, index: usize, message: impl FnOnce() -> String) -> bool {
++        if let Some(mut failure) = self.failure_at(index) {
++            failure.nested = Some(message());
++        }
++        false
++    }
++
++    fn failure_at(&self, index: usize) -> Option<std::cell::RefMut<'_, Failure>> {
++        let mut failure = self.failure.as_ref()?.borrow_mut();
++        if index < failure.index {
++            return None;
++        }
++        if index > failure.index {
++            *failure = Failure { index, ..Failure::default() };
++        }
++        Some(failure)
++    }
++
++    fn message(&self) -> String {
++        let Some(failure) = &self.failure else {
++            return String::new();
++        };
++
++        let failure = failure.borrow();
++        if let Some(nested) = &failure.nested {
++            return nested.clone();
++        }
++
++        let expected = match failure.expected.split_last() {
++            Some((last, [])) => last.clone(),
++            Some((last, others)) => format!("{} or {}", others.join(", "), last),
++            None => String::new(),
++        };
++        let found = match self.tokens.get(failure.index) {
++            Some(Token::Value(value)) => format!("{}", value),
++            Some(Token::Comma) => String::from("comma"),
++            None => return format!("Unexpected end, expected {}", expected),
++        };
++        if expected.is_empty() {
++            format!("Unexpected {}", found)
++        } else {
++            format!("Expected {}, got {}", expected, found)
+         }
+     }
+ }
+ 
+-fn validate_expression<'a>(expression: &[SyntaxAlternatives], values: &'a [Value], list_type: &ListType) -> Result<&'a [Value], SyntaxValidateError> {
+-    let mut remaining_values = values;
+-    let mut remaining_expression = expression;
+-
+-    while !remaining_values.is_empty() && !remaining_expression.is_empty() {
+-        let alternative: &SyntaxAlternatives;
+-
+-        if let Some((alt, remain)) = remaining_expression.split_first() {
+-            alternative = alt;
+-            remaining_expression = remain;
+-        } else {
+-            break;
+-        }
+-
+-        let result = validate_alternatives(alternative, remaining_values, list_type);
+-        if let Ok(remain) = result {
+-            remaining_values = remain;
+-        } else {
+-            return result;
+-        }
+-    }
+-
+-    if remaining_expression.is_empty() {
+-        Ok(remaining_values)
+-    } else {
+-        Err(SyntaxValidateError(format!("Unexpected end of input, expected: {}", expression_to_string(remaining_expression, " "))))
+-    }
+-}
+-
+-pub(super) fn validate_syntax(syntax: &ParsedPropertySyntax, values_result: &ParseValuesResult, location: SourceLocation) -> Result<(), ParseError> {
+-    let expression = match syntax {
+-        ParsedPropertySyntax::Empty | ParsedPropertySyntax::Universal => return Ok(()),
+-        ParsedPropertySyntax::Expression(expression) => expression,
++pub(super) fn validate_syntax(syntax: &ParsedPropertySyntax, items: &[Vec<Value>]) -> Result<(), Mismatch> {
++    let ParsedPropertySyntax::Expression(syntax) = syntax else {
++        return Ok(());
+     };
+ 
+-    let values: &[Value];
+-    let list_type: ListType;
+-    match values_result {
+-        ParseValuesResult::Single(v) => {
+-            values = v;
+-            list_type = ListType::NotAList;
+-        },
+-        ParseValuesResult::SpaceSeparated(v) => {
+-            values = v;
+-            list_type = ListType::SpaceSeparated;
+-        },
+-        ParseValuesResult::CommaSeparated(v) => {
+-            values = v;
+-            list_type = ListType::CommaSeparated;
+-        }
++    if Matcher::new(items, false).matches_all(syntax) {
++        return Ok(());
+     }
+ 
+-    let result = validate_expression(expression, values, &list_type);
+-    if let Ok(remain) = result {
+-        if remain.is_empty() {
+-            Ok(())
+-        } else {
+-            Err(ParseError{ kind: ParseErrorKind::PropertyValueDoesNotMatchSyntax, message: format!("Received too many values, remaining: {:?}", remain), location})
+-        }
+-    } else {
+-        let error = result.unwrap_err();
+-        Err(ParseError { kind: ParseErrorKind::PropertyValueDoesNotMatchSyntax, message: error.0, location })
+-    }
++    let matcher = Matcher::new(items, true);
++    matcher.matches_all(syntax);
++    let index = matcher.failure.as_ref().map_or(0, |failure| failure.borrow().index);
++    Err(Mismatch { index, message: matcher.message() })
+ }
+diff --git a/rust/src/details/property/value.rs b/rust/src/details/property/value.rs
+index 6d60a5e6b638d0325525ed0d03fbd1618232edea..3e2e39d70de99fe02ddfd71eafe86bd5c872008b 100644
+--- a/rust/src/details/property/value.rs
++++ b/rust/src/details/property/value.rs
+@@ -1,197 +1,200 @@
+ // SPDX-License-Identifier: LGPL-2.1-only OR LGPL-3.0-only OR LicenseRef-KDE-Accepted-LGPL
+ // SPDX-FileCopyrightText: 2025 Arjen Hiemstra <ahiemstra@heimr.nl>
++// SPDX-FileCopyrightText: 2026 Niccolò Venerandi <niccolo@venerandi.com>
++
++use cssparser::{ToCss, Token};
+ 
+-use super::syntax::*;
+ use super::function::*;
++use super::syntax::*;
+ 
++use crate::details::{parse_error_at, ParseError, ParseErrorKind};
+ use crate::property::PropertyDefinitions;
+-use crate::details::unwrap_parse_error;
+-use crate::details::SourceLocation;
+-use crate::details::{parse_error, ParseError, ParseErrorKind};
+-use crate::value::{Color, Dimension, Value, Unit};
++use crate::value::{Color, Dimension, Function, Unit, Value, ValueList};
+ 
+-#[derive(Debug, PartialEq)]
+-pub(super) enum ParseValuesResult {
+-    Single(Vec<Value>),
+-    SpaceSeparated(Vec<Value>),
+-    CommaSeparated(Vec<Value>),
++/// Values with the place where each of them was found.
++#[derive(Default)]
++struct ParsedValues {
++    items: ValueList,
++    // This includes the commas, so it has the same indices as Mismatch.
++    locations: Vec<cssparser::SourceLocation>,
+ }
+ 
+-impl Into<Vec<Value>> for ParseValuesResult {
+-    fn into(self) -> Vec<Value> {
+-        match self {
+-            Self::Single(values) => values,
+-            Self::SpaceSeparated(values) => values,
+-            Self::CommaSeparated(values) => values,
++impl ParsedValues {
++    // The item that the next value belongs to.
++    fn current_item(&mut self) -> &mut Vec<Value> {
++        if self.items.is_empty() {
++            self.items.push(Vec::new());
+         }
++        self.items.last_mut().unwrap()
+     }
+-}
+ 
+-type ParseValueComponentResult<'i> = Result<Value, cssparser::ParseError<'i, ParseError>>;
++    fn add_value(&mut self, value: Value, location: cssparser::SourceLocation) {
++        self.current_item().push(value);
++        self.locations.push(location);
++    }
+ 
+-fn parse_dimension<'i, 't>(parser: &mut cssparser::Parser<'i, 't>) -> ParseValueComponentResult<'i> {
+-    let token = parser.next()?.clone();
+-    match token {
+-        cssparser::Token::Dimension{has_sign: _, value, int_value: _, unit: unit_string} => {
+-            let unit = Unit::parse(unit_string.to_string().as_str());
+-            match unit {
+-                Unit::Unknown | Unit::Unsupported => {
+-                    return parse_error(parser, ParseErrorKind::InvalidPropertyValue, format!("Invalid unit for dimension: {}", unit_string));
+-                }
+-                _ => {
+-                    return Ok(Value::from(Dimension{value, unit}));
+-                }
++    fn add_comma(&mut self, location: cssparser::SourceLocation) {
++        self.current_item();
++        self.items.push(Vec::new());
++        self.locations.push(location);
++    }
++
++    // Add values as if they were written at this place, commas included.
++    fn add_list(&mut self, list: ValueList, location: cssparser::SourceLocation) {
++        for (index, item) in list.into_iter().enumerate() {
++            if index > 0 {
++                self.add_comma(location);
+             }
+-        },
+-        cssparser::Token::Percentage { has_sign: _, unit_value, int_value: _ } => {
+-            return Ok(Value::from(Dimension{value: unit_value, unit: Unit::Percent}))
+-        },
+-        _ => parse_error(parser, ParseErrorKind::InvalidPropertyValue, String::from("Expected a dimension"))
+-    }
+-}
+-
+-fn parse_color<'i, 't>(parser: &mut cssparser::Parser<'i, 't>) -> ParseValueComponentResult<'i> {
+-    let color_result = cssparser_color::Color::parse(parser);
+-
+-    if let Ok(color) = color_result {
+-        match color {
+-            cssparser_color::Color::Rgba(rgba) => return Ok(Value::from(Color::from((rgba.red, rgba.green, rgba.blue, rgba.alpha)))),
+-            // The conversion functions expect a hue from 0 to 1, instead of degrees.
+-            cssparser_color::Color::Hsl(hsl) => {
+-                let rgb = cssparser_color::hsl_to_rgb(hsl.hue.unwrap_or(0.0) / 360.0, hsl.saturation.unwrap_or(0.0), hsl.lightness.unwrap_or(0.0));
+-                return Ok(Value::from(Color::from((rgb.0, rgb.1, rgb.2, hsl.alpha.unwrap_or(1.0)))))
++            for value in item {
++                self.add_value(value, location);
+             }
+-            cssparser_color::Color::Hwb(hwb) => {
+-                let rgb = cssparser_color::hwb_to_rgb(hwb.hue.unwrap_or(0.0) / 360.0, hwb.whiteness.unwrap_or(0.0), hwb.blackness.unwrap_or(0.0));
+-                return Ok(Value::from(Color::from((rgb.0, rgb.1, rgb.2, hwb.alpha.unwrap_or(1.0)))))
+-            }
+-            _ => (),
+-        }
+-    }
+-
+-    parse_error(parser, ParseErrorKind::InvalidPropertyValue, format!("Input could not be parsed as color"))
+-}
+-
+-fn parse_number<'i, 't>(parser: &mut cssparser::Parser<'i, 't>) -> ParseValueComponentResult<'i> {
+-    let number = parser.expect_number()?;
+-    Ok(Value::from(number))
+-}
+-
+-fn parse_integer<'i, 't>(parser: &mut cssparser::Parser<'i, 't>) -> ParseValueComponentResult<'i> {
+-    let integer = parser.expect_integer()?;
+-    Ok(Value::from(integer))
+-}
+-
+-fn parse_string<'i, 't>(parser: &mut cssparser::Parser<'i, 't>) -> ParseValueComponentResult<'i> {
+-    let token = parser.next()?.clone();
+-    match token {
+-        cssparser::Token::Ident(value) => {
+-            return Ok(Value::from(value.as_ref()))
+-        },
+-        cssparser::Token::QuotedString(value) => {
+-            return Ok(Value::from(value.as_ref()))
+-        }
+-        _ => {
+-            parse_error(parser, ParseErrorKind::InvalidPropertyValue, format!("Unexpected token {:?}", token))
+         }
+     }
+ }
+ 
+-fn parse_url<'i, 't>(parser: &mut cssparser::Parser<'i, 't>) -> ParseValueComponentResult<'i> {
+-    let url = parser.expect_url()?;
+-    return Ok(Value::new_url(url.as_ref()));
++fn parse_dimension(value: f32, unit_name: &str) -> Result<Value, String> {
++    match Unit::parse(unit_name) {
++        Unit::Unknown => Err(format!("Unknown unit {}", unit_name)),
++        Unit::Unsupported => Err(format!("The unit {} is not supported", unit_name)),
++        unit => Ok(Value::from(Dimension { value, unit })),
++    }
+ }
+ 
++// Parse a color function with arguments that are known now.
++fn parse_absolute_color<'i, 't>(parser: &mut cssparser::Parser<'i, 't>) -> Result<Color, cssparser::ParseError<'i, ()>> {
++    match cssparser_color::Color::parse(parser)? {
++        cssparser_color::Color::Rgba(rgba) => Ok(Color::from((rgba.red, rgba.green, rgba.blue, rgba.alpha))),
++        // The conversion functions expect a hue from 0 to 1, instead of degrees.
++        cssparser_color::Color::Hsl(hsl) => {
++            let rgb = cssparser_color::hsl_to_rgb(hsl.hue.unwrap_or(0.0) / 360.0, hsl.saturation.unwrap_or(0.0), hsl.lightness.unwrap_or(0.0));
++            Ok(Color::from((rgb.0, rgb.1, rgb.2, hsl.alpha.unwrap_or(1.0))))
++        }
++        cssparser_color::Color::Hwb(hwb) => {
++            let rgb = cssparser_color::hwb_to_rgb(hwb.hue.unwrap_or(0.0) / 360.0, hwb.whiteness.unwrap_or(0.0), hwb.blackness.unwrap_or(0.0));
++            Ok(Color::from((rgb.0, rgb.1, rgb.2, hwb.alpha.unwrap_or(1.0))))
++        }
++        _ => Err(parser.new_custom_error(())),
++    }
++}
++
++// Parse the function of which the name was just parsed.
+ fn parse_function<'i, 't>(
++    name: String,
+     parser: &mut cssparser::Parser<'i, 't>,
+     definitions: &PropertyDefinitions,
+-) -> Result<Vec<Value>, cssparser::ParseError<'i, ParseError>> {
+-    let function_name = parser.expect_function()?.to_string();
+-
+-    if let Some(func) = property_function(function_name.as_ref()) {
+-        parser.parse_nested_block(|parser| {
+-            let output = func(parser, definitions);
+-            if let Ok(output_ok) = output {
+-                Ok(output_ok)
+-            } else {
+-                return output;
+-            }
+-        })
+-    } else {
+-        parse_error(parser, ParseErrorKind::UnknownFunction, format!("Unknown function {:?}", function_name))
+-    }
+-}
+-
+-pub(super) fn parse_value_component<'i, 't>(
+-    parser: &mut cssparser::Parser<'i, 't>,
+-    definitions: &PropertyDefinitions,
+-) -> Result<Vec<Value>, cssparser::ParseError<'i, ParseError>> {
+-    const PARSE_FUNCTIONS: [for<'i, 't> fn(
+-        &mut cssparser::Parser<'i, 't>,
+-    ) -> ParseValueComponentResult<'i>; 6] = [
+-        parse_integer,
+-        parse_number,
+-        parse_color,
+-        parse_dimension,
+-        parse_string,
+-        parse_url,
+-    ];
+-
+-    for function in PARSE_FUNCTIONS {
+-        if let Ok(value) = parser.try_parse(function) {
+-            return Ok(vec![value])
++) -> Result<ValueList, cssparser::ParseError<'i, ParseError>> {
++    parser.parse_nested_block(|parser| {
++        if let Some(function) = property_function(&name) {
++            return function(parser, definitions);
+         }
+-    }
+ 
+-    let function_result = parse_function(parser, definitions);
+-    if let Ok(values) = function_result {
+-        return Ok(values)
+-    } else if let Some(_) = unwrap_parse_error(&function_result) {
+-        return function_result;
+-    }
+-
+-    parse_error(parser, ParseErrorKind::InvalidPropertyValue, String::from("Could not parse input"))
++        // This describes a value by itself, so what it means is up to whatever
++        // uses the value. Which functions are possible depends on the syntax of
++        // the property.
++        let arguments = parse_items(parser, definitions)?.items;
++        Ok(vec![vec![Value::from(Function { name, arguments })]])
++    })
+ }
+ 
++// Parse the next value or comma and add it to `values`. A variable can add any
++// number of them.
++fn parse_component<'i, 't>(
++    parser: &mut cssparser::Parser<'i, 't>,
++    definitions: &PropertyDefinitions,
++    values: &mut ParsedValues,
++) -> Result<(), cssparser::ParseError<'i, ParseError>> {
++    // Otherwise the location is the one of the whitespace.
++    parser.skip_whitespace();
++    let start = parser.state();
++    let location = start.source_location();
++
++    let value = match parser.next()?.clone() {
++        Token::Comma => {
++            values.add_comma(location);
++            return Ok(());
++        }
++        Token::Function(name) => {
++            let name = name.to_ascii_lowercase();
++            if matches!(name.as_str(), "rgb" | "rgba" | "hsl" | "hsla" | "hwb") {
++                parser.reset(&start);
++                if let Ok(color) = parser.try_parse(parse_absolute_color) {
++                    values.add_value(Value::from(color), location);
++                    return Ok(());
++                }
++                parser.next()?;
++            }
++            values.add_list(parse_function(name, parser, definitions)?, location);
++            return Ok(());
++        }
++        Token::Number { int_value: Some(value), .. } => Ok(Value::from(value)),
++        Token::Number { value, .. } => Ok(Value::from(value)),
++        Token::Percentage { unit_value, .. } => Ok(Value::from(Dimension { value: unit_value, unit: Unit::Percent })),
++        Token::Dimension { value, unit, .. } => parse_dimension(value, &unit),
++        Token::Hash(value) | Token::IDHash(value) => match cssparser::color::parse_hash_color(value.as_bytes()) {
++            Ok(color) => Ok(Value::from(Color::from(color))),
++            Err(_) => Err(format!("#{} is not a color", value)),
++        },
++        Token::Ident(value) => match cssparser_color::parse_color_keyword(&value) {
++            Ok(cssparser_color::Color::Rgba(color)) => Ok(Value::from(Color::from((color.red, color.green, color.blue, color.alpha)))),
++            _ => Ok(Value::from(value.as_ref())),
++        },
++        Token::QuotedString(value) => Ok(Value::from(value.as_ref())),
++        Token::UnquotedUrl(value) => Ok(Value::new_url(value.as_ref())),
++        token => Err(format!("Unexpected {}", token.to_css_string())),
++    };
++
++    match value {
++        Ok(value) => {
++            values.add_value(value, location);
++            Ok(())
++        }
++        Err(message) => parse_error_at(parser, location, ParseErrorKind::InvalidPropertyValue, message),
++    }
++}
++
++// Parse everything there is, without checking if it makes sense.
++fn parse_items<'i, 't>(
++    parser: &mut cssparser::Parser<'i, 't>,
++    definitions: &PropertyDefinitions,
++) -> Result<ParsedValues, cssparser::ParseError<'i, ParseError>> {
++    let mut values = ParsedValues::default();
++    while !parser.is_exhausted() {
++        parse_component(parser, definitions, &mut values)?;
++    }
++    Ok(values)
++}
++
++/// Parse a value for which it doesn't matter whether another one comes after it.
++pub(super) fn parse_single_value<'i, 't>(
++    parser: &mut cssparser::Parser<'i, 't>,
++    definitions: &PropertyDefinitions,
++) -> Result<(Value, cssparser::SourceLocation), cssparser::ParseError<'i, ParseError>> {
++    parser.skip_whitespace();
++    let location = parser.current_source_location();
++
++    let mut values = ParsedValues::default();
++    parse_component(parser, definitions, &mut values)?;
++
++    match values.items.concat().as_slice() {
++        [value] if values.locations.len() == 1 => Ok((value.clone(), location)),
++        _ => parse_error_at(parser, location, ParseErrorKind::InvalidPropertyValue, String::from("Expected a single value")),
++    }
++}
++
++/// Parse everything until the end or an exclamation mark. There is one list of
++/// values for each of the items that are separated by commas.
+ pub fn parse_values<'i, 't>(
+     syntax: &ParsedPropertySyntax,
+     parser: &mut cssparser::Parser<'i, 't>,
+     definitions: &PropertyDefinitions,
+-) -> Result<Vec<Value>, cssparser::ParseError<'i, ParseError>> {
+-    let result = parser.parse_until_before(cssparser::Delimiter::Bang, |parser| {
+-        let mut values: Vec<Value> = Vec::new();
+-        let mut comma_separated = false;
++) -> Result<ValueList, cssparser::ParseError<'i, ParseError>> {
++    let values = parser.parse_until_before(cssparser::Delimiter::Bang, |parser| parse_items(parser, definitions))?;
+ 
+-        while !parser.is_exhausted() {
+-            let result = parse_value_component(parser, definitions);
+-            if let Ok(parsed_values) = result {
+-                values.extend(parsed_values);
+-            } else {
+-                return Err(result.err().unwrap());
+-            }
+-
+-            if let Ok(_) = parser.try_parse(|parser| { parser.expect_comma() }) {
+-                comma_separated = true;
+-            }
++    match validate_syntax(syntax, &values.items) {
++        Ok(_) => Ok(values.items),
++        Err(mismatch) => {
++            let location = values.locations.get(mismatch.index).copied().unwrap_or(parser.current_source_location());
++            parse_error_at(parser, location, ParseErrorKind::PropertyValueDoesNotMatchSyntax, mismatch.message)
+         }
+-
+-        if values.len() == 1 {
+-            Ok(ParseValuesResult::Single(values))
+-        } else if comma_separated {
+-            Ok(ParseValuesResult::CommaSeparated(values))
+-        } else {
+-            Ok(ParseValuesResult::SpaceSeparated(values))
+-        }
+-    });
+-
+-    if let Ok(values) = result {
+-        let validation_result = validate_syntax(syntax, &values, SourceLocation::from_file_location(parser.current_source_url().unwrap_or("").to_string(), parser.current_source_location()));
+-        if let Ok(_) = validation_result {
+-            Ok(values.into())
+-        } else {
+-            Err(parser.new_custom_error(validation_result.unwrap_err()))
+-        }
+-    } else {
+-        Err(result.err().unwrap())
+     }
+ }
+diff --git a/rust/src/details/rulesparser.rs b/rust/src/details/rulesparser.rs
+index 2d2cb9fbefa033b8384f4a0d28b2c064531ed783..4326da6dae02fbb385ea50ebb30e92022172a446 100644
+--- a/rust/src/details/rulesparser.rs
++++ b/rust/src/details/rulesparser.rs
+@@ -9,7 +9,7 @@ use cssparser::{CowRcStr, RuleBodyParser};
+ use crate::property::{Property, PropertyDefinition, PropertyDefinitions};
+ use crate::selector::Selector;
+ 
+-use super::{parse_error, ParseError, ParseErrorKind};
++use super::{parse_error, parse_error_from_cssparser_error, ParseError, ParseErrorKind};
+ use super::selectorparser::{SelectorParser, ParseRelative};
+ use super::property::syntax::ParsedPropertySyntax;
+ use super::property::definitionparser::parse_property_definition;
+@@ -30,6 +30,17 @@ pub enum ParseResult {
+     Import(String),
+ }
+ 
++// Say which property an error is about.
++fn value_error<'i, 't>(
++    name: &str,
++    error: cssparser::ParseError<'i, ParseError>,
++    input: &cssparser::Parser<'i, 't>,
++) -> cssparser::ParseError<'i, ParseError> {
++    let mut parse_error = parse_error_from_cssparser_error(&error, input.current_source_url().unwrap_or("").to_string());
++    parse_error.message = format!("Parsing values for property {} failed: {}", name, parse_error.message);
++    error.location.new_custom_error(parse_error)
++}
++
+ #[derive(Debug)]
+ pub enum AtRulePrelude {
+     Property(String),
+@@ -137,7 +148,7 @@ impl<'i, const TOP_LEVEL: bool> cssparser::AtRuleParser<'i> for RulesParser<'_,
+                 let result = parse_property_definition(input, name.to_string(), self.definitions);
+                 match result {
+                     Ok(definition) => return Ok(ParseResult::PropertyDefinition(definition)),
+-                    Err(error) => return parse_error(input, ParseErrorKind::InvalidPropertyDefinition, error.to_string())
++                    Err(error) => return Err(error),
+                 }
+             },
+             _ => {
+@@ -184,9 +195,7 @@ impl<'i, const TOP_LEVEL: bool> cssparser::DeclarationParser<'i> for RulesParser
+                         initial: values,
+                     }));
+                 }
+-                Err(error) => {
+-                    return parse_error(input, ParseErrorKind::InvalidPropertyValue, format!("Parsing values for property {} failed: {}", name, error));
+-                }
++                Err(error) => return Err(value_error(&name, error, input)),
+             }
+         }
+ 
+@@ -200,13 +209,7 @@ impl<'i, const TOP_LEVEL: bool> cssparser::DeclarationParser<'i> for RulesParser
+                     values,
+                 }))
+             }
+-            Err(error) => {
+-                if let cssparser::ParseErrorKind::Custom(error) = error.kind {
+-                    parse_error(input, ParseErrorKind::InvalidPropertyValue, format!("Parsing values for property {} failed: {}", name, error.message))
+-                } else {
+-                    Err(error)
+-                }
+-            }
++            Err(error) => Err(value_error(&name, error, input)),
+         }
+     }
+ }
+diff --git a/rust/src/ffi.rs b/rust/src/ffi.rs
+index 13e1d55f5a6485a826899a6c529a5a19f8a3b92d..04c4853dd53edf563894f47ab3d8680c167a4dbb 100644
+--- a/rust/src/ffi.rs
++++ b/rust/src/ffi.rs
+@@ -197,7 +197,8 @@ mod ffi {
+ 
+         type Property;
+         fn name(self: &Property) -> &str;
+-        fn values(self: &Property) -> &[Value];
++        fn item_count(self: &Property) -> usize;
++        fn item(self: &Property, index: usize) -> &[Value];
+ 
+         type StyleRule;
+         fn selector(self: &StyleRule) -> &Selector;
+@@ -545,8 +546,13 @@ impl Property {
+         &self.name
+     }
+ 
+-    fn values(&self) -> &[value::Value] {
+-        &self.values
++    fn item_count(&self) -> usize {
++        self.values.len()
++    }
++
++    // cxx does not support nested lists, so these are returned one by one.
++    fn item(&self, index: usize) -> &[value::Value] {
++        &self.values[index]
+     }
+ }
+ 
+diff --git a/rust/src/parseerror.rs b/rust/src/parseerror.rs
+index 37bee6c753a94e96fcfd7ffe3c4562aaca99e096..06e08e28203376f54bec71bd6fcd7131e66b1096 100644
+--- a/rust/src/parseerror.rs
++++ b/rust/src/parseerror.rs
+@@ -58,7 +58,7 @@ impl std::fmt::Display for ParseError {
+             ParseErrorKind::UnexpectedEndOfInput => write!(f, "Unexpected end of input"),
+             ParseErrorKind::Unknown => write!(f, "Unknown error: {}", self.message),
+             ParseErrorKind::UnknownProperty => write!(f, "Unknown Property: {}", self.message),
+-            ParseErrorKind::UnexpectedToken => write!(f, "Unexpected Token: {}", self.message),
++            ParseErrorKind::UnexpectedToken => write!(f, "{}", self.message),
+             ParseErrorKind::InvalidSelectors => write!(f, "Invalid Selectors: {}", self.message),
+             ParseErrorKind::InvalidPropertySyntax => write!(f, "Invalid property syntax: {}", self.message),
+             ParseErrorKind::InvalidPropertyValue => write!(f, "Invalid property value: {}", self.message),
+diff --git a/rust/src/property.rs b/rust/src/property.rs
+index 8c2844a183201e2ec6435bf6ffefda4fdd42abfa..a77d23a9e7d3ff2923cfc1fec7fd98302d024aa0 100644
+--- a/rust/src/property.rs
++++ b/rust/src/property.rs
+@@ -6,7 +6,7 @@ use std::sync::{Arc, RwLock};
+ use crate::{
+     details::property::syntax::{parse_syntax, ParsedPropertySyntax},
+     parseerror::{ParseError, SourceLocation},
+-    value::Value
++    value::ValueList
+ };
+ 
+ #[derive(Debug, Default, PartialEq, Clone)]
+@@ -14,7 +14,7 @@ pub struct PropertyDefinition {
+     pub name: String,
+     pub syntax: ParsedPropertySyntax,
+     pub inherit: bool,
+-    pub initial: Vec<Value>,
++    pub initial: ValueList,
+ }
+ 
+ /// Property definitions shared by a stylesheet and its imports.
+@@ -75,9 +75,9 @@ impl PropertyDefinition {
+         }
+     }
+ 
+-    pub fn from_name_syntax_initial(name: &str, syntax: &str, initial: &[Value], file: &str, line: u32, column: u32) -> Result<PropertyDefinition, ParseError> {
++    pub fn from_name_syntax_initial(name: &str, syntax: &str, initial: ValueList, file: &str, line: u32, column: u32) -> Result<PropertyDefinition, ParseError> {
+         let mut pd = Self::from_name_syntax(name, syntax, file, line, column)?;
+-        pd.initial = Vec::from(initial);
++        pd.initial = initial;
+         Ok(pd)
+     }
+ }
+@@ -86,5 +86,5 @@ impl PropertyDefinition {
+ pub struct Property {
+     pub name: String,
+     pub definition: Arc<PropertyDefinition>,
+-    pub values: Vec<Value>,
++    pub values: ValueList,
+ }
+diff --git a/rust/src/stylerule.rs b/rust/src/stylerule.rs
+index 6d4939482ba2a0541ed17f4ce6b4ba178501202a..1204d6ac5e1183fda0f1be3e3dd68c290613ac08 100644
+--- a/rust/src/stylerule.rs
++++ b/rust/src/stylerule.rs
+@@ -3,7 +3,7 @@
+ 
+ use crate::property::Property;
+ use crate::selector::Selector;
+-use crate::value::ValueData;
++use crate::value::{ValueData, ValueList};
+ 
+ use crate::details::rulesparser::ParsedRule;
+ use crate::stylesheet::StyleSheet;
+@@ -14,18 +14,14 @@ pub struct StyleRule {
+     pub properties: Vec<Property>,
+ }
+ 
+-fn resolve_urls(properties: &Vec<Property>, style_sheet: &StyleSheet) -> Vec<Property> {
+-    let mut result = properties.clone();
+-
+-    for property in &mut result {
+-        for value in &mut property.values {
+-            if let ValueData::Url(url) = &mut value.data {
+-                *url = style_sheet.path.parent().unwrap().join(url.clone()).to_string_lossy().to_string()
+-            }
++fn resolve_urls(values: &mut ValueList, style_sheet: &StyleSheet) {
++    for value in values.iter_mut().flatten() {
++        match &mut value.data {
++            ValueData::Url(url) => *url = style_sheet.path.parent().unwrap().join(&url).to_string_lossy().to_string(),
++            ValueData::Function(function) => resolve_urls(&mut function.arguments, style_sheet),
++            _ => (),
+         }
+     }
+-
+-    result
+ }
+ 
+ impl StyleRule {
+@@ -37,10 +33,11 @@ impl StyleRule {
+                 continue;
+             }
+ 
+-            result.push(StyleRule {
+-                selector: selector.clone(),
+-                properties: resolve_urls(&parsed.properties, style_sheet),
+-            });
++            let mut properties = parsed.properties.clone();
++            for property in &mut properties {
++                resolve_urls(&mut property.values, style_sheet);
++            }
++            result.push(StyleRule { selector: selector.clone(), properties });
+ 
+             for nested_rule in &parsed.nested_rules {
+                 for nested_result in StyleRule::from_parsed_rule(nested_rule, style_sheet) {
+diff --git a/rust/src/tests/propertyfunction.rs b/rust/src/tests/propertyfunction.rs
+index 2c51003cb615eda4bea61103d421c3887e52c394..635e371d57424228ceda76bf4a4a7d3ed5e024c8 100644
+--- a/rust/src/tests/propertyfunction.rs
++++ b/rust/src/tests/propertyfunction.rs
+@@ -1,38 +1,56 @@
+ // SPDX-License-Identifier: LGPL-2.1-only OR LGPL-3.0-only OR LicenseRef-KDE-Accepted-LGPL
+ // SPDX-FileCopyrightText: 2025 Arjen Hiemstra <ahiemstra@heimr.nl>
+ 
++use crate::details::parse_error_from_cssparser_error;
+ use crate::details::property::function::property_function;
++use crate::parseerror::ParseError;
+ use crate::property::PropertyDefinitions;
+-use crate::value::{Color, ColorOperation, RelativeColorChannel::{Channel, Value as Fixed}, RelativeColorSpace, Value};
++use crate::value::{Color, ColorOperation, RelativeColorChannel::{Channel, Value as Fixed}, RelativeColorSpace, Value, ValueList};
+ 
+-fn check_value(input: &str, expected: Vec<Value>) {
++fn parse(input: &str) -> Result<ValueList, ParseError> {
+     let mut parser_input = cssparser::ParserInput::new(input);
+     let mut parser = cssparser::Parser::new(&mut parser_input);
+ 
+     let function_name = parser.expect_function().unwrap().as_ref();
+     let function = property_function(function_name).unwrap();
+ 
+-    let result = parser.parse_nested_block(|parser| {
+-        let output = function(parser, &PropertyDefinitions::default());
+-        if let Ok(output_ok) = output {
+-            Ok(output_ok)
+-        } else {
+-            return output;
+-        }
+-    });
++    let result = parser.parse_nested_block(|parser| function(parser, &PropertyDefinitions::default()));
++    result.map_err(|error| parse_error_from_cssparser_error(&error, String::new()))
++}
+ 
+-    match result {
+-        Ok(values) => assert_eq!(values, expected),
++fn check_value(input: &str, expected: Vec<Value>) {
++    match parse(input) {
++        Ok(values) => assert_eq!(values, vec![expected]),
+         Err(error) => panic!("{}", error),
+     }
+ }
+ 
++fn check_error(input: &str, expected: (u32, &str)) {
++    match parse(input) {
++        Ok(values) => panic!("Expected error, got Ok({:?})", values),
++        Err(error) => assert_eq!((error.location.column, error.message.as_str()), expected),
++    }
++}
++
+ test_cases! {
+     mix:
+         check_value "mix(black, white, 0.5)", vec![
+             Value::from(Color::modified(&Color::rgba(0, 0, 0, 255), ColorOperation::mix(&Color::rgba(255, 255, 255, 255), 0.5)))
+         ];
+ 
++    mix_integer:
++        check_value "mix(black, white, 1)", vec![
++            Value::from(Color::modified(&Color::rgba(0, 0, 0, 255), ColorOperation::mix(&Color::rgba(255, 255, 255, 255), 1.0)))
++        ];
++
++    mix_nested:
++        check_value "mix(mix(black, white, 0.5), light-dark(white, black), 0.5)", vec![
++            Value::from(Color::modified(
++                &Color::modified(&Color::rgba(0, 0, 0, 255), ColorOperation::mix(&Color::rgba(255, 255, 255, 255), 0.5)),
++                ColorOperation::mix(&Color::modified(&Color::rgba(255, 255, 255, 255), ColorOperation::light_dark(&Color::rgba(0, 0, 0, 255))), 0.5),
++            ))
++        ];
++
+     mix_alpha:
+         check_value "mix(rgba(255, 0, 255, 0.25), rgba(255, 255, 0, 0.75), 0.25)", vec![
+             Value::from(Color::modified(&Color::rgba(255, 0, 255, 64), ColorOperation::mix(&Color::rgba(255, 255, 0, 191), 0.25)))
+@@ -63,6 +81,14 @@ test_cases! {
+             Value::from(Color::modified(&Color::rgba(0, 0, 0, 255), ColorOperation::set(None, None, None, Some(128))))
+         ];
+ 
++    modify_color_set_alpha_integer:
++        check_value "modify-color(black set-alpha 0)", vec![
++            Value::from(Color::modified(&Color::rgba(0, 0, 0, 255), ColorOperation::set(None, None, None, Some(0))))
++        ];
++
++    url:
++        check_value "url('image.svg')", vec![Value::new_url("image.svg")];
++
+     light_dark:
+         check_value "light-dark(white, black)", vec![
+             Value::from(Color::modified(&Color::rgba(255, 255, 255, 255), ColorOperation::light_dark(&Color::rgba(0, 0, 0, 255))))
+@@ -100,3 +126,26 @@ test_cases! {
+             ))
+         ];
+ }
++
++test_cases! {
++    mix_without_commas:
++        check_error "mix(black white 0.5)", (11, "Expected a comma, got rgb(255, 255, 255)");
++    mix_missing_amount:
++        check_error "mix(black, white)", (17, "Unexpected end, expected a comma");
++    custom_color_without_commas:
++        check_error "custom-color(test some)", (19, "Expected a comma, got some");
++    modify_color_unknown_operation:
++        check_error "modify-color(black divide white)", (20, "Expected add, subtract, multiply or set-alpha, got divide");
++    modify_color_wrong_argument:
++        check_error "modify-color(black add 0.5)", (24, "Expected <color>, got 0.5");
++    light_dark_too_many:
++        check_error "light-dark(white, black, red)", (24, "Unexpected comma");
++    relative_without_color:
++        check_error "rgb(from 5px r g b)", (10, "Expected a color after from, got 5px");
++    relative_wrong_channel:
++        check_error "rgb(from red r g h)", (18, "Expected a number, a percentage or one of r, g, b, alpha, got h");
++    relative_missing_channel:
++        check_error "hsl(from red h s)", (17, "Unexpected end of input");
++    relative_too_many:
++        check_error "hsl(from red h s l alpha)", (19, "Unexpected alpha");
++}
+diff --git a/rust/src/tests/propertysyntax.rs b/rust/src/tests/propertysyntax.rs
+index cf24696fc371ece9836491c41fcd68dfe7d48bfe..fd40a9f452c250f356c23526f1b0c8a4cf9e9c04 100644
+--- a/rust/src/tests/propertysyntax.rs
++++ b/rust/src/tests/propertysyntax.rs
+@@ -2,105 +2,193 @@
+ // SPDX-FileCopyrightText: 2025 Arjen Hiemstra <ahiemstra@heimr.nl>
+ 
+ use crate::details::property::syntax::*;
+-use crate::parseerror::SourceLocation;
++use crate::parseerror::{ParseErrorKind, SourceLocation};
+ 
+-fn check_syntax(input: &str, expected: ParsedPropertySyntax) {
+-    let result = parse_syntax(input, SourceLocation::from_file("Test Input"));
++fn data_type(data_type: DataType) -> Syntax {
++    Syntax::DataType(data_type, None)
++}
+ 
+-    match result {
+-        Ok(syntax) => assert_eq!(syntax, expected),
++fn keyword(name: &str) -> Syntax {
++    Syntax::Keyword(String::from(name))
++}
++
++fn repeat(syntax: Syntax, minimum: usize, maximum: usize) -> Syntax {
++    Syntax::Repeat { syntax: Box::new(syntax), minimum, maximum, comma_separated: false }
++}
++
++fn list(syntax: Syntax, minimum: usize, maximum: usize) -> Syntax {
++    Syntax::Repeat { syntax: Box::new(syntax), minimum, maximum, comma_separated: true }
++}
++
++fn check_syntax(input: &str, expected: Syntax) {
++    match parse_syntax(input, SourceLocation::from_file("Test Input")) {
++        Ok(syntax) => assert_eq!(syntax, ParsedPropertySyntax::Expression(expected)),
+         Err(error) => panic!("{}", error),
+     }
+ }
+ 
+ test_cases! {
+     single_datatype:
+-        check_syntax "<color>",
+-        ParsedPropertySyntax::Expression(vec![
+-            SyntaxAlternatives::Component(SyntaxComponent::DataType(DataType::Color))
+-        ]);
++        check_syntax "<color>", data_type(DataType::Color);
++
++    single_keyword:
++        check_syntax "auto", keyword("auto");
+ 
+     space_separated_list:
+-        check_syntax "<length>+",
+-        ParsedPropertySyntax::Expression(vec![
+-            SyntaxAlternatives::Component(SyntaxComponent::SpaceSeparatedList(DataType::Length))
+-        ]);
++        check_syntax "<length>+", repeat(data_type(DataType::Length), 1, usize::MAX);
+ 
+     comma_separated_list:
+-        check_syntax "<url>#",
+-        ParsedPropertySyntax::Expression(vec![
+-            SyntaxAlternatives::Component(SyntaxComponent::CommaSeparatedList(DataType::Url))
+-        ]);
++        check_syntax "<url>#", list(data_type(DataType::Url), 1, usize::MAX);
+ 
+     multiple:
+-        check_syntax "<percentage> <angle>",
+-        ParsedPropertySyntax::Expression(vec![
+-            SyntaxAlternatives::Component(
+-                SyntaxComponent::DataType(DataType::Percentage),
+-            ),
+-            SyntaxAlternatives::Component(
+-                SyntaxComponent::DataType(DataType::Angle),
+-            ),
+-        ]);
++        check_syntax "<percentage> <angle>", Syntax::Sequence(vec![data_type(DataType::Percentage), data_type(DataType::Angle)]);
++
++    with_comma:
++        check_syntax "<color>, <time>", Syntax::Sequence(vec![data_type(DataType::Color), Syntax::Comma, data_type(DataType::Time)]);
+ 
+     keywords_list:
+-        check_syntax "one | two | three",
+-        ParsedPropertySyntax::Expression(vec![
+-            SyntaxAlternatives::Alternatives(vec![
+-                SyntaxGroup::Component(SyntaxComponent::Keyword(String::from("one"))),
+-                SyntaxGroup::Component(SyntaxComponent::Keyword(String::from("two"))),
+-                SyntaxGroup::Component(SyntaxComponent::Keyword(String::from("three"))),
+-            ])
+-        ]);
+-
+-    any:
+-        check_syntax "*",
+-        ParsedPropertySyntax::Universal;
++        check_syntax "one | two | three", Syntax::Alternatives(vec![keyword("one"), keyword("two"), keyword("three")]);
+ 
+     type_or_keyword:
+-        check_syntax "<time> | auto",
+-        ParsedPropertySyntax::Expression(vec![
+-            SyntaxAlternatives::Alternatives(vec![
+-                SyntaxGroup::Component(SyntaxComponent::DataType(DataType::Time)),
+-                SyntaxGroup::Component(SyntaxComponent::Keyword(String::from("auto"))),
+-            ])
+-        ]);
++        check_syntax "<time> | auto", Syntax::Alternatives(vec![data_type(DataType::Time), keyword("auto")]);
+ 
+-    repeat:
+-        check_syntax "<length>{1,4}",
+-        ParsedPropertySyntax::Expression(vec![
+-            SyntaxAlternatives::Component(SyntaxComponent::Repeat{data_type: DataType::Length, minimum: 1, maximum: 4})
+-        ]);
++    any_order:
++        check_syntax "<color> && inset", Syntax::All(vec![data_type(DataType::Color), keyword("inset")]);
++
++    one_or_more:
++        check_syntax "<color> || inset", Syntax::Any(vec![data_type(DataType::Color), keyword("inset")]);
++
++    repeat_optional:
++        check_syntax "inset?", repeat(keyword("inset"), 0, 1);
++
++    repeat_any:
++        check_syntax "<length>*", repeat(data_type(DataType::Length), 0, usize::MAX);
++
++    repeat_exactly:
++        check_syntax "<length>{4}", repeat(data_type(DataType::Length), 4, 4);
++
++    repeat_at_least:
++        check_syntax "<length>{2,}", repeat(data_type(DataType::Length), 2, usize::MAX);
++
++    repeat_between:
++        check_syntax "<length>{ 1, 4 }", repeat(data_type(DataType::Length), 1, 4);
++
++    repeat_list:
++        check_syntax "<length>#{2,3}", list(data_type(DataType::Length), 2, 3);
++
++    repeat_optional_list:
++        check_syntax "<length>#?", repeat(list(data_type(DataType::Length), 1, usize::MAX), 0, 1);
++
++    range:
++        check_syntax "<length [0,∞]>", Syntax::DataType(DataType::Length, Some(Range { minimum: 0.0, maximum: f32::INFINITY }));
++
++    range_with_spaces:
++        check_syntax "<number [ -∞ , -1.5 ]>", Syntax::DataType(DataType::Number, Some(Range { minimum: f32::NEG_INFINITY, maximum: -1.5 }));
++
++    function:
++        check_syntax "blur(<length>?)", Syntax::Function(String::from("blur"), Box::new(repeat(data_type(DataType::Length), 0, 1)));
++
++    function_without_arguments:
++        check_syntax "name( )", Syntax::Function(String::from("name"), Box::new(Syntax::Sequence(vec![])));
++
++    // With a space in between, it is a group after a keyword.
++    not_a_function:
++        check_syntax "name (<length>)", Syntax::Sequence(vec![keyword("name"), data_type(DataType::Length)]);
+ 
+     group:
+-        check_syntax "(auto | <length>) | (<length> <length>) | (<length> <length> <length> <length>)",
+-        ParsedPropertySyntax::Expression(vec![
+-            SyntaxAlternatives::Alternatives(vec![
+-                SyntaxGroup::Expression(vec![
+-                    SyntaxAlternatives::Alternatives(vec![
+-                        SyntaxGroup::Component(SyntaxComponent::Keyword(String::from("auto"))),
+-                        SyntaxGroup::Component(SyntaxComponent::DataType(DataType::Length))
+-                    ])
++        check_syntax "(auto | <length>)#", list(Syntax::Alternatives(vec![keyword("auto"), data_type(DataType::Length)]), 1, usize::MAX);
++
++    group_square_brackets:
++        check_syntax "[auto | <length>]#", list(Syntax::Alternatives(vec![keyword("auto"), data_type(DataType::Length)]), 1, usize::MAX);
++
++    // From the strongest to the weakest: next to each other, &&, ||, |
++    precedence:
++        check_syntax "a b | c || d && e f",
++        Syntax::Alternatives(vec![
++            Syntax::Sequence(vec![keyword("a"), keyword("b")]),
++            Syntax::Any(vec![
++                keyword("c"),
++                Syntax::All(vec![
++                    keyword("d"),
++                    Syntax::Sequence(vec![keyword("e"), keyword("f")]),
+                 ]),
+-                SyntaxGroup::Expression(vec![
+-                    SyntaxAlternatives::Component(SyntaxComponent::DataType(DataType::Length)),
+-                    SyntaxAlternatives::Component(SyntaxComponent::DataType(DataType::Length)),
+-                ]),
+-                SyntaxGroup::Expression(vec![
+-                    SyntaxAlternatives::Component(SyntaxComponent::DataType(DataType::Length)),
+-                    SyntaxAlternatives::Component(SyntaxComponent::DataType(DataType::Length)),
+-                    SyntaxAlternatives::Component(SyntaxComponent::DataType(DataType::Length)),
+-                    SyntaxAlternatives::Component(SyntaxComponent::DataType(DataType::Length)),
+-                ]),
+-            ])
++            ]),
+         ]);
++
++    precedence_group:
++        check_syntax "a (b | c)", Syntax::Sequence(vec![keyword("a"), Syntax::Alternatives(vec![keyword("b"), keyword("c")])]);
+ }
+ 
+ #[test]
+-fn invalid_datatype() {
+-    let result = parse_syntax("<invalid>", SourceLocation::from_file("Test Input"));
+-    assert!(result.is_err());
+-
+-    let result = parse_syntax("<invalid> | <length>", SourceLocation::from_file("Test Input"));
+-    assert!(result.is_err());
++fn universal() {
++    for input in ["*", " * "] {
++        assert_eq!(parse_syntax(input, SourceLocation::from_file("Test Input")), Ok(ParsedPropertySyntax::Universal));
++    }
++}
++
++fn check_error(input: &str, message: &str) {
++    match parse_syntax(input, SourceLocation::from_file("Test Input")) {
++        Ok(syntax) => panic!("Expected error, got Ok({:?})", syntax),
++        Err(error) => {
++            assert_eq!(error.kind, ParseErrorKind::InvalidPropertySyntax);
++            assert_eq!(error.message, message);
++        }
++    }
++}
++
++test_cases! {
++    empty:
++        check_error "", "Expected a value at the end of \"\"";
++    unknown_datatype:
++        check_error "<invalid>", "<invalid> is not a data type that is supported";
++    unknown_datatype_alternative:
++        check_error "<length> | <invalid>", "<invalid> is not a data type that is supported";
++    unclosed_datatype:
++        check_error "<length", "Expected > at the end of \"<length\"";
++    unclosed_group:
++        check_error "(a | b", "Expected ) at the end of \"(a | b\"";
++    wrong_bracket:
++        check_error "[a | b)", "Expected ] before \")\"";
++    unclosed_function:
++        check_error "blur(<length>", "Expected ) at the end of \"blur(<length>\"";
++    missing_alternative:
++        check_error "a |", "Expected a value at the end of \"a |\"";
++    missing_first_alternative:
++        check_error "| a", "Expected a value before \"| a\"";
++    single_ampersand:
++        check_error "a & b", "Expected the end before \"& b\"";
++    additional_bracket:
++        check_error "a) b", "Expected the end before \") b\"";
++    unattached_multiplier:
++        check_error "<length> +", "Expected a value before \"+\"";
++    universal_with_others:
++        check_error "* | a", "Expected a value before \"* | a\"";
++    empty_group:
++        check_error "a ()", "Expected a value before \")\"";
++    invalid_count:
++        check_error "a{x}", "Expected a number before \"x}\"";
++    unclosed_count:
++        check_error "a{2", "Expected } at the end of \"a{2\"";
++    reversed_count:
++        check_error "a{4,2}", "{4,2} can never match";
++    count_of_zero:
++        check_error "a{0}", "{0,0} can never match";
++    invalid_range:
++        check_error "<length [0]>", "Expected , before \"]>\"";
++    range_without_number:
++        check_error "<length [a,b]>", "Expected a number before \"a,b]>\"";
++    range_for_color:
++        check_error "<color [0,1]>", "Expected > before \"[0,1]>\"";
++    unexpected_character:
++        check_error "a / b", "Expected a value before \"/ b\"";
++}
++
++#[test]
++fn too_many_in_any_order() {
++    let input = |count: usize, operator: &str| vec!["a"; count].join(operator);
++    let parse = |input: String| parse_syntax(&input, SourceLocation::from_file("Test Input"));
++    assert!(parse(input(usize::BITS as usize, " || ")).is_ok());
++    assert!(parse(input(usize::BITS as usize + 1, " || ")).is_err());
++    assert!(parse(input(usize::BITS as usize + 1, " && ")).is_err());
++    assert!(parse(input(usize::BITS as usize + 1, " | ")).is_ok());
+ }
+diff --git a/rust/src/tests/propertyvalue.rs b/rust/src/tests/propertyvalue.rs
+index ef24fb0c39c7d2b57b61b23520d954a7d10a5f86..6cf5f057065a7ea4cdc939abbae27bb47f47c605 100644
+--- a/rust/src/tests/propertyvalue.rs
++++ b/rust/src/tests/propertyvalue.rs
+@@ -3,150 +3,399 @@
+ 
+ use crate::details::property::syntax::parse_syntax;
+ use crate::details::property::value::parse_values;
+-use crate::parseerror::{ParseErrorKind, SourceLocation};
+-use crate::property::PropertyDefinitions;
+-use crate::value::{Color, ColorOperation, Dimension, Function, Value, Unit};
++use crate::parseerror::{ParseError, ParseErrorKind, SourceLocation};
++use crate::property::{PropertyDefinition, PropertyDefinitions};
++use crate::value::{Color, ColorOperation, Dimension, Function, Value, ValueList, Unit};
+ 
+-fn check_value(input: (&str, &str), expected: Vec<Value>) {
+-    let mut parser_input = cssparser::ParserInput::new(input.1);
+-    let mut parser = cssparser::Parser::new(&mut parser_input);
++const RED: fn() -> Value = || Value::from(Color::rgba(255, 0, 0, 255));
++const LIME: fn() -> Value = || Value::from(Color::rgba(0, 255, 0, 255));
++const BLUE: fn() -> Value = || Value::from(Color::rgba(0, 0, 255, 255));
+ 
+-    let parsed_syntax = parse_syntax(input.0, SourceLocation::from_file("Test Input")).unwrap();
++fn px(value: f32) -> Value {
++    Value::from(Dimension::px(value))
++}
+ 
+-    let result = parse_values(&parsed_syntax, &mut parser, &PropertyDefinitions::default());
+-    match result {
+-        Ok(values) => assert_eq!(values, expected),
+-        Err(error) => panic!("{}", error),
++fn unit(value: f32, unit: Unit) -> Value {
++    Value::from(Dimension { value, unit })
++}
++
++fn function(name: &str, arguments: ValueList) -> Value {
++    Value::from(Function { name: String::from(name), arguments })
++}
++
++// Some variables that have different numbers of values and items.
++fn definitions() -> PropertyDefinitions {
++    let definitions = PropertyDefinitions::default();
++    for (name, initial) in [
++        ("--length", vec![vec![px(1.0)]]),
++        ("--lengths", vec![vec![px(1.0), px(2.0)]]),
++        ("--list", vec![vec![px(1.0)], vec![px(2.0), px(3.0)]]),
++        ("--color", vec![vec![RED()]]),
++        ("--colors", vec![vec![RED()], vec![BLUE()]]),
++        ("--empty", vec![]),
++    ] {
++        assert!(definitions.add(PropertyDefinition::from_name_syntax_initial(name, "*", initial, "Test Input", 0, 0).unwrap()));
+     }
++    definitions
+ }
+ 
+-test_cases! {
+-    length_px:
+-        check_value ("<length>", "24px"), vec![
+-            Value::from(Dimension::px(24.0))
+-        ];
+-    length_em:
+-        check_value ("<length>", "3em"), vec![
+-            Value::from(Dimension{value: 3.0, unit: Unit::Em})
+-        ];
+-    length_list:
+-        check_value ("<length>+", "1px 2px 3px"), vec![
+-            Value::from(Dimension::px(1.0)),
+-            Value::from(Dimension::px(2.0)),
+-            Value::from(Dimension::px(3.0)),
+-        ];
+-    number:
+-        check_value ("<number>", "66.6"), vec![
+-            Value::from(66.6)
+-        ];
+-    color_hex:
+-        check_value ("<color>", "#ff0000"), vec![
+-            Value::from(Color::rgba(255, 0, 0, 255))
+-        ];
+-    color_hex_short:
+-        check_value ("<color>", "#0f0"), vec![
+-            Value::from(Color::rgba(0, 255, 0, 255))
+-        ];
+-    color_named:
+-        check_value ("<color>", "blue"), vec![
+-            Value::from(Color::rgba(0, 0, 255, 255))
+-        ];
+-    color_hsl:
+-        check_value ("<color>", "hsl(212 78% 58%)"), vec![
+-            Value::from(Color::rgba(64, 142, 231, 255))
+-        ];
+-    color_hsl_legacy:
+-        check_value ("<color>", "hsla(212, 78%, 58%, 0.5)"), vec![
+-            Value::from(Color::rgba(64, 142, 231, 128))
+-        ];
+-    color_hwb:
+-        check_value ("<color>", "hwb(120 20% 40%)"), vec![
+-            Value::from(Color::rgba(51, 153, 51, 255))
+-        ];
+-    color_comma_list:
+-        check_value ("<color>#", "red, green, blue"), vec![
+-            Value::from(Color::rgba(255, 0, 0, 255)),
+-            Value::from(Color::rgba(0, 128, 0, 255)),
+-            Value::from(Color::rgba(0, 0, 255, 255)),
+-        ];
+-    universal:
+-        check_value ("*", "#ff0000"), vec![
+-            Value::from(Color::rgba(255, 0, 0, 255))
+-        ];
+-    alternative_keyword:
+-        check_value ("auto | <length>", "auto"), vec![
+-            Value::from("auto")
+-        ];
+-    alternative_value:
+-        check_value ("auto | <length>", "24px"), vec![
+-            Value::from(Dimension::px(24.0))
+-        ];
+-    group_keyword:
+-        check_value ("(auto | <number>) | (<length> <length>)", "auto"), vec![
+-            Value::from("auto"),
+-        ];
+-    group_number:
+-        check_value ("(auto | <number>) | (<length> <length>)", "24.0"), vec![
+-            Value::from(24.0),
+-        ];
+-    group_lengths:
+-        check_value ("(auto | <number>) | (<length> <length>)", "24px 24px"), vec![
+-            Value::from(Dimension::px(24.0)),
+-            Value::from(Dimension::px(24.0)),
+-        ];
+-    repeat:
+-        check_value ("<angle>{2,4}", "90deg 180deg 270deg"), vec![
+-            Value::from(Dimension{value: 90.0, unit: Unit::Degrees}),
+-            Value::from(Dimension{value: 180.0, unit: Unit::Degrees}),
+-            Value::from(Dimension{value: 270.0, unit: Unit::Degrees}),
+-        ];
+-    gradient:
+-        check_value ("none | <image>", "linear-gradient(90deg, red 0 40%, light-dark(blue, lime) 100%)"), vec![
+-            Value::from(Function {
+-                name: String::from("linear-gradient"),
+-                arguments: vec![
+-                    vec![Value::from(Dimension{value: 90.0, unit: Unit::Degrees})],
+-                    vec![Value::from(Color::rgba(255, 0, 0, 255)), Value::from(0), Value::from(Dimension{value: 0.4, unit: Unit::Percent})],
+-                    vec![
+-                        Value::from(Color::modified(&Color::rgba(0, 0, 255, 255), ColorOperation::light_dark(&Color::rgba(0, 255, 0, 255)))),
+-                        Value::from(Dimension{value: 1.0, unit: Unit::Percent}),
+-                    ],
+-                ],
+-            }),
+-        ];
+-    image_url:
+-        check_value ("none | <image>", "url(image.svg)"), vec![
+-            Value::new_url("image.svg")
+-        ];
+-}
+-
+-fn check_error(syntax: &str, input: &str) {
++fn parse(syntax: &str, input: &str) -> Result<ValueList, ParseError> {
+     let mut parser_input = cssparser::ParserInput::new(input);
+     let mut parser = cssparser::Parser::new(&mut parser_input);
+ 
+     let parsed_syntax = parse_syntax(syntax, SourceLocation::from_file("Test Input")).unwrap();
+ 
+-    let result = parse_values(&parsed_syntax, &mut parser, &PropertyDefinitions::default());
+-    match result {
++    let result = parse_values(&parsed_syntax, &mut parser, &definitions());
++    result.map_err(|error| crate::details::parse_error_from_cssparser_error(&error, String::new()))
++}
++
++fn check_items(input: (&str, &str), expected: ValueList) {
++    match parse(input.0, input.1) {
++        Ok(values) => assert_eq!(values, expected),
++        Err(error) => panic!("{}", error),
++    }
++}
++
++fn check_value(input: (&str, &str), expected: Vec<Value>) {
++    check_items(input, vec![expected]);
++}
++
++test_cases! {
++    length_px:
++        check_value ("<length>", "24px"), vec![px(24.0)];
++    length_em:
++        check_value ("<length>", "3em"), vec![unit(3.0, Unit::Em)];
++    length_case_insensitive:
++        check_value ("<length>", "3PX"), vec![px(3.0)];
++    length_zero:
++        check_value ("<length>", "0"), vec![Value::from(0)];
++    length_zero_float:
++        check_value ("<length>", "0.0"), vec![Value::from(0.0)];
++    length_list:
++        check_value ("<length>+", "1px 2px 3px"), vec![px(1.0), px(2.0), px(3.0)];
++    length_range:
++        check_value ("<length [0,∞]>", "0px"), vec![px(0.0)];
++    length_percentage:
++        check_value ("<length-percentage>{3}", "1px 50% 0"), vec![px(1.0), unit(0.5, Unit::Percent), Value::from(0)];
++    number:
++        check_value ("<number>", "66.6"), vec![Value::from(66.6)];
++    number_integer:
++        check_value ("<number>", "1"), vec![Value::from(1)];
++    number_negative:
++        check_value ("<number>", "-1.5"), vec![Value::from(-1.5)];
++    number_range:
++        check_value ("<number [0,1]>+", "0 0.5 1"), vec![Value::from(0), Value::from(0.5), Value::from(1)];
++    integer:
++        check_value ("<integer>", "7"), vec![Value::from(7)];
++    percentage_range:
++        check_value ("<percentage [0,100]>+", "0% 100%"), vec![unit(0.0, Unit::Percent), unit(1.0, Unit::Percent)];
++    time:
++        check_value ("<time>+", "1s 200ms"), vec![unit(1.0, Unit::Seconds), unit(200.0, Unit::Milliseconds)];
++    angle:
++        check_value ("<angle>", "90deg"), vec![unit(90.0, Unit::Degrees)];
++    string:
++        check_value ("<string>", "\"some, text\""), vec![Value::from("some, text")];
++    custom_ident:
++        check_value ("<custom-ident>", "background-color"), vec![Value::from("background-color")];
++
++    color_hex:
++        check_value ("<color>", "#ff0000"), vec![RED()];
++    color_hex_short:
++        check_value ("<color>", "#0f0"), vec![LIME()];
++    color_hex_alpha:
++        check_value ("<color>", "#0000ff80"), vec![Value::from(Color::rgba(0, 0, 255, 128))];
++    color_named:
++        check_value ("<color>", "blue"), vec![BLUE()];
++    color_named_case_insensitive:
++        check_value ("<color>", "Blue"), vec![BLUE()];
++    color_transparent:
++        check_value ("<color>", "transparent"), vec![Value::from(Color::rgba(0, 0, 0, 0))];
++    color_rgb:
++        check_value ("<color>", "rgb(255 0 0 / 50%)"), vec![Value::from(Color::rgba(255, 0, 0, 128))];
++    color_function_case_insensitive:
++        check_value ("<color>", "RGB(255, 0, 0)"), vec![RED()];
++    color_hsl:
++        check_value ("<color>", "hsl(212 78% 58%)"), vec![Value::from(Color::rgba(64, 142, 231, 255))];
++    color_hsl_legacy:
++        check_value ("<color>", "hsla(212, 78%, 58%, 0.5)"), vec![Value::from(Color::rgba(64, 142, 231, 128))];
++    color_hwb:
++        check_value ("<color>", "hwb(120 20% 40%)"), vec![Value::from(Color::rgba(51, 153, 51, 255))];
++
++    universal:
++        check_value ("*", "#ff0000"), vec![RED()];
++    universal_empty:
++        check_items ("*", ""), vec![];
++    universal_list:
++        check_items ("*", "1px 2px, red"), vec![vec![px(1.0), px(2.0)], vec![RED()]];
++    // None of this is valid for a property, but it can be in a variable.
++    universal_empty_items:
++        check_items ("*", ", red,, blue,"), vec![vec![], vec![RED()], vec![], vec![BLUE()], vec![]];
++    universal_nested_functions:
++        check_value ("*", "a(b(1px, 2px 3px), c())"), vec![
++            function("a", vec![vec![function("b", vec![vec![px(1.0)], vec![px(2.0), px(3.0)]])], vec![function("c", vec![])]])
++        ];
++
++    keyword_case_insensitive:
++        check_value ("auto", "AUTO"), vec![Value::from("AUTO")];
++    alternative_keyword:
++        check_value ("auto | <length>", "auto"), vec![Value::from("auto")];
++    alternative_value:
++        check_value ("auto | <length>", "24px"), vec![px(24.0)];
++    // The first alternative matches as well, but then there is a value too much.
++    alternative_order:
++        check_value ("<length> | <length> <length>", "1px 2px"), vec![px(1.0), px(2.0)];
++    alternative_order_nested:
++        check_value ("(<length> | <length> <length>) <color>", "1px 2px red"), vec![px(1.0), px(2.0), RED()];
++    group_keyword:
++        check_value ("(auto | <number>) | (<length> <length>)", "auto"), vec![Value::from("auto")];
++    group_number:
++        check_value ("(auto | <number>) | (<length> <length>)", "24.0"), vec![Value::from(24.0)];
++    group_lengths:
++        check_value ("(auto | <number>) | (<length> <length>)", "24px 24px"), vec![px(24.0), px(24.0)];
++    repeat:
++        check_value ("<angle>{2,4}", "90deg 180deg 270deg"), vec![
++            unit(90.0, Unit::Degrees), unit(180.0, Unit::Degrees), unit(270.0, Unit::Degrees),
++        ];
++    // The first repetition has to leave one for the second one.
++    repeat_gives_back:
++        check_value ("<length>+ <length>", "1px 2px 3px"), vec![px(1.0), px(2.0), px(3.0)];
++    repeat_of_nothing:
++        check_value ("(<length>?)* <color>", "1px 2px red"), vec![px(1.0), px(2.0), RED()];
++    optional_missing:
++        check_value ("<length>? <color>", "red"), vec![RED()];
++    all_in_order:
++        check_value ("<color> && <length>", "red 1px"), vec![RED(), px(1.0)];
++    all_in_other_order:
++        check_value ("<color> && <length>", "1px red"), vec![px(1.0), RED()];
++    all_optional_missing:
++        check_value ("inset? && <length>{2} && <color>", "red 1px 2px"), vec![RED(), px(1.0), px(2.0)];
++    any_single:
++        check_value ("<color> || <length> || auto", "1px"), vec![px(1.0)];
++    any_in_other_order:
++        check_value ("<color> || <length> || auto", "auto 1px red"), vec![Value::from("auto"), px(1.0), RED()];
++
++    list:
++        check_items ("<color>#", "red, lime, blue"), vec![vec![RED()], vec![LIME()], vec![BLUE()]];
++    list_single:
++        check_items ("<color>#", "red"), vec![vec![RED()]];
++    list_of_groups:
++        check_items ("(<length>+ && <color>)#", "1px 2px red, blue 3px"), vec![vec![px(1.0), px(2.0), RED()], vec![BLUE(), px(3.0)]];
++    list_count:
++        check_items ("<color>#{2,3}", "red, lime, blue"), vec![vec![RED()], vec![LIME()], vec![BLUE()]];
++    list_then_other:
++        check_items ("<color>#, <length>", "red, blue, 1px"), vec![vec![RED()], vec![BLUE()], vec![px(1.0)]];
++    comma:
++        check_items ("<color>, <length>", "red, 1px"), vec![vec![RED()], vec![px(1.0)]];
++
++    filter_functions:
++        check_value ("(blur(<length [0,∞]>?) | saturate((<number [0,∞]> | <percentage [0,∞]>)?))+", "blur(27px) saturate(215%) BLUR() saturate(2)"), vec![
++            function("blur", vec![vec![px(27.0)]]),
++            function("saturate", vec![vec![unit(2.15, Unit::Percent)]]),
++            function("blur", vec![]),
++            function("saturate", vec![vec![Value::from(2)]]),
++        ];
++    function_with_list:
++        check_value ("cubic-bezier(<number>#{4})", "cubic-bezier(0.2, 0, 0, 1)"), vec![
++            function("cubic-bezier", vec![vec![Value::from(0.2)], vec![Value::from(0)], vec![Value::from(0)], vec![Value::from(1)]])
++        ];
++
++    gradient:
++        check_value ("none | <image>", "linear-gradient(90deg, red 0 40%, light-dark(blue, lime) 100%)"), vec![
++            function("linear-gradient", vec![
++                vec![unit(90.0, Unit::Degrees)],
++                vec![RED(), Value::from(0), unit(0.4, Unit::Percent)],
++                vec![
++                    Value::from(Color::modified(&Color::rgba(0, 0, 255, 255), ColorOperation::light_dark(&Color::rgba(0, 255, 0, 255)))),
++                    unit(1.0, Unit::Percent),
++                ],
++            ]),
++        ];
++    gradient_direction:
++        check_value ("<gradient>", "linear-gradient(to top right, red, blue)"), vec![
++            function("linear-gradient", vec![vec![Value::from("to"), Value::from("top"), Value::from("right")], vec![RED()], vec![BLUE()]]),
++        ];
++    gradient_only_colors:
++        check_value ("<gradient>", "linear-gradient(red, 20% blue)"), vec![
++            function("linear-gradient", vec![vec![RED()], vec![unit(0.2, Unit::Percent), BLUE()]]),
++        ];
++    gradient_radial:
++        check_value ("<gradient>", "radial-gradient(farthest-side circle at right 10px top 20%, red, blue)"), vec![
++            function("radial-gradient", vec![
++                vec![
++                    Value::from("farthest-side"), Value::from("circle"), Value::from("at"),
++                    Value::from("right"), px(10.0), Value::from("top"), unit(0.2, Unit::Percent),
++                ],
++                vec![RED()],
++                vec![BLUE()],
++            ]),
++        ];
++    gradient_radial_size:
++        check_value ("<gradient>", "radial-gradient(10px 20%, red, blue)"), vec![
++            function("radial-gradient", vec![vec![px(10.0), unit(0.2, Unit::Percent)], vec![RED()], vec![BLUE()]]),
++        ];
++    gradient_radial_position:
++        check_value ("<gradient>", "radial-gradient(at center, red, blue)"), vec![
++            function("radial-gradient", vec![vec![Value::from("at"), Value::from("center")], vec![RED()], vec![BLUE()]]),
++        ];
++    gradient_radial_only_colors:
++        check_value ("<gradient>", "radial-gradient(red, blue)"), vec![
++            function("radial-gradient", vec![vec![RED()], vec![BLUE()]]),
++        ];
++
++    image_url:
++        check_value ("none | <image>", "url(image.svg)"), vec![Value::new_url("image.svg")];
++    url_quoted:
++        check_value ("<url>", "url(\"image.svg\")"), vec![Value::new_url("image.svg")];
++    url_quoted_with_comma:
++        check_items ("<image>#", "url('a,b.svg'), url(c.svg)"), vec![vec![Value::new_url("a,b.svg")], vec![Value::new_url("c.svg")]];
++
++    variable:
++        check_value ("<length>", "var(--length)"), vec![px(1.0)];
++    variable_function_case_insensitive:
++        check_value ("<length>", "VAR(--length)"), vec![px(1.0)];
++    variable_multiple_values:
++        check_value ("<length>+", "0 var(--lengths) 4px"), vec![Value::from(0), px(1.0), px(2.0), px(4.0)];
++    // The variable is inserted as it is, so its first and last items are part of
++    // the ones that surround it.
++    variable_with_list:
++        check_items ("(<length>+)#", "0 var(--list) 4px, 5px"), vec![vec![Value::from(0), px(1.0)], vec![px(2.0), px(3.0), px(4.0)], vec![px(5.0)]];
++    variable_empty:
++        check_items ("<length>#", "var(--empty) 1px, 2px"), vec![vec![px(1.0)], vec![px(2.0)]];
++    variable_in_function:
++        check_value ("*", "a(var(--list), 0)"), vec![
++            function("a", vec![vec![px(1.0)], vec![px(2.0), px(3.0)], vec![Value::from(0)]]),
++        ];
++    variable_as_gradient_stops:
++        check_value ("<gradient>", "linear-gradient(90deg, var(--colors))"), vec![
++            function("linear-gradient", vec![vec![unit(90.0, Unit::Degrees)], vec![RED()], vec![BLUE()]]),
++        ];
++    variable_as_arguments:
++        check_value ("<color>", "mix(var(--colors), 0.5)"), vec![
++            Value::from(Color::modified(&Color::rgba(255, 0, 0, 255), ColorOperation::mix(&Color::rgba(0, 0, 255, 255), 0.5))),
++        ];
++    variable_with_unused_fallback:
++        check_value ("<length>", "var(--length, 2px)"), vec![px(1.0)];
++    variable_with_unused_broken_fallback:
++        check_value ("<length>", "var(--length, var(--missing) (/))"), vec![px(1.0)];
++    variable_fallback:
++        check_value ("<length>", "var(--missing, 2px)"), vec![px(2.0)];
++    variable_fallback_list:
++        check_items ("<length>#", "var(--missing, 1px, 2px)"), vec![vec![px(1.0)], vec![px(2.0)]];
++    variable_fallback_empty:
++        check_items ("*", "var(--missing,)"), vec![];
++}
++
++fn check_mismatch(input: (&str, &str), expected: (u32, &str)) {
++    match parse(input.0, input.1) {
+         Ok(values) => panic!("Expected error, got Ok({:?})", values),
+         Err(error) => {
+-            if let cssparser::ParseErrorKind::Custom(parse_error) = error.kind {
+-                assert_eq!(parse_error.kind, ParseErrorKind::PropertyValueDoesNotMatchSyntax);
+-            } else{
+-                panic!("Expected details::ParseError, got {:?}", error)
+-            }
++            assert_eq!((error.location.column, error.message.as_str()), expected);
++            assert_eq!(error.kind, ParseErrorKind::PropertyValueDoesNotMatchSyntax);
+         }
+     }
+ }
+ 
+ test_cases! {
+     length_for_color:
+-        check_error "<color>", "24px";
++        check_mismatch ("<color>", "24px"), (1, "Expected <color>, got 24px");
+     insufficient_values:
+-        check_error "<length> <length>", "24px";
++        check_mismatch ("<length> <length>", "24px"), (5, "Unexpected end, expected <length>");
++    no_values:
++        check_mismatch ("<length>", ""), (1, "Unexpected end, expected <length>");
+     too_many_values:
+-        check_error "<percentage>", "100% 100%";
++        check_mismatch ("<percentage>", "100% 50%"), (6, "Unexpected 50%");
++    not_a_keyword:
++        check_mismatch ("auto | <length>", "none"), (1, "Expected auto or <length>, got none");
++    number_without_unit:
++        check_mismatch ("<length>", "3"), (1, "Expected <length>, got 3");
++    zero_without_unit_for_time:
++        check_mismatch ("<time>", "0"), (1, "Expected <time>, got 0");
++    zero_without_unit_for_percentage:
++        check_mismatch ("<percentage>", "0"), (1, "Expected <percentage>, got 0");
++    length_for_time:
++        check_mismatch ("<time>", "2px"), (1, "Expected <time>, got 2px");
++    time_for_length:
++        check_mismatch ("<length>", "2s"), (1, "Expected <length>, got 2s");
++    float_for_integer:
++        check_mismatch ("<integer>", "1.5"), (1, "Expected <integer>, got 1.5");
++    outside_of_range:
++        check_mismatch ("<length [0,∞]>", "-1px"), (1, "Expected <length [0,∞]>, got -1px");
++    outside_of_range_percentage:
++        check_mismatch ("<percentage [0,100]>", "101%"), (1, "Expected <percentage [0,100]>, got 101%");
++    repeated_too_often:
++        check_mismatch ("<length>{1,2}", "1px 2px 3px"), (9, "Unexpected 3px");
++    all_needs_everything:
++        check_mismatch ("<color> && <length>", "red"), (4, "Unexpected end, expected <length>");
++    any_twice:
++        check_mismatch ("<color> || <length>", "red blue"), (5, "Expected <length>, got rgb(0, 0, 255)");
++    missing_comma:
++        check_mismatch ("<color>#", "red blue"), (5, "Expected a comma, got rgb(0, 0, 255)");
++    missing_comma_for_syntax:
++        check_mismatch ("<color>, <length>", "red 1px"), (5, "Expected a comma, got 1px");
++    unexpected_comma:
++        check_mismatch ("<length>+", "1px, 2px"), (4, "Expected <length>, got comma");
++    first_item_empty:
++        check_mismatch ("<length>#", ", 2px"), (1, "Expected <length>, got comma");
++    last_item_empty:
++        check_mismatch ("<length>#", "1px,"), (5, "Unexpected end, expected <length>");
++    item_empty:
++        check_mismatch ("<length>#", "1px,,2px"), (5, "Expected <length>, got comma");
++    too_few_items:
++        check_mismatch ("<length>#{2}", "1px"), (4, "Unexpected end, expected a comma");
++    mismatch_in_second_item:
++        check_mismatch ("(<length>+ <color>)#", "1px red, 2px 3px"), (17, "Unexpected end, expected <length> or <color>");
++    // The place is the one of the variable.
++    mismatch_in_variable:
++        check_mismatch ("<color>#", "red, var(--list)"), (6, "Expected <color>, got 1px");
+     not_an_image:
+-        check_error "<image>", "cubic-bezier(0, 0, 1, 1)";
+-
++        check_mismatch ("<image>", "cubic-bezier(0, 0, 1, 1)"),
++        (1, "Expected <url>, linear-gradient() or radial-gradient(), got cubic-bezier(0, 0, 1, 1)");
++    unknown_function:
++        check_mismatch ("<color>", "colour(1, 2)"), (1, "Expected <color>, got colour(1, 2)");
++    function_with_wrong_argument:
++        check_mismatch ("(blur(<length>) | saturate(<number>))+", "saturate(1) blur(red)"), (13, "Expected <length>, got rgb(255, 0, 0) in blur()");
++    function_without_argument:
++        check_mismatch ("blur(<length>)", "blur()"), (1, "Unexpected end, expected <length> in blur()");
++    function_with_too_many_arguments:
++        check_mismatch ("blur(<length>)", "blur(1px, 2px)"), (1, "Unexpected comma in blur()");
++    gradient_with_one_color:
++        check_mismatch ("<image>", "linear-gradient(red)"), (1, "Unexpected end, expected <length-percentage> or a comma in linear-gradient()");
++    gradient_without_comma:
++        check_mismatch ("<image>", "linear-gradient(90deg red, blue)"), (1, "Expected a comma, got rgb(255, 0, 0) in linear-gradient()");
++}
++
++fn check_error(input: &str, expected: (ParseErrorKind, u32, &str)) {
++    match parse("*", input) {
++        Ok(values) => panic!("Expected error, got Ok({:?})", values),
++        Err(error) => assert_eq!((error.kind, error.location.column, error.message.as_str()), expected),
++    }
++}
++
++test_cases! {
++    unknown_unit:
++        check_error "1px 2pixels", (ParseErrorKind::InvalidPropertyValue, 5, "Unknown unit pixels");
++    unsupported_unit:
++        check_error "2vh", (ParseErrorKind::InvalidPropertyValue, 1, "The unit vh is not supported");
++    invalid_hash:
++        check_error "#12345", (ParseErrorKind::InvalidPropertyValue, 1, "#12345 is not a color");
++    invalid_color:
++        check_error "rgb(1, 2)", (ParseErrorKind::InvalidPropertyValue, 5, "The arguments are neither those of a color nor start with from");
++    slash:
++        check_error "1px / 2px", (ParseErrorKind::InvalidPropertyValue, 5, "Unexpected /");
++    parentheses:
++        check_error "1px (2px)", (ParseErrorKind::InvalidPropertyValue, 5, "Unexpected (");
++    error_in_function:
++        check_error "a(1px, b(3foo))", (ParseErrorKind::InvalidPropertyValue, 10, "Unknown unit foo");
++    unclosed_function:
++        check_error "blur(1px !)", (ParseErrorKind::InvalidPropertyValue, 10, "Unexpected !");
++    unknown_variable:
++        check_error "red var(--missing)", (ParseErrorKind::UnknownProperty, 9, "No custom property --missing was defined");
++    unknown_variable_in_fallback:
++        check_error "var(--missing, var(--gone))", (ParseErrorKind::UnknownProperty, 20, "No custom property --gone was defined");
++    variable_without_comma:
++        check_error "var(--missing red)", (ParseErrorKind::UnexpectedToken, 14, "Unexpected red");
++    variable_without_name:
++        check_error "var()", (ParseErrorKind::UnexpectedEndOfInput, 5, "Unexpected end of input");
++    url_without_string:
++        check_error "url(\"a\" b)", (ParseErrorKind::UnexpectedToken, 8, "Unexpected b");
+ }
+diff --git a/rust/src/value.rs b/rust/src/value.rs
+index f8d0e58700d15e1103f11d34c0c9c599768a77dd..4d5f8e14c026971dab158126144ec2eaf913098f 100644
+--- a/rust/src/value.rs
++++ b/rust/src/value.rs
+@@ -206,7 +206,7 @@ pub enum Unit {
+ 
+ impl Unit {
+     pub fn parse(input: &str) -> Unit {
+-        match input {
++        match input.to_ascii_lowercase().as_str() {
+             "px" => Unit::Px,
+             "em" => Unit::Em,
+             "rem" => Unit::Rem,
+@@ -218,7 +218,7 @@ impl Unit {
+             "ms" => Unit::Milliseconds,
+             "mm"
+             | "cm"
+-            | "Q"
++            | "q"
+             | "in"
+             | "pc"
+             | "vh"
+@@ -283,6 +283,13 @@ impl Dimension {
+             _ => false
+         }
+     }
++
++    pub fn is_time(&self) -> bool {
++        match self.unit {
++            Unit::Seconds | Unit::Milliseconds => true,
++            _ => false,
++        }
++    }
+ }
+ 
+ impl From<Value> for Dimension {
+@@ -303,18 +310,16 @@ impl std::fmt::Display for Dimension {
+     }
+ }
+ 
++/// Several values, with one list for each of the items that are separated by
++/// commas. If there are no commas, everything is in the first item. Only if there
++/// is no value at all, there is also no item.
++pub type ValueList = Vec<Vec<Value>>;
++
+ /// A function that is not evaluated by the parser, like `linear-gradient()`.
+ #[derive(Debug, Default, Clone, PartialEq)]
+ pub struct Function {
+     pub name: String,
+-    /// The values of each of the arguments that are separated by commas.
+-    pub arguments: Vec<Vec<Value>>,
+-}
+-
+-impl Function {
+-    pub fn is_image(&self) -> bool {
+-        self.name.ends_with("-gradient")
+-    }
++    pub arguments: ValueList,
+ }
+ 
+ impl std::fmt::Display for Function {
+@@ -356,6 +361,15 @@ impl Value {
+         &Value{data: ValueData::Empty}
+     }
+ 
++    /// The number that this is, without a unit.
++    pub fn number(&self) -> f32 {
++        match &self.data {
++            ValueData::Integer(integer) => *integer as f32,
++            ValueData::Dimension(dimension) => dimension.value,
++            _ => 0.0,
++        }
++    }
++
+     pub fn to_string(&self) -> String {
+         if let ValueData::String(string) = &self.data {
+             string.clone()
+diff --git a/rust/tests/property_definitions.rs b/rust/tests/property_definitions.rs
+index 97b953e103667fc17b2fac80b1a3b467ae736150..312a869028abc778ec66024bc7e8482a51516f42 100644
+--- a/rust/tests/property_definitions.rs
++++ b/rust/tests/property_definitions.rs
+@@ -15,7 +15,7 @@ fn collect_widths(rules: impl IntoIterator<Item = StyleRule>) -> Vec<Value> {
+         .into_iter()
+         .flat_map(|rule| rule.properties)
+         .filter(|property| property.name == "width")
+-        .flat_map(|property| property.values)
++        .flat_map(|property| property.values.concat())
+         .collect()
+ }
+ 
+@@ -132,7 +132,7 @@ fn property_descriptors_resolve_variables() {
+ 
+     assert_eq!(
+         stylesheet.definitions.get("width").unwrap().initial,
+-        vec![Value::from(Dimension::px(10.0))]
++        vec![vec![Value::from(Dimension::px(10.0))]]
+     );
+     assert_eq!(widths(&stylesheet), vec![Value::from(Dimension::px(20.0))]);
+ }
+@@ -158,3 +158,40 @@ fn nested_fallbacks_resolve_variables() {
+         );
+     }
+ }
++
++#[test]
++fn lists_in_variables() {
++    let mut stylesheet = StyleSheet::new(PathBuf::new());
++    stylesheet
++        .parse_string(
++            r#"@property width { syntax: "(<length>+)#"; }
++               :root { --sizes: 1px 2px, 3px; }
++               button { width: var(--sizes), 4px; }"#,
++        )
++        .unwrap();
++
++    assert_eq!(
++        stylesheet.all_rules().last().unwrap().properties[0].values,
++        vec![
++            vec![Value::from(Dimension::px(1.0)), Value::from(Dimension::px(2.0))],
++            vec![Value::from(Dimension::px(3.0))],
++            vec![Value::from(Dimension::px(4.0))],
++        ]
++    );
++}
++
++#[test]
++fn invalid_definitions() {
++    for (definition, column, message) in [
++        ("@property a { syntax: \"<leng>\"; }", 22, "<leng> is not a data type that is supported"),
++        ("@property a { syntax: \"<length>\"; initial-value: 3; }", 50, "Expected <length>, got 3"),
++        ("@property a { syntax: \"*\"; inherits: maybe; }", 38, "Expected true or false for inherits, got maybe"),
++        ("@property a { initial-value: 3; }", 31, "'syntax' is required for property definitions"),
++    ] {
++        let mut stylesheet = StyleSheet::new(PathBuf::new());
++        stylesheet.parse_string(definition).unwrap();
++        let errors: Vec<_> = stylesheet.errors.iter().map(|error| (error.location.line, error.location.column, error.message.as_str())).collect();
++        assert_eq!(errors, vec![(1, column, message)]);
++        assert!(stylesheet.definitions.get("a").is_none());
++    }
++}
+diff --git a/rust/tests/stylesheet.rs b/rust/tests/stylesheet.rs
+index 52268e8e2313c627cc65a4bf9eb91478ce7a5f8d..1cd5d0eb6bdb9da6f119f58cbc7f5fbf062064d0 100644
+--- a/rust/tests/stylesheet.rs
++++ b/rust/tests/stylesheet.rs
+@@ -9,7 +9,7 @@ use cxx_rust_cssparser_impl::{
+     selector::*,
+     stylerule::StyleRule,
+     stylesheet::StyleSheet,
+-    value::{Color, Dimension, Value, Unit},
++    value::{Color, Dimension, Function, Value, Unit},
+ };
+ 
+ fn setup(stylesheet: &StyleSheet) {
+@@ -55,9 +55,9 @@ fn property_registration() {
+                     Property {
+                         name: String::from("test"),
+                         definition: property_definition.clone(),
+-                        values: Vec::from([
++                        values: vec![vec![
+                             Value::from(Color::rgba(255, 0, 0, 255))
+-                        ])
++                        ]]
+                     }
+                 ],
+             }
+@@ -82,10 +82,10 @@ fn custom_properties() {
+     assert!(result.is_ok(), "Parsing stylesheet failed with error: {}", result.err().unwrap().to_string());
+ 
+     let color_definition = stylesheet.definitions.get("--test-color").unwrap();
+-    assert_eq!(*color_definition, PropertyDefinition::from_name_syntax_initial("--test-color", "*", &[Value::from(Color::rgba(255, 0, 0, 255))], "Test Input", 0, 0).unwrap());
++    assert_eq!(*color_definition, PropertyDefinition::from_name_syntax_initial("--test-color", "*", vec![vec![Value::from(Color::rgba(255, 0, 0, 255))]], "Test Input", 0, 0).unwrap());
+ 
+     let length_definition = stylesheet.definitions.get("--test-length").unwrap();
+-    assert_eq!(*length_definition, PropertyDefinition::from_name_syntax_initial("--test-length", "*", &[Value::from(Dimension{value: 24.0, unit: Unit::Px})], "Test Input", 0, 0).unwrap());
++    assert_eq!(*length_definition, PropertyDefinition::from_name_syntax_initial("--test-length", "*", vec![vec![Value::from(Dimension{value: 24.0, unit: Unit::Px})]], "Test Input", 0, 0).unwrap());
+ 
+     assert_eq!(
+         stylesheet.rules,
+@@ -104,9 +104,9 @@ fn custom_properties() {
+                     Property {
+                         name: String::from("test"),
+                         definition: stylesheet.definitions.get("test").unwrap().clone(),
+-                        values: vec![
++                        values: vec![vec![
+                             Value::from(Color::rgba(255, 0, 0, 255))
+-                        ]
++                        ]]
+                     }
+                 ]
+             }
+@@ -139,9 +139,9 @@ fn nested_block() {
+                 Property {
+                     name: String::from("test"),
+                     definition: property_definition.clone(),
+-                    values: Vec::from([
++                    values: vec![vec![
+                         Value::from(Color::rgba(255, 0, 0, 255))
+-                    ]),
++                    ]],
+                 }
+             ]),
+         },
+@@ -155,9 +155,9 @@ fn nested_block() {
+                 Property {
+                     name: String::from("test"),
+                     definition: property_definition.clone(),
+-                    values: Vec::from([
++                    values: vec![vec![
+                         Value::from(Color::rgba(0, 0, 255, 255))
+-                    ]),
++                    ]],
+                 }
+             ]),
+         },
+@@ -258,41 +258,41 @@ fn complex() {
+         Property {
+             name: String::from("width"),
+             definition: stylesheet.definitions.get("width").unwrap(),
+-            values: vec![Value::from(Dimension{value: 32.0, unit: Unit::Px})],
++            values: vec![vec![Value::from(Dimension{value: 32.0, unit: Unit::Px})]],
+         },
+         Property {
+             name: String::from("height"),
+             definition: stylesheet.definitions.get("height").unwrap(),
+-            values: vec![Value::from(Dimension{value: 32.0, unit: Unit::Px})],
++            values: vec![vec![Value::from(Dimension{value: 32.0, unit: Unit::Px})]],
+         },
+         Property {
+             name: String::from("color"),
+             definition: stylesheet.definitions.get("color").unwrap(),
+-            values: vec![Value::from(Color::rgba(255, 0, 0, 255))]
++            values: vec![vec![Value::from(Color::rgba(255, 0, 0, 255))]]
+         },
+         Property {
+             name: String::from("padding"),
+             definition: stylesheet.definitions.get("padding").unwrap(),
+-            values: vec![
++            values: vec![vec![
+                 Value::from(Dimension{value: 4.0, unit: Unit::Px}),
+                 Value::from(Dimension{value: 4.0, unit: Unit::Px}),
+                 Value::from(Dimension{value: 4.0, unit: Unit::Px}),
+                 Value::from(Dimension{value: 4.0, unit: Unit::Px}),
+-            ]
++            ]]
+         },
+         Property {
+             name: String::from("padding-top"),
+             definition: stylesheet.definitions.get("padding-top").unwrap(),
+-            values: vec![
++            values: vec![vec![
+                 Value::from(Dimension{value: 2.0, unit: Unit::Rem}),
+-            ]
++            ]]
+         },
+         Property {
+             name: String::from("background-image"),
+             definition: stylesheet.definitions.get("background-image").unwrap(),
+-            values: vec![
++            values: vec![vec![
+                 Value::new_url(path.parent().unwrap().join("background.svg").to_string_lossy().as_ref()),
+-            ]
++            ]]
+         }
+     ];
+     let properties: Vec<Property> = rules.first().unwrap().properties.clone();
+@@ -320,7 +320,7 @@ fn errors() {
+     assert_eq!(stylesheet.errors, vec![
+         ParseError {
+             kind: ParseErrorKind::UnexpectedEndOfInput,
+-            message: String::new(),
++            message: String::from("Unexpected end of input"),
+             location: SourceLocation {
+                 file: String::new(),
+                 line: 1,
+@@ -350,12 +350,12 @@ fn errors() {
+     assert!(result.is_ok());
+     assert_eq!(stylesheet.errors, vec![
+         ParseError {
+-            kind: ParseErrorKind::InvalidPropertyValue,
+-            message: String::from("Parsing values for property test failed: Expected Color, got url(somevalue)"),
++            kind: ParseErrorKind::PropertyValueDoesNotMatchSyntax,
++            message: String::from("Parsing values for property test failed: Expected <color>, got url(somevalue)"),
+             location: SourceLocation {
+                 file: String::new(),
+                 line: 1,
+-                column: 31,
++                column: 17,
+             },
+         }
+     ]);
+@@ -396,12 +396,12 @@ fn errors() {
+             }
+         },
+         ParseError {
+-            kind: ParseErrorKind::InvalidPropertyValue,
+-            message: String::from("Parsing values for property padding-top failed: Expected Length, got value"),
++            kind: ParseErrorKind::PropertyValueDoesNotMatchSyntax,
++            message: String::from("Parsing values for property padding-top failed: Expected <length>, got value"),
+             location: SourceLocation {
+                 file: path.to_string_lossy().to_string(),
+                 line: 46,
+-                column: 23,
++                column: 18,
+             }
+         }
+     ];
+@@ -420,3 +420,21 @@ fn errors() {
+     assert_eq!(stylesheet.errors, vec![]);
+     assert_eq!(stylesheet.all_errors(), file_errors);
+ }
++
++#[test]
++fn urls_in_functions() {
++    let mut stylesheet = StyleSheet::new(PathBuf::from("/path/style.css"));
++    let definition = PropertyDefinition::from_name_syntax("test", "(<url> | image(<url>#))#", "Test Input", 0, 0).unwrap();
++    stylesheet.definitions.add(definition);
++
++    stylesheet.parse_string("example { test: url(a.svg), url('b.svg'), image(url(c.svg), url(/d.svg)); }").unwrap();
++    assert_eq!(stylesheet.errors, vec![]);
++    assert_eq!(stylesheet.rules[0].properties[0].values, vec![
++        vec![Value::new_url("/path/a.svg")],
++        vec![Value::new_url("/path/b.svg")],
++        vec![Value::from(Function {
++            name: String::from("image"),
++            arguments: vec![vec![Value::new_url("/path/c.svg")], vec![Value::new_url("/d.svg")]],
++        })],
++    ]);
++}
+

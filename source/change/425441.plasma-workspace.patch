@@ -1,0 +1,102 @@
+From f04422239926c1acbf1e7d0974170db10075ede8 Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Tue, 08 Dec 2026 23:14:24 +0000
+Subject: [PATCH] applets/notifications: add Rename to the file menu
+
+Files shown in notifications, like a screenshot that was just taken, could
+be opened, copied or trashed from the notification but not renamed. Add a
+Rename action, and update the notification's URL so it follows the file.
+
+BUG: 425441
+---
+diff --git a/applets/notifications/filemenu.cpp b/applets/notifications/filemenu.cpp
+index 19396e79fb1a2965560ef24eac39e8b52ec4b3a7..cc3803ba8a13d173760e4865556beb386cf571d8 100644
+--- a/applets/notifications/filemenu.cpp
++++ b/applets/notifications/filemenu.cpp
+@@ -29,10 +29,37 @@
+ #include <KIO/FileUndoManager>
+ #include <KIO/JobUiDelegate>
+ #include <KIO/OpenFileManagerWindowJob>
++#include <KIO/RenameFileDialog>
+ #include <KIO/WidgetsAskUserActionHandler>
+ 
++#include "notifications.h"
++#include "notificationsmodel.h"
++
+ using namespace Qt::StringLiterals;
+ 
++static QList<QPersistentModelIndex> notificationsWithUrl(const QUrl &url)
++{
++    const auto model = NotificationManager::NotificationsModel::createNotificationsModel();
++    QList<QPersistentModelIndex> indexes;
++    for (int i = 0; i < model->rowCount(); ++i) {
++        const QModelIndex idx = model->index(i, 0);
++        if (idx.data(NotificationManager::Notifications::UrlsRole).value<QList<QUrl>>().contains(url)) {
++            indexes.append(idx);
++        }
++    }
++    return indexes;
++}
++
++static void renameUrlInNotifications(const QUrl &oldUrl, const QUrl &newUrl)
++{
++    const auto model = NotificationManager::NotificationsModel::createNotificationsModel();
++    for (const QPersistentModelIndex &idx : notificationsWithUrl(oldUrl)) {
++        auto urls = idx.data(NotificationManager::Notifications::UrlsRole).value<QList<QUrl>>();
++        std::replace(urls.begin(), urls.end(), oldUrl, newUrl);
++        model->setData(idx, QVariant::fromValue(urls), NotificationManager::Notifications::UrlsRole);
++    }
++}
++
+ FileMenu::FileMenu(QObject *parent)
+     : QObject(parent)
+ {
+@@ -148,6 +175,29 @@ void FileMenu::open(int x, int y)
+ 
+     menu->addSeparator();
+ 
++    if (itemProperties.supportsMoving() && !notificationsWithUrl(m_url).isEmpty()) {
++        auto renameLambda = [fileItem] {
++            auto *dialog = new KIO::RenameFileDialog({fileItem}, nullptr);
++            connect(dialog, &KIO::RenameFileDialog::renamingFinished, dialog, [dialog, oldUrl = fileItem.url()](const QList<QUrl> &urls) {
++                // Let the notifications that showed the file follow it to its new name
++                if (!urls.isEmpty()) {
++                    renameUrlInNotifications(oldUrl, urls.constFirst());
++                }
++                dialog->deleteLater();
++            });
++            connect(dialog, &KIO::RenameFileDialog::error, dialog, [dialog](KJob *job) {
++                if (job->uiDelegate()) {
++                    job->uiDelegate()->showErrorMessage();
++                }
++                dialog->deleteLater();
++            });
++            dialog->open();
++        };
++        QAction *renameAction = KStandardActions::renameFile(this, renameLambda, menu);
++        renameAction->setShortcut({});
++        menu->addAction(renameAction);
++    }
++
+     const bool canTrash = itemProperties.isLocal() && itemProperties.supportsMoving();
+     if (canTrash) {
+         auto moveToTrashLambda = [this] {
+diff --git a/libnotificationmanager/abstractnotificationsmodel.cpp b/libnotificationmanager/abstractnotificationsmodel.cpp
+index 49350a84ade17ea4d8fe6885c72f59c4be6aa8a1..2478e73b75fffa1d0c2a87c789a342ab2288de5d 100644
+--- a/libnotificationmanager/abstractnotificationsmodel.cpp
++++ b/libnotificationmanager/abstractnotificationsmodel.cpp
+@@ -512,6 +512,13 @@ bool AbstractNotificationsModel::setData(const QModelIndex &index, const QVarian
+             notification.setDismissed(v);
+             dirty = true;
+         }
++        break;
++    case Notifications::UrlsRole:
++        if (const auto urls = value.value<QList<QUrl>>(); urls != notification.urls()) {
++            notification.setUrls(urls);
++            dirty = true;
++        }
++        break;
+     }
+ 
+     if (dirty) {
+

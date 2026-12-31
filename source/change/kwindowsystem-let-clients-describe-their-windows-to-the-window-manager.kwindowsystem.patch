@@ -1,0 +1,1350 @@
+From 404b2aeb33609af27a10cf906bac0127768d8dec Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Tue, 22 Dec 2026 10:32:21 +0000
+Subject: [PATCH] Let clients describe their windows to the window manager
+
+Window managers draw things behind and around windows that they know little
+about. The blur behind a popup has jagged corners, as a region consists of
+whole pixels. They can't tell which button a menu or a tooltip belongs to. The
+blur looks the same for every window, although a logout screen may need
+something else than a popup. And a style can't say how the surroundings of a
+focused window should look, only the settings of the window manager can.
+
+Add functions for these to KWindowEffects: setShape(), setBackgroundFilter(),
+setOrigin() and setVeil(). On Wayland they use
+org_kde_plasma_surface_effects_v1.
+
+They are in a second version of the private interface. The compositor has its
+own plugin, which can be older than the library, and would crash if there was a
+new virtual function in the interface that it knows.
+---
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 82b2a0a9312f0793c510aa71c2b76b0a607d1216..7bef5ad6d81499ad18dfc0ac773221e79632f6a3 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -67,7 +67,7 @@ endif()
+ if (KWINDOWSYSTEM_WAYLAND)
+     find_package(Qt6WaylandClient ${REQUIRED_QT_VERSION} CONFIG REQUIRED)
+     find_package(WaylandProtocols 1.46 REQUIRED)
+-    find_package(PlasmaWaylandProtocols REQUIRED)
++    find_package(PlasmaWaylandProtocols 1.24.0 REQUIRED)
+     check_cxx_source_compiles("
+         #include <fcntl.h>
+         #include <sys/mman.h>
+diff --git a/autotests/CMakeLists.txt b/autotests/CMakeLists.txt
+index 21ccd7f8bbf049dfdc8df8c997b8330ad9e65333..d45d9fad99eabe7f3f8bd491b87e00414582e343 100644
+--- a/autotests/CMakeLists.txt
++++ b/autotests/CMakeLists.txt
+@@ -67,3 +67,30 @@ ecm_add_test(kwindowsystem_platform_wayland_test.cpp
+     TEST_NAME kwindowsystemplatformwaylandtest
+     GUI
+ )
++
++ecm_add_test(kwindoweffects_plugin_test.cpp
++    LINK_LIBRARIES KF6::WindowSystem Qt6::Test Qt6::Gui
++    TEST_NAME kwindoweffectsplugintest
++    GUI
++)
++# The plugin in the test is a static one
++target_compile_definitions(kwindoweffectsplugintest PRIVATE QT_STATICPLUGIN)
++set_tests_properties(kwindowsystem-kwindoweffectsplugintest PROPERTIES ENVIRONMENT QT_QPA_PLATFORM=offscreen)
++
++if (KWINDOWSYSTEM_WAYLAND)
++    find_package(Wayland REQUIRED COMPONENTS Server)
++    find_package(WaylandScanner REQUIRED)
++
++    ecm_add_wayland_server_protocol(kwindoweffects_wayland_test_SRCS
++        PROTOCOL ${WaylandProtocols_DATADIR}/stable/xdg-shell/xdg-shell.xml
++        BASENAME xdg-shell
++    )
++    ecm_add_wayland_server_protocol(kwindoweffects_wayland_test_SRCS
++        PROTOCOL ${PLASMA_WAYLAND_PROTOCOLS_DIR}/org-kde-plasma-surface-effects-v1.xml
++        BASENAME org-kde-plasma-surface-effects-v1
++    )
++    ecm_add_test(kwindoweffects_wayland_test.cpp ${kwindoweffects_wayland_test_SRCS}
++        LINK_LIBRARIES KF6::WindowSystem Qt6::Test Qt6::Gui Wayland::Server
++        TEST_NAME kwindoweffectswaylandtest
++    )
++endif()
+diff --git a/autotests/kwindoweffects_plugin_test.cpp b/autotests/kwindoweffects_plugin_test.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..b30d3278aa665312938a8d8ec712b6cd5ec71157
+--- /dev/null
++++ b/autotests/kwindoweffects_plugin_test.cpp
+@@ -0,0 +1,84 @@
++/*
++    SPDX-FileCopyrightText: 2026 Niccolò Venerandi <niccolo@venerandi.com>
++
++    SPDX-License-Identifier: LGPL-2.1-only OR LGPL-3.0-only OR LicenseRef-KDE-Accepted-LGPL
++*/
++
++#include <QTest>
++#include <QWindow>
++#include <QtPlugin>
++
++#include "kwindoweffects_p.h"
++#include "kwindowsystemplugininterface_p.h"
++
++static int s_slideCount = 0;
++static int s_otherCount = 0;
++
++/*
++ * Compositors have their own platform plugin, which can be older than the library and
++ * then only has the interfaces that were there when it was built.
++ */
++class OldWindowEffects : public KWindowEffectsPrivate
++{
++public:
++    bool isEffectAvailable(KWindowEffects::Effect) override
++    {
++        ++s_otherCount;
++        return true;
++    }
++    void slideWindow(QWindow *, KWindowEffects::SlideFromLocation, int) override
++    {
++        ++s_slideCount;
++    }
++    void enableBlurBehind(QWindow *, bool, const QRegion &) override
++    {
++        ++s_otherCount;
++    }
++    void enableBackgroundContrast(QWindow *, bool, qreal, qreal, qreal, const QRegion &) override
++    {
++        ++s_otherCount;
++    }
++};
++
++class OldPlugin : public KWindowSystemPluginInterface
++{
++    Q_OBJECT
++    Q_PLUGIN_METADATA(IID KWindowSystemPluginInterface_iid FILE "kwindoweffects_plugin_test.json")
++    Q_INTERFACES(KWindowSystemPluginInterface)
++
++public:
++    KWindowEffectsPrivate *createEffects() override
++    {
++        return new OldWindowEffects;
++    }
++};
++
++class KWindowEffectsPluginTest : public QObject
++{
++    Q_OBJECT
++
++private Q_SLOTS:
++    void testNewFunctions();
++};
++
++void KWindowEffectsPluginTest::testNewFunctions()
++{
++    QWindow window;
++
++    // The plugin is in use.
++    KWindowEffects::slideWindow(&window, KWindowEffects::BottomEdge);
++    QCOMPARE(s_slideCount, 1);
++
++    // It doesn't know about the description of windows.
++    KWindowEffects::setShape(&window, KWindowEffects::RoundedRect{.rect = QRectF(0, 0, 10, 10)});
++    KWindowEffects::setBackgroundFilter(&window, KWindowEffects::BackgroundFilter{.blurRadius = 40});
++    KWindowEffects::setOrigin(&window, KWindowEffects::RoundedRect{.rect = QRectF(10, 20, 30, 40)});
++    KWindowEffects::setVeil(&window, KWindowEffects::Veil{.reach = 100});
++    QCOMPARE(s_slideCount, 1);
++    QCOMPARE(s_otherCount, 0);
++}
++
++Q_IMPORT_PLUGIN(OldPlugin)
++QTEST_MAIN(KWindowEffectsPluginTest)
++
++#include "kwindoweffects_plugin_test.moc"
+diff --git a/autotests/kwindoweffects_plugin_test.json b/autotests/kwindoweffects_plugin_test.json
+new file mode 100644
+index 0000000000000000000000000000000000000000..1a7bd6cf9596080d3c5948302b85b92d02f012db
+--- /dev/null
++++ b/autotests/kwindoweffects_plugin_test.json
+@@ -0,0 +1,3 @@
++{
++    "platforms": ["offscreen"]
++}
+diff --git a/autotests/kwindoweffects_wayland_test.cpp b/autotests/kwindoweffects_wayland_test.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..6d5e2e3d46f82a012d7e3c4d6f24500b09d9633c
+--- /dev/null
++++ b/autotests/kwindoweffects_wayland_test.cpp
+@@ -0,0 +1,610 @@
++/*
++    SPDX-FileCopyrightText: 2026 Niccolò Venerandi <niccolo@venerandi.com>
++
++    SPDX-License-Identifier: LGPL-2.1-or-later
++*/
++
++#include <kwindoweffects.h>
++
++#include <QGuiApplication>
++#include <QMutex>
++#include <QPainter>
++#include <QRasterWindow>
++#include <QTemporaryDir>
++#include <QTest>
++
++#include <algorithm>
++#include <array>
++#include <optional>
++#include <ranges>
++#include <thread>
++
++#include <unistd.h>
++
++#include "wayland-org-kde-plasma-surface-effects-v1-server-protocol.h"
++#include "wayland-xdg-shell-server-protocol.h"
++#include <wayland-server.h>
++
++using namespace Qt::StringLiterals;
++
++using KWindowEffects::BackgroundFilter;
++using KWindowEffects::RoundedRect;
++using KWindowEffects::Veil;
++
++// What a client has told about a surface
++struct Description {
++    std::optional<RoundedRect> shape;
++    std::optional<BackgroundFilter> backgroundFilter;
++    std::optional<RoundedRect> origin;
++    std::optional<Veil> veil;
++
++    bool operator==(const Description &other) const = default;
++};
++
++/*!
++ * Just enough of a compositor for a Qt client to map windows, and for the test to see how
++ * the popups are described. It runs in its own thread, as Qt blocks waiting for it.
++ */
++class MockCompositor
++{
++public:
++    MockCompositor();
++    ~MockCompositor();
++
++    // The descriptions of the mapped popups, as of their last commit
++    QList<Description> popups() const;
++    int surfaceEffectsObjectCount() const;
++    // How often a veil was set or unset, for all surfaces
++    int veilRequestCount() const;
++
++private:
++    struct Surface {
++        MockCompositor *compositor;
++        wl_resource *resource = nullptr;
++        wl_resource *xdgSurface = nullptr;
++        bool popup = false;
++        bool initialized = false;
++        std::optional<wl_resource *> pendingBuffer = std::nullopt;
++        QList<wl_resource *> pendingFrames = {};
++        bool mapped = false;
++        Description pending = {};
++        Description current = {};
++        wl_resource *surfaceEffects = nullptr;
++        int veilRequests = 0;
++    };
++
++    template<typename T>
++    static T *get(wl_resource *resource)
++    {
++        return static_cast<T *>(wl_resource_get_user_data(resource));
++    }
++    static void destroyResource(wl_client *, wl_resource *resource)
++    {
++        wl_resource_destroy(resource);
++    }
++    template<int maxVersion, const wl_interface *interface, const auto *implementation>
++    void addGlobal()
++    {
++        wl_global_create(m_display, interface, maxVersion, this, [](wl_client *client, void *data, uint32_t version, uint32_t id) {
++            wl_resource_set_implementation(wl_resource_create(client, interface, version, id), implementation, data, nullptr);
++        });
++    }
++
++    void commit(Surface *surface);
++
++    static const struct wl_compositor_interface s_compositor;
++    static const struct wl_surface_interface s_surface;
++    static const struct wl_region_interface s_region;
++    static const struct xdg_wm_base_interface s_wmBase;
++    static const struct xdg_positioner_interface s_positioner;
++    static const struct xdg_surface_interface s_xdgSurface;
++    static const struct xdg_toplevel_interface s_toplevel;
++    static const struct xdg_popup_interface s_popup;
++    static const struct org_kde_plasma_surface_effects_manager_v1_interface s_surfaceEffectsManager;
++    static const struct org_kde_plasma_surface_effects_v1_interface s_surfaceEffects;
++
++    wl_display *m_display;
++    int m_wakeUpPipe[2];
++    std::thread m_thread;
++    mutable QMutex m_mutex;
++    QList<Surface *> m_surfaces;
++};
++
++const struct wl_compositor_interface MockCompositor::s_compositor = {
++    .create_surface =
++        [](wl_client *client, wl_resource *resource, uint32_t id) {
++            auto surface = new Surface(get<MockCompositor>(resource));
++            surface->resource = wl_resource_create(client, &wl_surface_interface, wl_resource_get_version(resource), id);
++            wl_resource_set_implementation(surface->resource, &s_surface, surface, [](wl_resource *resource) {
++                auto surface = get<Surface>(resource);
++                QMutexLocker lock(&surface->compositor->m_mutex);
++                surface->compositor->m_surfaces.removeOne(surface);
++                if (surface->surfaceEffects) {
++                    wl_resource_set_user_data(surface->surfaceEffects, nullptr);
++                }
++                if (surface->xdgSurface) {
++                    wl_resource_set_user_data(surface->xdgSurface, nullptr);
++                }
++                for (wl_resource *frame : std::as_const(surface->pendingFrames)) {
++                    wl_resource_destroy(frame);
++                }
++                delete surface;
++            });
++            QMutexLocker lock(&surface->compositor->m_mutex);
++            surface->compositor->m_surfaces.append(surface);
++        },
++    .create_region =
++        [](wl_client *client, wl_resource *resource, uint32_t id) {
++            wl_resource_set_implementation(wl_resource_create(client, &wl_region_interface, wl_resource_get_version(resource), id),
++                                           &s_region,
++                                           nullptr,
++                                           nullptr);
++        },
++};
++
++const struct wl_surface_interface MockCompositor::s_surface = {
++    .destroy = destroyResource,
++    .attach =
++        [](wl_client *, wl_resource *resource, wl_resource *buffer, int32_t, int32_t) {
++            get<Surface>(resource)->pendingBuffer = buffer;
++        },
++    .damage = [](wl_client *, wl_resource *, int32_t, int32_t, int32_t, int32_t) {},
++    .frame =
++        [](wl_client *client, wl_resource *resource, uint32_t id) {
++            get<Surface>(resource)->pendingFrames.append(wl_resource_create(client, &wl_callback_interface, 1, id));
++        },
++    .set_opaque_region = [](wl_client *, wl_resource *, wl_resource *) {},
++    .set_input_region = [](wl_client *, wl_resource *, wl_resource *) {},
++    .commit =
++        [](wl_client *, wl_resource *resource) {
++            auto surface = get<Surface>(resource);
++            surface->compositor->commit(surface);
++        },
++    .set_buffer_transform = [](wl_client *, wl_resource *, int32_t) {},
++    .set_buffer_scale = [](wl_client *, wl_resource *, int32_t) {},
++    .damage_buffer = [](wl_client *, wl_resource *, int32_t, int32_t, int32_t, int32_t) {},
++};
++
++const struct wl_region_interface MockCompositor::s_region = {
++    .destroy = destroyResource,
++    .add = [](wl_client *, wl_resource *, int32_t, int32_t, int32_t, int32_t) { },
++    .subtract = [](wl_client *, wl_resource *, int32_t, int32_t, int32_t, int32_t) { },
++};
++
++const struct xdg_wm_base_interface MockCompositor::s_wmBase = {
++    .destroy = destroyResource,
++    .create_positioner =
++        [](wl_client *client, wl_resource *resource, uint32_t id) {
++            wl_resource_set_implementation(wl_resource_create(client, &xdg_positioner_interface, wl_resource_get_version(resource), id),
++                                           &s_positioner,
++                                           nullptr,
++                                           nullptr);
++        },
++    .get_xdg_surface =
++        [](wl_client *client, wl_resource *resource, uint32_t id, wl_resource *surfaceResource) {
++            auto surface = get<Surface>(surfaceResource);
++            surface->xdgSurface = wl_resource_create(client, &xdg_surface_interface, wl_resource_get_version(resource), id);
++            wl_resource_set_implementation(surface->xdgSurface, &s_xdgSurface, surface, [](wl_resource *resource) {
++                if (auto surface = get<Surface>(resource)) {
++                    surface->xdgSurface = nullptr;
++                }
++            });
++        },
++    .pong = [](wl_client *, wl_resource *, uint32_t) {},
++};
++
++const struct xdg_positioner_interface MockCompositor::s_positioner = {
++    .destroy = destroyResource,
++    .set_size = [](wl_client *, wl_resource *, int32_t, int32_t) { },
++    .set_anchor_rect = [](wl_client *, wl_resource *, int32_t, int32_t, int32_t, int32_t) { },
++    .set_anchor = [](wl_client *, wl_resource *, uint32_t) { },
++    .set_gravity = [](wl_client *, wl_resource *, uint32_t) { },
++    .set_constraint_adjustment = [](wl_client *, wl_resource *, uint32_t) { },
++    .set_offset = [](wl_client *, wl_resource *, int32_t, int32_t) { },
++};
++
++const struct xdg_surface_interface MockCompositor::s_xdgSurface = {
++    .destroy = destroyResource,
++    .get_toplevel =
++        [](wl_client *client, wl_resource *resource, uint32_t id) {
++            wl_resource *toplevel = wl_resource_create(client, &xdg_toplevel_interface, wl_resource_get_version(resource), id);
++            wl_resource_set_implementation(toplevel, &s_toplevel, nullptr, nullptr);
++        },
++    .get_popup =
++        [](wl_client *client, wl_resource *resource, uint32_t id, wl_resource *, wl_resource *) {
++            get<Surface>(resource)->popup = true;
++            wl_resource *popup = wl_resource_create(client, &xdg_popup_interface, wl_resource_get_version(resource), id);
++            wl_resource_set_implementation(popup, &s_popup, nullptr, nullptr);
++            xdg_popup_send_configure(popup, 0, 0, 100, 100);
++        },
++    .set_window_geometry = [](wl_client *, wl_resource *, int32_t, int32_t, int32_t, int32_t) {},
++    .ack_configure = [](wl_client *, wl_resource *, uint32_t) {},
++};
++
++const struct xdg_toplevel_interface MockCompositor::s_toplevel = {
++    .destroy = destroyResource,
++    .set_parent = [](wl_client *, wl_resource *, wl_resource *) { },
++    .set_title = [](wl_client *, wl_resource *, const char *) { },
++    .set_app_id = [](wl_client *, wl_resource *, const char *) { },
++    .show_window_menu = [](wl_client *, wl_resource *, wl_resource *, uint32_t, int32_t, int32_t) { },
++    .move = [](wl_client *, wl_resource *, wl_resource *, uint32_t) { },
++    .resize = [](wl_client *, wl_resource *, wl_resource *, uint32_t, uint32_t) { },
++    .set_max_size = [](wl_client *, wl_resource *, int32_t, int32_t) { },
++    .set_min_size = [](wl_client *, wl_resource *, int32_t, int32_t) { },
++    .set_maximized = [](wl_client *, wl_resource *) { },
++    .unset_maximized = [](wl_client *, wl_resource *) { },
++    .set_fullscreen = [](wl_client *, wl_resource *, wl_resource *) { },
++    .unset_fullscreen = [](wl_client *, wl_resource *) { },
++    .set_minimized = [](wl_client *, wl_resource *) { },
++};
++
++const struct xdg_popup_interface MockCompositor::s_popup = {
++    .destroy = destroyResource,
++    .grab = [](wl_client *, wl_resource *, wl_resource *, uint32_t) { },
++};
++
++const struct org_kde_plasma_surface_effects_manager_v1_interface MockCompositor::s_surfaceEffectsManager = {
++    .destroy = destroyResource,
++    .get_surface_effects =
++        [](wl_client *client, wl_resource *resource, uint32_t id, wl_resource *surfaceResource) {
++            auto surface = get<Surface>(surfaceResource);
++            if (surface->surfaceEffects) {
++                wl_resource_post_error(resource, ORG_KDE_PLASMA_SURFACE_EFFECTS_MANAGER_V1_ERROR_ALREADY_CONSTRUCTED, "already constructed");
++                return;
++            }
++            QMutexLocker lock(&surface->compositor->m_mutex);
++            surface->surfaceEffects = wl_resource_create(client, &org_kde_plasma_surface_effects_v1_interface, wl_resource_get_version(resource), id);
++            wl_resource_set_implementation(surface->surfaceEffects, &s_surfaceEffects, surface, [](wl_resource *resource) {
++                if (auto surface = get<Surface>(resource)) {
++                    QMutexLocker lock(&surface->compositor->m_mutex);
++                    surface->surfaceEffects = nullptr;
++                    surface->pending = Description{};
++                }
++            });
++        },
++};
++
++static RoundedRect roundedRect(wl_resource *resource, const std::array<wl_fixed_t, 8> &values)
++{
++    if (values[2] <= 0 || values[3] <= 0) {
++        wl_resource_post_error(resource, ORG_KDE_PLASMA_SURFACE_EFFECTS_V1_ERROR_INVALID_SIZE, "invalid size");
++    }
++    if (std::ranges::any_of(values | std::views::drop(4), [](wl_fixed_t radius) {
++            return radius < 0;
++        })) {
++        wl_resource_post_error(resource, ORG_KDE_PLASMA_SURFACE_EFFECTS_V1_ERROR_INVALID_VALUE, "invalid radius");
++    }
++    return RoundedRect{
++        .rect = QRectF(wl_fixed_to_double(values[0]), wl_fixed_to_double(values[1]), wl_fixed_to_double(values[2]), wl_fixed_to_double(values[3])),
++        .topLeftRadius = wl_fixed_to_double(values[4]),
++        .topRightRadius = wl_fixed_to_double(values[5]),
++        .bottomRightRadius = wl_fixed_to_double(values[6]),
++        .bottomLeftRadius = wl_fixed_to_double(values[7]),
++    };
++}
++
++const struct org_kde_plasma_surface_effects_v1_interface MockCompositor::s_surfaceEffects = {
++    .destroy = destroyResource,
++    .set_shape =
++        [](wl_client *, wl_resource *resource, auto... values) {
++            get<Surface>(resource)->pending.shape = roundedRect(resource, {values...});
++        },
++    .unset_shape =
++        [](wl_client *, wl_resource *resource) {
++            get<Surface>(resource)->pending.shape.reset();
++        },
++    .set_background_filter =
++        [](wl_client *, wl_resource *resource, wl_fixed_t radius, wl_fixed_t saturation, wl_fixed_t contrast, wl_fixed_t brightness) {
++            get<Surface>(resource)->pending.backgroundFilter = BackgroundFilter{
++                .blurRadius = wl_fixed_to_double(radius),
++                .saturation = wl_fixed_to_double(saturation),
++                .contrast = wl_fixed_to_double(contrast),
++                .brightness = wl_fixed_to_double(brightness),
++            };
++        },
++    .unset_background_filter =
++        [](wl_client *, wl_resource *resource) {
++            get<Surface>(resource)->pending.backgroundFilter.reset();
++        },
++    .set_origin =
++        [](wl_client *, wl_resource *resource, wl_resource *parent, auto... values) {
++            if (get<Surface>(parent)->popup) {
++                wl_resource_post_error(resource, WL_DISPLAY_ERROR_INVALID_METHOD, "the popups of this test belong to a toplevel");
++                return;
++            }
++            get<Surface>(resource)->pending.origin = roundedRect(resource, {values...});
++        },
++    .unset_origin =
++        [](wl_client *, wl_resource *resource) {
++            get<Surface>(resource)->pending.origin.reset();
++        },
++    .set_veil =
++        [](wl_client *, wl_resource *resource, wl_fixed_t reach, wl_fixed_t blurRadius, wl_fixed_t saturation) {
++            ++get<Surface>(resource)->veilRequests;
++            get<Surface>(resource)->pending.veil = Veil{
++                .reach = wl_fixed_to_double(reach),
++                .blurRadius = wl_fixed_to_double(blurRadius),
++                .saturation = wl_fixed_to_double(saturation),
++            };
++        },
++    .unset_veil =
++        [](wl_client *, wl_resource *resource) {
++            ++get<Surface>(resource)->veilRequests;
++            get<Surface>(resource)->pending.veil.reset();
++        },
++};
++
++MockCompositor::MockCompositor()
++    : m_display(wl_display_create())
++{
++    const char *socket = wl_display_add_socket_auto(m_display);
++    Q_ASSERT(socket);
++    qputenv("WAYLAND_DISPLAY", socket);
++
++    wl_display_init_shm(m_display);
++    addGlobal<4, &wl_compositor_interface, &s_compositor>();
++    addGlobal<1, &xdg_wm_base_interface, &s_wmBase>();
++    addGlobal<1, &org_kde_plasma_surface_effects_manager_v1_interface, &s_surfaceEffectsManager>();
++
++    // wl_display_terminate() must be called in the compositor's thread
++    const int ret = pipe(m_wakeUpPipe);
++    Q_ASSERT(ret == 0);
++    const auto terminate = [](int, uint32_t, void *data) {
++        wl_display_terminate(static_cast<wl_display *>(data));
++        return 0;
++    };
++    wl_event_loop_add_fd(wl_display_get_event_loop(m_display), m_wakeUpPipe[0], WL_EVENT_READABLE, terminate, m_display);
++
++    m_thread = std::thread([this]() {
++        wl_display_run(m_display);
++    });
++}
++
++MockCompositor::~MockCompositor()
++{
++    close(m_wakeUpPipe[1]);
++    m_thread.join();
++    wl_display_destroy_clients(m_display);
++    wl_display_destroy(m_display);
++    close(m_wakeUpPipe[0]);
++}
++
++void MockCompositor::commit(Surface *surface)
++{
++    QMutexLocker lock(&m_mutex);
++    surface->current = surface->pending;
++    if (surface->pendingBuffer) {
++        surface->mapped = *surface->pendingBuffer != nullptr;
++        if (*surface->pendingBuffer) {
++            wl_buffer_send_release(*surface->pendingBuffer);
++        } else {
++            surface->initialized = false;
++        }
++        surface->pendingBuffer.reset();
++    } else if (surface->xdgSurface && !surface->initialized) {
++        surface->initialized = true;
++        xdg_surface_send_configure(surface->xdgSurface, wl_display_next_serial(m_display));
++    }
++    for (wl_resource *frame : std::as_const(surface->pendingFrames)) {
++        wl_callback_send_done(frame, 0);
++        wl_resource_destroy(frame);
++    }
++    surface->pendingFrames.clear();
++}
++
++QList<Description> MockCompositor::popups() const
++{
++    QMutexLocker lock(&m_mutex);
++    QList<Description> ret;
++    for (const Surface *surface : m_surfaces) {
++        if (surface->popup && surface->mapped) {
++            ret.append(surface->current);
++        }
++    }
++    return ret;
++}
++
++int MockCompositor::surfaceEffectsObjectCount() const
++{
++    QMutexLocker lock(&m_mutex);
++    return std::ranges::count_if(m_surfaces, [](const Surface *surface) {
++        return surface->surfaceEffects != nullptr;
++    });
++}
++
++int MockCompositor::veilRequestCount() const
++{
++    QMutexLocker lock(&m_mutex);
++    int ret = 0;
++    for (const Surface *surface : m_surfaces) {
++        ret += surface->veilRequests;
++    }
++    return ret;
++}
++
++static MockCompositor *s_mockCompositor = nullptr;
++
++class Window : public QRasterWindow
++{
++protected:
++    void paintEvent(QPaintEvent *) override
++    {
++        QPainter(this).fillRect(QRect(QPoint(0, 0), size()), Qt::red);
++    }
++};
++
++class KWindowEffectsWaylandTest : public QObject
++{
++    Q_OBJECT
++
++private Q_SLOTS:
++    void init();
++    void cleanup();
++
++    void testBeforeShow();
++    void testWhileVisible();
++    void testSurvivesHiding();
++    void testInvalidValues();
++    void testUnset();
++    void testUnchanged();
++
++private:
++    std::unique_ptr<Window> m_parent;
++    std::unique_ptr<Window> m_popup;
++};
++
++void KWindowEffectsWaylandTest::init()
++{
++    m_parent = std::make_unique<Window>();
++    m_parent->setFlag(Qt::FramelessWindowHint);
++    m_parent->resize(200, 200);
++    m_parent->show();
++    QVERIFY(QTest::qWaitForWindowExposed(m_parent.get()));
++
++    m_popup = std::make_unique<Window>();
++    m_popup->setFlag(Qt::ToolTip);
++    m_popup->setTransientParent(m_parent.get());
++    m_popup->resize(100, 100);
++}
++
++void KWindowEffectsWaylandTest::cleanup()
++{
++    m_popup.reset();
++    m_parent.reset();
++    QTRY_COMPARE(s_mockCompositor->surfaceEffectsObjectCount(), 0);
++}
++
++static const RoundedRect s_shape{
++    .rect = QRectF(1, 2, 30.5, 40),
++    .topLeftRadius = 4,
++    .topRightRadius = 5,
++    .bottomRightRadius = 6,
++    .bottomLeftRadius = 7.5,
++};
++static const RoundedRect s_origin{.rect = QRectF(10, 20.5, 30, 40), .topLeftRadius = 6};
++static const BackgroundFilter s_filter{.blurRadius = 40, .saturation = 1.5, .contrast = 1.25, .brightness = 0.75};
++static const Veil s_veil{.reach = 200, .blurRadius = 2, .saturation = 0.75};
++
++void KWindowEffectsWaylandTest::testBeforeShow()
++{
++    QVERIFY(KWindowEffects::isEffectAvailable(KWindowEffects::SurfaceShape));
++
++    // all of it has to be there with the first buffer
++    KWindowEffects::setShape(m_popup.get(), s_shape);
++    KWindowEffects::setBackgroundFilter(m_popup.get(), s_filter);
++    KWindowEffects::setOrigin(m_popup.get(), s_origin);
++    KWindowEffects::setVeil(m_popup.get(), s_veil);
++    m_popup->show();
++    QTRY_COMPARE(s_mockCompositor->popups(), QList<Description>({Description{s_shape, s_filter, s_origin, s_veil}}));
++}
++
++void KWindowEffectsWaylandTest::testWhileVisible()
++{
++    m_popup->show();
++    QTRY_COMPARE(s_mockCompositor->popups(), QList<Description>({Description{}}));
++    QCOMPARE(s_mockCompositor->surfaceEffectsObjectCount(), 0);
++
++    // the same object is changed, a second one would be a protocol error
++    KWindowEffects::setShape(m_popup.get(), s_shape);
++    m_popup->update();
++    QTRY_COMPARE(s_mockCompositor->popups(), QList<Description>({Description{.shape = s_shape}}));
++
++    KWindowEffects::setBackgroundFilter(m_popup.get(), s_filter);
++    m_popup->update();
++    QTRY_COMPARE(s_mockCompositor->popups(), QList<Description>({Description{.shape = s_shape, .backgroundFilter = s_filter}}));
++
++    KWindowEffects::setShape(m_popup.get(), std::nullopt);
++    KWindowEffects::setOrigin(m_popup.get(), s_origin);
++    m_popup->update();
++    QTRY_COMPARE(s_mockCompositor->popups(), QList<Description>({Description{.backgroundFilter = s_filter, .origin = s_origin}}));
++
++    KWindowEffects::setOrigin(m_popup.get(), std::nullopt);
++    KWindowEffects::setBackgroundFilter(m_popup.get(), std::nullopt);
++    KWindowEffects::setVeil(m_popup.get(), Veil{.reach = 100, .blurRadius = 1});
++    m_popup->update();
++    QTRY_COMPARE(s_mockCompositor->popups(), QList<Description>({Description{.veil = Veil{.reach = 100, .blurRadius = 1}}}));
++
++    KWindowEffects::setVeil(m_popup.get(), std::nullopt);
++    m_popup->update();
++    QTRY_COMPARE(s_mockCompositor->popups(), QList<Description>({Description{}}));
++    QTRY_COMPARE(s_mockCompositor->surfaceEffectsObjectCount(), 0);
++}
++
++void KWindowEffectsWaylandTest::testSurvivesHiding()
++{
++    KWindowEffects::setShape(m_popup.get(), s_shape);
++    KWindowEffects::setOrigin(m_popup.get(), s_origin);
++    m_popup->show();
++    QTRY_COMPARE(s_mockCompositor->popups().size(), 1);
++
++    // depending on the version of Qt, the window gets a new surface when it is shown again
++    m_popup->hide();
++    QTRY_COMPARE(s_mockCompositor->popups().size(), 0);
++
++    m_popup->show();
++    QTRY_COMPARE(s_mockCompositor->popups(), QList<Description>({Description{.shape = s_shape, .origin = s_origin}}));
++}
++
++void KWindowEffectsWaylandTest::testInvalidValues()
++{
++    // these would be a protocol error
++    KWindowEffects::setShape(m_popup.get(), RoundedRect{.rect = QRectF(0, 0, 0.001, 40), .topRightRadius = -1, .bottomLeftRadius = 3});
++    KWindowEffects::setBackgroundFilter(m_popup.get(), BackgroundFilter{.blurRadius = -1, .saturation = -1, .contrast = -1, .brightness = -1});
++    KWindowEffects::setVeil(m_popup.get(), Veil{.reach = -1, .blurRadius = -1, .saturation = -1});
++    m_popup->show();
++
++    const Description expected{
++        .shape = RoundedRect{.rect = QRectF(0, 0, 1.0 / 256, 40), .bottomLeftRadius = 3},
++        .backgroundFilter = BackgroundFilter{.blurRadius = 0, .saturation = 0, .contrast = 0, .brightness = 0},
++        .veil = Veil{.reach = 0, .blurRadius = 0, .saturation = 0},
++    };
++    QTRY_COMPARE(s_mockCompositor->popups(), QList<Description>({expected}));
++}
++
++void KWindowEffectsWaylandTest::testUnset()
++{
++    // there is nothing to tell in any of these cases
++    KWindowEffects::setShape(m_popup.get(), RoundedRect{});
++    KWindowEffects::setOrigin(m_popup.get(), RoundedRect{});
++    KWindowEffects::setBackgroundFilter(m_popup.get(), std::nullopt);
++    KWindowEffects::setVeil(m_popup.get(), std::nullopt);
++    KWindowEffects::setShape(nullptr, std::nullopt);
++    m_popup->show();
++    QTRY_COMPARE(s_mockCompositor->popups(), QList<Description>({Description{}}));
++    QCOMPARE(s_mockCompositor->surfaceEffectsObjectCount(), 0);
++}
++
++void KWindowEffectsWaylandTest::testUnchanged()
++{
++    KWindowEffects::setShape(m_popup.get(), s_shape);
++    KWindowEffects::setVeil(m_popup.get(), s_veil);
++    m_popup->show();
++    QTRY_COMPARE(s_mockCompositor->popups(), QList<Description>({Description{.shape = s_shape, .veil = s_veil}}));
++    const int count = s_mockCompositor->veilRequestCount();
++
++    // styles set everything again when one thing changes, what is the same isn't sent again
++    KWindowEffects::setShape(m_popup.get(), s_shape);
++    KWindowEffects::setBackgroundFilter(m_popup.get(), std::nullopt);
++    KWindowEffects::setVeil(m_popup.get(), s_veil);
++    KWindowEffects::setVeil(m_popup.get(), std::nullopt);
++    m_popup->update();
++    QTRY_COMPARE(s_mockCompositor->popups(), QList<Description>({Description{.shape = s_shape}}));
++    QCOMPARE(s_mockCompositor->veilRequestCount(), count + 1);
++}
++
++int main(int argc, char *argv[])
++{
++    QTemporaryDir runtimeDir;
++    qputenv("XDG_RUNTIME_DIR", runtimeDir.path().toLocal8Bit());
++    qputenv("QT_QPA_PLATFORM", "wayland");
++    qputenv("QT_WAYLAND_DISABLE_WINDOWDECORATION", "1");
++
++    MockCompositor compositor;
++    s_mockCompositor = &compositor;
++
++    QGuiApplication app(argc, argv);
++    KWindowEffectsWaylandTest test;
++    return QTest::qExec(&test, argc, argv);
++}
++
++#include "kwindoweffects_wayland_test.moc"
+diff --git a/src/kwindoweffects.cpp b/src/kwindoweffects.cpp
+index dbb1e0ac9e0afffe725086dfdbdd9765d41718c0..76dfc34fa6eaff69d3abc4f083ff2444beae5b2f 100644
+--- a/src/kwindoweffects.cpp
++++ b/src/kwindoweffects.cpp
+@@ -37,4 +37,32 @@ void slideWindow(QWindow *window, SlideFromLocation location, int offset)
+ {
+     KWindowSystemPluginWrapper::self().effects()->slideWindow(window, location, offset);
+ }
++
++void setShape(QWindow *window, const std::optional<RoundedRect> &shape)
++{
++    if (auto dv2 = dynamic_cast<KWindowEffectsPrivateV2 *>(KWindowSystemPluginWrapper::self().effects())) {
++        dv2->setShape(window, shape);
++    }
++}
++
++void setBackgroundFilter(QWindow *window, const std::optional<BackgroundFilter> &filter)
++{
++    if (auto dv2 = dynamic_cast<KWindowEffectsPrivateV2 *>(KWindowSystemPluginWrapper::self().effects())) {
++        dv2->setBackgroundFilter(window, filter);
++    }
++}
++
++void setOrigin(QWindow *window, const std::optional<RoundedRect> &origin)
++{
++    if (auto dv2 = dynamic_cast<KWindowEffectsPrivateV2 *>(KWindowSystemPluginWrapper::self().effects())) {
++        dv2->setOrigin(window, origin);
++    }
++}
++
++void setVeil(QWindow *window, const std::optional<Veil> &veil)
++{
++    if (auto dv2 = dynamic_cast<KWindowEffectsPrivateV2 *>(KWindowSystemPluginWrapper::self().effects())) {
++        dv2->setVeil(window, veil);
++    }
++}
+ }
+diff --git a/src/kwindoweffects.h b/src/kwindoweffects.h
+index e838f0ca581ba63badafdca589900ae58e57b48d..4fa2962132caa7c6926d06343a7f63d27a0bf8a1 100644
+--- a/src/kwindoweffects.h
++++ b/src/kwindoweffects.h
+@@ -13,6 +13,7 @@
+ #include <QWidgetList> // for WId, etc.
+ 
+ #include <QColor>
++#include <QRectF>
+ #include <QRegion>
+ 
+ /*!
+@@ -26,11 +27,14 @@ namespace KWindowEffects
+  * \value Slide
+  * \value BlurBehind
+  * \value BackgroundContrast
++ * \value [since 6.34] SurfaceShape The window manager rounds the blur behind a window to the shape
++ *        that is set with setShape()
+  */
+ enum Effect {
+     Slide = 1,
+     BlurBehind = 7,
+     BackgroundContrast = 9,
++    SurfaceShape = 10,
+ };
+ 
+ /*!
+@@ -117,6 +121,157 @@ enableBackgroundContrast(QWindow *window, bool enable = true, qreal contrast = 1
+  * \since 5.82
+  */
+ KWINDOWSYSTEM_EXPORT void slideWindow(QWindow *window, SlideFromLocation location, int offset = -1);
++
++/*!
++ * \class KWindowEffects::RoundedRect
++ * \inmodule KWindowSystem
++ * \inheaderfile KWindowEffects
++ * \brief A rectangle with a radius for each of its corners, in logical pixels.
++ *
++ * \since 6.34
++ */
++struct RoundedRect {
++    QRectF rect;
++    qreal topLeftRadius = 0;
++    qreal topRightRadius = 0;
++    qreal bottomRightRadius = 0;
++    qreal bottomLeftRadius = 0;
++
++    bool operator==(const RoundedRect &other) const = default;
++};
++
++/*!
++ * \class KWindowEffects::BackgroundFilter
++ * \inmodule KWindowSystem
++ * \inheaderfile KWindowEffects
++ * \brief The look of the blurred background of a window.
++ *
++ * The parameters are the ones of the CSS filter functions with the same names, and the filters
++ * are applied in this order. A factor of 1 leaves the background unchanged.
++ *
++ * \since 6.34
++ */
++struct BackgroundFilter {
++    /*!
++     * The standard deviation of the blur, in logical pixels
++     */
++    qreal blurRadius = 0;
++    qreal saturation = 1;
++    qreal contrast = 1;
++    qreal brightness = 1;
++
++    bool operator==(const BackgroundFilter &other) const = default;
++};
++
++/*!
++ * \class KWindowEffects::Veil
++ * \inmodule KWindowSystem
++ * \inheaderfile KWindowEffects
++ * \brief A blur around a window, that takes the emphasis off everything else.
++ *
++ * \since 6.34
++ */
++struct Veil {
++    /*!
++     * How far the veil reaches around the window, in logical pixels. The radius of the blur falls
++     * off linearly up to there.
++     */
++    qreal reach = 0;
++    /*!
++     * The standard deviation of the blur next to the window, in logical pixels
++     */
++    qreal blurRadius = 0;
++    /*!
++     * The factor for the saturation next to the window, 1 leaves it unchanged
++     */
++    qreal saturation = 1;
++
++    bool operator==(const Veil &other) const = default;
++};
++
++/*!
++ * Tells the window manager which shape a window visually has, for example that a popup has rounded
++ * corners, or that a panel floats inside of its window. \c std::nullopt unsets it.
++ *
++ * This doesn't change how the window looks. It lets the window manager fit what it draws around
++ * or behind the window to it. As a region consists of whole pixels, the blur behind the window
++ * can only have smooth corners if the window manager knows how round they are. If
++ * isEffectAvailable() returns \c true for SurfaceShape, the region passed to enableBlurBehind()
++ * should therefore include the corners entirely, they are rounded by the window manager.
++ *
++ * The shape doesn't follow the size of the window. Call this function again if it changes. If
++ * the window is already visible, the change is applied together with its next frame.
++ *
++ * This is only implemented on Wayland, and does nothing on other platforms. Windows with a
++ * server-side decoration don't need it.
++ *
++ * \a window The window
++ *
++ * \a shape The visible part of the window. If it is empty, the shape is unset.
++ *
++ * \since 6.34
++ */
++KWINDOWSYSTEM_EXPORT void setShape(QWindow *window, const std::optional<RoundedRect> &shape);
++
++/*!
++ * Sets how the blurred background of a window looks, instead of what the user has configured.
++ * \c std::nullopt lets it look as the user has configured it again.
++ *
++ * This only changes the looks of the blur. The blur itself has to be enabled with
++ * enableBlurBehind(), before or after this call. If the window is already visible, the change
++ * is applied together with its next frame.
++ *
++ * This is only implemented on Wayland, and does nothing on other platforms.
++ *
++ * \a window The window with a blurred background
++ *
++ * \a filter The look of the background
++ *
++ * \since 6.34
++ */
++KWINDOWSYSTEM_EXPORT void setBackgroundFilter(QWindow *window, const std::optional<BackgroundFilter> &filter);
++
++/*!
++ * Tells the window manager which item a menu, a tooltip or another popup was opened from.
++ * \c std::nullopt unsets it.
++ *
++ * The window manager can use it to relate the two, for example to keep the item in focus together
++ * with its popup, or to animate the popup out of it.
++ *
++ * The item is on the QWindow::transientParent() of the window, and the window has to have one.
++ * It is best set before the window is shown; if it changes while the window is visible, it is
++ * applied together with the next frame of the window. If the item moves on its window
++ * while the popup is open, call this function again.
++ *
++ * This is only implemented on Wayland, and does nothing on other platforms.
++ *
++ * \a window The window that was opened from the item
++ *
++ * \a origin The item, in the coordinates of the transient parent of \a window. If it is empty, the
++ * origin is unset.
++ *
++ * \since 6.34
++ */
++KWINDOWSYSTEM_EXPORT void setOrigin(QWindow *window, const std::optional<RoundedRect> &origin);
++
++/*!
++ * Asks the window manager to take the emphasis off everything around a window with a blur that
++ * falls off with the distance. \c std::nullopt unsets it.
++ *
++ * Windows that can be active only have a veil while they are, others while they are visible. The
++ * item that is set with setOrigin() isn't covered by it.
++ *
++ * If the window is already visible, the change is applied together with its next frame.
++ *
++ * This is only implemented on Wayland, and does nothing on other platforms.
++ *
++ * \a window The window that the veil is around
++ *
++ * \a veil The look of the veil
++ *
++ * \since 6.34
++ */
++KWINDOWSYSTEM_EXPORT void setVeil(QWindow *window, const std::optional<Veil> &veil);
+ }
+ 
+ #endif
+diff --git a/src/kwindoweffects_p.h b/src/kwindoweffects_p.h
+index 912df6c7008ca247ab7ccc3d1be0cd32ff63bdc7..0d0f74b0c7dabdf1ba42d6b39ac7d97687942eb5 100644
+--- a/src/kwindoweffects_p.h
++++ b/src/kwindoweffects_p.h
+@@ -25,4 +25,13 @@ public:
+ protected:
+     KWindowEffectsPrivate();
+ };
++
++class KWINDOWSYSTEM_EXPORT KWindowEffectsPrivateV2 : public KWindowEffectsPrivate
++{
++public:
++    virtual void setShape(QWindow *window, const std::optional<KWindowEffects::RoundedRect> &shape) = 0;
++    virtual void setBackgroundFilter(QWindow *window, const std::optional<KWindowEffects::BackgroundFilter> &filter) = 0;
++    virtual void setOrigin(QWindow *window, const std::optional<KWindowEffects::RoundedRect> &origin) = 0;
++    virtual void setVeil(QWindow *window, const std::optional<KWindowEffects::Veil> &veil) = 0;
++};
+ #endif
+diff --git a/src/platforms/wayland/CMakeLists.txt b/src/platforms/wayland/CMakeLists.txt
+index 5effa656228f6a1abf9c90b2f210db38031cb548..3e53a7aa390a8ee5b855ceb81e5997d2982c8e94 100644
+--- a/src/platforms/wayland/CMakeLists.txt
++++ b/src/platforms/wayland/CMakeLists.txt
+@@ -28,6 +28,7 @@ qt6_generate_wayland_protocol_client_sources(KF6WindowSystemKWaylandPlugin
+         ${WaylandProtocols_DATADIR}/unstable/xdg-foreign/xdg-foreign-unstable-v2.xml
+         ${PLASMA_WAYLAND_PROTOCOLS_DIR}/blur.xml
+         ${PLASMA_WAYLAND_PROTOCOLS_DIR}/contrast.xml
++        ${PLASMA_WAYLAND_PROTOCOLS_DIR}/org-kde-plasma-surface-effects-v1.xml
+         ${PLASMA_WAYLAND_PROTOCOLS_DIR}/slide.xml
+         ${PLASMA_WAYLAND_PROTOCOLS_DIR}/plasma-window-management.xml
+         ${PLASMA_WAYLAND_PROTOCOLS_DIR}/shadow.xml
+diff --git a/src/platforms/wayland/windoweffects.cpp b/src/platforms/wayland/windoweffects.cpp
+index 7018b5b962db21292bf927d512978a4e73e0156f..62b93df5ccbd6a97c089906c7bd2ac7c5bb80cb5 100644
+--- a/src/platforms/wayland/windoweffects.cpp
++++ b/src/platforms/wayland/windoweffects.cpp
+@@ -19,6 +19,7 @@
+ #include "qwayland-blur.h"
+ #include "qwayland-contrast.h"
+ #include "qwayland-ext-background-effect-v1.h"
++#include "qwayland-org-kde-plasma-surface-effects-v1.h"
+ #include "qwayland-slide.h"
+ 
+ #include "helpers.h"
+@@ -167,13 +168,47 @@ public:
+     }
+ };
+ 
++class SurfaceEffectsManager : public QWaylandClientExtensionTemplate<SurfaceEffectsManager>, public QtWayland::org_kde_plasma_surface_effects_manager_v1
++{
++public:
++    SurfaceEffectsManager()
++        : QWaylandClientExtensionTemplate<SurfaceEffectsManager>(1)
++    {
++        initialize();
++    }
++
++    ~SurfaceEffectsManager() override
++    {
++        if (isQpaAlive() && isActive()) {
++            destroy();
++        }
++    }
++};
++
++class SurfaceEffects : public QtWayland::org_kde_plasma_surface_effects_v1
++{
++public:
++    SurfaceEffects(struct ::org_kde_plasma_surface_effects_v1 *object)
++        : QtWayland::org_kde_plasma_surface_effects_v1(object)
++    {
++    }
++
++    ~SurfaceEffects() override
++    {
++        if (isQpaAlive()) {
++            destroy();
++        }
++    }
++};
++
+ WindowEffects::WindowEffects()
+     : QObject()
+-    , KWindowEffectsPrivate()
++    , KWindowEffectsPrivateV2()
+     , m_blurManager(std::make_unique<BlurManager>())
+     , m_contrastManager(std::make_unique<ContrastManager>())
+     , m_slideManager(std::make_unique<SlideManager>())
+     , m_backgroundEffectManager(std::make_unique<BackgroundEffectManager>())
++    , m_surfaceEffectsManager(std::make_unique<SurfaceEffectsManager>())
+ {
+     // The KWindowEffects API doesn't provide any signals to notify that the particular
+     // effect has become unavailable. So we re-install effects when the corresponding globals
+@@ -219,6 +254,16 @@ WindowEffects::WindowEffects()
+             installBlur(it.key(), m_backgroundEffectManager->supportsBlur, *it);
+         }
+     });
++
++    connect(m_surfaceEffectsManager.get(), &SurfaceEffectsManager::activeChanged, this, [this]() {
++        if (!m_surfaceEffectsManager->isActive()) {
++            m_surfaceEffects.clear();
++            return;
++        }
++        for (auto it = m_descriptions.keyBegin(); it != m_descriptions.keyEnd(); ++it) {
++            installDescription(*it);
++        }
++    });
+ }
+ 
+ WindowEffects::~WindowEffects()
+@@ -235,6 +280,8 @@ void WindowEffects::trackWindow(QWindow *window)
+             resetContrast(window);
+             m_backgroundConstrastRegions.remove(window);
+             m_slideMap.remove(window);
++            m_surfaceEffects.erase(window);
++            m_descriptions.remove(window);
+             m_windowDestroyedWatchers.remove(window);
+             m_surfaceDestroyedWatchers.remove(window);
+         });
+@@ -245,6 +292,7 @@ void WindowEffects::trackWindow(QWindow *window)
+             m_surfaceDestroyedWatchers[window] = connect(waylandWindow, &QNativeInterface::Private::QWaylandWindow::surfaceDestroyed, this, [this, window]() {
+                 resetBlur(window);
+                 resetContrast(window);
++                m_surfaceEffects.erase(window);
+             });
+         }
+     }
+@@ -252,7 +300,7 @@ void WindowEffects::trackWindow(QWindow *window)
+ 
+ void WindowEffects::releaseWindow(QWindow *window)
+ {
+-    if (!m_blurRegions.contains(window) && !m_backgroundConstrastRegions.contains(window) && !m_slideMap.contains(window)) {
++    if (!m_blurRegions.contains(window) && !m_backgroundConstrastRegions.contains(window) && !m_slideMap.contains(window) && !m_descriptions.contains(window)) {
+         if (auto it = m_windowDestroyedWatchers.find(window); it != m_windowDestroyedWatchers.end()) {
+             disconnect(*it);
+             m_windowDestroyedWatchers.erase(it);
+@@ -314,6 +362,9 @@ bool WindowEffects::eventFilter(QObject *watched, QEvent *event)
+                 installSlide(window, it->location, it->offset);
+             }
+         }
++        if (m_descriptions.contains(window)) {
++            installDescription(window);
++        }
+     } else if (event->type() == QEvent::PlatformSurface) {
+         auto ps = static_cast<QPlatformSurfaceEvent *>(event);
+         if (ps->surfaceEventType() != QPlatformSurfaceEvent::SurfaceCreated) {
+@@ -330,6 +381,7 @@ bool WindowEffects::eventFilter(QObject *watched, QEvent *event)
+         m_surfaceDestroyedWatchers[window] = connect(waylandWindow, &QNativeInterface::Private::QWaylandWindow::surfaceDestroyed, this, [this, window]() {
+             resetBlur(window);
+             resetContrast(window);
++            m_surfaceEffects.erase(window);
+         });
+     }
+     return false;
+@@ -347,6 +399,8 @@ bool WindowEffects::isEffectAvailable(KWindowEffects::Effect effect)
+         return m_blurManager->isActive();
+     case KWindowEffects::Slide:
+         return m_slideManager->isActive();
++    case KWindowEffects::SurfaceShape:
++        return m_surfaceEffectsManager->isActive();
+     default:
+         return false;
+     }
+@@ -561,5 +615,124 @@ void WindowEffects::installContrast(QWindow *window, bool enable, qreal contrast
+     }
+ }
+ 
++void WindowEffects::setShape(QWindow *window, const std::optional<KWindowEffects::RoundedRect> &shape)
++{
++    auto description = m_descriptions.value(window);
++    description.shape = shape && !shape->rect.isEmpty() ? shape : std::nullopt;
++    setDescription(window, description);
++}
++
++void WindowEffects::setBackgroundFilter(QWindow *window, const std::optional<KWindowEffects::BackgroundFilter> &filter)
++{
++    auto description = m_descriptions.value(window);
++    description.backgroundFilter = filter;
++    setDescription(window, description);
++}
++
++void WindowEffects::setOrigin(QWindow *window, const std::optional<KWindowEffects::RoundedRect> &origin)
++{
++    auto description = m_descriptions.value(window);
++    description.origin = origin && !origin->rect.isEmpty() ? origin : std::nullopt;
++    setDescription(window, description);
++}
++
++void WindowEffects::setVeil(QWindow *window, const std::optional<KWindowEffects::Veil> &veil)
++{
++    auto description = m_descriptions.value(window);
++    description.veil = veil;
++    setDescription(window, description);
++}
++
++void WindowEffects::setDescription(QWindow *window, const WindowDescription &description)
++{
++    if (description == WindowDescription{}) {
++        if (m_descriptions.remove(window)) {
++            m_surfaceEffects.erase(window);
++            releaseWindow(window);
++        }
++        return;
++    }
++    if (const auto it = m_descriptions.constFind(window); it != m_descriptions.cend() && *it == description) {
++        return;
++    }
++
++    trackWindow(window);
++    m_descriptions.insert(window, description);
++    installDescription(window);
++}
++
++// Negative values are a protocol error.
++static wl_fixed_t toFixed(qreal value)
++{
++    return wl_fixed_from_double(std::max(0.0, value));
++}
++
++// Calls the given function with the arguments that a rounded rectangle has in the protocol.
++template<typename Function>
++static void sendRoundedRect(const KWindowEffects::RoundedRect &shape, QWindow *window, Function function)
++{
++    // client-side decorations are part of the surface, but not of the QWindow
++    const QMargins margins = window->frameMargins();
++    // the size must not be rounded down to zero
++    const wl_fixed_t minimum = 1;
++    function(wl_fixed_from_double(shape.rect.x() + margins.left()),
++             wl_fixed_from_double(shape.rect.y() + margins.top()),
++             std::max(minimum, wl_fixed_from_double(shape.rect.width())),
++             std::max(minimum, wl_fixed_from_double(shape.rect.height())),
++             toFixed(shape.topLeftRadius),
++             toFixed(shape.topRightRadius),
++             toFixed(shape.bottomRightRadius),
++             toFixed(shape.bottomLeftRadius));
++}
++
++void WindowEffects::installDescription(QWindow *window)
++{
++    if (!m_surfaceEffectsManager->isActive()) {
++        return;
++    }
++
++    wl_surface *surface = surfaceForWindow(window);
++    if (!surface) {
++        return;
++    }
++
++    auto &effects = m_surfaceEffects[window];
++    if (!effects) {
++        effects = std::make_unique<SurfaceEffects>(m_surfaceEffectsManager->get_surface_effects(surface));
++    }
++
++    const WindowDescription description = m_descriptions.value(window);
++
++    if (description.shape) {
++        sendRoundedRect(*description.shape, window, [&effects](auto... arguments) {
++            effects->set_shape(arguments...);
++        });
++    } else {
++        effects->unset_shape();
++    }
++
++    if (const auto &filter = description.backgroundFilter) {
++        effects->set_background_filter(toFixed(filter->blurRadius), toFixed(filter->saturation), toFixed(filter->contrast), toFixed(filter->brightness));
++    } else {
++        effects->unset_background_filter();
++    }
++
++    QWindow *parent = window->transientParent();
++    wl_surface *parentSurface = surfaceForWindow(parent);
++    if (description.origin && parentSurface) {
++        sendRoundedRect(*description.origin, parent, [&effects, parentSurface](auto... arguments) {
++            effects->set_origin(parentSurface, arguments...);
++        });
++    } else {
++        effects->unset_origin();
++    }
++
++    if (const auto &veil = description.veil) {
++        effects->set_veil(toFixed(veil->reach), toFixed(veil->blurRadius), toFixed(veil->saturation));
++    } else {
++        effects->unset_veil();
++    }
++}
++
+ #include "moc_windoweffects.cpp"
+ #include "windoweffects.moc"
+diff --git a/src/platforms/wayland/windoweffects.h b/src/platforms/wayland/windoweffects.h
+index a5570b4862a623cf59729dc566657b0a65475db2..28705b1d7ab4c1232bba3a91713ad571768a8b7d 100644
+--- a/src/platforms/wayland/windoweffects.h
++++ b/src/platforms/wayland/windoweffects.h
+@@ -20,8 +20,10 @@ class Contrast;
+ class SlideManager;
+ class BackgroundEffectManager;
+ class BackgroundEffect;
++class SurfaceEffectsManager;
++class SurfaceEffects;
+ 
+-class WindowEffects : public QObject, public KWindowEffectsPrivate
++class WindowEffects : public QObject, public KWindowEffectsPrivateV2
+ {
+     Q_OBJECT
+ public:
+@@ -41,11 +43,26 @@ public:
+                                   qreal intensity = 1,
+                                   qreal saturation = 1,
+                                   const QRegion &region = QRegion()) override;
++    void setShape(QWindow *window, const std::optional<KWindowEffects::RoundedRect> &shape) override;
++    void setBackgroundFilter(QWindow *window, const std::optional<KWindowEffects::BackgroundFilter> &filter) override;
++    void setOrigin(QWindow *window, const std::optional<KWindowEffects::RoundedRect> &origin) override;
++    void setVeil(QWindow *window, const std::optional<KWindowEffects::Veil> &veil) override;
+ 
+ private:
++    struct WindowDescription {
++        std::optional<KWindowEffects::RoundedRect> shape;
++        std::optional<KWindowEffects::BackgroundFilter> backgroundFilter;
++        std::optional<KWindowEffects::RoundedRect> origin;
++        std::optional<KWindowEffects::Veil> veil;
++
++        bool operator==(const WindowDescription &other) const = default;
++    };
++
+     void installContrast(QWindow *window, bool enable = true, qreal contrast = 1, qreal intensity = 1, qreal saturation = 1, const QRegion &region = QRegion());
+     void installBlur(QWindow *window, bool enable, const QRegion &region);
+     void installSlide(QWindow *window, KWindowEffects::SlideFromLocation location, int offset);
++    void setDescription(QWindow *window, const WindowDescription &description);
++    void installDescription(QWindow *window);
+ 
+     void resetBlur(QWindow *window, Blur *blur = nullptr);
+     void resetContrast(QWindow *window, Contrast *contrast = nullptr);
+@@ -71,11 +88,14 @@ private:
+         bool operator==(const SlideData &other) const = default;
+     };
+     QHash<QWindow *, SlideData> m_slideMap;
++    QHash<QWindow *, WindowDescription> m_descriptions;
+     std::unique_ptr<BlurManager> m_blurManager;
+     std::unique_ptr<ContrastManager> m_contrastManager;
+     std::unique_ptr<SlideManager> m_slideManager;
+     std::unique_ptr<BackgroundEffectManager> m_backgroundEffectManager;
+     std::unordered_map<QWindow *, std::unique_ptr<BackgroundEffect>> m_backgroundEffects;
++    std::unique_ptr<SurfaceEffectsManager> m_surfaceEffectsManager;
++    std::unordered_map<QWindow *, std::unique_ptr<SurfaceEffects>> m_surfaceEffects;
+ };
+ 
+ #endif
+

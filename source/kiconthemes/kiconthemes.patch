@@ -1,0 +1,123 @@
+diff --git a/src/kiconengine.cpp b/src/kiconengine.cpp
+index 10094def4c8b551f3701b881bc9d09a1b27aebfa..25dfd151500bc00455c503c311c9c8ec96658fc4 100644
+--- a/src/kiconengine.cpp
++++ b/src/kiconengine.cpp
+@@ -12,6 +12,7 @@
+ 
+ #include "kiconcolors.h"
+ #include <KIconTheme>
++#include <QDir>
+ #include <QFileInfo>
+ #include <QPainter>
+ #include <qscopeguard.h>
+@@ -162,6 +163,10 @@ QString KIconEngine::iconName()
+         return QString();
+     }
+ 
++    if (QDir::isAbsolutePath(mIconName)) {
++        return mIconName;
++    }
++
+     const QString iconPath = KIconLoaderPrivate::get(d->mIconLoader)->preferredIconPath(mIconName);
+     if (iconPath.isEmpty()) {
+         return QString();
+diff --git a/src/kiconloader.cpp b/src/kiconloader.cpp
+index 9fd980cf5b0b11ea4a23abce1d14371f5567787a..05da1eaa859381cc9d81ae359d8a0ee915b63b75 100644
+--- a/src/kiconloader.cpp
++++ b/src/kiconloader.cpp
+@@ -48,6 +48,7 @@
+ #include <QPixmap>
+ #include <QPixmapCache>
+ #include <QStringBuilder> // % operator for QString
++#include <QThread>
+ #include <QtGui/private/qiconloader_p.h>
+ 
+ #include <qplatformdefs.h> //for readlink
+@@ -372,7 +373,8 @@ void KIconLoaderPrivate::_k_refreshIcons(int group)
+     KSharedConfig::Ptr sharedConfig = KSharedConfig::openConfig();
+     sharedConfig->reparseConfiguration();
+     const QString newThemeName = sharedConfig->group("Icons").readEntry("Theme", QStringLiteral("breeze"));
+-    if (!newThemeName.isEmpty()) {
++    // Qt's icon loader belongs to the main thread, the loaders of other threads must not update it
++    if (!newThemeName.isEmpty() && QThread::isMainThread()) {
+         // NOTE Do NOT use QIcon::setThemeName here it makes Qt not use icon engine of the platform theme
+         //      anymore (KIconEngine on Plasma, which breaks recoloring) and overwrites a user set themeName
+         // TODO KF6 this should be done in the Plasma QPT
+@@ -1515,7 +1517,8 @@ KIconLoader *KIconLoader::global()
+ 
+ void KIconLoader::newIconLoader()
+ {
+-    if (global() == this) {
++    // The current theme is shared by all threads, only the main thread resets it
++    if (global() == this && QThread::isMainThread()) {
+         KIconTheme::reconfigure();
+     }
+ 
+diff --git a/src/kicontheme.cpp b/src/kicontheme.cpp
+index f546ce45e7cdd22b91aafab40221b7eb61287162..a776a69094a24153bf06802b0d342bc5c1d65720 100644
+--- a/src/kicontheme.cpp
++++ b/src/kicontheme.cpp
+@@ -27,6 +27,7 @@
+ #include <QFile>
+ #include <QFileInfo>
+ #include <QMap>
++#include <QMutex>
+ #include <QResource>
+ #include <QSet>
+ #include <QTimeZone>
+@@ -47,6 +48,9 @@ extern KICONTHEMES_EXPORT int kiconloader_ms_between_checks;
+ 
+ Q_GLOBAL_STATIC(QString, _themeOverride)
+ 
++// Guards _themeOverride, _theme and _theme_list: KIconLoader::global() is per thread, so they can be used by several threads
++static QMutex s_themeMutex;
++
+ #if !USE_BreezeIcons
+ 
+ // on Android icon theme loading works differently and is managed by code in Kirigami
+@@ -117,7 +121,10 @@ static void initThemeHelper()
+     QIcon::setThemeName(QStringLiteral("KIconEngine"));
+ 
+     // Tell KIconTheme about the theme, in case KIconLoader is used directly
+-    *_themeOverride() = themeToUse;
++    {
++        QMutexLocker locker(&s_themeMutex);
++        *_themeOverride() = themeToUse;
++    }
+     qCDebug(KICONTHEMES) << "KIconTheme::initTheme() enforces the icon theme:" << themeToUse;
+ 
+     // postpone until QGuiApplication applies initial palette
+@@ -867,6 +874,8 @@ QString KIconTheme::iconPath(const QString &name, int size, KIconLoader::MatchTy
+ // static
+ QString KIconTheme::current()
+ {
++    QMutexLocker locker(&s_themeMutex);
++
+     // Static pointers because of unloading problems wrt DSO's.
+     if (_themeOverride && !_themeOverride->isEmpty()) {
+         *_theme() = *_themeOverride();
+@@ -899,6 +908,7 @@ QString KIconTheme::current()
+ 
+ void KIconTheme::forceThemeForTests(const QString &themeName)
+ {
++    QMutexLocker locker(&s_themeMutex);
+     *_themeOverride() = themeName;
+     _theme()->clear(); // ::current sets this again based on conditions
+ }
+@@ -906,6 +916,8 @@ void KIconTheme::forceThemeForTests(const QString &themeName)
+ // static
+ QStringList KIconTheme::list()
+ {
++    QMutexLocker locker(&s_themeMutex);
++
+     // Static pointer because of unloading problems wrt DSO's.
+     if (!_theme_list()->isEmpty()) {
+         return *_theme_list();
+@@ -952,6 +964,7 @@ QStringList KIconTheme::list()
+ // static
+ void KIconTheme::reconfigure()
+ {
++    QMutexLocker locker(&s_themeMutex);
+     _theme()->clear();
+     _theme_list()->clear();
+ }

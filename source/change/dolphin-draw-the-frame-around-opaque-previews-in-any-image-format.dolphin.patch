@@ -1,0 +1,117 @@
+From 152bbfd6611e997428cdeb5be814b8323dc04d7c Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Tue, 22 Dec 2026 08:39:36 +0000
+Subject: [PATCH] Draw the frame around opaque previews in any image format
+
+Previews without transparent parts have a frame with a shadow around them, but
+this only looked at whether the format of the image has an alpha channel. That is
+also the case for the previews of PDF files, although their pages are opaque, so
+these were white rectangles without any edge.
+---
+diff --git a/src/kitemviews/kfileitemmodelrolesupdater.cpp b/src/kitemviews/kfileitemmodelrolesupdater.cpp
+index 83a7592b508a6c5410efc12da7add5639b819f58..f227314660a11c6b58a69483fe1d759582500aa4 100644
+--- a/src/kitemviews/kfileitemmodelrolesupdater.cpp
++++ b/src/kitemviews/kfileitemmodelrolesupdater.cpp
+@@ -1046,7 +1046,8 @@ QPixmap KFileItemModelRolesUpdater::transformPreviewImage(const QImage &image)
+ 
+     QImage scaledImage = image;
+ 
+-    if (!image.hasAlphaChannel() && m_iconSize.width() > KIconLoader::SizeSmallMedium && m_iconSize.height() > KIconLoader::SizeSmallMedium) {
++    if (!KPixmapModifier::hasTransparentPixels(image) && m_iconSize.width() > KIconLoader::SizeSmallMedium
++        && m_iconSize.height() > KIconLoader::SizeSmallMedium) {
+         if (m_enlargeSmallPreviews) {
+             KPixmapModifier::applyFrame(scaledImage, m_iconSize);
+         } else {
+diff --git a/src/kitemviews/private/kpixmapmodifier.cpp b/src/kitemviews/private/kpixmapmodifier.cpp
+index e34c8ba9a63266b7930e6f74bb7fc6cc9b2a6a1d..179b1a711f967e203c5c972fd79ac5da7703b5aa 100644
+--- a/src/kitemviews/private/kpixmapmodifier.cpp
++++ b/src/kitemviews/private/kpixmapmodifier.cpp
+@@ -19,6 +19,8 @@
+ #include <QImage>
+ #include <QPainter>
+ 
++#include <algorithm>
++
+ static const quint32 stackBlur8Mul[255] = {
+     512, 512, 456, 512, 328, 456, 335, 512, 405, 328, 271, 456, 388, 335, 292, 512, 454, 405, 364, 328, 298, 271, 496, 456, 420, 388, 360, 335, 312,
+     292, 273, 512, 482, 454, 428, 405, 383, 364, 345, 328, 312, 298, 284, 271, 259, 496, 475, 456, 437, 420, 404, 388, 374, 360, 347, 335, 323, 312,
+@@ -348,3 +350,21 @@ QSize KPixmapModifier::sizeInsideFrame(const QSize &frameSize)
+ {
+     return QSize(frameSize.width() - TileSet::LeftMargin - TileSet::RightMargin, frameSize.height() - TileSet::TopMargin - TileSet::BottomMargin);
+ }
++
++bool KPixmapModifier::hasTransparentPixels(const QImage &image)
++{
++    if (!image.hasAlphaChannel()) {
++        return false;
++    }
++
++    const QImage pixels = image.convertToFormat(QImage::Format_ARGB32);
++    for (int y = 0; y < pixels.height(); ++y) {
++        const auto line = reinterpret_cast<const QRgb *>(pixels.constScanLine(y));
++        if (std::any_of(line, line + pixels.width(), [](QRgb pixel) {
++                return qAlpha(pixel) < 255;
++            })) {
++            return true;
++        }
++    }
++    return false;
++}
+diff --git a/src/kitemviews/private/kpixmapmodifier.h b/src/kitemviews/private/kpixmapmodifier.h
+index e27384cfcb7f7c95fd535f0bfeb8c371bd907064..7fe6951d4a580d1cd46bb871ea62e7b75debe846 100644
+--- a/src/kitemviews/private/kpixmapmodifier.h
++++ b/src/kitemviews/private/kpixmapmodifier.h
+@@ -42,6 +42,12 @@ public:
+      */
+ 
+     static QSize sizeInsideFrame(const QSize &frameSize);
++
++    /**
++     * @return Whether something is visible behind \a image. Many thumbnailers create opaque images
++     *         in a format that has an alpha channel.
++     */
++    static bool hasTransparentPixels(const QImage &image);
+ };
+ 
+ #endif
+diff --git a/src/tests/kfileitemmodelrolesupdatertest.cpp b/src/tests/kfileitemmodelrolesupdatertest.cpp
+index f6fe51f2796e344699ec724d3d1acf06a283a672..62ade2c9b86142457db096df6e72542af5888be4 100644
+--- a/src/tests/kfileitemmodelrolesupdatertest.cpp
++++ b/src/tests/kfileitemmodelrolesupdatertest.cpp
+@@ -23,6 +23,7 @@
+ #endif
+ 
+ #include "kitemviews/private/kdirectorycontentscounterworker.h"
++#include "kitemviews/private/kpixmapmodifier.h"
+ #include "testenvironment.h"
+ 
+ class KFileItemModelRolesUpdaterTest : public QObject
+@@ -42,6 +43,7 @@ private Q_SLOTS:
+     void testDirectoryContentsCounterWorkerTotals();
+     void testDirectoryContentsCounterWorkerMissingFolder();
+     void testAFileThatKeepsChangingGetsItsPreviewOnceItIsQuiet();
++    void testTransparentPixels();
+     void testFolderItemCountFollowsHiddenFiles_data();
+     void testFolderItemCountFollowsHiddenFiles();
+ };
+@@ -296,6 +298,19 @@ void KFileItemModelRolesUpdaterTest::testDirectoryContentsCounterWorkerMissingFo
+     QCOMPARE(arguments.at(2).toLongLong(), -1LL);
+ }
+ 
++void KFileItemModelRolesUpdaterTest::testTransparentPixels()
++{
++    // Decides if there is a frame around a preview. The format alone doesn't say that, as PDF files for example have opaque
++    // previews with an alpha channel.
++    QImage image{8, 8, QImage::Format_ARGB32_Premultiplied};
++    image.fill(Qt::white);
++    QVERIFY(!KPixmapModifier::hasTransparentPixels(image));
++    QVERIFY(!KPixmapModifier::hasTransparentPixels(image.convertToFormat(QImage::Format_RGB32)));
++
++    image.setPixelColor(7, 7, QColor(255, 255, 255, 254));
++    QVERIFY(KPixmapModifier::hasTransparentPixels(image));
++}
++
+ QTEST_MAIN(KFileItemModelRolesUpdaterTest)
+ 
+ #include "kfileitemmodelrolesupdatertest.moc"
+

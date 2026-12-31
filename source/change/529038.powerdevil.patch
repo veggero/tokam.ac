@@ -1,0 +1,158 @@
+From aea2243ecb526f820800b31d6cc36ec21441eca3 Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Tue, 15 Dec 2026 13:04:42 +0000
+Subject: [PATCH] daemon: let the brightness keys skip screens excluded in settings
+
+The brightness keys always changed every screen with brightness control,
+so a laptop's keys also dimmed external monitors. Skip the screens that
+powerdevilrc's BrightnessKeys group lists, set in the display settings.
+
+BUG: 529038
+---
+diff --git a/daemon/controllers/screenbrightnesscontroller.cpp b/daemon/controllers/screenbrightnesscontroller.cpp
+index 6f336a718ea62b33c6d454cd2fae1458f32130c8..a52464ef31df7cf60444942a1804d55439f7c075 100644
+--- a/daemon/controllers/screenbrightnesscontroller.cpp
++++ b/daemon/controllers/screenbrightnesscontroller.cpp
+@@ -26,6 +26,7 @@
+ #include <KScreen/GetConfigOperation>
+ #include <KScreen/Output>
+ 
++#include <QCryptographicHash>
+ #include <QDBusConnection>
+ #include <QDBusMessage>
+ #include <QDBusPendingCallWatcher>
+@@ -275,6 +276,16 @@ bool ScreenBrightnessController::isInternal(const QString &displayId) const
+     return false;
+ }
+ 
++QString ScreenBrightnessController::outputHash(const QString &displayId) const
++{
++    if (const auto it = m_displaysById.find(displayId); it != m_displaysById.end() && it->second.match.edidData.has_value()) {
++        if (const KScreen::Edid edid(*it->second.match.edidData); edid.isValid()) {
++            return edid.hash();
++        }
++    }
++    return QString::fromLatin1(QCryptographicHash::hash(displayId.toLatin1(), QCryptographicHash::Md5).toHex());
++}
++
+ int ScreenBrightnessController::knownSafeMinBrightness(const QString &displayId) const
+ {
+     if (const auto it = m_displaysById.find(displayId); it != m_displaysById.end() && !it->second.zombie) {
+@@ -431,6 +442,22 @@ void ScreenBrightnessController::adjustBrightnessStep(PowerDevil::BrightnessLogi
+     });
+ }
+ 
++void ScreenBrightnessController::adjustBrightnessStep(const QStringList &displayIds,
++                                                      PowerDevil::BrightnessLogic::StepAdjustmentAction adjustment,
++                                                      const QString &sourceClientName,
++                                                      const QString &sourceClientContext,
++                                                      IndicatorHint hint)
++{
++    withActiveDisplayIds([this, displayIds, adjustment, sourceClientName, sourceClientContext, hint](const QStringList &activeDisplayIds) {
++        // follow the active display only if it's one of the requested ones, otherwise adjust all of them
++        QStringList ids = activeDisplayIds;
++        ids.removeIf([&displayIds](const QString &displayId) {
++            return !displayIds.contains(displayId);
++        });
++        adjustBrightnessStepForDisplays(ids.isEmpty() ? displayIds : ids, adjustment, sourceClientName, sourceClientContext, hint);
++    });
++}
++
+ void ScreenBrightnessController::adjustBrightnessStepForDisplays(const QStringList &displayIds,
+                                                                  PowerDevil::BrightnessLogic::StepAdjustmentAction adjustment,
+                                                                  const QString &sourceClientName,
+diff --git a/daemon/controllers/screenbrightnesscontroller.h b/daemon/controllers/screenbrightnesscontroller.h
+index 66472739571b3bacd771bd9514668f6c8e93893f..5d7b80868fdd1a5830ab76b86f42b5a95f4b7d7c 100644
+--- a/daemon/controllers/screenbrightnesscontroller.h
++++ b/daemon/controllers/screenbrightnesscontroller.h
+@@ -86,6 +86,12 @@ public:
+      */
+     bool isInternal(const QString &displayId) const;
+ 
++    /**
++     * A hash that identifies the display across reconnects, the same as KScreen::Output::hashMd5()
++     * for its output. Per-screen settings from the display settings refer to displays by this hash.
++     */
++    QString outputHash(const QString &displayId) const;
++
+     int knownSafeMinBrightness(const QString &displayId) const;
+     int minBrightness(const QString &displayId) const;
+     int maxBrightness(const QString &displayId) const;
+@@ -145,6 +151,18 @@ public:
+                               const QString &sourceClientContext,
+                               IndicatorHint hint = SuppressIndicator);
+ 
++    /**
++     * Adjust display brightness for the displays in @p displayIds by a step up or down the
++     * brightness scale. If the active display is one of them, only that one is adjusted.
++     *
++     * @see adjustBrightnessStep
++     */
++    void adjustBrightnessStep(const QStringList &displayIds,
++                              PowerDevil::BrightnessLogic::StepAdjustmentAction adjustment,
++                              const QString &sourceClientName,
++                              const QString &sourceClientContext,
++                              IndicatorHint hint = SuppressIndicator);
++
+     int brightnessSteps(const QString &displayId) const;
+ 
+     /**
+diff --git a/daemon/powerdevilscreenbrightnessagent.cpp b/daemon/powerdevilscreenbrightnessagent.cpp
+index 94f9a99938005116c5fb7d33a2c5ebd67d7adcfa..8e98b284ffba713e5dc7d58794ace7fbaaa9bdca 100644
+--- a/daemon/powerdevilscreenbrightnessagent.cpp
++++ b/daemon/powerdevilscreenbrightnessagent.cpp
+@@ -18,6 +18,7 @@
+ #include <QDebug>
+ 
+ #include <KActionCollection>
++#include <KConfigGroup>
+ #include <KGlobalAccel>
+ #include <KLocalizedString>
+ #include <KScreen/Output>
+@@ -116,6 +117,7 @@ void ScreenBrightnessDisplay::SetContrast(int value)
+ ScreenBrightnessAgent::ScreenBrightnessAgent(QObject *parent, ScreenBrightnessController *controller)
+     : QObject(parent)
+     , m_controller(controller)
++    , m_configWatcher(KConfigWatcher::create(KSharedConfig::openConfig(u"powerdevilrc"_s)))
+ {
+     new ScreenBrightnessAdaptor(this);
+     QDBusConnection::sessionBus().registerObject(u"/org/kde/ScreenBrightness"_s, this);
+@@ -341,7 +343,15 @@ void ScreenBrightnessAgent::actOnBrightnessKey(BrightnessLogic::StepAdjustmentAc
+     if (!m_controller->isSupported()) {
+         return;
+     }
+-    m_controller->adjustBrightnessStep(action, u"(internal)"_s, u"brightness_key"_s, ScreenBrightnessController::ShowIndicator);
++    const QStringList excludedDisplays = m_configWatcher->config()->group(u"BrightnessKeys"_s).readEntry("ExcludedDisplays", QStringList());
++    QStringList displayIds = m_controller->displayIds();
++    displayIds.removeIf([this, &excludedDisplays](const QString &displayId) {
++        return excludedDisplays.contains(m_controller->outputHash(displayId));
++    });
++    if (displayIds.isEmpty()) {
++        return;
++    }
++    m_controller->adjustBrightnessStep(displayIds, action, u"(internal)"_s, u"brightness_key"_s, ScreenBrightnessController::ShowIndicator);
+ }
+ }
+ 
+diff --git a/daemon/powerdevilscreenbrightnessagent.h b/daemon/powerdevilscreenbrightnessagent.h
+index 59bea77ad8d6e78eb68dcc827e652738ddd0e59e..7a4cdbb11bb7e8c36a854d75b830af247781cd70 100644
+--- a/daemon/powerdevilscreenbrightnessagent.h
++++ b/daemon/powerdevilscreenbrightnessagent.h
+@@ -13,6 +13,8 @@
+ 
+ #include <powerdevilcore_export.h>
+ 
++#include <KConfigWatcher>
++
+ #include <QObject>
+ #include <QStringList>
+ 
+@@ -136,6 +138,7 @@ private:
+     std::unordered_map<QString, std::unique_ptr<ScreenBrightnessDisplay>> m_displayChildren;
+     size_t m_nextDbusDisplayIndex = 0;
+     ScreenBrightnessController *m_controller;
++    KConfigWatcher::Ptr m_configWatcher;
+ };
+ 
+ }
+

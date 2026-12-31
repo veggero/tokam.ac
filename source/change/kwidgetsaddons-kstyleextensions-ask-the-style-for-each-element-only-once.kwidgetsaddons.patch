@@ -1,0 +1,122 @@
+From 8eba9240d03648a21ccd0c67a20c73548fa0998c Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Wed, 23 Dec 2026 04:58:27 +0000
+Subject: [PATCH] KStyleExtensions: Ask the style for each element only once
+
+Widgets look up their custom elements while they paint and lay out, for every
+item of a view or tab of a bar, and each lookup renames the widget twice, which
+emits objectNameChanged() each time. Styles know their elements by name, so keep
+the answer for each style until it is destroyed.
+---
+diff --git a/autotests/kstyleextensionstest.cpp b/autotests/kstyleextensionstest.cpp
+index 9f520e0f021c506565b1de371116488dca5d8d1a..da7d4776b2e47036b541dc335e99cdd5b1905b67 100644
+--- a/autotests/kstyleextensionstest.cpp
++++ b/autotests/kstyleextensionstest.cpp
+@@ -11,6 +11,8 @@
+ 
+ #include <KStyleExtensions>
+ 
++#include <memory>
++
+ class TestStyle : public QProxyStyle
+ {
+     Q_OBJECT
+@@ -47,6 +49,21 @@ public:
+     }
+ };
+ 
++// Counts how often it is asked for its elements
++class CountingStyle : public TestStyle
++{
++public:
++    int styleHint(StyleHint hint, const QStyleOption *option, const QWidget *widget, QStyleHintReturn *returnData) const override
++    {
++        if (int(hint) == int(0xff000001)) {
++            ++asked;
++        }
++        return TestStyle::styleHint(hint, option, widget, returnData);
++    }
++
++    mutable int asked = 0;
++};
++
+ class KStyleExtensionsTest : public QObject
+ {
+     Q_OBJECT
+@@ -112,6 +129,28 @@ private Q_SLOTS:
+         widget.setStyle(&otherStyle);
+         QCOMPARE(int(KStyleExtensions::customSubElement(QStringLiteral("SE_WidgetContents"), &widget)), 0);
+     }
++
++    void testElementsAreAskedForOnce()
++    {
++        QWidget widget;
++        const auto element = [&widget] {
++            return int(KStyleExtensions::customSubElement(QStringLiteral("SE_WidgetContents"), &widget));
++        };
++
++        auto style = std::make_unique<CountingStyle>();
++        widget.setStyle(style.get());
++        QCOMPARE(element(), TestStyle::element);
++        QCOMPARE(element(), TestStyle::element);
++        QCOMPARE(style->asked, 1);
++
++        // Another style, which may be where the first one was, is asked again
++        widget.setStyle(nullptr);
++        style = std::make_unique<CountingStyle>();
++        widget.setStyle(style.get());
++        QCOMPARE(element(), TestStyle::element);
++        QCOMPARE(style->asked, 1);
++        widget.setStyle(nullptr);
++    }
+ };
+ 
+ QTEST_MAIN(KStyleExtensionsTest)
+diff --git a/src/kstyleextensions.cpp b/src/kstyleextensions.cpp
+index be980214e3a1305eea7192b8bb5307389192c299..f015d4a1e96c13bf40d1fd2fd45df63d6de07134 100644
+--- a/src/kstyleextensions.cpp
++++ b/src/kstyleextensions.cpp
+@@ -7,10 +7,13 @@
+ 
+ #include "kstyleextensions.h"
+ 
++#include <QHash>
+ #include <QProxyStyle>
+ #include <QStyleOption>
+ #include <QWidget>
+ 
++#include <algorithm>
++
+ namespace KStyleExtensions
+ {
+ /*
+@@ -81,10 +84,28 @@ static inline int customStyleElement(QStyle::StyleHint type, const QString &elem
+         return 0;
+     }
+ 
++    // Styles know their elements by name, so each is asked for once. Widgets ask while they paint, and every
++    // question renames the widget twice.
++    static QHash<std::pair<const QStyle *, QString>, int> elements;
++    const QStyle *style = widget->style();
++    if (const auto it = elements.constFind({style, element}); it != elements.cend()) {
++        return *it;
++    }
++    if (std::none_of(elements.keyBegin(), elements.keyEnd(), [style](const auto &key) {
++            return key.first == style;
++        })) {
++        QObject::connect(style, &QObject::destroyed, [style] {
++            elements.removeIf([style](const auto &it) {
++                return it.key().first == style;
++            });
++        });
++    }
++
+     const QString originalName = widget->objectName();
+     widget->setObjectName(element);
+     const int id = widget->style()->styleHint(type, nullptr, widget);
+     widget->setObjectName(originalName);
++    elements.insert({style, element}, id);
+     return id;
+ }
+ 
+

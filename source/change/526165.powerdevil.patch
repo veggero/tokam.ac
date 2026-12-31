@@ -1,0 +1,157 @@
+From c4226be9fbe2da7eb08c786f7920dd2a7edf2085 Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Sat, 21 Nov 2026 16:55:46 +0000
+Subject: [PATCH] daemon/powerprofile: show the OSD when the profile changes externally
+
+The power profile OSD only appeared for Plasma's own shortcut, so a switch
+made by a laptop's profile key or another tool went unnoticed. Changes not
+requested by PowerDevil or caused by profile holds now show it, debounced.
+
+BUG: 526165
+---
+diff --git a/daemon/actions/bundled/powerprofile.cpp b/daemon/actions/bundled/powerprofile.cpp
+index 2ff0d592a8292e69293b5aad00db3a0aba1138aa..a89840120b25701ebc1bd2ba0d5ac9134a63abff 100644
+--- a/daemon/actions/bundled/powerprofile.cpp
++++ b/daemon/actions/bundled/powerprofile.cpp
+@@ -22,6 +22,8 @@
+ #include <KLocalizedString>
+ #include <KPluginFactory>
+ 
++#include <QTimer>
++
+ using namespace PowerDevil::BundledActions;
+ 
+ K_PLUGIN_CLASS_WITH_JSON(PowerProfile, "powerdevilpowerprofileaction.json")
+@@ -40,9 +42,20 @@ PowerProfile::PowerProfile(QObject *parent)
+     , m_powerProfilesInterface(new OrgFreedesktopUPowerPowerProfilesInterface(ppdName, ppdPath, QDBusConnection::systemBus(), this))
+     , m_powerProfilesPropertiesInterface(new OrgFreedesktopDBusPropertiesInterface(ppdName, ppdPath, QDBusConnection::systemBus(), this))
+     , m_holdWatcher(new QDBusServiceWatcher(QString(), QDBusConnection::sessionBus(), QDBusServiceWatcher::WatchForUnregistration, this))
++    , m_externalChangeTimer(new QTimer(this))
+ {
+     new PowerProfileAdaptor(this);
+ 
++    // Skip short-lived values, e.g. while a profile daemon switches through an intermediate profile
++    m_externalChangeTimer->setSingleShot(true);
++    m_externalChangeTimer->setInterval(500);
++    connect(m_externalChangeTimer, &QTimer::timeout, this, [this] {
++        m_requestedProfile.clear();
++        if (m_currentProfile != m_profileBeforeExternalChange) {
++            showIndicator(m_currentProfile);
++        }
++    });
++
+     connect(m_holdWatcher, &QDBusServiceWatcher::serviceUnregistered, this, &PowerProfile::serviceUnregistered);
+     connect(m_powerProfilesPropertiesInterface, &OrgFreedesktopDBusPropertiesInterface::PropertiesChanged, this, &PowerProfile::propertiesChanged);
+     connect(m_powerProfilesInterface, &OrgFreedesktopUPowerPowerProfilesInterface::ProfileReleased, this, [this](unsigned int cookie) {
+@@ -211,6 +224,9 @@ QList<QVariantMap> PowerProfile::profileHolds() const
+ 
+ void PowerProfile::setProfile(const QString &profile, ProfileIndicatorVisibility indicatorVisibility)
+ {
++    if (profile != m_currentProfile) {
++        m_requestedProfile = profile;
++    }
+     auto call = m_powerProfilesPropertiesInterface->Set(m_powerProfilesInterface->interface(), activeProfileProperty, QDBusVariant(profile));
+     bool needsReply = calledFromDBus();
+     QDBusMessage receivedMsg;
+@@ -219,8 +235,11 @@ void PowerProfile::setProfile(const QString &profile, ProfileIndicatorVisibility
+         receivedMsg = message();
+     }
+     auto watcher = new QDBusPendingCallWatcher(call);
+-    connect(watcher, &QDBusPendingCallWatcher::finished, this, [watcher, needsReply, receivedMsg, profile, indicatorVisibility] {
++    connect(watcher, &QDBusPendingCallWatcher::finished, this, [this, watcher, needsReply, receivedMsg, profile, indicatorVisibility] {
+         watcher->deleteLater();
++        if (watcher->isError() && m_requestedProfile == profile) {
++            m_requestedProfile.clear();
++        }
+         if (needsReply) {
+             if (watcher->isError()) {
+                 QDBusConnection::sessionBus().send(receivedMsg.createErrorReply(watcher->error()));
+@@ -229,16 +248,21 @@ void PowerProfile::setProfile(const QString &profile, ProfileIndicatorVisibility
+             }
+         }
+         if (indicatorVisibility == ProfileIndicatorVisibility::ShowIndicator && !watcher->isError()) {
+-            QDBusMessage osdMsg = QDBusMessage::createMethodCall(QStringLiteral("org.kde.plasmashell"),
+-                                                                 QStringLiteral("/org/kde/osdService"),
+-                                                                 QStringLiteral("org.kde.osdService"),
+-                                                                 QLatin1String("powerProfileChanged"));
+-            osdMsg << profile;
+-            QDBusConnection::sessionBus().asyncCall(osdMsg);
++            showIndicator(profile);
+         }
+     });
+ }
+ 
++void PowerProfile::showIndicator(const QString &profile)
++{
++    QDBusMessage osdMsg = QDBusMessage::createMethodCall(QStringLiteral("org.kde.plasmashell"),
++                                                         QStringLiteral("/org/kde/osdService"),
++                                                         QStringLiteral("org.kde.osdService"),
++                                                         QLatin1String("powerProfileChanged"));
++    osdMsg << profile;
++    QDBusConnection::sessionBus().asyncCall(osdMsg);
++}
++
+ unsigned int PowerProfile::holdProfile(const QString &profile, const QString &reason, const QString &applicationId)
+ {
+     if (!m_profileChoices.contains(profile)) {
+@@ -298,6 +322,16 @@ void PowerProfile::readProperties(const QVariantMap &properties)
+     if (properties.contains(activeProfileProperty)) {
+         QString newCurrentProfile = properties[activeProfileProperty].toString();
+         if (m_currentProfile != newCurrentProfile) {
++            // e.g. a laptop's profile key; our own requests and profile holds are not announced
++            if (newCurrentProfile == m_requestedProfile) {
++                m_requestedProfile.clear();
++                m_externalChangeTimer->stop();
++            } else if (!m_currentProfile.isEmpty()) {
++                if (!m_externalChangeTimer->isActive()) {
++                    m_profileBeforeExternalChange = m_currentProfile;
++                }
++                m_externalChangeTimer->start();
++            }
+             m_currentProfile = newCurrentProfile;
+             Q_EMIT currentProfileChanged(m_currentProfile);
+         }
+@@ -336,6 +370,7 @@ void PowerProfile::readProperties(const QVariantMap &properties)
+         QList<QVariantMap> newProfileHolds;
+         properties[profileHoldsProperty].value<QDBusArgument>() >> newProfileHolds;
+         if (m_profileHolds != newProfileHolds) {
++            m_externalChangeTimer->stop();
+             m_profileHolds = newProfileHolds;
+             Q_EMIT profileHoldsChanged(m_profileHolds);
+         }
+diff --git a/daemon/actions/bundled/powerprofile.h b/daemon/actions/bundled/powerprofile.h
+index 9394efdd10275f1bb4fd78a414312b8d0ea953c8..4332d956aed4eac48218f13652ce5d80eea92ff3 100644
+--- a/daemon/actions/bundled/powerprofile.h
++++ b/daemon/actions/bundled/powerprofile.h
+@@ -11,6 +11,7 @@
+ 
+ class OrgFreedesktopDBusPropertiesInterface;
+ class OrgFreedesktopUPowerPowerProfilesInterface;
++class QTimer;
+ 
+ namespace PowerDevil::BundledActions
+ {
+@@ -65,6 +66,7 @@ private:
+     void updateCriticalBatteryHold();
+     void applyCriticalBatteryHold();
+     void holdPowerSaverForCriticalBattery();
++    void showIndicator(const QString &profile);
+ 
+     OrgFreedesktopUPowerPowerProfilesInterface *m_powerProfilesInterface;
+     OrgFreedesktopDBusPropertiesInterface *m_powerProfilesPropertiesInterface;
+@@ -77,11 +79,14 @@ private:
+     QMultiMap<QString, unsigned int> m_holdMap;
+ 
+     QString m_configuredProfile;
++    QString m_requestedProfile;
++    QString m_profileBeforeExternalChange;
+     bool m_profileLoadedWithoutActiveSession = false;
+ 
+     int m_pendingProfileSets = 0;
+     bool m_criticalBatteryHold = false;
+     unsigned int m_criticalBatteryHoldCookie = 0;
++    QTimer *m_externalChangeTimer;
+ };
+ 
+ } // namespace PowerDevil::BundledActions
+

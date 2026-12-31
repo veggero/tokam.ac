@@ -1,0 +1,613 @@
+From de4acff2f2305e13d7e925a4e71ba016dd499dbe Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Wed, 30 Dec 2026 01:51:20 +0000
+Subject: [PATCH] kcm: add an option for virtual surround sound on PipeWire
+
+PipeWire can render 5.1 and 7.1 audio as surround sound on headphones,
+but Plasma had no way to enable it. Add a Configure menu entry that sets
+up its spatializer filter, reports failures and shows it in the popup.
+
+BUG: 527041
+---
+diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
+index 0ce9102d32428d8c92dd2273ac05e7d1412d5579..69b55a22137ff507a18c51033f29346c1e3a44c2 100644
+--- a/src/CMakeLists.txt
++++ b/src/CMakeLists.txt
+@@ -18,6 +18,7 @@ target_sources(plasma-volume PRIVATE
+     preferreddevice.cpp preferreddevice.h
+     devicerenamemodel.cpp devicerenamemodel.h
+     devicerenamesaver.cpp devicerenamesaver.h
++    audioservices.cpp audioservices.h
+     percentvalidator.cpp percentvalidator.h
+     microphonetest.cpp microphonetest.h
+     bluetoothautoswitch.cpp bluetoothautoswitch.h
+diff --git a/src/audioservices.cpp b/src/audioservices.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..7e2e5ae5dda4a27a1dc8f6a6695742d7a2c768a4
+--- /dev/null
++++ b/src/audioservices.cpp
+@@ -0,0 +1,61 @@
++// SPDX-License-Identifier: LGPL-2.1-only OR LGPL-3.0-only OR LicenseRef-KDE-Accepted-LGPL
++// SPDX-FileCopyrightText: 2024 Harald Sitter <sitter@kde.org>
++// SPDX-FileCopyrightText: 2026 Niccolò Venerandi <niccolo@venerandi.com>
++
++#include "audioservices.h"
++
++#include <QProcess>
++
++#include <KLocalizedString>
++
++#include "debug.h"
++
++using namespace Qt::StringLiterals;
++
++void AudioServices::restart(QObject *parent, const std::function<void(const QString &error)> &callback)
++{
++    auto systemctl = new QProcess(parent);
++    systemctl->setProgram(u"systemctl"_s);
++    // NOTE: We also restart pipewire even though it is technically not necessary. The problem is that we need
++    // information on our context `State` but that is not provided when only wireplumber restarts (i.e. the
++    // pulseaudio socket remains working it just has no devices). To work around this problem we also
++    // restart pipewire to forcefully reconnect to the daemon and get state change signals.
++    systemctl->setArguments({u"--user"_s, u"restart"_s, u"wireplumber.service"_s, u"pipewire.service"_s});
++    QObject::connect(systemctl, &QProcess::finished, parent, [systemctl, callback](int exitCode, QProcess::ExitStatus exitStatus) {
++        systemctl->deleteLater();
++
++        switch (exitStatus) {
++        case QProcess::CrashExit:
++            qCWarning(PLASMAPA) << "Failed to restart wireplumber.service. systemctl crashed!";
++            callback(xi18nc("@info:status error message",
++                            "Changes have not been applied.<nl/>"
++                            "Failed to restart wireplumber.service. The command crashed."));
++            return;
++        case QProcess::NormalExit:
++            break;
++        }
++
++        if (exitCode != 0) {
++            qCWarning(PLASMAPA) << "Failed to restart wireplumber.service. Unexpected exit code" << exitCode;
++            callback(xi18nc("@info:status error message %1 is an integer exit code",
++                            "Changes have not been applied.<nl/>"
++                            "Failed to restart wireplumber.service. The command terminated with code: %1.",
++                            QString::number(exitCode)));
++            return;
++        }
++
++        callback(QString());
++    });
++    QObject::connect(systemctl, &QProcess::errorOccurred, parent, [systemctl, callback](QProcess::ProcessError error) {
++        if (error != QProcess::FailedToStart) {
++            return; // finished() reports the rest
++        }
++        systemctl->deleteLater();
++        qCWarning(PLASMAPA) << "Failed to restart wireplumber.service. systemctl could not be started:" << systemctl->errorString();
++        callback(xi18nc("@info:status error message",
++                        "Changes have not been applied.<nl/>"
++                        "Failed to restart wireplumber.service. The command could not be started."));
++    });
++
++    systemctl->start();
++}
+diff --git a/src/audioservices.h b/src/audioservices.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..23db2e5e78b6c4a6315a65855dbf875460f0be53
+--- /dev/null
++++ b/src/audioservices.h
+@@ -0,0 +1,18 @@
++// SPDX-License-Identifier: LGPL-2.1-only OR LGPL-3.0-only OR LicenseRef-KDE-Accepted-LGPL
++// SPDX-FileCopyrightText: 2024 Harald Sitter <sitter@kde.org>
++// SPDX-FileCopyrightText: 2026 Niccolò Venerandi <niccolo@venerandi.com>
++
++#pragma once
++
++#include <QString>
++
++#include <functional>
++
++class QObject;
++
++namespace AudioServices
++{
++// Restarts WirePlumber and PipeWire so that they reload their configuration.
++// The callback receives an empty string on success, or an error message to show to the user.
++void restart(QObject *parent, const std::function<void(const QString &error)> &callback);
++}
+diff --git a/src/devicerenamesaver.cpp b/src/devicerenamesaver.cpp
+index 84e19d9df1143263ce9e8c06c36635006679ef89..c5eff198ad5aaf9a51717a3eacea17882f9f60f1 100644
+--- a/src/devicerenamesaver.cpp
++++ b/src/devicerenamesaver.cpp
+@@ -8,12 +8,12 @@
+ #include <QJsonDocument>
+ #include <QJsonObject>
+ #include <QJsonValue>
+-#include <QProcess>
+ 
+ #include <PulseAudioQt/Context>
+ 
+ #include <KLocalizedString>
+ 
++#include "audioservices.h"
+ #include "debug.h"
+ 
+ using namespace std::chrono_literals;
+@@ -95,44 +95,17 @@ void DeviceRenameSaver::saveChanges()
+ 
+ void DeviceRenameSaver::restartWirePlumber()
+ {
+-    auto systemctl = new QProcess(this);
+-    systemctl->setProgram(u"systemctl"_s);
+-    // NOTE: We also restart pipewire even though it is technically not necessary. The problem is that we need
+-    // information on our context `State` but that is not provided when only wireplumber restarts (i.e. the
+-    // pulseaudio socket remains working it just has no devices). To work around this problem we also
+-    // restart pipewire to forcefully reconnect to the daemon and get state change signals.
+-    systemctl->setArguments({u"--user"_s, u"restart"_s, u"wireplumber.service"_s, u"pipewire.service"_s});
+-    connect(systemctl, &QProcess::finished, this, [this, systemctl](int exitCode, QProcess::ExitStatus exitStatus) {
+-        systemctl->deleteLater();
+-
+-        // Only here as a safeguard. It will also be started by changes on the pulsaudio context.
+-        m_readyTimer.start();
+-
+-        switch (exitStatus) {
+-        case QProcess::CrashExit:
+-            qCWarning(PLASMAPA) << "Failed to restart wireplumber.service. systemctl crashed!";
+-            setError(xi18nc("@info:status error message",
+-                            "Changes have not been applied.<nl/>"
+-                            "Failed to restart wireplumber.service. The command crashed."));
+-            return;
+-        case QProcess::NormalExit:
+-            break;
+-        }
+-
+-        if (exitCode != 0) {
+-            qCWarning(PLASMAPA) << "Failed to restart wireplumber.service. Unexpected exit code" << exitCode;
+-            setError(xi18nc("@info:status error message %1 is an integer exit code",
+-                            "Changes have not been applied.<nl/>"
+-                            "Failed to restart wireplumber.service. The command terminated with code: %1.",
+-                            QString::number(exitCode)));
+-            return;
+-        }
+-    });
+-
+     m_busy = true;
+     Q_EMIT busyChanged();
+ 
+-    systemctl->start();
++    AudioServices::restart(this, [this](const QString &error) {
++        // Only here as a safeguard. It will also be started by changes on the pulsaudio context.
++        m_readyTimer.start();
++
++        if (!error.isEmpty()) {
++            setError(error);
++        }
++    });
+ }
+ 
+ QHash<QString, QVariantMap> DeviceRenameSaver::readOverrides()
+diff --git a/src/kcm/ui/RenameDevices.qml b/src/kcm/ui/RenameDevices.qml
+index 5965fb9ecac8c8d04f7bf177f6281b944248638e..a2d7c6ad1be4cf97d399587f78dc4a079f37e9af 100644
+--- a/src/kcm/ui/RenameDevices.qml
++++ b/src/kcm/ui/RenameDevices.qml
+@@ -43,12 +43,14 @@ KCM.ScrollViewKCM {
+ 
+     DeviceRenameModel {
+         id: sinkRenameModel
+-        // Combined outputs are not WirePlumber devices, renaming them can't be saved
++        // Combined outputs and other virtual outputs are not WirePlumber devices, renaming them can't be saved
+         sourceModel: KItemModels.KSortFilterProxyModel {
+             sourceModel: SinkModel {}
+             filterRowCallback: (sourceRow, sourceParent) => {
+-                const name = sourceModel.data(sourceModel.index(sourceRow, 0, sourceParent), sourceModel.KItemModels.KRoleNames.role("Name"));
+-                return !combinedOutputs.names.includes(name);
++                const index = sourceModel.index(sourceRow, 0, sourceParent);
++                const name = sourceModel.data(index, sourceModel.KItemModels.KRoleNames.role("Name"));
++                return !combinedOutputs.names.includes(name)
++                    && !sourceModel.data(index, sourceModel.KItemModels.KRoleNames.role("VirtualDevice"));
+             }
+         }
+     }
+diff --git a/src/kcm/ui/main.qml b/src/kcm/ui/main.qml
+index b342efde2876735bc3896d432800b70175f74871..1d4bda285772977af22aaf481af756ce4d50fec7 100644
+--- a/src/kcm/ui/main.qml
++++ b/src/kcm/ui/main.qml
+@@ -77,6 +77,28 @@ KCM.ScrollViewKCM {
+         id: bluetoothAutoSwitch
+     }
+ 
++    headerPaddingEnabled: false // Let the InlineMessage touch the edges
++    header: Kirigami.InlineMessage {
++        id: virtualSurroundError
++        visible: false
++        type: Kirigami.MessageType.Error
++        position: Kirigami.InlineMessage.Position.Header
++        showCloseButton: true
++        text: moduleManager.virtualSurroundError
++        onVisibleChanged: {
++            if (!visible) {
++                moduleManager.clearVirtualSurroundError();
++            }
++        }
++
++        Connections {
++            target: moduleManager
++            function onVirtualSurroundChanged() {
++                virtualSurroundError.visible = moduleManager.virtualSurroundError !== "";
++            }
++        }
++    }
++
+     actions: [
+         Kirigami.Action {
+             id: inactiveDevicesSwitch
+@@ -109,8 +131,8 @@ KCM.ScrollViewKCM {
+         },
+         Kirigami.Action {
+             id: configureButton
+-            visible: moduleManager.settingsSupported || bluetoothAutoSwitch.available || switchToNewDevices.available || moduleManager.raopDiscoveryAvailable
+-            enabled: moduleManager.configModuleLoaded || bluetoothAutoSwitch.available || switchToNewDevices.available || moduleManager.raopDiscoveryAvailable
++            visible: moduleManager.settingsSupported || bluetoothAutoSwitch.available || switchToNewDevices.available || moduleManager.raopDiscoveryAvailable || moduleManager.virtualSurroundSupported
++            enabled: moduleManager.configModuleLoaded || bluetoothAutoSwitch.available || switchToNewDevices.available || moduleManager.raopDiscoveryAvailable || moduleManager.virtualSurroundSupported
+             text: i18nd("kcm_pulseaudio", "Configure…")
+             icon.name: "configure"
+ 
+@@ -153,6 +175,14 @@ KCM.ScrollViewKCM {
+                 checked: moduleManager.raopDiscovery
+                 onToggled: moduleManager.raopDiscovery = checked
+             }
++            Kirigami.Action {
++                text: i18nd("kcm_pulseaudio", "Add virtual output device for surround sound on headphones")
++                visible: moduleManager.virtualSurroundSupported
++                checkable: true
++                enabled: !moduleManager.virtualSurroundBusy
++                checked: moduleManager.virtualSurround
++                onToggled: moduleManager.virtualSurround = checked
++            }
+         }
+     ]
+ 
+diff --git a/src/modulemanager.cpp b/src/modulemanager.cpp
+index 0797d62b55b6970881058d8c575e824d15af6b29..46a23154ded3ddf46765da9e222aa93f8e94b1a2 100644
+--- a/src/modulemanager.cpp
++++ b/src/modulemanager.cpp
+@@ -8,16 +8,23 @@
+ 
+ #include <PulseAudioQt/Module>
+ #include <PulseAudioQt/Server>
++#include <PulseAudioQt/Sink>
+ 
++#include "audioservices.h"
+ #include "debug.h"
+ #include "gsettingsitem.h"
+ #define PA_SETTINGS_PATH_MODULES "/org/freedesktop/pulseaudio/module-groups"
+ 
++#include <KLocalizedString>
++
+ #include <QDir>
+ #include <QFile>
++#include <QFileInfo>
+ #include <QProcess>
+ #include <QStandardPaths>
+ #include <QTimer>
++
++#include <algorithm>
+ #include <chrono>
+ 
+ using namespace std::chrono_literals;
+@@ -67,6 +74,98 @@ bool raopDiscoverConfigured()
+     }
+     return false;
+ }
++
++QString virtualSurroundConfigPath()
++{
++    return QStandardPaths::writableLocation(QStandardPaths::GenericConfigLocation) + u"/pipewire/pipewire.conf.d/plasma-pa-virtual-surround.conf"_s;
++}
++
++QString virtualSurroundHrtfPath()
++{
++    return QStandardPaths::locate(QStandardPaths::GenericDataLocation, u"libmysofa/default.sofa"_s);
++}
++
++// PipeWire filter-chain that places each 7.1 channel around the listener with the
++// sofa spatializer and mixes the result down to stereo for headphones.
++QByteArray virtualSurroundConfig()
++{
++    struct Speaker {
++        QString channel;
++        double azimuth;
++        double elevation;
++    };
++    const Speaker speakers[] = {
++        {u"FL"_s, 30, 0},
++        {u"FR"_s, 330, 0},
++        {u"FC"_s, 0, 0},
++        {u"LFE"_s, 0, -60},
++        {u"RL"_s, 150, 0},
++        {u"RR"_s, 210, 0},
++        {u"SL"_s, 90, 0},
++        {u"SR"_s, 270, 0},
++    };
++
++    QString nodes;
++    QString links;
++    QStringList inputs;
++    QStringList positions;
++    const QString hrtfPath = virtualSurroundHrtfPath();
++    int mixerInput = 1;
++    for (const Speaker &speaker : speakers) {
++        nodes +=
++            uR"(
++                    { type = sofa label = spatializer name = sp%1
++                        config = { filename = "%2" gain = 0.5 }
++                        control = { "Azimuth" = %3 "Elevation" = %4 "Radius" = 3.0 } })"_s.arg(speaker.channel, hrtfPath)
++                .arg(speaker.azimuth)
++                .arg(speaker.elevation);
++        links +=
++            uR"(
++                    { output = "sp%1:Out L" input = "mixL:In %2" }
++                    { output = "sp%1:Out R" input = "mixR:In %2" })"_s.arg(speaker.channel)
++                .arg(mixerInput++);
++        inputs += u"\"sp%1:In\""_s.arg(speaker.channel);
++        positions += speaker.channel;
++    }
++
++    const QString description = i18nc("@label name of an output device", "Virtual Surround Sound").replace(u'"', u'\'');
++
++    return uR"(context.modules = [
++    { name = libpipewire-module-filter-chain
++        flags = [ nofail ]
++        args = {
++            node.description = "%1"
++            media.name = "%1"
++            filter.graph = {
++                nodes = [%2
++                    { type = builtin label = mixer name = mixL }
++                    { type = builtin label = mixer name = mixR }
++                ]
++                links = [%3
++                ]
++                inputs = [ %4 ]
++                outputs = [ "mixL:Out" "mixR:Out" ]
++            }
++            capture.props = {
++                node.name = "%6"
++                media.class = Audio/Sink
++                # WirePlumber would restore only two channel volumes and mute the others
++                state.restore-props = false
++                audio.channels = 8
++                audio.position = [ %5 ]
++            }
++            playback.props = {
++                node.name = "effect_output.plasma_pa_virtual_surround"
++                node.passive = true
++                audio.channels = 2
++                audio.position = [ FL FR ]
++            }
++        }
++    }
++]
++)"_s.arg(description, nodes, links, inputs.join(u' '), positions.join(u' '), PulseAudioQt::ModuleManager::virtualSurroundSinkName)
++        .toUtf8();
++}
+ } // namespace
+ 
+ namespace PulseAudioQt
+@@ -262,6 +361,140 @@ void ModuleManager::setRaopDiscovery(bool raopDiscovery)
+     connect(systemctl, &QProcess::finished, systemctl, &QObject::deleteLater);
+     systemctl->start(u"systemctl"_s, {u"--user"_s, u"restart"_s, u"wireplumber.service"_s, u"pipewire.service"_s});
+ }
++
++bool ModuleManager::virtualSurroundSupported() const
++{
++    return Context::instance()->server()->isPipeWire() && !virtualSurroundHrtfPath().isEmpty();
++}
++
++bool ModuleManager::virtualSurround() const
++{
++    return QFile::exists(virtualSurroundConfigPath());
++}
++
++void ModuleManager::setVirtualSurround(bool virtualSurround)
++{
++    if (m_virtualSurroundBusy || virtualSurround == this->virtualSurround()) {
++        return;
++    }
++
++    m_virtualSurroundError.clear();
++    if (!writeVirtualSurroundConfig(virtualSurround)) {
++        Q_EMIT virtualSurroundChanged();
++        return;
++    }
++    m_virtualSurroundBusy = true;
++    Q_EMIT virtualSurroundChanged();
++
++    // PipeWire only reads its configuration on startup
++    AudioServices::restart(this, [this, virtualSurround](const QString &error) {
++        if (!error.isEmpty()) {
++            writeVirtualSurroundConfig(!virtualSurround);
++            finishVirtualSurround(error);
++        } else if (virtualSurround) {
++            waitForVirtualSurroundSink();
++        } else {
++            finishVirtualSurround(QString());
++        }
++    });
++}
++
++bool ModuleManager::writeVirtualSurroundConfig(bool virtualSurround)
++{
++    const QString path = virtualSurroundConfigPath();
++    if (!virtualSurround) {
++        if (!QFile::remove(path) && QFile::exists(path)) {
++            qCWarning(PLASMAPA) << "Failed to remove" << path;
++            m_virtualSurroundError = i18nc("@info error %1 is a path", "Failed to remove file: %1.", path);
++            return false;
++        }
++        return true;
++    }
++
++    const QString dir = QFileInfo(path).path();
++    if (!QDir().mkpath(dir)) {
++        qCWarning(PLASMAPA) << "Failed to create" << dir;
++        m_virtualSurroundError = i18nc("@info error %1 is a path", "Failed to create directory: %1.", dir);
++        return false;
++    }
++    QFile file(path);
++    if (!file.open(QFile::WriteOnly | QFile::Truncate) || file.write(virtualSurroundConfig()) == -1) {
++        qCWarning(PLASMAPA) << "Failed to write" << path << file.errorString();
++        file.remove();
++        m_virtualSurroundError = i18nc("@info error %1 is a path", "Failed to open file for writing: %1.", path);
++        return false;
++    }
++    return true;
++}
++
++void ModuleManager::waitForVirtualSurroundSink()
++{
++    // The filter-chain module is loaded with nofail, so PipeWire starts fine without the sink when the
++    // filter can't be created, for example when PipeWire's sofa plugin is not installed.
++    auto hasSink = [] {
++        const auto sinks = Context::instance()->sinks();
++        return std::any_of(sinks.cbegin(), sinks.cend(), [](Sink *sink) {
++            return sink->name() == virtualSurroundSinkName;
++        });
++    };
++    if (hasSink()) {
++        finishVirtualSurround(QString());
++        return;
++    }
++
++    auto timeout = new QTimer(this);
++    timeout->setSingleShot(true);
++    auto done = [this, timeout](bool found) {
++        timeout->disconnect();
++        timeout->deleteLater();
++        disconnect(Context::instance(), &Context::sinkAdded, timeout, nullptr);
++        if (found) {
++            finishVirtualSurround(QString());
++            return;
++        }
++        qCWarning(PLASMAPA) << "PipeWire did not create" << virtualSurroundSinkName;
++        writeVirtualSurroundConfig(false);
++        finishVirtualSurround(xi18nc("@info:status error message",
++                                     "Virtual surround sound is not available.<nl/>"
++                                     "PipeWire could not create the virtual output device. Its SOFA spatializer plugin may not be installed."));
++    };
++    connect(Context::instance(), &Context::sinkAdded, timeout, [done](Sink *sink) {
++        if (sink->name() == virtualSurroundSinkName) {
++            done(true);
++        }
++    });
++    connect(timeout, &QTimer::timeout, this, [done, hasSink] {
++        done(hasSink());
++    });
++    // Allow for PulseAudioQt's reconnection delay after the restart
++    timeout->start(15s);
++}
++
++void ModuleManager::finishVirtualSurround(const QString &error)
++{
++    m_virtualSurroundBusy = false;
++    m_virtualSurroundError = error;
++    Q_EMIT virtualSurroundChanged();
++}
++
++bool ModuleManager::virtualSurroundBusy() const
++{
++    return m_virtualSurroundBusy;
++}
++
++QString ModuleManager::virtualSurroundError() const
++{
++    return m_virtualSurroundError;
++}
++
++void ModuleManager::clearVirtualSurroundError()
++{
++    if (m_virtualSurroundError.isEmpty()) {
++        return;
++    }
++    m_virtualSurroundError.clear();
++    Q_EMIT virtualSurroundChanged();
++}
+ }
+ 
+ #include "moc_modulemanager.cpp"
+diff --git a/src/modulemanager.h b/src/modulemanager.h
+index 90a2bc55bfde23f36b7c9afec7fb49e97e55fdd7..1aa828868494d7e66d5dc2dec769a745ff36ade5 100644
+--- a/src/modulemanager.h
++++ b/src/modulemanager.h
+@@ -32,7 +32,13 @@ class ModuleManager : public QObject
+     Q_PROPERTY(QStringList loadedModules READ loadedModules NOTIFY loadedModulesChanged FINAL)
+     Q_PROPERTY(bool raopDiscoveryAvailable READ raopDiscoveryAvailable NOTIFY raopDiscoveryChanged FINAL)
+     Q_PROPERTY(bool raopDiscovery READ raopDiscovery WRITE setRaopDiscovery NOTIFY raopDiscoveryChanged FINAL)
++    Q_PROPERTY(bool virtualSurroundSupported READ virtualSurroundSupported NOTIFY serverUpdated FINAL)
++    Q_PROPERTY(bool virtualSurround READ virtualSurround WRITE setVirtualSurround NOTIFY virtualSurroundChanged FINAL)
++    Q_PROPERTY(bool virtualSurroundBusy READ virtualSurroundBusy NOTIFY virtualSurroundChanged FINAL)
++    Q_PROPERTY(QString virtualSurroundError READ virtualSurroundError NOTIFY virtualSurroundChanged FINAL)
+ public:
++    static constexpr QLatin1StringView virtualSurroundSinkName{"effect_input.plasma_pa_virtual_surround"};
++
+     explicit ModuleManager(QObject *parent = nullptr);
+     ~ModuleManager() override;
+ 
+@@ -47,6 +53,12 @@ public:
+     bool raopDiscoveryAvailable() const;
+     bool raopDiscovery() const;
+     void setRaopDiscovery(bool raopDiscovery);
++    bool virtualSurroundSupported() const;
++    bool virtualSurround() const;
++    void setVirtualSurround(bool virtualSurround);
++    bool virtualSurroundBusy() const;
++    QString virtualSurroundError() const;
++    Q_INVOKABLE void clearVirtualSurroundError();
+ 
+ Q_SIGNALS:
+     void combineSinksChanged();
+@@ -54,17 +66,23 @@ Q_SIGNALS:
+     void loadedModulesChanged();
+     void serverUpdated();
+     void raopDiscoveryChanged();
++    void virtualSurroundChanged();
+ 
+ private:
+     void updateLoadedModules();
+     void applySwitchOnConnect();
+     QString switchOnConnectModuleName() const;
++    bool writeVirtualSurroundConfig(bool virtualSurround);
++    void waitForVirtualSurroundSink();
++    void finishVirtualSurround(const QString &error);
+ 
+     ConfigModule *m_combineSinks;
+     ConfigModule *m_switchOnConnect;
+     ConfigModule *m_deviceManager;
+     QStringList m_loadedModules;
+     bool m_raopDiscoverConfigured;
++    bool m_virtualSurroundBusy = false;
++    QString m_virtualSurroundError;
+ };
+ 
+ } // PulseAudioQt
+diff --git a/src/qml/devicefiltermodel.cpp b/src/qml/devicefiltermodel.cpp
+index f1380441bf7590d6256ff115576633e2e1b0caa3..2c3ec59fb7b075aea0447d99e48b5d0a9a0830a7 100644
+--- a/src/qml/devicefiltermodel.cpp
++++ b/src/qml/devicefiltermodel.cpp
+@@ -6,6 +6,8 @@
+ 
+ #include "devicefiltermodel.h"
+ 
++#include "modulemanager.h"
++
+ #include <PulseAudioQt/Device>
+ #include <PulseAudioQt/Models>
+ 
+@@ -74,7 +76,8 @@ bool DeviceFilterModel::filterAcceptsRow(int source_row, const QModelIndex &sour
+         return false;
+     }
+ 
+-    if (m_filterVirtualDevices && device->isVirtualDevice() && !m_shownVirtualDevices.contains(device->name())) {
++    if (m_filterVirtualDevices && device->isVirtualDevice() && !m_shownVirtualDevices.contains(device->name())
++        && device->name() != PulseAudioQt::ModuleManager::virtualSurroundSinkName) {
+         return false;
+     }
+ 
+

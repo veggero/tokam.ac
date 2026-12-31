@@ -1,0 +1,224 @@
+From 786973555f929bedd9bb7c411398e66d0bde6053 Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Thu, 24 Dec 2026 12:24:53 +0000
+Subject: [PATCH] Support :is(), :where() and :dir() in selectors
+
+A selector with :is() or :where() becomes one selector for each combination of
+what is in them, so nothing that uses selectors has to know about them. That
+also means each of them has the specificity of its own parts.
+
+:dir() is passed on as a pseudo class with its argument, "dir(rtl)".
+---
+diff --git a/rust/src/details/selectorparser.rs b/rust/src/details/selectorparser.rs
+index f92d905162f641ff52675462f3e11b9598e832d9..9505e855ae2c4fb4c58825bcdcda8b7ef6f88d1d 100644
+--- a/rust/src/details/selectorparser.rs
++++ b/rust/src/details/selectorparser.rs
+@@ -80,6 +80,108 @@ pub enum ParseRelative {
+ 
+ pub struct SelectorParser;
+ 
++/// Appends everything between two combinators to all of the selectors.
++fn append_compound(selectors: &mut Vec<Selector>, parts: &mut Vec<SelectorPart>, choices: &mut Vec<Vec<Selector>>) {
++    // What is in :is() can have combinators, so it comes first: "b:is(a > c)" is the same as "a > c" that is also a b.
++    for choice in choices.drain(..).rev() {
++        *selectors = selectors
++            .iter()
++            .flat_map(|first| choice.iter().map(|second| Selector { parts: [first.parts.as_slice(), second.parts.as_slice()].concat() }))
++            .collect();
++    }
++
++    for selector in selectors {
++        selector.parts.extend_from_slice(parts);
++    }
++    parts.clear();
++}
++
++/// Returns the same selector without `:is()` and `:where()`, as one selector for each combination of what is in them.
++fn expand(entry: &selectors::parser::Selector<SelectorImpl>) -> Vec<Selector> {
++    let mut selectors = vec![Selector::new()];
++    let mut parts: Vec<SelectorPart> = Vec::new();
++    let mut choices: Vec<Vec<Selector>> = Vec::new();
++
++    // Neither parse_order nor match_order actually return parts in parsing order.
++    // Instead, the parts between combinators seem to be always reversed in order.
++    // So what we do here is collect parts in the right order into a separate vec,
++    // then when there's a combinator we combine the parts with the combinator in
++    // the resulting selector.
++    for part in entry.iter_raw_parse_order_from(0) {
++        match part {
++            selectors::parser::Component::LocalName(local_name) => parts.insert(0, SelectorPart::new_with_value(SelectorKind::Type, Value::from(&local_name.name))),
++            selectors::parser::Component::ID(name) => parts.insert(0, SelectorPart::new_with_value(SelectorKind::Id, Value::from(name))),
++            selectors::parser::Component::Class(name) => parts.insert(0, SelectorPart::new_with_value(SelectorKind::Class, Value::from(name))),
++            selectors::parser::Component::NonTSPseudoClass(pseudo_class) => parts.insert(0, SelectorPart::new_with_value(SelectorKind::PseudoClass, Value::from(pseudo_class.0.as_str()))),
++            selectors::parser::Component::ParentSelector => parts.insert(0, SelectorPart::new_with_empty(SelectorKind::RelativeParent)),
++            selectors::parser::Component::Root => parts.insert(0, SelectorPart::new_with_empty(SelectorKind::DocumentRoot)),
++            selectors::parser::Component::ExplicitUniversalType => parts.insert(0, SelectorPart::new_with_empty(SelectorKind::AnyElement)),
++
++            selectors::parser::Component::AttributeInNoNamespaceExists { local_name, local_name_lower: _ } => {
++                parts.insert(0, SelectorPart {
++                    kind: SelectorKind::Attribute,
++                    value: SelectorValue::Attribute {
++                        name: local_name.to_string(),
++                        operator: AttributeOperator::Exists,
++                        value: Value::empty(),
++                    }
++                })
++            }
++
++            selectors::parser::Component::AttributeInNoNamespace { local_name, operator, value, case_sensitivity: _ } => {
++                let attribute_operator = match operator {
++                    selectors::attr::AttrSelectorOperator::Equal => AttributeOperator::Equals,
++                    selectors::attr::AttrSelectorOperator::Includes => AttributeOperator::Includes,
++                    selectors::attr::AttrSelectorOperator::Prefix => AttributeOperator::Prefixed,
++                    selectors::attr::AttrSelectorOperator::Suffix => AttributeOperator::Suffixed,
++                    selectors::attr::AttrSelectorOperator::Substring => AttributeOperator::Substring,
++                    selectors::attr::AttrSelectorOperator::DashMatch => AttributeOperator::DashMatch,
++                };
++                parts.insert(0, SelectorPart {
++                    kind: SelectorKind::Attribute,
++                    value: SelectorValue::Attribute {
++                        name: local_name.to_string(),
++                        operator: attribute_operator,
++                        value: Value::from(value),
++                    }
++                });
++            },
++
++            selectors::parser::Component::Part(part) => {
++                parts.insert(0, SelectorPart::new_with_value(SelectorKind::Part, Value::from(part.first().unwrap())))
++            },
++
++            // "::backdrop" is the same as "::part(backdrop)".
++            selectors::parser::Component::PseudoElement(name) => parts.insert(0, SelectorPart::new_with_value(SelectorKind::Part, Value::from(name.0.as_str()))),
++
++            selectors::parser::Component::Combinator(combinator) => {
++                append_compound(&mut selectors, &mut parts, &mut choices);
++
++                let kind = match combinator {
++                    selectors::parser::Combinator::Descendant => SelectorKind::DescendantCombinator,
++                    selectors::parser::Combinator::Child => SelectorKind::ChildCombinator,
++                    selectors::parser::Combinator::Part | selectors::parser::Combinator::PseudoElement => SelectorKind::PartCombinator,
++                    _ => {
++                        println!("Warning: Combinator {:#?} not implemented", combinator);
++                        continue;
++                    }
++                };
++                for selector in &mut selectors {
++                    selector.push_with_empty(kind);
++                }
++            }
++            selectors::parser::Component::Is(list) | selectors::parser::Component::Where(list) => {
++                choices.push(list.slice().iter().flat_map(expand).collect());
++            }
++
++            _ => println!("Warning: Selector part {:#?} not implemented", part),
++        }
++    }
++
++    append_compound(&mut selectors, &mut parts, &mut choices);
++    selectors
++}
++
+ impl SelectorParser {
+     pub fn parse<'i, 't>(&self, parser: &mut cssparser::Parser<'i, 't>, relative: ParseRelative) -> Result<Vec<Selector>, cssparser::ParseError<'i, ParseError>> {
+         let relative_selectors = match relative {
+@@ -94,78 +196,7 @@ impl SelectorParser {
+ 
+         let mut selectors = Vec::new();
+         for entry in result.unwrap().slice() {
+-            let mut selector = Selector::new();
+-            let mut parts: Vec<SelectorPart> = Vec::new();
+-
+-            // Neither parse_order nor match_order actually return parts in parsing order.
+-            // Instead, the parts between combinators seem to be always reversed in order.
+-            // So what we do here is collect parts in the right order into a separate vec,
+-            // then when there's a combinator we combine the parts with the combinator in
+-            // the resulting selector.
+-            for part in entry.iter_raw_parse_order_from(0) {
+-                match part {
+-                    selectors::parser::Component::LocalName(local_name) => parts.insert(0, SelectorPart::new_with_value(SelectorKind::Type, Value::from(&local_name.name))),
+-                    selectors::parser::Component::ID(name) => parts.insert(0, SelectorPart::new_with_value(SelectorKind::Id, Value::from(name))),
+-                    selectors::parser::Component::Class(name) => parts.insert(0, SelectorPart::new_with_value(SelectorKind::Class, Value::from(name))),
+-                    selectors::parser::Component::NonTSPseudoClass(pseudo_class) => parts.insert(0, SelectorPart::new_with_value(SelectorKind::PseudoClass, Value::from(pseudo_class.0.as_str()))),
+-                    selectors::parser::Component::ParentSelector => parts.insert(0, SelectorPart::new_with_empty(SelectorKind::RelativeParent)),
+-                    selectors::parser::Component::Root => parts.insert(0, SelectorPart::new_with_empty(SelectorKind::DocumentRoot)),
+-                    selectors::parser::Component::ExplicitUniversalType => parts.insert(0, SelectorPart::new_with_empty(SelectorKind::AnyElement)),
+-
+-                    selectors::parser::Component::AttributeInNoNamespaceExists { local_name, local_name_lower: _ } => {
+-                        parts.insert(0, SelectorPart {
+-                            kind: SelectorKind::Attribute,
+-                            value: SelectorValue::Attribute {
+-                                name: local_name.to_string(),
+-                                operator: AttributeOperator::Exists,
+-                                value: Value::empty(),
+-                            }
+-                        })
+-                    }
+-
+-                    selectors::parser::Component::AttributeInNoNamespace { local_name, operator, value, case_sensitivity: _ } => {
+-                        let attribute_operator = match operator {
+-                            selectors::attr::AttrSelectorOperator::Equal => AttributeOperator::Equals,
+-                            selectors::attr::AttrSelectorOperator::Includes => AttributeOperator::Includes,
+-                            selectors::attr::AttrSelectorOperator::Prefix => AttributeOperator::Prefixed,
+-                            selectors::attr::AttrSelectorOperator::Suffix => AttributeOperator::Suffixed,
+-                            selectors::attr::AttrSelectorOperator::Substring => AttributeOperator::Substring,
+-                            selectors::attr::AttrSelectorOperator::DashMatch => AttributeOperator::DashMatch,
+-                        };
+-                        parts.insert(0, SelectorPart {
+-                            kind: SelectorKind::Attribute,
+-                            value: SelectorValue::Attribute {
+-                                name: local_name.to_string(),
+-                                operator: attribute_operator,
+-                                value: Value::from(value),
+-                            }
+-                        });
+-                    },
+-
+-                    selectors::parser::Component::Part(part) => {
+-                        parts.insert(0, SelectorPart::new_with_value(SelectorKind::Part, Value::from(part.first().unwrap())))
+-                    },
+-
+-                    // "::backdrop" is the same as "::part(backdrop)".
+-                    selectors::parser::Component::PseudoElement(name) => parts.insert(0, SelectorPart::new_with_value(SelectorKind::Part, Value::from(name.0.as_str()))),
+-
+-                    selectors::parser::Component::Combinator(combinator) => {
+-                        selector.parts.extend(parts);
+-                        parts = Vec::new();
+-
+-                        match combinator {
+-                            selectors::parser::Combinator::Descendant => selector.parts.push(SelectorPart::new_with_empty(SelectorKind::DescendantCombinator)),
+-                            selectors::parser::Combinator::Child => selector.parts.push(SelectorPart::new_with_empty(SelectorKind::ChildCombinator)),
+-                            selectors::parser::Combinator::Part | selectors::parser::Combinator::PseudoElement => selector.parts.push(SelectorPart::new_with_empty(SelectorKind::PartCombinator)),
+-                            _ => println!("Warning: Combinator {:#?} not implemented", combinator),
+-                        }
+-                    }
+-                    _ => println!("Warning: Selector part {:#?} not implemented", part),
+-                }
+-            }
+-
+-            selector.parts.extend(parts);
+-            selectors.push(selector);
++            selectors.extend(expand(entry));
+         }
+ 
+         Ok(selectors)
+@@ -193,6 +224,9 @@ impl <'i> ::selectors::Parser<'i> for SelectorParser {
+         if name == "state" {
+             let state_name = parser.expect_ident()?;
+             Ok(PseudoClass(state_name.to_string()))
++        } else if name == "dir" {
++            let direction = parser.expect_ident()?;
++            Ok(PseudoClass(format!("dir({})", direction)))
+         } else {
+             Err(parser.new_custom_error(selectors::parser::SelectorParseErrorKind::UnsupportedPseudoClassOrElement(name)))
+         }
+@@ -213,4 +247,8 @@ impl <'i> ::selectors::Parser<'i> for SelectorParser {
+     fn parse_part(&self) -> bool {
+         true
+     }
++
++    fn parse_is_and_where(&self) -> bool {
++        true
++    }
+ }
+

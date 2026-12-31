@@ -1,0 +1,152 @@
+From 75edb8ff56506e20ec78b231200924ee6d081246 Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Tue, 24 Nov 2026 19:35:53 +0000
+Subject: [PATCH] activitymanager: show the switcher for Switch to Next/Previous Activity
+
+Unlike "Walk through activities", the Switch to Next and Previous
+Activity shortcuts never showed the switcher. Now they show it while
+their keys are held, listing activities in the fixed order they use.
+
+BUG: 484584
+---
+diff --git a/imports/activitymanager/sortedactivitiesmodel.cpp b/imports/activitymanager/sortedactivitiesmodel.cpp
+index 32d3e6ce1a094cb3af4a1f461dbc28b107643672..6b922910009716ce8d8c5172a418d797726fbb78 100644
+--- a/imports/activitymanager/sortedactivitiesmodel.cpp
++++ b/imports/activitymanager/sortedactivitiesmodel.cpp
+@@ -342,6 +342,14 @@ void SortedActivitiesModel::setInhibitUpdates(bool inhibitUpdates)
+     }
+ }
+ 
++void SortedActivitiesModel::setFixedOrder(bool fixedOrder)
++{
++    if (m_fixedOrder != fixedOrder) {
++        m_fixedOrder = fixedOrder;
++        sort(0, fixedOrder ? Qt::AscendingOrder : Qt::DescendingOrder);
++    }
++}
++
+ uint SortedActivitiesModel::lastUsedTime(const QString &activity) const
+ {
+     if (m_activities->currentActivity() == activity) {
+@@ -360,6 +368,15 @@ bool SortedActivitiesModel::lessThan(const QModelIndex &sourceLeft, const QModel
+     const auto activityLeft = sourceModel()->data(sourceLeft, KActivities::ActivitiesModel::ActivityId).toString();
+     const auto activityRight = sourceModel()->data(sourceRight, KActivities::ActivitiesModel::ActivityId).toString();
+ 
++    if (m_fixedOrder) {
++        // The order kactivitymanagerd uses to switch to the next and previous activity
++        const auto nameLeft = sourceModel()->data(sourceLeft, KActivities::ActivitiesModel::ActivityName).toString();
++        const auto nameRight = sourceModel()->data(sourceRight, KActivities::ActivitiesModel::ActivityName).toString();
++        const auto comp = QString::compare(nameLeft, nameRight, Qt::CaseInsensitive);
++
++        return comp < 0 || (comp == 0 && activityLeft < activityRight);
++    }
++
+     const auto timeLeft = lastUsedTime(activityLeft);
+     const auto timeRight = lastUsedTime(activityRight);
+ 
+diff --git a/imports/activitymanager/sortedactivitiesmodel.h b/imports/activitymanager/sortedactivitiesmodel.h
+index 6c8e71280ed969dc5a8a79e1b02dfb8cf6d87040..c8320cba92d1f96c9c2d44a3f0293f373f907d18 100644
+--- a/imports/activitymanager/sortedactivitiesmodel.h
++++ b/imports/activitymanager/sortedactivitiesmodel.h
+@@ -38,6 +38,8 @@ public:
+ 
+     bool inhibitUpdates() const;
+ 
++    void setFixedOrder(bool fixedOrder);
++
+ protected:
+     uint lastUsedTime(const QString &activity) const;
+     bool lessThan(const QModelIndex &source_left, const QModelIndex &source_right) const override;
+@@ -66,6 +68,7 @@ Q_SIGNALS:
+ 
+ private:
+     bool m_inhibitUpdates = false;
++    bool m_fixedOrder = false;
+ 
+     QString m_previousActivity;
+ 
+diff --git a/imports/activitymanager/switcherbackend.cpp b/imports/activitymanager/switcherbackend.cpp
+index 4b7005fe1e16f2cd3c6b1bdc25aeb30d197345e9..2986d3140f2f91e64de7c878a37f316ae82a9035 100644
+--- a/imports/activitymanager/switcherbackend.cpp
++++ b/imports/activitymanager/switcherbackend.cpp
+@@ -35,6 +35,9 @@
+ 
+ static const char *s_action_name_next_activity = "next activity";
+ static const char *s_action_name_previous_activity = "previous activity";
++// Registered by plasmashell, these go through the activities in a fixed order
++static const char *s_action_name_switch_to_next_activity = "switch to next activity";
++static const char *s_action_name_switch_to_previous_activity = "switch to previous activity";
+ 
+ namespace
+ {
+@@ -185,6 +188,8 @@ SwitcherBackend::SwitcherBackend(QObject *parent)
+                      Qt::META | Qt::SHIFT | Qt::Key_A,
+                      &SwitcherBackend::keybdSwitchToPreviousActivity);
+ 
++    connect(KGlobalAccel::self(), &KGlobalAccel::globalShortcutActiveChanged, this, &SwitcherBackend::onGlobalShortcutActiveChanged);
++
+     m_modKeyPollingTimer.setInterval(100);
+     connect(&m_modKeyPollingTimer, &QTimer::timeout, this, &SwitcherBackend::showActivitySwitcherIfNeeded);
+ 
+@@ -254,6 +259,24 @@ void SwitcherBackend::keybdSwitchedToAnotherActivity()
+     QTimer::singleShot(100, this, &SwitcherBackend::showActivitySwitcherIfNeeded);
+ }
+ 
++bool SwitcherBackend::isFixedOrderAction(const QAction *action) const
++{
++    return action
++        && (action->objectName() == QLatin1String(s_action_name_switch_to_next_activity)
++            || action->objectName() == QLatin1String(s_action_name_switch_to_previous_activity));
++}
++
++void SwitcherBackend::onGlobalShortcutActiveChanged(QAction *action, bool active)
++{
++    if (!active || !isFixedOrderAction(action)) {
++        return;
++    }
++
++    m_actionShortcut[action->objectName()] = KGlobalAccel::self()->shortcut(action).value(0);
++    m_lastInvokedAction = action;
++    QTimer::singleShot(100, this, &SwitcherBackend::showActivitySwitcherIfNeeded);
++}
++
+ void SwitcherBackend::showActivitySwitcherIfNeeded()
+ {
+     if (!m_lastInvokedAction || m_dropModeActive) {
+@@ -351,10 +374,13 @@ void SwitcherBackend::setShouldShowSwitcher(bool shouldShowSwitcher)
+     m_runningActivitiesModel->setInhibitUpdates(m_shouldShowSwitcher);
+ 
+     if (m_shouldShowSwitcher) {
++        m_runningActivitiesModel->setFixedOrder(isFixedOrderAction(m_lastInvokedAction));
++
+         // TODO: We really should NOT do this by polling
+         m_modKeyPollingTimer.start();
+     } else {
+         m_modKeyPollingTimer.stop();
++        m_runningActivitiesModel->setFixedOrder(false);
+ 
+         // We might have an unprocessed onCurrentActivityChanged
+         onCurrentActivityChanged(m_activities.currentActivity());
+diff --git a/imports/activitymanager/switcherbackend.h b/imports/activitymanager/switcherbackend.h
+index a658df8f8a802399e47c633c30fbfcb21b7edb23..3d900371db221fbe4298cdea32366d3fe4836b4e 100644
+--- a/imports/activitymanager/switcherbackend.h
++++ b/imports/activitymanager/switcherbackend.h
+@@ -92,6 +92,8 @@ private:
+     void switchToActivity(Direction i);
+     void showSwitchOsd(const QString &id) const;
+ 
++    bool isFixedOrderAction(const QAction *action) const;
++
+ private Q_SLOTS:
+     void keybdSwitchToNextActivity();
+     void keybdSwitchToPreviousActivity();
+@@ -99,6 +101,8 @@ private Q_SLOTS:
+ 
+     void showActivitySwitcherIfNeeded();
+ 
++    void onGlobalShortcutActiveChanged(QAction *action, bool active);
++
+     void onCurrentActivityChanged(const QString &id);
+ 
+ private:
+

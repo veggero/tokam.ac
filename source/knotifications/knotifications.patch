@@ -1,0 +1,221 @@
+diff --git a/src/knotifyconfig.cpp b/src/knotifyconfig.cpp
+index f8e85a474d7f2ee5c3ec7628c2b1dcb770fb75e1..8be0f9c77e7066c8222cb03bbdf48eb2583e19a4 100644
+--- a/src/knotifyconfig.cpp
++++ b/src/knotifyconfig.cpp
+@@ -11,10 +11,12 @@
+ #include <KSharedConfig>
+ 
+ #include <QCache>
++#include <QFileInfo>
+ #include <QStandardPaths>
+ 
+ typedef QCache<QString, KSharedConfig::Ptr> ConfigCache;
+ Q_GLOBAL_STATIC_WITH_ARGS(ConfigCache, static_cache, (15))
++Q_GLOBAL_STATIC(QStringList, static_events_search_paths)
+ 
+ class KNotifyConfigPrivate : public QSharedData
+ {
+@@ -49,6 +51,19 @@ QString KNotifyConfigPrivate::readEntry(const QString &group, const QString &key
+     return QString();
+ }
+ 
++static QStringList events_sources(const QString &filename, const QStringList &searchPaths)
++{
++    QStringList sources;
++    const QString name = QFileInfo(filename).fileName();
++    for (const QString &path : searchPaths) {
++        const QString file = path + QLatin1Char('/') + name;
++        if (QFileInfo::exists(file)) {
++            sources << file;
++        }
++    }
++    return sources;
++}
++
+ static KSharedConfig::Ptr retrieve_from_cache(const QString &filename, QStandardPaths::StandardLocation type = QStandardPaths::GenericConfigLocation)
+ {
+     QCache<QString, KSharedConfig::Ptr> &cache = *static_cache;
+@@ -59,7 +74,7 @@ static KSharedConfig::Ptr retrieve_from_cache(const QString &filename, QStandard
+     KSharedConfig::Ptr m = KSharedConfig::openConfig(filename, KConfig::NoGlobals, type);
+     // also search for event config files in qrc resources
+     if (type == QStandardPaths::GenericDataLocation) {
+-        m->addConfigSources({QStringLiteral(":/") + filename});
++        m->addConfigSources(QStringList{QStringLiteral(":/") + filename} + events_sources(filename, *static_events_search_paths));
+     }
+     cache.insert(filename, new KSharedConfig::Ptr(m));
+ 
+@@ -84,6 +99,26 @@ void KNotifyConfig::reparseSingleConfiguration(const QString &app)
+     }
+ }
+ 
++void KNotifyConfig::addEventsSearchPath(const QString &path)
++{
++    if (static_events_search_paths->contains(path)) {
++        return;
++    }
++    static_events_search_paths->append(path);
++
++    // events files that were loaded before
++    QCache<QString, KSharedConfig::Ptr> &cache = *static_cache;
++    const auto listFiles = cache.keys();
++    for (const QString &filename : listFiles) {
++        if (filename.startsWith(QLatin1String("knotifications6/"))) {
++            const QStringList sources = events_sources(filename, {path});
++            if (!sources.isEmpty()) {
++                (*cache[filename])->addConfigSources(sources);
++            }
++        }
++    }
++}
++
+ KNotifyConfig::KNotifyConfig(const QString &applicationName, const QString &eventId)
+     : d(new KNotifyConfigPrivate)
+ {
+diff --git a/src/knotifyconfig.h b/src/knotifyconfig.h
+index e348f409ef14997071f99375ee7047e5967eec93..794962692731ca600408570afc4529789dfeb23a 100644
+--- a/src/knotifyconfig.h
++++ b/src/knotifyconfig.h
+@@ -106,6 +106,18 @@ public:
+      */
+     static void reparseSingleConfiguration(const QString &app);
+ 
++    /*!
++     * Adds \a path to the folders searched for the notifyrc files that
++     * describe the events of an application, as \c {<application name>.notifyrc}.
++     *
++     * Files in these folders are only used for applications that don't have one
++     * installed in the knotifications6 data folder. This lets components that are
++     * loaded at runtime, such as Plasma widgets, ship their notifyrc file with them.
++     *
++     * \since 6.34
++     */
++    static void addEventsSearchPath(const QString &path);
++
+ private:
+     QSharedDataPointer<KNotifyConfigPrivate> d;
+ };
+diff --git a/src/notifybyaudio.cpp b/src/notifybyaudio.cpp
+index f18c9ecb46b08fb98e93bab4408b19d245854a73..b2afd757fd4b15ffd3991759cd89ddc19440a251 100644
+--- a/src/notifybyaudio.cpp
++++ b/src/notifybyaudio.cpp
+@@ -92,14 +92,21 @@ ca_context *NotifyByAudio::context()
+ 
+ void NotifyByAudio::notify(KNotification *notification, const KNotifyConfig &notifyConfig)
+ {
++    // Without a popup the sound is the whole notification, so it finishes with the sound
++    if (!notifyConfig.actions().testFlag(KNotifyConfig::Popup)) {
++        m_soundOnlyIds.insert(m_currentId);
++    }
++
+     if (!m_enabled) {
+         qCDebug(LOG_KNOTIFICATIONS) << "Notification sounds are globally disabled";
++        finishNotification(notification, m_currentId);
+         return;
+     }
+ 
+     const QString soundName = notifyConfig.readEntry(QStringLiteral("Sound"));
+     if (soundName.isEmpty()) {
+         qCWarning(LOG_KNOTIFICATIONS) << "Audio notification requested, but no sound name provided in notifyrc file, aborting audio notification";
++        finishNotification(notification, m_currentId);
+         return;
+     }
+ 
+@@ -118,6 +125,7 @@ void NotifyByAudio::notify(KNotification *notification, const KNotifyConfig &not
+ 
+     // Looping happens in the finishCallback
+     if (!playSound(m_currentId, soundName, fallbackUrl)) {
++        finishNotification(notification, m_currentId);
+         return;
+     }
+ 
+@@ -226,6 +234,9 @@ void NotifyByAudio::finishNotification(KNotification *notification, quint32 id)
+ {
+     m_notifications.remove(id);
+     m_loopSoundUrls.remove(id);
++    if (m_soundOnlyIds.remove(id) && notification) {
++        Q_EMIT finished(notification);
++    }
+ }
+ 
+ #include "moc_notifybyaudio.cpp"
+diff --git a/src/notifybyaudio.h b/src/notifybyaudio.h
+index 84529c84ed0f2716dc088554cfd3dc928614645b..8dd1a757fd2f627610191d95af728df2cf331e79 100644
+--- a/src/notifybyaudio.h
++++ b/src/notifybyaudio.h
+@@ -12,6 +12,7 @@
+ 
+ #include <QHash>
+ #include <QPointer>
++#include <QSet>
+ #include <QUrl>
+ 
+ #include <KConfigWatcher>
+@@ -31,6 +32,9 @@ public:
+     void notify(KNotification *notification, const KNotifyConfig &notifyConfig);
+     void close(KNotification *notification);
+ 
++Q_SIGNALS:
++    void finished(KNotification *notification);
++
+ private Q_SLOTS:
+     void finishCallback(uint32_t id, int error_code);
+ 
+@@ -47,6 +51,7 @@ private:
+     QHash<quint32, QPointer<KNotification>> m_notifications;
+     // in case we loop we store the URL for the notification to be able to replay it
+     QHash<quint32, std::pair<QString, QUrl>> m_loopSoundUrls;
++    QSet<quint32> m_soundOnlyIds;
+ 
+     KConfigWatcher::Ptr m_settingsWatcher;
+     QString m_soundTheme;
+diff --git a/src/notifybypopup.cpp b/src/notifybypopup.cpp
+index 64ba9c3aca8e92668a24f1bd0da0cf3e23910310..3e683a8f001bfa656acbe644fca3c8adf46bf38a 100644
+--- a/src/notifybypopup.cpp
++++ b/src/notifybypopup.cpp
+@@ -64,6 +64,7 @@ void NotifyByPopup::notify(KNotification *notification, const KNotifyConfig &not
+         if (notifyConfig.actions().testFlag(KNotifyConfig::Sound)) {
+             if (!m_audio) {
+                 m_audio = std::make_unique<NotifyByAudio>();
++                connect(m_audio.get(), &NotifyByAudio::finished, this, &NotifyByPopup::finish);
+             }
+ 
+             m_audio->notify(notification, notifyConfig);
+@@ -89,6 +90,13 @@ void NotifyByPopup::close(KNotification *notification)
+     uint id = m_notifications.key(notification, 0);
+ 
+     if (id == 0) {
++        // The server hasn't answered Notify yet: close it as soon as it does
++        if (auto watcher = notification->findChild<QDBusPendingCallWatcher *>()) {
++            connect(watcher, &QDBusPendingCallWatcher::finished, this, [this, notification] {
++                close(notification);
++            });
++            return;
++        }
+         qCDebug(LOG_KNOTIFICATIONS) << "not found dbus id to close" << notification->id();
+         return;
+     }
+@@ -350,6 +358,12 @@ void NotifyByPopup::queryPopupServerCapabilities()
+     QObject::connect(watcher, &QDBusPendingCallWatcher::finished, this, [this](QDBusPendingCallWatcher *watcher) {
+         watcher->deleteLater();
+         const QDBusPendingReply<QStringList> reply = *watcher;
++        if (reply.isError() && reply.error().type() == QDBusError::NoReply) {
++            // The server may still be starting, e.g. while it is D-Bus activated at login
++            qCWarning(LOG_KNOTIFICATIONS) << "Notification server did not report its capabilities in time, asking again";
++            queryPopupServerCapabilities();
++            return;
++        }
+         const QStringList capabilities = reply.argumentAt<0>();
+         m_popupServerCapabilities = capabilities;
+         m_dbusServiceCapCacheDirty = false;
+diff --git a/src/notifybyportal.cpp b/src/notifybyportal.cpp
+index fff352d7464aba4e3d992bd915cc0e6f29d9de0b..e467fe12bf5a05ef9826e73346847bdae07efe0d 100644
+--- a/src/notifybyportal.cpp
++++ b/src/notifybyportal.cpp
+@@ -166,6 +166,7 @@ void NotifyByPortal::notify(KNotification *notification, const KNotifyConfig &no
+     if (notifyConfig.actions().testFlag(KNotifyConfig::Sound)) {
+         if (!d->m_audio) {
+             d->m_audio = std::make_unique<NotifyByAudio>();
++            connect(d->m_audio.get(), &NotifyByAudio::finished, this, &NotifyByPortal::finish);
+         }
+ 
+         d->m_audio->notify(notification, notifyConfig);

@@ -1,0 +1,1670 @@
+From e9e21183775a3a4bd175d96699ad689ca1390a25 Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Tue, 22 Dec 2026 12:12:01 +0000
+Subject: [PATCH] Support a backdrop behind elements and around windows
+
+backdrop-filter takes the filter functions of the web, like "blur(27px)
+saturate(215%)", and is for what is behind an element. If the background
+of the element is a window, only the compositor can do that. The color
+functions become a single matrix, which is what a compositor or a shader
+needs in the end.
+
+With ::backdrop, a style can do the same with what is next to a window,
+for example to take the emphasis off everything around a menu.
+
+Backdrop describes all of what a platform needs to know about a window for
+this at once: the region, the filters and the shape of the window.
+WindowBackdrop collects the region from the elements in a window. On
+Plasma this needs functions that are new in KWindowSystem 6.34.
+---
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 5deb7e8d203cf5582fe98869477faad940c9a0fc..5e527448641f939826a79a70ad330f28d7b7b361 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -102,7 +102,7 @@ endif()
+ 
+ if (BUILD_PLATFORM_PLASMA)
+     find_package(Qt6DBus ${QT_MIN_VERSION} CONFIG REQUIRED)
+-    find_package(KF6 ${KF6_MIN_VERSION} REQUIRED COMPONENTS WindowSystem)
++    find_package(KF6WindowSystem 6.34.0 REQUIRED)
+     set_package_properties(KF6WindowSystem PROPERTIES TYPE REQUIRED PURPOSE "KWindowSystem is used for drawing menu shadows")
+ endif()
+ 
+diff --git a/autotests/CMakeLists.txt b/autotests/CMakeLists.txt
+index 8fc119573b67eac5a9377e20e196aec5b6ab4b3d..d7b2094262bb4eb29f84492d9cd01775092690e2 100644
+--- a/autotests/CMakeLists.txt
++++ b/autotests/CMakeLists.txt
+@@ -16,6 +16,7 @@ ecm_add_tests(
+     TestGradient.cpp
+     TestLruCache.cpp
+     TestStyleCache.cpp
++    TestWindowBackdrop.cpp
+     TestStylePackage.cpp
+     TestIdentifier.cpp
+     LINK_LIBRARIES Qt6::Test Union::Union
+diff --git a/autotests/TestStyle.cpp b/autotests/TestStyle.cpp
+index cad9c626425dcff4f493bc26d9c62cfe6f4ce765..ba205781c2fc785412d835ec6c81c9b0a78192ca 100644
+--- a/autotests/TestStyle.cpp
++++ b/autotests/TestStyle.cpp
+@@ -190,6 +190,27 @@ private Q_SLOTS:
+         QVERIFY(!style->hasRulesForType(QString{}));
+     }
+ 
++    void testUsesBackdrop()
++    {
++        auto style = Style::create({}, std::make_unique<TestStyleLoader>());
++        QVERIFY(!style->usesBackdrop());
++
++        const auto insertRule = [&style](const BackdropFilter &filter) {
++            auto background = std::make_unique<Properties::BackgroundPropertyGroup>();
++            background->setBackdropFilter(filter);
++            auto properties = std::make_unique<Properties::StylePropertyGroup>();
++            properties->setBackground(std::move(background));
++            auto rule = StyleRule::create();
++            rule->setProperties(std::move(properties));
++            style->insert(rule);
++        };
++
++        insertRule(BackdropFilter{});
++        QVERIFY(!style->usesBackdrop());
++        insertRule(BackdropFilter{.type = BackdropFilter::Type::Functions, .blur = 10.0});
++        QVERIFY(style->usesBackdrop());
++    }
++
+     void testPaletteChange()
+     {
+         // The provider can be there before or after a style, and the elements of all
+diff --git a/autotests/TestWindowBackdrop.cpp b/autotests/TestWindowBackdrop.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..829e63d6ffaa345f34cd6bdd7d997df694b26a0d
+--- /dev/null
++++ b/autotests/TestWindowBackdrop.cpp
+@@ -0,0 +1,139 @@
++// SPDX-License-Identifier: LGPL-2.1-only OR LGPL-3.0-only OR LicenseRef-KDE-Accepted-LGPL
++// SPDX-FileCopyrightText: 2026 Niccolò Venerandi <niccolo@venerandi.com>
++
++#include <QSignalSpy>
++#include <QTest>
++#include <QWindow>
++
++#include <WindowBackdrop.h>
++
++using namespace Union;
++
++class TestWindowBackdrop : public QObject
++{
++    Q_OBJECT
++
++private Q_SLOTS:
++    void testForWindow()
++    {
++        QWindow first;
++        QWindow second;
++
++        QVERIFY(!WindowBackdrop::forWindow(nullptr));
++        QVERIFY(WindowBackdrop::forWindow(&first));
++        QCOMPARE(WindowBackdrop::forWindow(&first), WindowBackdrop::forWindow(&first));
++        QVERIFY(WindowBackdrop::forWindow(&first) != WindowBackdrop::forWindow(&second));
++    }
++
++    void testRegion()
++    {
++        QWindow window;
++        const auto backdrop = WindowBackdrop::forWindow(&window);
++        QSignalSpy spy(backdrop, &WindowBackdrop::regionChanged);
++
++        const int first = 0;
++        const int second = 0;
++        const QRectF bounds{0, 0, 100, 100};
++        const QRect header{0, 0, 100, 20};
++        const QRect footer{0, 80, 100, 20};
++
++        backdrop->setShape(&first, BoxShape{header}, bounds);
++        QCOMPARE(backdrop->region(), QRegion{header});
++        QCOMPARE(spy.count(), 1);
++
++        backdrop->setShape(&second, BoxShape{footer}, bounds);
++        QCOMPARE(backdrop->region(), QRegion{header} + footer);
++        QCOMPARE(spy.count(), 2);
++
++        // Nothing changed.
++        backdrop->setShape(&second, BoxShape{footer}, bounds);
++        QCOMPARE(spy.count(), 2);
++
++        // Moving should not leave the old region behind.
++        backdrop->setShape(&first, BoxShape{header.translated(0, 10)}, bounds);
++        QCOMPARE(backdrop->region(), QRegion{header.translated(0, 10)} + footer);
++        QCOMPARE(spy.count(), 3);
++
++        backdrop->remove(&first);
++        QCOMPARE(backdrop->region(), QRegion{footer});
++        QCOMPARE(spy.count(), 4);
++
++        // Not visible anymore.
++        backdrop->setShape(&second, BoxShape{footer.translated(0, 20)}, bounds);
++        QVERIFY(backdrop->region().isEmpty());
++        QCOMPARE(spy.count(), 5);
++    }
++
++    void testOverlap()
++    {
++        QWindow window;
++        const auto backdrop = WindowBackdrop::forWindow(&window);
++
++        const int first = 0;
++        const int second = 0;
++        const QRectF bounds{0, 0, 100, 100};
++        backdrop->setShape(&first, BoxShape{bounds}, bounds);
++        backdrop->setShape(&second, BoxShape{QRectF{20, 20, 10, 10}}, bounds);
++        QCOMPARE(backdrop->region(), (QRegion{0, 0, 100, 100}));
++
++        backdrop->remove(&first);
++        QCOMPARE(backdrop->region(), (QRegion{20, 20, 10, 10}));
++    }
++
++    void testClip()
++    {
++        QWindow window;
++        const auto backdrop = WindowBackdrop::forWindow(&window);
++
++        const int owner = 0;
++        backdrop->setShape(&owner, BoxShape{QRectF{10, 10, 50, 50}}, QRectF{0, 0, 100, 30});
++        QCOMPARE(backdrop->region(), (QRegion{10, 10, 50, 20}));
++    }
++
++    void testFilter()
++    {
++        QWindow window;
++        const auto backdrop = WindowBackdrop::forWindow(&window);
++
++        const int first = 0;
++        const int second = 0;
++        const int third = 0;
++        const QRectF bounds{0, 0, 100, 100};
++        const BackdropFilter strong{.type = BackdropFilter::Type::Functions, .blur = 40.0};
++        const BackdropFilter weak{.type = BackdropFilter::Type::Functions, .blur = 4.0};
++        const BackdropFilter compositor{.type = BackdropFilter::Type::Compositor};
++
++        backdrop->setShape(&first, BoxShape{bounds}, bounds);
++        QCOMPARE(backdrop->filter(), compositor);
++
++        // Elements without functions of their own don't matter.
++        backdrop->setShape(&second, BoxShape{QRectF{0, 0, 10, 10}}, bounds, weak);
++        QCOMPARE(backdrop->filter(), weak);
++
++        backdrop->setShape(&third, BoxShape{QRectF{0, 0, 50, 50}}, bounds, strong);
++        QCOMPARE(backdrop->filter(), strong);
++
++        backdrop->remove(&third);
++        QCOMPARE(backdrop->filter(), weak);
++
++        backdrop->remove(&second);
++        QCOMPARE(backdrop->filter(), compositor);
++    }
++
++    void testDeviceRegion()
++    {
++        QWindow window;
++        const auto backdrop = WindowBackdrop::forWindow(&window);
++
++        const int owner = 0;
++        // 10.4 is exactly 13 pixels at 125%, but it is not a whole number of
++        // logical pixels.
++        backdrop->setShape(&owner, BoxShape{QRectF{0, 0, 80, 10.4}}, QRectF{0, 0, 80, 80});
++        QCOMPARE(backdrop->region(), (QRegion{0, 0, 80, 10}));
++        QCOMPARE(backdrop->deviceRegion(1.25), (QRegion{0, 0, 100, 13}));
++    }
++};
++
++QTEST_MAIN(TestWindowBackdrop)
++
++#include "TestWindowBackdrop.moc"
+diff --git a/autotests/input/TestCssLoader.cpp b/autotests/input/TestCssLoader.cpp
+index 8fa08b7cbf001fc7cacbeba8d2bc2c5a69404d29..4222f9b13b859b473e9548566dfa90cdc00a3cd4 100644
+--- a/autotests/input/TestCssLoader.cpp
++++ b/autotests/input/TestCssLoader.cpp
+@@ -526,6 +526,98 @@ private Q_SLOTS:
+         QCOMPARE(properties->background()->color(), white);
+     }
+ 
++    void testBackground()
++    {
++        auto properties = load("backdrop-filter: compositor;");
++        QVERIFY(properties && properties->background());
++        QCOMPARE(properties->background()->backdropFilter(), BackdropFilter{.type = BackdropFilter::Type::Compositor});
++
++        properties = load("backdrop-filter: none;");
++        QVERIFY(properties && properties->background());
++        QCOMPARE(properties->background()->backdropFilter(), BackdropFilter{});
++    }
++
++    void testBackdropFilter_data()
++    {
++        QTest::addColumn<QByteArray>("value");
++        QTest::addColumn<qreal>("blur");
++        QTest::addColumn<QVector3D>("color");
++        QTest::addColumn<QVector3D>("expected");
++
++        const QVector3D red{1, 0, 0};
++        const auto gray = [](float value) {
++            return QVector3D{value, value, value};
++        };
++
++        QTest::addRow("all of Tokamak") << "blur(27px) saturate(215%) contrast(128%) brightness(96%)"_ba << 27.0 << gray(0.75) << gray(0.7872);
++        QTest::addRow("only blur") << "blur(24px)"_ba << 24.0 << red << red;
++        QTest::addRow("no unit for zero") << "blur(0)"_ba << 0.0 << red << red;
++        QTest::addRow("defaults") << "blur() saturate() contrast() brightness() hue-rotate()"_ba << 0.0 << red << red;
++        QTest::addRow("variable") << "var(--filter) brightness(50%)"_ba << 10.0 << gray(1) << gray(0.5);
++        QTest::addRow("repeated blur") << "blur(3px) blur(4px)"_ba << 5.0 << red << red;
++        QTest::addRow("saturate") << "saturate(0)"_ba << 0.0 << red << gray(0.213);
++        QTest::addRow("grayscale") << "grayscale(1)"_ba << 0.0 << red << gray(0.213);
++        QTest::addRow("too much grayscale") << "grayscale(200%)"_ba << 0.0 << red << gray(0.213);
++        QTest::addRow("sepia") << "sepia()"_ba << 0.0 << red << QVector3D{0.393, 0.349, 0.272};
++        QTest::addRow("half sepia") << "sepia(0.5)"_ba << 0.0 << red << QVector3D{0.6965, 0.1745, 0.136};
++        QTest::addRow("invert") << "invert()"_ba << 0.0 << QVector3D{1, 0, 0.25} << QVector3D{0, 1, 0.75};
++        QTest::addRow("hue-rotate") << "hue-rotate(90deg)"_ba << 0.0 << red << QVector3D{0, 0.356, -0.574};
++        QTest::addRow("radians") << "hue-rotate(3.14159rad)"_ba << 0.0 << red << QVector3D{-0.574, 0.426, 0.426};
++        QTest::addRow("repeated contrast") << "contrast(2) contrast(0.25)"_ba << 0.0 << gray(1) << gray(0.75);
++        QTest::addRow("contrast after brightness") << "brightness(0.8) contrast(1.25)"_ba << 0.0 << gray(1) << gray(0.875);
++        QTest::addRow("brightness after contrast") << "contrast(1.25) brightness(0.8)"_ba << 0.0 << gray(1) << gray(0.9);
++    }
++
++    void testBackdropFilter()
++    {
++        QFETCH(QByteArray, value);
++        QFETCH(qreal, blur);
++        QFETCH(QVector3D, color);
++        QFETCH(QVector3D, expected);
++
++        const auto properties = load("backdrop-filter: " + value + ";", "--filter: blur(10px) saturate(2);");
++        QVERIFY(properties && properties->background());
++        QVERIFY(!m_style->hasErrors());
++        const auto filter = properties->background()->backdropFilter().value_or(BackdropFilter{});
++        QCOMPARE(filter.type, BackdropFilter::Type::Functions);
++        QCOMPARE(float(filter.blur), float(blur));
++        QCOMPARE_LT((filter.colors.map(color) - expected).length(), 0.001f);
++    }
++
++    void testInvalidBackdropFilter_data()
++    {
++        QTest::addColumn<QByteArray>("value");
++
++        QTest::addRow("no unit") << "blur(27)"_ba;
++        QTest::addRow("percentage") << "blur(27%)"_ba;
++        QTest::addRow("negative") << "saturate(-1)"_ba;
++        QTest::addRow("length") << "contrast(1px)"_ba;
++        QTest::addRow("two arguments") << "blur(1px 2px)"_ba;
++        QTest::addRow("comma") << "blur(1px), saturate(2)"_ba;
++        QTest::addRow("none with a function") << "none blur(1px)"_ba;
++        QTest::addRow("compositor with a function") << "compositor blur(1px)"_ba;
++        QTest::addRow("unknown function") << "blur(1px) drop-shadow(1px)"_ba;
++        QTest::addRow("number") << "27"_ba;
++        QTest::addRow("nothing") << ""_ba;
++    }
++
++    void testInvalidBackdropFilter()
++    {
++        QFETCH(QByteArray, value);
++
++        const auto properties = loadInvalid("backdrop-filter: " + value);
++        QVERIFY(properties && !properties->background());
++    }
++
++    // The same as a part with this name.
++    void testBackdropElement()
++    {
++        QVERIFY(load("&::backdrop { inset: -100px; }"));
++        const auto selectors = m_style->rules().last()->selectors();
++        QCOMPARE(selectors.last().type(), SelectorType::SubElement);
++        QCOMPARE(selectors.last().elementName(), Identifier{u"backdrop"_s});
++    }
++
+     void testIcon()
+     {
+         const auto source = [](const StylePropertyGroup *properties) {
+diff --git a/autotests/properties/CreateTestInstances.h b/autotests/properties/CreateTestInstances.h
+index 857e0b999aeb24b8c44c41f52913c01de10ed978..1bb90d6b7fdbf6edf87e82761b6cfbf2455debe4 100644
+--- a/autotests/properties/CreateTestInstances.h
++++ b/autotests/properties/CreateTestInstances.h
+@@ -200,6 +200,7 @@ std::unique_ptr<BackgroundPropertyGroup> testBackgroundPropertyGroupInstance()
+     instance->setImages(Union::ImageLayerList{});
+     instance->setImageSource(std::filesystem::path{});
+     instance->setImageMaskColor(Union::Color{});
++    instance->setBackdropFilter(Union::BackdropFilter{});
+ 
+     return instance;
+ }
+diff --git a/autotests/properties/TestBackgroundPropertyGroup.cpp b/autotests/properties/TestBackgroundPropertyGroup.cpp
+index 3491d5c11ddeecb21aa277eeadd9786081a64fa8..134884165ce6f0c2409ce222fcd29284d758d2dd 100644
+--- a/autotests/properties/TestBackgroundPropertyGroup.cpp
++++ b/autotests/properties/TestBackgroundPropertyGroup.cpp
+@@ -26,6 +26,7 @@ private Q_SLOTS:
+         QVERIFY(!property->images().has_value());
+         QVERIFY(!property->imageSource().has_value());
+         QVERIFY(!property->imageMaskColor().has_value());
++        QVERIFY(!property->backdropFilter().has_value());
+     }
+ 
+     void testEmpty()
+@@ -37,6 +38,7 @@ private Q_SLOTS:
+         QCOMPARE(property->images().value(), emptyValue<Union::ImageLayerList>());
+         QCOMPARE(property->imageSource().value(), emptyValue<std::filesystem::path>());
+         QCOMPARE(property->imageMaskColor().value(), emptyValue<Union::Color>());
++        QCOMPARE(property->backdropFilter().value(), emptyValue<Union::BackdropFilter>());
+     }
+ 
+     void testHasAnyValue()
+@@ -74,6 +76,13 @@ private Q_SLOTS:
+             property->setImageMaskColor(std::nullopt);
+             QVERIFY(!property->hasAnyValue());
+         }
++        {
++            Union::BackdropFilter value;
++            property->setBackdropFilter(value);
++            QVERIFY(property->hasAnyValue());
++            property->setBackdropFilter(std::nullopt);
++            QVERIFY(!property->hasAnyValue());
++        }
+     }
+ 
+     void testResolveProperties()
+@@ -93,6 +102,7 @@ private Q_SLOTS:
+         source->setImages(Union::ImageLayerList{});
+         source->setImageSource(std::filesystem::path{});
+         source->setImageMaskColor(Union::Color{});
++        source->setBackdropFilter(Union::BackdropFilter{});
+ 
+         QVERIFY(source->hasAnyValue());
+         QVERIFY(!destination->hasAnyValue());
+@@ -105,6 +115,7 @@ private Q_SLOTS:
+         QCOMPARE(destination->images(), source->images());
+         QCOMPARE(destination->imageSource(), source->imageSource());
+         QCOMPARE(destination->imageMaskColor(), source->imageMaskColor());
++        QCOMPARE(destination->backdropFilter(), source->backdropFilter());
+     }
+ 
+     void testDataStream()
+diff --git a/doc/css/css-properties.qdoc b/doc/css/css-properties.qdoc
+index 320d885b5d939714e905aff8c7e31ecb721b33ec..ddf04c83f48ae6c6eec7b4b17cc748c7ae11b38f 100644
+--- a/doc/css/css-properties.qdoc
++++ b/doc/css/css-properties.qdoc
+@@ -392,6 +392,43 @@ Replaces the source of the images that have one. If it is empty, it has no effec
+ Replaces the color of the images that are masks. If it is not valid, it has no effect.
+ 
+ 
++\section3 backdrop-filter (none | compositor | (blur(<length [0,∞]>?) | saturate((<number [0,∞]> | <percentage [0,∞]>)?) | contrast((<number [0,∞]> | <percentage [0,∞]>)?) | brightness((<number [0,∞]> | <percentage [0,∞]>)?) | grayscale((<number [0,∞]> | <percentage [0,∞]>)?) | sepia((<number [0,∞]> | <percentage [0,∞]>)?) | invert((<number [0,∞]> | <percentage [0,∞]>)?) | hue-rotate((<angle> | <zero>)?))+)
++
++The filter that is applied to whatever is visible behind an element. This is
++either a list of filter functions, like on the web, or \c{compositor} for
++the blur that the user has configured for all windows. In both cases the
++compositor is asked to apply the filter to the part of the window that is
++covered by the element. This includes rounded and flared corners. The window
++that contains the element becomes translucent, so whatever the element is
++placed on also needs a translucent background.
++
++The compositor cannot see what is behind an element in the same window. An
++element only filters that if it knows about it, for example the password
++field on top of the wallpaper of the lock screen. There can also only be a
++single filter for all of a window, which is that of the largest element that
++has any functions.
++
++Unlike on the web, colors are only clipped after the last function.
++
++For the part \c{::backdrop} of an element that is the background of a
++window, this is the filter for whatever is visible around that window, to
++direct the attention to it. A negative \c{inset} says how far it reaches:
++
++\badcode
++menu::backdrop {
++    inset: -200px;
++    backdrop-filter: blur(2px) saturate(88%);
++}
++\endcode
++
++Unlike on the web, the filter gets weaker with the distance and ends at the
++given one. The compositor does this, so it only works for elements such as
++menus and tool tips, and for \c{windowdecoration}, which does it for all
++other windows. The compositor may leave out windows that are not active and
++keep whatever a menu or tool tip was opened from as it is.
++
++
++
+ 
+ \section2 border
+ 
+diff --git a/src/Backdrop.cpp b/src/Backdrop.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..81837071d281608b21fd210cd4ce5f9edb424da1
+--- /dev/null
++++ b/src/Backdrop.cpp
+@@ -0,0 +1,34 @@
++// SPDX-License-Identifier: LGPL-2.1-only OR LGPL-3.0-only OR LicenseRef-KDE-Accepted-LGPL
++// SPDX-FileCopyrightText: 2026 Niccolò Venerandi <niccolo@venerandi.com>
++
++#include "Backdrop.h"
++
++#include <algorithm>
++
++#include "ElementQuery.h"
++#include "properties/StylePropertyGroup.h"
++
++using namespace Union;
++using namespace Union::Properties;
++using namespace Qt::StringLiterals;
++
++SurroundingFilter SurroundingFilter::forWindow(const ElementList &elements, const std::shared_ptr<Style> &style)
++{
++    static const auto backdrop = [] {
++        const auto element = Element::create();
++        element->setSubElement(u"backdrop"_s);
++        return element;
++    }();
++
++    ElementQuery query{style};
++    query.setElements(elements + ElementList{backdrop});
++    query.execute();
++
++    const auto inset =
++        safePropertyLookup(query.properties(), QMarginsF{}, &StylePropertyGroup::layout, &LayoutPropertyGroup::inset, &SizePropertyGroup::toMargins);
++    const SurroundingFilter result{
++        .reach = -std::min({inset.left(), inset.top(), inset.right(), inset.bottom()}),
++        .filter = safePropertyLookup(query.properties(), BackdropFilter{}, &StylePropertyGroup::background, &BackgroundPropertyGroup::backdropFilter),
++    };
++    return result ? result : SurroundingFilter{};
++}
+diff --git a/src/Backdrop.h b/src/Backdrop.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..ae0ca87315fff45464257b4ee9740d912cd36dc5
+--- /dev/null
++++ b/src/Backdrop.h
+@@ -0,0 +1,91 @@
++// SPDX-License-Identifier: LGPL-2.1-only OR LGPL-3.0-only OR LicenseRef-KDE-Accepted-LGPL
++// SPDX-FileCopyrightText: 2026 Niccolò Venerandi <niccolo@venerandi.com>
++
++#pragma once
++
++#include <QRegion>
++
++#include "BackdropFilter.h"
++#include "BoxShape.h"
++#include "Element.h"
++
++#include "union_export.h"
++
++namespace Union
++{
++
++class Style;
++
++/*!
++ * \class Union::SurroundingFilter
++ * \inmodule core
++ * \ingroup core-classes
++ *
++ * \brief The filter that is applied to whatever is visible around a window.
++ *
++ * In CSS this is the \c{::backdrop} of the element that is the background of the
++ * window. It gets weaker with the distance to the window.
++ */
++struct UNION_EXPORT SurroundingFilter {
++    /*!
++     * The distance to the window at which the filter ends.
++     */
++    qreal reach = 0.0;
++    /*!
++     * How it looks right next to the window.
++     */
++    BackdropFilter filter;
++
++    /*!
++     * Look up the filter for a window.
++     *
++     * \a elements The background of the window and its ancestors.
++     */
++    static SurroundingFilter forWindow(const ElementList &elements, const std::shared_ptr<Style> &style);
++
++    /*!
++     * Returns whether there is any filter.
++     */
++    explicit operator bool() const
++    {
++        return reach > 0.0 && filter.type == BackdropFilter::Type::Functions;
++    }
++
++    bool operator==(const SurroundingFilter &other) const = default;
++};
++
++/*!
++ * \class Union::Backdrop
++ * \inmodule core
++ * \ingroup core-classes
++ *
++ * \brief What the compositor should do with whatever is behind and around a window.
++ */
++struct Backdrop {
++    /*!
++     * The part of the window that shows what is behind it, in the coordinates of
++     * the window. If it is empty, none of the window should have a backdrop.
++     */
++    QRegion region;
++    /*!
++     * How this part of the window should look.
++     *
++     * This is never BackdropFilter::Type::None, only an empty region removes the
++     * backdrop. With BackdropFilter::Type::Compositor it looks like the user has
++     * configured it for all windows.
++     */
++    BackdropFilter filter{.type = BackdropFilter::Type::Compositor};
++    /*!
++     * The visible shape of the window, in the coordinates of the window. If it is
++     * empty, it is not known.
++     */
++    BoxShape windowShape;
++    /*!
++     * The filter for whatever is visible around the shape of the window.
++     */
++    SurroundingFilter surroundingFilter;
++
++    bool operator==(const Backdrop &other) const = default;
++};
++
++}
+diff --git a/src/BackdropFilter.cpp b/src/BackdropFilter.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..8fbc28b98dae3e2c456aef8fcd1932323907be24
+--- /dev/null
++++ b/src/BackdropFilter.cpp
+@@ -0,0 +1,39 @@
++// SPDX-License-Identifier: LGPL-2.1-only OR LGPL-3.0-only OR LicenseRef-KDE-Accepted-LGPL
++// SPDX-FileCopyrightText: 2026 Niccolò Venerandi <niccolo@venerandi.com>
++
++#include "BackdropFilter.h"
++
++#include <QDataStream>
++#include <QTextStream>
++
++using namespace Union;
++
++QTextStream &Union::operator<<(QTextStream &stream, const BackdropFilter &filter)
++{
++    switch (filter.type) {
++    case BackdropFilter::Type::None:
++        return stream << "none";
++    case BackdropFilter::Type::Compositor:
++        return stream << "compositor";
++    case BackdropFilter::Type::Functions:
++        break;
++    }
++    stream << "blur(" << filter.blur << "px) colors(";
++    for (int row = 0; row < 3; ++row) {
++        const auto values = filter.colors.row(row);
++        stream << (row > 0 ? ", " : "") << values.x() << ' ' << values.y() << ' ' << values.z() << ' ' << values.w();
++    }
++    return stream << ')';
++}
++
++QDataStream &operator<<(QDataStream &stream, const Union::BackdropFilter &filter)
++{
++    return stream << filter.type << filter.blur << filter.colors;
++}
++
++QDataStream &operator>>(QDataStream &stream, Union::BackdropFilter &filter)
++{
++    return stream >> filter.type >> filter.blur >> filter.colors;
++}
++
++#include "moc_BackdropFilter.cpp"
+diff --git a/src/BackdropFilter.h b/src/BackdropFilter.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..c6f379e8c8312ed13fe22c1fe23db52afb716dcd
+--- /dev/null
++++ b/src/BackdropFilter.h
+@@ -0,0 +1,76 @@
++// SPDX-License-Identifier: LGPL-2.1-only OR LGPL-3.0-only OR LicenseRef-KDE-Accepted-LGPL
++// SPDX-FileCopyrightText: 2026 Niccolò Venerandi <niccolo@venerandi.com>
++
++#pragma once
++
++#include <QMatrix4x4>
++#include <QObject>
++
++#include "union_export.h"
++
++class QDataStream;
++class QTextStream;
++
++namespace Union
++{
++
++/*!
++ * \class Union::BackdropFilter
++ * \inmodule core
++ * \ingroup core-classes
++ *
++ * \brief The filter that is applied to whatever is visible behind an element.
++ */
++struct UNION_EXPORT BackdropFilter {
++    Q_GADGET
++    Q_PROPERTY(Union::BackdropFilter::Type type MEMBER type)
++    Q_PROPERTY(qreal blur MEMBER blur)
++    Q_PROPERTY(QMatrix4x4 colors MEMBER colors)
++
++public:
++    /*!
++     * \enum Union::BackdropFilter::Type
++     *
++     * \value None
++     *      There is no filter.
++     * \value Compositor
++     *      The compositor should filter the backdrop like the user has configured
++     *      it for all windows.
++     * \value Functions
++     *      The backdrop should look like the parameters of this filter say.
++     */
++    enum class Type {
++        None,
++        Compositor,
++        Functions,
++    };
++    Q_ENUM(Type)
++
++    Type type = Type::None;
++    /*!
++     * The standard deviation of the blur.
++     */
++    qreal blur = 0.0;
++    /*!
++     * What happens to the encoded red, green and blue of each color after the
++     * blur, where 1 is white. The result is limited to values between 0 and 1.
++     * The last row is not used.
++     */
++    QMatrix4x4 colors;
++
++    /*!
++     * Returns whether there is any filter.
++     */
++    explicit operator bool() const
++    {
++        return type != Type::None;
++    }
++
++    bool operator==(const BackdropFilter &other) const = default;
++};
++
++UNION_EXPORT QTextStream &operator<<(QTextStream &stream, const BackdropFilter &filter);
++}
++
++UNION_EXPORT QDataStream &operator<<(QDataStream &stream, const Union::BackdropFilter &filter);
++UNION_EXPORT QDataStream &operator>>(QDataStream &stream, Union::BackdropFilter &filter);
+diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
+index 6131a1b265dfa96bd87c393f5aa7ed3a0b5b50ab..d705574ce90029df348b6f649b9835cce30f6dd2 100644
+--- a/src/CMakeLists.txt
++++ b/src/CMakeLists.txt
+@@ -17,10 +17,13 @@ target_sources(Union PRIVATE
+     Color.cpp
+     ColorSchemeScope.cpp
+     BoxShadow.cpp
++    Backdrop.cpp
++    BackdropFilter.cpp
+     BoxShape.cpp
+     Gradient.cpp
+     ImageLayer.cpp
+     Length.cpp
++    WindowBackdrop.cpp
+     PlatformPlugin.cpp
+     StyleCache.cpp
+     StylePackage.cpp
+@@ -47,6 +50,8 @@ target_sources(Union PUBLIC
+     Color.h
+     ColorSchemeScope.h
+     BoxShadow.h
++    Backdrop.h
++    BackdropFilter.h
+     BoxShape.h
+     Gradient.h
+     ImageLayer.h
+diff --git a/src/PlatformPlugin.cpp b/src/PlatformPlugin.cpp
+index a283b1eec0a2df411aa3ab50542c857107b7a36d..d86bb5ca68ed1df345f5ca1effb0ca169c14f677 100644
+--- a/src/PlatformPlugin.cpp
++++ b/src/PlatformPlugin.cpp
+@@ -79,3 +79,7 @@ void PlatformPlugin::installWindowShadow([[maybe_unused]] QWindow *window, [[may
+ void PlatformPlugin::uninstallWindowShadow([[maybe_unused]] QObject *object)
+ {
+ }
++
++void PlatformPlugin::setBackdrop(QWindow * /*window*/, const Backdrop & /*backdrop*/)
++{
++}
+diff --git a/src/PlatformPlugin.h b/src/PlatformPlugin.h
+index 4d3fb4818fe6cc2d92bc4733ccaccc2e917fa130..3dd0e374c6812204fd24ab80b9c1deeb6a474452 100644
+--- a/src/PlatformPlugin.h
++++ b/src/PlatformPlugin.h
+@@ -3,9 +3,12 @@
+ 
+ #pragma once
+ 
+-#include "PluginRegistry.h"
+ #include <QWindow>
+ 
++#include "Backdrop.h"
++#include "BoxShape.h"
++#include "PluginRegistry.h"
++
+ #include "union_export.h"
+ 
+ namespace Union
+@@ -86,6 +89,17 @@ public:
+     virtual void installWindowShadow(QWindow *window, const QImage &shadowImage, QMargins shadowMargins);
+     virtual void uninstallWindowShadow(QObject *object);
+ 
++    /*!
++     * Set what the compositor should do with what is behind and around a window.
++     *
++     * Regions only consist of entire pixels. If the platform can round the
++     * backdrop to the shape of the window, it should do so where the region covers
++     * all of this shape.
++     *
++     * By default this does nothing.
++     */
++    virtual void setBackdrop(QWindow *window, const Backdrop &backdrop);
++
+ protected:
+     void sendDefaultStyleChangedEvent();
+     void sendAnimationSpeedMultiplierChangedEvent();
+diff --git a/src/Style.cpp b/src/Style.cpp
+index 270d69d19a67489b77e4f868caa54dc23c2a7f12..72012404f23da11aa8ea9c105231f89df0a765d9 100644
+--- a/src/Style.cpp
++++ b/src/Style.cpp
+@@ -24,6 +24,7 @@
+ #include "union_query_logging.h"
+ 
+ using namespace Union;
++using namespace Union::Properties;
+ using namespace Qt::StringLiterals;
+ 
+ UNION_EXPORT QEvent::Type StyleChangedEvent::s_type = QEvent::None;
+@@ -190,6 +191,7 @@ void Style::insert(StyleRule::Ptr style)
+ {
+     qCInfo(UNION_QUERY) << "Insert" << style;
+     d->rules.append(style);
++    d->usesBackdrop.reset();
+ }
+ 
+ QList<StyleRule::Ptr> Style::rules()
+@@ -203,6 +205,17 @@ bool Style::hasRulesForType(const QString &type)
+     return d->ruleIndex.types.contains(Identifier{type});
+ }
+ 
++bool Style::usesBackdrop() const
++{
++    if (!d->usesBackdrop) {
++        d->usesBackdrop = std::ranges::any_of(d->rules, [](const auto &rule) {
++            return rule->properties()
++                && rule->properties()->safePropertyLookup(BackdropFilter{}, &StylePropertyGroup::background, &BackgroundPropertyGroup::backdropFilter);
++        });
++    }
++    return *d->usesBackdrop;
++}
++
+ QList<StyleRule::Ptr> Union::Style::matches(const QList<Element::Ptr> &elements)
+ {
+     QList<StyleRule::Ptr> result;
+diff --git a/src/Style.h b/src/Style.h
+index edbfc1882c7f57bc6e20607b48dd84f7969b7225..5cfe98d75de7193415e63f726dd4b055dc697e16 100644
+--- a/src/Style.h
++++ b/src/Style.h
+@@ -114,6 +114,14 @@ public:
+      */
+     bool hasRulesForType(const QString &type);
+ 
++    /*!
++     * Returns whether any element may want to show the compositor's backdrop.
++     *
++     * This is the case if any of the rules has a "backdrop-filter".
++     * Windows need to be created with an alpha channel to support this.
++     */
++    bool usesBackdrop() const;
++
+     /*!
+      * Create a new instance of Style from a path.
+      *
+diff --git a/src/Style_p.h b/src/Style_p.h
+index f68822f1aea1a38f6e0d5ba13128bc6036ce4d95..380d5e6b3c17ef03730b5e3d192e83b0d514be34 100644
+--- a/src/Style_p.h
++++ b/src/Style_p.h
+@@ -4,6 +4,7 @@
+ #pragma once
+ 
+ #include <filesystem>
++#include <optional>
+ 
+ #include <QHash>
+ #include <QList>
+@@ -30,6 +31,8 @@ public:
+     QList<std::filesystem::file_time_type> modificationTimes;
+ 
+     QList<StyleRule::Ptr> rules;
++    // Determined when it is first needed.
++    std::optional<bool> usesBackdrop;
+ 
+     // The positions of the rules in the list above, by the name of the element
+     // they are for. Rules that are not for a specific element are in "other".
+diff --git a/src/WindowBackdrop.cpp b/src/WindowBackdrop.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..1a7331290267a74ba15034132cb00cdb7feea719
+--- /dev/null
++++ b/src/WindowBackdrop.cpp
+@@ -0,0 +1,121 @@
++// SPDX-License-Identifier: LGPL-2.1-only OR LGPL-3.0-only OR LicenseRef-KDE-Accepted-LGPL
++// SPDX-FileCopyrightText: 2026 Niccolò Venerandi <niccolo@venerandi.com>
++
++#include "WindowBackdrop.h"
++
++#include <QWindow>
++
++#include "PlatformPlugin.h"
++#include "StyleRegistry.h"
++
++using namespace Union;
++
++WindowBackdrop::WindowBackdrop(QWindow *window)
++    : QObject(window)
++    , m_window(window)
++{
++}
++
++WindowBackdrop *WindowBackdrop::forWindow(QWindow *window)
++{
++    if (!window) {
++        return nullptr;
++    }
++
++    auto backdrop = window->findChild<WindowBackdrop *>(Qt::FindDirectChildrenOnly);
++    if (!backdrop) {
++        backdrop = new WindowBackdrop{window};
++    }
++    return backdrop;
++}
++
++void WindowBackdrop::setShape(const void *owner, const BoxShape &shape, const QRectF &clip, const BackdropFilter &filter)
++{
++    if (!shape.boundingRect().intersects(clip)) {
++        remove(owner);
++        return;
++    }
++
++    const Element element{.shape = shape, .clip = clip, .filter = filter};
++    auto itr = m_elements.find(owner);
++    if (itr == m_elements.end()) {
++        m_elements.insert(owner, element);
++    } else if (*itr != element) {
++        *itr = element;
++    } else {
++        return;
++    }
++
++    update();
++}
++
++void WindowBackdrop::remove(const void *owner)
++{
++    if (m_elements.remove(owner)) {
++        update();
++    }
++}
++
++void WindowBackdrop::setWindowShape(const BoxShape &shape, const SurroundingFilter &surroundingFilter)
++{
++    auto backdrop = m_backdrop;
++    backdrop.windowShape = shape;
++    backdrop.surroundingFilter = surroundingFilter;
++    setBackdrop(backdrop);
++}
++
++BoxShape WindowBackdrop::windowShape() const
++{
++    return m_backdrop.windowShape;
++}
++
++QRegion WindowBackdrop::region() const
++{
++    return m_backdrop.region;
++}
++
++QRegion WindowBackdrop::deviceRegion(qreal devicePixelRatio) const
++{
++    QRegion result;
++    for (const auto &element : m_elements) {
++        const QRectF clip{element.clip.topLeft() * devicePixelRatio, element.clip.size() * devicePixelRatio};
++        result += element.shape.scaled(devicePixelRatio).region() & clip.toRect();
++    }
++    return result;
++}
++
++BackdropFilter WindowBackdrop::filter() const
++{
++    return m_backdrop.filter;
++}
++
++void WindowBackdrop::update()
++{
++    auto backdrop = m_backdrop;
++    backdrop.region = deviceRegion(1.0);
++    backdrop.filter = BackdropFilter{.type = BackdropFilter::Type::Compositor};
++    qreal largest = -1.0;
++    for (const auto &element : std::as_const(m_elements)) {
++        const auto size = element.shape.boundingRect().size();
++        if (element.filter.type == BackdropFilter::Type::Functions && size.width() * size.height() > largest) {
++            backdrop.filter = element.filter;
++            largest = size.width() * size.height();
++        }
++    }
++    setBackdrop(backdrop);
++    Q_EMIT regionChanged();
++}
++
++void WindowBackdrop::setBackdrop(const Backdrop &backdrop)
++{
++    if (backdrop == m_backdrop) {
++        return;
++    }
++
++    m_backdrop = backdrop;
++    if (const auto platform = StyleRegistry::instance()->platform()) {
++        platform->setBackdrop(m_window, m_backdrop);
++    }
++}
++
++#include "moc_WindowBackdrop.cpp"
+diff --git a/src/WindowBackdrop.h b/src/WindowBackdrop.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..62fe92754bbb3b78e6977e1f0316671205a5dac6
+--- /dev/null
++++ b/src/WindowBackdrop.h
+@@ -0,0 +1,108 @@
++// SPDX-License-Identifier: LGPL-2.1-only OR LGPL-3.0-only OR LicenseRef-KDE-Accepted-LGPL
++// SPDX-FileCopyrightText: 2026 Niccolò Venerandi <niccolo@venerandi.com>
++
++#pragma once
++
++#include <QHash>
++#include <QObject>
++
++#include "Backdrop.h"
++
++#include "union_export.h"
++
++class QWindow;
++
++namespace Union
++{
++
++/*!
++ * \class Union::WindowBackdrop
++ * \inmodule core
++ * \ingroup core-classes
++ *
++ * \brief Keeps track of which parts of a window need the compositor's backdrop.
++ *
++ * Elements that have a backdrop-filter are often only a part of a
++ * window, but the compositor needs to know about the window as a whole. Outputs
++ * should tell this class where each of these elements is, after which it will
++ * give the platform plugin a single backdrop.
++ */
++class UNION_EXPORT WindowBackdrop : public QObject
++{
++    Q_OBJECT
++
++public:
++    /*!
++     * Returns the instance for \a window, creating it if necessary.
++     *
++     * It will be destroyed along with the window.
++     */
++    static WindowBackdrop *forWindow(QWindow *window);
++
++    /*!
++     * Set the part of the window that is covered by an element.
++     *
++     * \a owner Identifies the element.
++     * \a shape The shape of the element, in the coordinates of the window.
++     * \a clip The part of the window where the element is visible.
++     * \a filter How the backdrop of the element should look.
++     */
++    void setShape(const void *owner, const BoxShape &shape, const QRectF &clip, const BackdropFilter &filter = {.type = BackdropFilter::Type::Compositor});
++    /*!
++     * Remove an element that no longer needs a backdrop.
++     */
++    void remove(const void *owner);
++
++    /*!
++     * Set the visible shape of the window, in the coordinates of the window.
++     *
++     * This is for windows that draw their own background, such as popups. If the
++     * compositor can round their backdrop to this shape, the edges are smoother
++     * than those of a region. \a surroundingFilter is the filter for whatever is
++     * around this shape.
++     */
++    void setWindowShape(const BoxShape &shape, const SurroundingFilter &surroundingFilter = {});
++    BoxShape windowShape() const;
++    /*!
++     * The part of the window that needs the compositor's backdrop.
++     */
++    QRegion region() const;
++    /*!
++     * The same as region(), but in physical pixels.
++     *
++     * Windows should not paint their own background here.
++     */
++    QRegion deviceRegion(qreal devicePixelRatio) const;
++    /*!
++     * How the backdrop of the window should look.
++     *
++     * There can only be a single filter for all of the window. If elements have
++     * different ones, that of the largest element is used that does not leave it
++     * to the user's settings.
++     */
++    BackdropFilter filter() const;
++    /*!
++     * Emitted whenever the shape of any of the elements changes.
++     */
++    Q_SIGNAL void regionChanged();
++
++private:
++    struct Element {
++        BoxShape shape;
++        QRectF clip;
++        BackdropFilter filter;
++
++        bool operator==(const Element &other) const = default;
++    };
++
++    explicit WindowBackdrop(QWindow *window);
++
++    void update();
++    void setBackdrop(const Backdrop &backdrop);
++
++    QWindow *m_window = nullptr;
++    QHash<const void *, Element> m_elements;
++    Backdrop m_backdrop;
++};
++
++}
+diff --git a/src/input/css/CMakeLists.txt b/src/input/css/CMakeLists.txt
+index 1c27c828bff5afaf689f0ca1290a2c4407a3b944..0f15cddfa0bea07225b237643ce5a9b7474b48d6 100644
+--- a/src/input/css/CMakeLists.txt
++++ b/src/input/css/CMakeLists.txt
+@@ -5,6 +5,8 @@
+ add_library(union-input-css-loader STATIC)
+ 
+ target_sources(union-input-css-loader PRIVATE
++    CssBackdropFilter.cpp
++    CssBackdropFilter.h
+     CssGradient.cpp
+     CssGradient.h
+     CssLoader.cpp
+diff --git a/src/input/css/CssBackdropFilter.cpp b/src/input/css/CssBackdropFilter.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..c90f856a47ed6f1343b34121fc16c372a2b29ccd
+--- /dev/null
++++ b/src/input/css/CssBackdropFilter.cpp
+@@ -0,0 +1,117 @@
++// SPDX-License-Identifier: LGPL-2.1-only OR LGPL-3.0-only OR LicenseRef-KDE-Accepted-LGPL
++// SPDX-FileCopyrightText: 2026 Niccolò Venerandi <niccolo@venerandi.com>
++
++#include "CssBackdropFilter.h"
++
++#include <algorithm>
++#include <array>
++#include <cmath>
++#include <string_view>
++
++#include "CssTypes.h"
++
++using namespace CssInput;
++using namespace std::string_view_literals;
++
++using Union::BackdropFilter;
++
++static QMatrix4x4 matrix(const std::array<float, 9> &values)
++{
++    return QMatrix4x4{QMatrix3x3{values.data()}};
++}
++
++// These matrices are from the specification of the filter functions.
++static const QMatrix4x4 Luminance = matrix({
++    0.213,
++    0.715,
++    0.072, //
++    0.213,
++    0.715,
++    0.072, //
++    0.213,
++    0.715,
++    0.072, //
++});
++static const QMatrix4x4 HueShift = matrix({
++    -0.213,
++    -0.715,
++    0.928, //
++    0.143,
++    0.140,
++    -0.283, //
++    -0.787,
++    0.715,
++    0.072, //
++});
++static const QMatrix4x4 Sepia = matrix({
++    0.393,
++    0.769,
++    0.189, //
++    0.349,
++    0.686,
++    0.168, //
++    0.272,
++    0.534,
++    0.131, //
++});
++
++static QMatrix4x4 mixed(const QMatrix4x4 &from, const QMatrix4x4 &to, float amount)
++{
++    return from * (1.0f - amount) + to * amount;
++}
++
++// Multiply the red, green and blue by a factor and add an offset.
++static QMatrix4x4 linear(float factor, float offset = 0.0f)
++{
++    QMatrix4x4 result;
++    result.translate(offset, offset, offset);
++    result.scale(factor);
++    return result;
++}
++
++static QMatrix4x4 colorMatrix(std::string_view function, const cssparser::Value *argument)
++{
++    if (function == "hue-rotate"sv) {
++        const auto angle = argument ? qDegreesToRadians(to_degrees(*argument)) : 0.0f;
++        auto result = mixed(Luminance, QMatrix4x4{}, std::cos(angle)) + HueShift * std::sin(angle);
++        result.setRow(3, QVector4D{0.0f, 0.0f, 0.0f, 1.0f});
++        return result;
++    }
++
++    const auto amount = argument ? to_number(*argument) : 1.0f;
++    const auto share = std::min(amount, 1.0f);
++    if (function == "saturate"sv) {
++        return mixed(Luminance, QMatrix4x4{}, amount);
++    } else if (function == "grayscale"sv) {
++        return mixed(QMatrix4x4{}, Luminance, share);
++    } else if (function == "sepia"sv) {
++        return mixed(QMatrix4x4{}, Sepia, share);
++    } else if (function == "invert"sv) {
++        return linear(1.0f - 2.0f * share, share);
++    } else if (function == "contrast"sv) {
++        return linear(amount, (1.0f - amount) / 2.0f);
++    } else if (function == "brightness"sv) {
++        return linear(amount);
++    }
++    return QMatrix4x4{};
++}
++
++BackdropFilter CssInput::to_backdrop_filter(std::span<const cssparser::Value> values)
++{
++    if (values.front().type() != cssparser::Value::Type::Function) {
++        const auto isCompositor = to_keyword(values.front()) == "compositor"sv;
++        return BackdropFilter{.type = isCompositor ? BackdropFilter::Type::Compositor : BackdropFilter::Type::None};
++    }
++
++    BackdropFilter filter{.type = BackdropFilter::Type::Functions};
++    for (const auto &value : values) {
++        const auto function = value.get<std::shared_ptr<cssparser::Function>>();
++        const auto argument = function->arguments.empty() ? nullptr : &function->arguments.front().front();
++        if (function->name == "blur"sv) {
++            filter.blur = std::hypot(filter.blur, argument ? to_px(*argument) : 0.0);
++        } else {
++            filter.colors = colorMatrix(function->name, argument) * filter.colors;
++        }
++    }
++    return filter;
++}
+diff --git a/src/input/css/CssBackdropFilter.h b/src/input/css/CssBackdropFilter.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..9254de167426ea79847a21898ba9c4116e2fc5d6
+--- /dev/null
++++ b/src/input/css/CssBackdropFilter.h
+@@ -0,0 +1,21 @@
++// SPDX-License-Identifier: LGPL-2.1-only OR LGPL-3.0-only OR LicenseRef-KDE-Accepted-LGPL
++// SPDX-FileCopyrightText: 2026 Niccolò Venerandi <niccolo@venerandi.com>
++
++#pragma once
++
++#include <span>
++
++#include <CssParser.h>
++
++#include <BackdropFilter.h>
++
++namespace CssInput
++{
++/*
++ * Convert the values of the backdrop-filter property to a filter.
++ *
++ * The functions for colors are applied in the order of the values. As there is a
++ * single matrix for all of them, colors can only be clipped at the end.
++ */
++Union::BackdropFilter to_backdrop_filter(std::span<const cssparser::Value> values);
++}
+diff --git a/src/input/css/CssLoader.cpp b/src/input/css/CssLoader.cpp
+index ad7ed3534ef9b52cba7fd91c4441a03479d11d6d..18f60134ef2154fe2277777d7e92c04362a216ea 100644
+--- a/src/input/css/CssLoader.cpp
++++ b/src/input/css/CssLoader.cpp
+@@ -17,6 +17,7 @@
+ 
+ #include <CssParser.h>
+ 
++#include "CssBackdropFilter.h"
+ #include "CssGradient.h"
+ #include "CssHelpers.h"
+ #include "CssTypes.h"
+@@ -415,6 +416,9 @@ void CssLoader::createProperties(StylePropertyGroup *output, std::span<const css
+             ,Case{StartsWith{"background"}, [&]{
+                 setBackgroundProperty(output, property);
+             }}
++            ,Case{StartsWith{"backdrop"}, [&]{
++                setBackgroundProperty(output, property);
++            }}
+             ,Case{StartsWith{"border"}, [&]{
+                 setBorderProperty(output, property);
+             }}
+@@ -538,6 +542,9 @@ void CssLoader::setBackgroundProperty(StylePropertyGroup *output, const cssparse
+         ,Case{"background-image-mask-color", [&](auto &&value) {
+             background->setImageMaskColor(to_color(value));
+         }}
++        ,Case{"backdrop-filter", [&]{
++            background->setBackdropFilter(to_backdrop_filter(property.values()));
++        }}
+     );
+     /* clang-format on */
+ }
+diff --git a/src/input/css/defaults/generated-properties.css b/src/input/css/defaults/generated-properties.css
+index 9a103c4409b6a7273c7a9a7361f599eedb83ab0d..e38e674e72fc6cc73e5010930b5004e511fab46c 100644
+--- a/src/input/css/defaults/generated-properties.css
++++ b/src/input/css/defaults/generated-properties.css
+@@ -199,6 +199,10 @@
+     syntax: "<color>";
+ }
+ 
++@property backdrop-filter {
++    syntax: "none | compositor | (blur(<length [0,∞]>?) | saturate((<number [0,∞]> | <percentage [0,∞]>)?) | contrast((<number [0,∞]> | <percentage [0,∞]>)?) | brightness((<number [0,∞]> | <percentage [0,∞]>)?) | grayscale((<number [0,∞]> | <percentage [0,∞]>)?) | sepia((<number [0,∞]> | <percentage [0,∞]>)?) | invert((<number [0,∞]> | <percentage [0,∞]>)?) | hue-rotate((<angle> | <zero>)?))+";
++}
++
+ @property border {
+     syntax: "none | (<length> (none | solid) <color>)";
+ }
+diff --git a/src/output/qtquick/plugin/properties/BackgroundPropertyGroupQuick.cpp b/src/output/qtquick/plugin/properties/BackgroundPropertyGroupQuick.cpp
+index 5f11e8d5d21ce6aba1d1d4666c7a7c9f98920ecf..34b2cc3ffdfa687233680fc8a11d16e3048c5840 100644
+--- a/src/output/qtquick/plugin/properties/BackgroundPropertyGroupQuick.cpp
++++ b/src/output/qtquick/plugin/properties/BackgroundPropertyGroupQuick.cpp
+@@ -36,6 +36,7 @@ void BackgroundPropertyGroupQuick::update(BackgroundPropertyGroup *newState)
+     Q_EMIT imagesChanged();
+     Q_EMIT imageSourceChanged();
+     Q_EMIT imageMaskColorChanged();
++    Q_EMIT backdropFilterChanged();
+     Q_EMIT updated();
+ }
+ 
+@@ -101,4 +102,18 @@ QJSValue BackgroundPropertyGroupQuick::imageMaskColor() const
+     return QJSValue(QJSValue::UndefinedValue);
+ }
+ 
++QJSValue BackgroundPropertyGroupQuick::backdropFilter() const
++{
++    if (!m_state) {
++        return QJSValue(QJSValue::UndefinedValue);
++    }
++
++    auto value = m_state->backdropFilter();
++    if (value) {
++        return m_style->engine()->toScriptValue(value.value());
++    }
++
++    return QJSValue(QJSValue::UndefinedValue);
++}
++
+ #include "moc_BackgroundPropertyGroupQuick.cpp"
+\ No newline at end of file
+diff --git a/src/output/qtquick/plugin/properties/BackgroundPropertyGroupQuick.h b/src/output/qtquick/plugin/properties/BackgroundPropertyGroupQuick.h
+index 53595ccecb23de72dd295555ef161e58ddd43d65..45261654c977dad84e8da5cbea5c8a2b71be7701 100644
+--- a/src/output/qtquick/plugin/properties/BackgroundPropertyGroupQuick.h
++++ b/src/output/qtquick/plugin/properties/BackgroundPropertyGroupQuick.h
+@@ -79,6 +79,15 @@ public:
+     QJSValue imageMaskColor() const;
+     Q_SIGNAL void imageMaskColorChanged();
+ 
++    /*!
++     * \qmlproperty Union::BackdropFilter BackgroundPropertyGroupQuick::backdropFilter
++     *
++     * Exposes BackgroundPropertyGroup::backdropFilter to QML.
++     */
++    Q_PROPERTY(QJSValue backdropFilter READ backdropFilter NOTIFY backdropFilterChanged)
++    QJSValue backdropFilter() const;
++    Q_SIGNAL void backdropFilterChanged();
++
+ private:
+     QuickStyle *m_style = nullptr;
+ 
+diff --git a/src/platform/plasma/PlasmaPlatformPlugin.cpp b/src/platform/plasma/PlasmaPlatformPlugin.cpp
+index 0a6834b1585fa4fc50c496c1e91a7b6bf35a2756..2f3e4ed8354394b15ff1dec532f53369d355f72d 100644
+--- a/src/platform/plasma/PlasmaPlatformPlugin.cpp
++++ b/src/platform/plasma/PlasmaPlatformPlugin.cpp
+@@ -12,6 +12,7 @@
+ 
+ #include <KIconColors>
+ #include <KRuntimePlatform>
++#include <KWindowEffects>
+ #include <QWidget>
+ 
+ #include <ApplicationThread.h>
+@@ -20,6 +21,30 @@ using namespace Qt::StringLiterals;
+ 
+ static const QString DefaultStyleId = u"breeze"_s;
+ 
++static KWindowEffects::RoundedRect toRoundedRect(const Union::BoxShape &shape)
++{
++    const auto corners = shape.corners();
++    // The foot of a flared corner stands outside of the box, so nothing is cut off there.
++    const auto radius = [&corners](Union::BoxShape::Corner corner) {
++        return corners.at(corner).shape == Union::Properties::CornerShape::Round ? corners.at(corner).radius : 0.0;
++    };
++    return {
++        .rect = shape.rect(),
++        .topLeftRadius = radius(Union::BoxShape::TopLeft),
++        .topRightRadius = radius(Union::BoxShape::TopRight),
++        .bottomRightRadius = radius(Union::BoxShape::BottomRight),
++        .bottomLeftRadius = radius(Union::BoxShape::BottomLeft),
++    };
++}
++
++static std::optional<KWindowEffects::Filter> toFilter(const Union::BackdropFilter &filter)
++{
++    if (filter.type != Union::BackdropFilter::Type::Functions) {
++        return std::nullopt;
++    }
++    return KWindowEffects::Filter{.blurRadius = filter.blur, .colors = filter.colors};
++}
++
+ PlasmaPlatformPlugin::PlasmaPlatformPlugin(QObject *parent)
+     : Union::PlatformPlugin(parent)
+ {
+@@ -188,3 +213,19 @@ void PlasmaPlatformPlugin::uninstallWindowShadow(QObject *object)
+         delete m_shadows.take(window);
+     }
+ }
++
++void PlasmaPlatformPlugin::setBackdrop(QWindow *window, const Union::Backdrop &backdrop)
++{
++    auto region = backdrop.region;
++    if (const auto &shape = backdrop.windowShape;
++        KWindowEffects::isEffectAvailable(KWindowEffects::SurfaceShape) && !shape.rect().isEmpty() && (shape.region() - region).isEmpty()) {
++        // The compositor takes care of the corners, which look better than those of a region.
++        region += shape.boundingRect().toAlignedRect();
++    }
++    // An empty region would result in blur behind the entire window.
++    KWindowEffects::enableBlurBehind(window, !region.isEmpty(), region);
++
++    KWindowEffects::setBackgroundFilter(window, toFilter(backdrop.filter));
++    KWindowEffects::setShape(window, toRoundedRect(backdrop.windowShape));
++    KWindowEffects::setSurroundingFilter(window, toFilter(backdrop.surroundingFilter.filter), backdrop.surroundingFilter.reach);
++}
+diff --git a/src/platform/plasma/PlasmaPlatformPlugin.h b/src/platform/plasma/PlasmaPlatformPlugin.h
+index 1f9569ded66bb7774ad2f6e3dcbf1f8493aca76c..8c248668afa2ec0c7f884eabd989ee74a5595131 100644
+--- a/src/platform/plasma/PlasmaPlatformPlugin.h
++++ b/src/platform/plasma/PlasmaPlatformPlugin.h
+@@ -30,6 +30,7 @@ public:
+     void installWindowShadow(QWindow *window, const QImage &image, QMargins shadowMargins) override;
+     void uninstallWindowShadow(QObject *object) override;
+ 
++    void setBackdrop(QWindow *window, const Union::Backdrop &backdrop) override;
+ private:
+     Q_SLOT void setSmoothScroll(bool enabled);
+     void setAnimationSpeedMultiplier(qreal multiplier);
+diff --git a/src/properties/BackgroundPropertyGroup.cpp b/src/properties/BackgroundPropertyGroup.cpp
+index 3b9835376745ad19665cd5a611b78fe1279522d5..d1fb99f032d292becd732ded0096c4f60314930d 100644
+--- a/src/properties/BackgroundPropertyGroup.cpp
++++ b/src/properties/BackgroundPropertyGroup.cpp
+@@ -19,6 +19,7 @@ public:
+     std::optional<Union::ImageLayerList> images;
+     std::optional<std::filesystem::path> imageSource;
+     std::optional<Union::Color> imageMaskColor;
++    std::optional<Union::BackdropFilter> backdropFilter;
+ };
+ 
+ BackgroundPropertyGroup::BackgroundPropertyGroup()
+@@ -33,6 +34,7 @@ BackgroundPropertyGroup::BackgroundPropertyGroup(const BackgroundPropertyGroup &
+     d->images = other.d->images;
+     d->imageSource = other.d->imageSource;
+     d->imageMaskColor = other.d->imageMaskColor;
++    d->backdropFilter = other.d->backdropFilter;
+ }
+ 
+ BackgroundPropertyGroup::BackgroundPropertyGroup(BackgroundPropertyGroup &&other)
+@@ -49,6 +51,7 @@ BackgroundPropertyGroup &BackgroundPropertyGroup::operator=(const BackgroundProp
+         d->images = other.d->images;
+         d->imageSource = other.d->imageSource;
+         d->imageMaskColor = other.d->imageMaskColor;
++        d->backdropFilter = other.d->backdropFilter;
+     }
+     return *this;
+ }
+@@ -115,6 +118,20 @@ void BackgroundPropertyGroup::setImageMaskColor(const std::optional<Union::Color
+     d->imageMaskColor = newValue;
+ }
+ 
++std::optional<Union::BackdropFilter> BackgroundPropertyGroup::backdropFilter() const
++{
++    return d->backdropFilter;
++}
++
++void BackgroundPropertyGroup::setBackdropFilter(const std::optional<Union::BackdropFilter> &newValue)
++{
++    if (newValue == d->backdropFilter) {
++        return;
++    }
++
++    d->backdropFilter = newValue;
++}
++
+ bool BackgroundPropertyGroup::hasAnyValue() const
+ {
+     if (d->color.has_value()) {
+@@ -129,6 +146,9 @@ bool BackgroundPropertyGroup::hasAnyValue() const
+     if (d->imageMaskColor.has_value()) {
+         return true;
+     }
++    if (d->backdropFilter.has_value()) {
++        return true;
++    }
+     return false;
+ }
+ 
+@@ -150,6 +170,9 @@ bool BackgroundPropertyGroup::isEmpty() const
+     if (d->imageMaskColor.has_value() && d->imageMaskColor.value() != emptyValue<Union::Color>()) {
+         return false;
+     }
++    if (d->backdropFilter.has_value() && d->backdropFilter.value() != emptyValue<Union::BackdropFilter>()) {
++        return false;
++    }
+ 
+     return true;
+ }
+@@ -209,6 +232,12 @@ QString BackgroundPropertyGroup::toString(int indentation, ToStringFlags flags)
+     } else {
+         out << empty << maybeNewLine;
+     }
++    out << indent(indentation, multiline, false) << "backdropFilter: ";
++    if (d->backdropFilter) {
++        out << d->backdropFilter.value() << maybeNewLine;
++    } else {
++        out << empty << maybeNewLine;
++    }
+ 
+     if (types) {
+         out << indent(indentation - 2, multiline, true) << ")";
+@@ -238,6 +267,9 @@ void BackgroundPropertyGroup::resolveProperties(const BackgroundPropertyGroup *s
+     if (!destination->d->imageMaskColor.has_value()) {
+         destination->d->imageMaskColor = source->d->imageMaskColor;
+     }
++    if (!destination->d->backdropFilter.has_value()) {
++        destination->d->backdropFilter = source->d->backdropFilter;
++    }
+ }
+ 
+ std::unique_ptr<BackgroundPropertyGroup> BackgroundPropertyGroup::empty()
+@@ -247,6 +279,7 @@ std::unique_ptr<BackgroundPropertyGroup> BackgroundPropertyGroup::empty()
+     result->d->images = emptyValue<Union::ImageLayerList>();
+     result->d->imageSource = emptyValue<std::filesystem::path>();
+     result->d->imageMaskColor = emptyValue<Union::Color>();
++    result->d->backdropFilter = emptyValue<Union::BackdropFilter>();
+     return result;
+ }
+ 
+@@ -264,6 +297,9 @@ bool Union::Properties::operator==(const BackgroundPropertyGroup &left, const Ba
+     if (left.imageMaskColor() != right.imageMaskColor()) {
+         return false;
+     }
++    if (left.backdropFilter() != right.backdropFilter()) {
++        return false;
++    }
+     return true;
+ }
+ 
+@@ -284,6 +320,7 @@ QDataStream &operator<<(QDataStream &stream, const Union::Properties::Background
+     stream << type->images();
+     stream << type->imageSource();
+     stream << type->imageMaskColor();
++    stream << type->backdropFilter();
+     return stream;
+ }
+ 
+@@ -309,6 +346,11 @@ QDataStream &operator>>(QDataStream &stream, std::unique_ptr<Union::Properties::
+         stream >> data;
+         type->setImageMaskColor(data);
+     }
++    {
++        std::optional<Union::BackdropFilter> data;
++        stream >> data;
++        type->setBackdropFilter(data);
++    }
+ 
+     return stream;
+ }
+\ No newline at end of file
+diff --git a/src/properties/BackgroundPropertyGroup.h b/src/properties/BackgroundPropertyGroup.h
+index 188f5c2a330e5cd3910dd4ef7786ca23e4fa393a..652879a3a4df4d31ac92818223bacb2ae73b3ee4 100644
+--- a/src/properties/BackgroundPropertyGroup.h
++++ b/src/properties/BackgroundPropertyGroup.h
+@@ -12,6 +12,7 @@
+ 
+ #include <filesystem>
+ 
++#include "../BackdropFilter.h"
+ #include "../Color.h"
+ #include "../ImageLayer.h"
+ 
+@@ -139,6 +140,18 @@ public:
+      */
+     void setImageMaskColor(const std::optional<Union::Color> &newValue);
+ 
++    /*!
++        The filter that is applied to whatever is visible behind an element.
++     */
++    std::optional<Union::BackdropFilter> backdropFilter() const;
++
++    /*!
++     * Set the value of backdropFilter.
++     *
++     * \a newValue The new value or \c{std::nullopt} to unset the value.
++     */
++    void setBackdropFilter(const std::optional<Union::BackdropFilter> &newValue);
++
+     /*!
+      * Returns if this property group has any value set.
+      *
+diff --git a/src/properties/StylePropertyGroup.cpp b/src/properties/StylePropertyGroup.cpp
+index bf63dd1c9ed676451fce7709b097183e123a0d63..ee2e7ac8c86b887ccc0e81db3ed3cee21fcff710 100644
+--- a/src/properties/StylePropertyGroup.cpp
++++ b/src/properties/StylePropertyGroup.cpp
+@@ -426,7 +426,7 @@ std::unique_ptr<StylePropertyGroup> StylePropertyGroup::empty()
+ 
+ QString StylePropertyGroup::dataModelHash()
+ {
+-    return u"6de6b1ace9230c2e1ac9e6ba1c7927e5003f595520099b781d5da4f79e678b9d"_s;
++    return u"58c1c7ff95399bbac63efec7b53aea04fb0cb3dbb530aa91b8266b4d486745a2"_s;
+ }
+ 
+ bool Union::Properties::operator==(const StylePropertyGroup &left, const StylePropertyGroup &right)
+diff --git a/tools/propertygenerator/generate_properties.py b/tools/propertygenerator/generate_properties.py
+index cdc98417ffce8c02ada8fb67ca202bd63da44321..d3128dcc421cb4ab959907fc7dc273eb5cacd5fa 100644
+--- a/tools/propertygenerator/generate_properties.py
++++ b/tools/propertygenerator/generate_properties.py
+@@ -34,6 +34,7 @@ include_patterns = [
+     {"pattern": "QFont::", "use_include": "QFont", "system_include": True},
+     {"pattern": "Q", "system_include": True},
+     {"pattern": "Union::Properties::", "use_include": None},
++    {"pattern": "Union::BackdropFilter", "use_include": "../BackdropFilter.h"},
+     {"pattern": "Union::Color", "use_include": "../Color.h"},
+     {"pattern": "Union::BoxShadow", "use_include": "../BoxShadow.h"},
+     {"pattern": "Union::ImageLayer", "use_include": "../ImageLayer.h"},
+diff --git a/tools/propertygenerator/properties.yml b/tools/propertygenerator/properties.yml
+index 6fb98d096444f7069738880454138562f2f56c18..14d1e0e051e0f7d7da17f1ad7150c0f480fa6f68 100644
+--- a/tools/propertygenerator/properties.yml
++++ b/tools/propertygenerator/properties.yml
+@@ -565,6 +565,48 @@ children:
+                 css:
+                     name: background-image-mask-color
+ 
++            backdropFilter:
++                type: Union::BackdropFilter
++
++                doc: The filter that is applied to whatever is visible behind an element.
++
++                css:
++                    name: backdrop-filter
++                    syntax: "none | compositor | (blur(<length [0,∞]>?) | saturate((<number [0,∞]> | <percentage [0,∞]>)?) | contrast((<number [0,∞]> | <percentage [0,∞]>)?) | brightness((<number [0,∞]> | <percentage [0,∞]>)?) | grayscale((<number [0,∞]> | <percentage [0,∞]>)?) | sepia((<number [0,∞]> | <percentage [0,∞]>)?) | invert((<number [0,∞]> | <percentage [0,∞]>)?) | hue-rotate((<angle> | <zero>)?))+"
++                    doc: |
++                        The filter that is applied to whatever is visible behind an element. This is
++                        either a list of filter functions, like on the web, or \c{compositor} for
++                        the blur that the user has configured for all windows. In both cases the
++                        compositor is asked to apply the filter to the part of the window that is
++                        covered by the element. This includes rounded and flared corners. The window
++                        that contains the element becomes translucent, so whatever the element is
++                        placed on also needs a translucent background.
++
++                        The compositor cannot see what is behind an element in the same window. An
++                        element only filters that if it knows about it, for example the password
++                        field on top of the wallpaper of the lock screen. There can also only be a
++                        single filter for all of a window, which is that of the largest element that
++                        has any functions.
++
++                        Unlike on the web, colors are only clipped after the last function.
++
++                        For the part \c{::backdrop} of an element that is the background of a
++                        window, this is the filter for whatever is visible around that window, to
++                        direct the attention to it. A negative \c{inset} says how far it reaches:
++
++                        \badcode
++                        menu::backdrop {
++                            inset: -200px;
++                            backdrop-filter: blur(2px) saturate(88%);
++                        }
++                        \endcode
++
++                        Unlike on the web, the filter gets weaker with the distance and ends at the
++                        given one. The compositor does this, so it only works for elements such as
++                        menus and tool tips, and for \c{windowdecoration}, which does it for all
++                        other windows. The compositor may leave out windows that are not active and
++                        keep whatever a menu or tool tip was opened from as it is.
++
+     border:
+         type: group
+ 
+

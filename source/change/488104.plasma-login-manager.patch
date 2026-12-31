@@ -1,0 +1,108 @@
+From 8605433cfd4b3f31727422e275a42437f7e44485 Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Tue, 24 Nov 2026 19:08:28 +0000
+Subject: [PATCH] daemon: Show the greeter after resume when the user's home is locked
+
+With systemd-homed's suspend option the home is locked during sleep and
+the session stays frozen, so nothing could ask for the password again.
+On resume, show the greeter: logging in there unlocks home and session.
+
+BUG: 488104
+---
+diff --git a/src/daemon/SeatManager.cpp b/src/daemon/SeatManager.cpp
+index 6b204871ed536d7a26c33395dd7f97befb9d7e3e..6ec94c134f213e0d5b0baebc15702b48705c7300 100644
+--- a/src/daemon/SeatManager.cpp
++++ b/src/daemon/SeatManager.cpp
+@@ -88,6 +88,10 @@ public:
+     {
+         return m_isGreeter;
+     }
++    [[nodiscard]] QString userName() const
++    {
++        return m_userName;
++    }
+ 
+     [[nodiscard]] static bool isGreeter(const OrgFreedesktopLogin1SessionInterface &sessionInterface)
+     {
+@@ -119,6 +123,7 @@ private:
+     QString m_seatName;
+     uint m_vtNr = 0;
+     QString m_id;
++    QString m_userName;
+     QDBusObjectPath m_objectPath;
+     bool m_isGreeter = false;
+     Type m_type = Type::Unknown;
+@@ -246,9 +251,9 @@ LogindSession::LogindSession(const QDBusObjectPath &objectPath, const QString &s
+         return Type::Unknown;
+     }();
+ 
+-    auto userName = session.name(); // the Name property is indeed the user's name
++    m_userName = session.name(); // the Name property is indeed the user's name
+     auto service = session.service();
+-    m_isGreeter = (userName == "plasmalogin"_L1 && service == "plasmalogin-greeter"_L1);
++    m_isGreeter = (m_userName == "plasmalogin"_L1 && service == "plasmalogin-greeter"_L1);
+ }
+ 
+ QString LogindSession::seatName() const
+@@ -295,6 +300,7 @@ void SeatManager::initialize()
+     connect(m_logind, &OrgFreedesktopLogin1ManagerInterface::SessionNew, this, &SeatManager::logindSessionAdded);
+     connect(m_logind, &OrgFreedesktopLogin1ManagerInterface::SessionRemoved, this, &SeatManager::logindSessionRemoved);
+     connect(m_logind, &OrgFreedesktopLogin1ManagerInterface::SecureAttentionKey, this, &SeatManager::logindSecureAttentionKey);
++    connect(m_logind, &OrgFreedesktopLogin1ManagerInterface::PrepareForSleep, this, &SeatManager::logindPrepareForSleep);
+ }
+ 
+ void SeatManager::createSeat(const QString &name)
+@@ -355,6 +361,40 @@ void SeatManager::logindSecureAttentionKey(const QString &name, [[maybe_unused]]
+     daemonApp->seatManager()->switchToGreeter(name);
+ }
+ 
++void SeatManager::logindPrepareForSleep(bool start)
++{
++    if (start) {
++        return;
++    }
++
++    // systemd-homed may lock home directories during suspend, which also freezes the user's session. Unlocking needs
++    // the password again, which the frozen session can't ask for, so bring up the greeter. Logging in there unlocks
++    // the home directory and then unlocks and activates the existing session.
++    for (const auto &[seatName, seat] : m_systemSeats.asKeyValueRange()) {
++        auto session = m_systemSessions.value(seat->activeSession(), nullptr);
++        if (!session || session->isGreeter() || !m_graphicalSeats.contains(seatName)) {
++            continue;
++        }
++
++        auto msg =
++            QDBusMessage::createMethodCall(u"org.freedesktop.home1"_s, u"/org/freedesktop/home1"_s, u"org.freedesktop.home1.Manager"_s, u"GetHomeByName"_s);
++        msg << session->userName();
++        QDBusPendingReply<uint, QString> reply = QDBusConnection::systemBus().asyncCall(msg);
++        auto watcher = new QDBusPendingCallWatcher(reply, this);
++        connect(watcher, &QDBusPendingCallWatcher::finished, this, [this, reply, watcher, seatName]() {
++            watcher->deleteLater();
++            // Not a homed user, or homed isn't running.
++            if (!reply.isValid()) {
++                return;
++            }
++            if (reply.argumentAt<1>() == "locked"_L1) {
++                qInfo() << "Home directory of the active user on seat" << seatName << "is locked after resume, switching to greeter";
++                switchToGreeter(seatName);
++            }
++        });
++    }
++}
++
+ void SeatManager::logindSeatAdded(const QString &name, const QDBusObjectPath &objectPath)
+ {
+     auto logindSeat = std::make_shared<LogindSeat>(name, objectPath);
+diff --git a/src/daemon/SeatManager.h b/src/daemon/SeatManager.h
+index 48540bdc06d0ffde717bf750d54d2b2f072cc2b7..ac3c6671b3826835d6cbb188da859b2f11190e30 100644
+--- a/src/daemon/SeatManager.h
++++ b/src/daemon/SeatManager.h
+@@ -50,6 +50,7 @@ Q_SIGNALS:
+ 
+ private Q_SLOTS:
+     void logindSecureAttentionKey(const QString &name, const QDBusObjectPath &objectPath);
++    void logindPrepareForSleep(bool start);
+     void logindSeatAdded(const QString &name, const QDBusObjectPath &objectPath);
+     void logindSeatRemoved(const QString &name, const QDBusObjectPath &objectPath);
+     void logindSessionAdded(const QString &id, const QDBusObjectPath &objectPath);
+

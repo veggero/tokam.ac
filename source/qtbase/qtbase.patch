@@ -1,0 +1,278 @@
+diff --git a/src/gui/painting/qbackingstoredefaultcompositor.cpp b/src/gui/painting/qbackingstoredefaultcompositor.cpp
+index 265dd34d3bc5d54abbdfa3f4154a3d4467d4c968..baab39271c7fd3197dc5801a7b98ec59a68eaa5b 100644
+--- a/src/gui/painting/qbackingstoredefaultcompositor.cpp
++++ b/src/gui/painting/qbackingstoredefaultcompositor.cpp
+@@ -294,7 +294,7 @@ static QRhiGraphicsPipeline *createGraphicsPipeline(QRhi *rhi,
+         blend.srcColor = QRhiGraphicsPipeline::SrcAlpha;
+         blend.dstColor = QRhiGraphicsPipeline::OneMinusSrcAlpha;
+         blend.srcAlpha = QRhiGraphicsPipeline::One;
+-        blend.dstAlpha = QRhiGraphicsPipeline::One;
++        blend.dstAlpha = QRhiGraphicsPipeline::OneMinusSrcAlpha;
+         ps->setTargetBlends({ blend });
+     }
+         break;
+@@ -305,7 +305,7 @@ static QRhiGraphicsPipeline *createGraphicsPipeline(QRhi *rhi,
+         blend.srcColor = QRhiGraphicsPipeline::One;
+         blend.dstColor = QRhiGraphicsPipeline::OneMinusSrcAlpha;
+         blend.srcAlpha = QRhiGraphicsPipeline::One;
+-        blend.dstAlpha = QRhiGraphicsPipeline::One;
++        blend.dstAlpha = QRhiGraphicsPipeline::OneMinusSrcAlpha;
+         ps->setTargetBlends({ blend });
+     }
+         break;
+diff --git a/src/widgets/kernel/qwidget.cpp b/src/widgets/kernel/qwidget.cpp
+index a2a7b492d2855e144787ef3f3ae319de783e52b0..e16647f154af1fc3fb7ffa0836da1e8f43094386 100644
+--- a/src/widgets/kernel/qwidget.cpp
++++ b/src/widgets/kernel/qwidget.cpp
+@@ -1276,6 +1276,13 @@ void QWidgetPrivate::create()
+             && q->testAttribute(Qt::WA_TranslucentBackground)) {
+         format.setAlphaBufferSize(8);
+     }
++    // We also get here if the window flags changed, but then the native window stays the same.
++    if (!win->handle()) {
++        topData()->styleNeedsAlphaChannel = q->isWindow()
++                && q->style()->styleHint(QStyle::SH_Window_AlphaChannel, nullptr, q);
++        if (topData()->styleNeedsAlphaChannel)
++            format.setAlphaBufferSize(8);
++    }
+     win->setFormat(format);
+ 
+     if (QWidget *nativeParent = q->nativeParentWidget()) {
+@@ -1610,6 +1617,7 @@ void QWidgetPrivate::createTLExtra()
+         x->sizeAdjusted = false;
+         x->embedded = 0;
+         x->explicitContentsMarginsRespectsSafeArea = 0;
++        x->styleNeedsAlphaChannel = 0;
+         x->window = nullptr;
+         x->initialScreen = nullptr;
+ 
+diff --git a/src/widgets/kernel/qwidget_p.h b/src/widgets/kernel/qwidget_p.h
+index d87c6480b6cb2f541e643d37ee40f3ebed7fbbfc..2a35624ef527b10f5f2d5b0d7831c232c9388d17 100644
+--- a/src/widgets/kernel/qwidget_p.h
++++ b/src/widgets/kernel/qwidget_p.h
+@@ -122,6 +122,7 @@ struct QTLWExtra {
+     uint sizeAdjusted : 1;
+     uint embedded : 1;
+     uint explicitContentsMarginsRespectsSafeArea: 1;
++    uint styleNeedsAlphaChannel : 1;
+ };
+ 
+ struct QWExtra {
+diff --git a/src/widgets/kernel/qwidgetrepaintmanager.cpp b/src/widgets/kernel/qwidgetrepaintmanager.cpp
+index 79c201ca853ea254c00245beb8d6e7c6ea77329d..8c2360319559b6c20b95802fa3b7e02c1fe34036 100644
+--- a/src/widgets/kernel/qwidgetrepaintmanager.cpp
++++ b/src/widgets/kernel/qwidgetrepaintmanager.cpp
+@@ -1066,9 +1066,11 @@ void QWidgetRepaintManager::flush(QWidget *widget, const QRegion &region, QPlatf
+         widgetPrivate->sendComposeStatus(widget, false);
+ 
+         // A window may have alpha even when the app did not request
+-        // WA_TranslucentBackground. Therefore the compositor needs to know whether the app intends
+-        // to rely on translucency, in order to decide if it should clear to transparent or opaque.
+-        const bool translucentBackground = widget->testAttribute(Qt::WA_TranslucentBackground);
++        // WA_TranslucentBackground. Therefore the compositor needs to know whether the app or its
++        // style intends to rely on translucency, in order to decide if it should clear to
++        // transparent or opaque.
++        const bool translucentBackground = widget->testAttribute(Qt::WA_TranslucentBackground)
++                || widgetPrivate->topData()->styleNeedsAlphaChannel;
+ 
+         QPlatformBackingStore::FlushResult flushResult;
+         flushResult = store->handle()->rhiFlush(window,
+diff --git a/src/widgets/styles/qcommonstyle.cpp b/src/widgets/styles/qcommonstyle.cpp
+index 142b3e7407a599b7dd7b86115ae26fce441a52b7..4d53864d4b3e247ce1aeac4c2965475b48793903 100644
+--- a/src/widgets/styles/qcommonstyle.cpp
++++ b/src/widgets/styles/qcommonstyle.cpp
+@@ -5419,6 +5419,7 @@ int QCommonStyle::styleHint(StyleHint sh, const QStyleOption *opt, const QWidget
+     case SH_ItemView_PaintAlternatingRowColorsForEmptyArea:
+     case SH_ComboBox_UseNativePopup:
+     case SH_Table_AlwaysDrawLeftTopGridLines:
++    case SH_Window_AlphaChannel:
+         ret = false;
+         break;
+     case SH_MenuBar_AltKeyNavigation:
+diff --git a/src/widgets/styles/qstyle.cpp b/src/widgets/styles/qstyle.cpp
+index 6777a634070ffa25b76fabc199dad8429e68dd9d..8fccac4dd3ab83918ff213bcfe5db0d6cf41699d 100644
+--- a/src/widgets/styles/qstyle.cpp
++++ b/src/widgets/styles/qstyle.cpp
+@@ -2034,6 +2034,18 @@ void QStyle::drawItemPixmap(QPainter *painter, const QRect &rect, int alignment,
+            not when the header is hidden. Defaults to false.
+            This enum value has been introduced in Qt 6.3.
+ 
++    \value [since 6.14] SH_Window_AlphaChannel
++           Determines if a window has an alpha channel, even if the widget does
++           not have the attribute Qt::WA_TranslucentBackground. This allows a
++           style to make parts of a window translucent. Unlike with the
++           attribute, the window still has its normal background, so it looks
++           the same until the style replaces parts of it, for example with
++           QPainter::CompositionMode_Source. Return this only for windows
++           which need it, since a translucent window can be more expensive for
++           the window system. The hint is used when the native window is
++           created, which can be before the widget is polished. It has no
++           effect on windows that already exist. Defaults to false.
++
+     \sa styleHint()
+ */
+ 
+diff --git a/src/widgets/styles/qstyle.h b/src/widgets/styles/qstyle.h
+index 728343dca5cb82645d8172b3865e51e290f3937c..d377f51cc2183145fa28949e5efb1bbe9b78bdb2 100644
+--- a/src/widgets/styles/qstyle.h
++++ b/src/widgets/styles/qstyle.h
+@@ -706,6 +706,7 @@ public:
+         SH_Table_AlwaysDrawLeftTopGridLines,
+         SH_SpinBox_SelectOnStep,
+         SH_ComboBox_ListMouseTracking_Active,
++        SH_Window_AlphaChannel,
+         // Add new style hint values here
+ 
+         SH_CustomBase = 0xf0000000
+diff --git a/tests/auto/widgets/kernel/qwidget/tst_qwidget.cpp b/tests/auto/widgets/kernel/qwidget/tst_qwidget.cpp
+index 4ebb12da7b91ee78eb238d0c385390a91b1949ec..1b06ff1fc80b3fbe7dee46fe544dd2ea5b5845cb 100644
+--- a/tests/auto/widgets/kernel/qwidget/tst_qwidget.cpp
++++ b/tests/auto/widgets/kernel/qwidget/tst_qwidget.cpp
+@@ -382,6 +382,7 @@ private slots:
+     void QTBUG6883_reparentStaticWidget2();
+ 
+     void translucentWidget();
++    void styleAlphaChannel();
+ 
+     void setClearAndResizeMask();
+     void maskedUpdate();
+@@ -10504,6 +10505,73 @@ void tst_QWidget::translucentWidget()
+     QVERIFY(translucentFormat == window->format());
+ }
+ 
++class AlphaChannelStyle : public QProxyStyle
++{
++public:
++    int styleHint(StyleHint hint, const QStyleOption *option, const QWidget *widget,
++                  QStyleHintReturn *returnData) const override
++    {
++        if (hint == SH_Window_AlphaChannel) {
++            askedFor.append(widget);
++            return enabled;
++        }
++        return QProxyStyle::styleHint(hint, option, widget, returnData);
++    }
++
++    bool enabled = true;
++    mutable QList<const QWidget *> askedFor;
++};
++
++void tst_QWidget::styleAlphaChannel()
++{
++    AlphaChannelStyle style;
++
++    QWidget widget;
++    widget.setStyle(&style);
++    widget.setPalette(Qt::red);
++    widget.resize(200, 200);
++    QWidget *nativeChild = new QWidget(&widget);
++    nativeChild->setStyle(&style);
++    nativeChild->setAttribute(Qt::WA_NativeWindow);
++    widget.show();
++    QVERIFY(QTest::qWaitForWindowExposed(&widget));
++
++    QCOMPARE(widget.windowHandle()->requestedFormat().alphaBufferSize(), 8);
++    // Only windows are asked for, although native children can get the format of their window.
++    QVERIFY(nativeChild->windowHandle());
++    QCOMPARE(style.askedFor, QList<const QWidget *>{ &widget });
++
++    // Nothing else changes, the window still has its normal background.
++    QVERIFY(!widget.testAttribute(Qt::WA_TranslucentBackground));
++    QVERIFY(!widget.testAttribute(Qt::WA_NoSystemBackground));
++    const QColor background = widget.palette().color(QPalette::Window);
++    QCOMPARE(background.alpha(), 255);
++    QCOMPARE(widget.grab().toImage().pixelColor(100, 100), background);
++
++    // The format of an existing window does not change, see translucentWidget().
++    style.enabled = false;
++    widget.setWindowFlag(Qt::FramelessWindowHint);
++    widget.show();
++    QCOMPARE(style.askedFor.size(), 1);
++    QCOMPARE(widget.windowHandle()->requestedFormat().alphaBufferSize(), 8);
++
++    // The style is asked again for a new native window.
++    style.enabled = true;
++    QWidget parent;
++    QWidget other;
++    other.setStyle(&style);
++    other.show();
++    QVERIFY(QTest::qWaitForWindowExposed(&other));
++    QCOMPARE(other.windowHandle()->requestedFormat().alphaBufferSize(), 8);
++    style.enabled = false;
++    other.setParent(&parent);
++    QVERIFY(!other.windowHandle());
++    other.setParent(nullptr);
++    other.show();
++    QVERIFY(QTest::qWaitForWindowExposed(&other));
++    QCOMPARE(other.windowHandle()->requestedFormat().alphaBufferSize(), -1);
++}
++
+ class MaskResizeTestWidget : public QWidget
+ {
+     Q_OBJECT
+diff --git a/tests/auto/widgets/widgets/qopenglwidget/tst_qopenglwidget.cpp b/tests/auto/widgets/widgets/qopenglwidget/tst_qopenglwidget.cpp
+index c2778beeddb57afd67eca6f49b98ae7606fdbd89..4e1b55e22082e2f85eb105c4453b71ff0803fa86 100644
+--- a/tests/auto/widgets/widgets/qopenglwidget/tst_qopenglwidget.cpp
++++ b/tests/auto/widgets/widgets/qopenglwidget/tst_qopenglwidget.cpp
+@@ -53,6 +53,7 @@ private slots:
+     void showHide();
+     void nativeWindow();
+     void stackWidgetOpaqueChildIsVisible();
++    void translucentOverlap();
+     void offscreen();
+     void offscreenThenOnscreen();
+     void paintWhileHidden();
+@@ -987,6 +988,53 @@ void tst_QOpenGLWidget::stackWidgetOpaqueChildIsVisible()
+     #undef VERIFY_COLOR
+ }
+ 
++void tst_QOpenGLWidget::translucentOverlap()
++{
++    class TranslucentGLWidget : public QOpenGLWidget
++    {
++    public:
++        using QOpenGLWidget::QOpenGLWidget;
++        void paintGL() override
++        {
++            QOpenGLFunctions *f = context()->functions();
++            f->glClearColor(0.0f, 0.0f, 0.0f, 0.5f);
++            f->glClear(GL_COLOR_BUFFER_BIT);
++        }
++    };
++
++    class TranslucentWidget : public QWidget
++    {
++    public:
++        using QWidget::QWidget;
++        void paintEvent(QPaintEvent *) override
++        {
++            QPainter(this).fillRect(rect(), QColor(0, 0, 0, 128));
++        }
++    };
++
++    QWidget topLevel;
++    topLevel.setAttribute(Qt::WA_TranslucentBackground);
++    topLevel.setWindowFlag(Qt::FramelessWindowHint);
++    topLevel.resize(300, 100);
++    auto *glWidget = new TranslucentGLWidget(&topLevel);
++    glWidget->setGeometry(0, 0, 200, 100);
++    auto *widget = new TranslucentWidget(&topLevel);
++    widget->setGeometry(100, 0, 200, 100);
++    topLevel.show();
++    QVERIFY(QTest::qWaitForWindowExposed(&topLevel));
++
++    const auto grab = [&topLevel]() {
++        return grabWidgetWithoutRepaint(&topLevel, topLevel.rect()).toImage();
++    };
++    if (!grab().hasAlphaChannel())
++        QSKIP("The alpha channel of the window can not be grabbed.");
++
++    // 50% on 50% is 75%
++    QTRY_COMPARE_LE(qAbs(grab().pixelColor(50, 50).alpha() - 128), 1);
++    QTRY_COMPARE_LE(qAbs(grab().pixelColor(250, 50).alpha() - 128), 1);
++    QTRY_COMPARE_LE(qAbs(grab().pixelColor(150, 50).alpha() - 191), 2);
++}
++
+ void tst_QOpenGLWidget::offscreen()
+ {
+     {

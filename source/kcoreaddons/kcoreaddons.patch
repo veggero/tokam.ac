@@ -1,0 +1,371 @@
+diff --git a/src/lib/io/kdirwatch.cpp b/src/lib/io/kdirwatch.cpp
+index 712483877afa0de0e290f9050f57f44185a1d070..bba968d611a9b6bea2cf711276549ea5305119cd 100644
+--- a/src/lib/io/kdirwatch.cpp
++++ b/src/lib/io/kdirwatch.cpp
+@@ -921,6 +921,7 @@ void KDirWatchPrivate::addEntry(KDirWatch *instance, const QString &_path, Entry
+         e->m_status = Normal;
+         e->m_nlink = stat_buf.st_nlink;
+         e->m_ino = stat_buf.st_ino;
++        e->m_dev = stat_buf.st_dev;
+     } else {
+         e->isDir = isDir;
+         e->m_ctime = invalid_ctime;
+@@ -949,7 +950,13 @@ void KDirWatchPrivate::addEntry(KDirWatch *instance, const QString &_path, Entry
+         return;
+     }
+ 
+-    if (exists && e->isDir && (watchModes != KDirWatch::WatchDirOnly)) {
++    const bool isRecursive = exists && e->isDir && (watchModes != KDirWatch::WatchDirOnly);
++    const bool isOutermost = isRecursive && !m_nfsDevices;
++    if (isOutermost) {
++        m_nfsDevices.emplace();
++    }
++
++    if (isRecursive) {
+         // recursive watch for folders
+         QFlags<QDir::Filter> filters = QDir::NoDotAndDotDot;
+ 
+@@ -982,6 +989,25 @@ void KDirWatchPrivate::addEntry(KDirWatch *instance, const QString &_path, Entry
+     }
+ 
+     addWatch(e);
++
++    if (isOutermost) {
++        m_nfsDevices.reset();
++    }
++}
++
++bool KDirWatchPrivate::isOnNfs(const Entry *e)
++{
++    // Looking up the file system reads all of the mounts, which is slow to do
++    // for each of the subfolders.
++    if (!m_nfsDevices || e->m_dev == 0) {
++        return KFileSystemType::fileSystemType(e->path) == KFileSystemType::Nfs;
++    }
++
++    auto it = m_nfsDevices->constFind(e->m_dev);
++    if (it == m_nfsDevices->constEnd()) {
++        it = m_nfsDevices->insert(e->m_dev, KFileSystemType::fileSystemType(e->path) == KFileSystemType::Nfs);
++    }
++    return *it;
+ }
+ 
+ void KDirWatchPrivate::addWatch(Entry *e)
+@@ -997,7 +1023,7 @@ void KDirWatchPrivate::addWatch(Entry *e)
+ 
+     KDirWatch::Method preferredMethod = m_preferredMethod;
+     if (m_nfsPreferredMethod != m_preferredMethod) {
+-        if (KFileSystemType::fileSystemType(e->path) == KFileSystemType::Nfs) {
++        if (isOnNfs(e)) {
+             preferredMethod = m_nfsPreferredMethod;
+         }
+     }
+diff --git a/src/lib/io/kdirwatch_p.h b/src/lib/io/kdirwatch_p.h
+index c7d2bbbd3feac7aab65fd6a4e568e94c46a7fb97..21cdbc0871a9471aef048c37b0c430fc1a7cb9e4 100644
+--- a/src/lib/io/kdirwatch_p.h
++++ b/src/lib/io/kdirwatch_p.h
+@@ -37,6 +37,7 @@ class QSocketNotifier;
+ 
+ #include <chrono>
+ #include <ctime>
++#include <optional>
+ #include <sys/types.h> // time_t, ino_t
+ 
+ inline constexpr std::chrono::nanoseconds invalid_ctime{-1};
+@@ -113,6 +114,8 @@ public:
+         std::chrono::nanoseconds m_ctime;
+         // last observed inode
+         ino_t m_ino;
++        // the device of this entry when it was added, 0 if not known
++        dev_t m_dev = 0;
+         // the last observed link count
+         int m_nlink;
+         entryStatus m_status;
+@@ -188,6 +191,7 @@ public:
+     void removeEntries(KDirWatch *instance);
+ 
+     void addWatch(Entry *entry);
++    bool isOnNfs(const Entry *entry);
+     void removeWatch(Entry *entry);
+     Entry *entry(const QString &_path);
+     int scanEntry(Entry *e);
+@@ -224,6 +228,10 @@ public:
+     QSet<Entry *> removeList;
+     bool delayRemove;
+ 
++    // Whether the devices found while adding a folder recursively are NFS mounts,
++    // not set at any other time because the mounts can change
++    std::optional<QHash<dev_t, bool>> m_nfsDevices;
++
+     bool rescan_all;
+     QTimer rescan_timer;
+ 
+diff --git a/src/lib/kaboutdata.cpp b/src/lib/kaboutdata.cpp
+index a15ccd10420bb078379fcdb53351bc4b78a72d68..d6201dab5dbafaf6ceb3be985df20595d0e1879c 100644
+--- a/src/lib/kaboutdata.cpp
++++ b/src/lib/kaboutdata.cpp
+@@ -447,7 +447,8 @@ KAboutLicense KAboutLicense::byKeyword(const QString &rawKeyword)
+         {"lgpl30", KAboutLicense::LGPL_V3},    {"lgpl30+", KAboutLicense::LGPL_V3},
+         {"lgplv21", KAboutLicense::LGPL_V2_1}, {"lgplv21+", KAboutLicense::LGPL_V2_1},
+         {"lgpl21", KAboutLicense::LGPL_V2_1},  {"lgpl21+", KAboutLicense::LGPL_V2_1},
+-        {"mit", KAboutLicense::MIT},
++        {"mit", KAboutLicense::MIT},           {"mpl20", KAboutLicense::MPL_V2},
++        {"cc010", KAboutLicense::CC0_V1},
+     };
+ 
+     // Normalize keyword.
+diff --git a/src/lib/plugin/kpluginmetadata.cpp b/src/lib/plugin/kpluginmetadata.cpp
+index 765828ccb35d0877ed20b9992773d094263fd24d..39658a271c442eed26723f6a059e15ccc94f1883 100644
+--- a/src/lib/plugin/kpluginmetadata.cpp
++++ b/src/lib/plugin/kpluginmetadata.cpp
+@@ -362,6 +362,32 @@ QList<KAboutPerson> KPluginMetaData::otherContributors() const
+     return aboutPersonFromJSON(d->m_rootObj[QLatin1String("OtherContributors")]);
+ }
+ 
++QList<KAboutComponent> KPluginMetaData::components() const
++{
++    QList<KAboutComponent> ret;
++    const QJsonArray components = d->m_rootObj[QLatin1String("Components")].toArray();
++    for (const QJsonValue &val : components) {
++        const QJsonObject obj = val.toObject();
++        const QString name = KJsonUtils::readTranslatedString(obj, QStringLiteral("Name"));
++        if (name.isEmpty()) {
++            qCWarning(KCOREADDONS_DEBUG) << "Invalid plugin metadata: Attempting to create a KAboutComponent from JSON without 'Name' property:" << obj;
++            continue;
++        }
++        const QString description = KJsonUtils::readTranslatedString(obj, QStringLiteral("Description"));
++        const QString version = obj[QLatin1String("Version")].toString();
++        const QString website = obj[QLatin1String("Website")].toString();
++        const QString licenseFile = obj[QLatin1String("LicenseFile")].toString();
++        if (!licenseFile.isEmpty()) {
++            const QString path = QFileInfo(d->m_fileName).absoluteDir().absoluteFilePath(licenseFile);
++            ret.append(KAboutComponent(name, description, version, website, path));
++        } else {
++            const KAboutLicense::LicenseKey key = KAboutLicense::byKeyword(obj[QLatin1String("License")].toString()).key();
++            ret.append(KAboutComponent(name, description, version, website, key == KAboutLicense::Custom ? KAboutLicense::Unknown : key));
++        }
++    }
++    return ret;
++}
++
+ QString KPluginMetaData::category() const
+ {
+     return d->m_rootObj[QLatin1String("Category")].toString();
+diff --git a/src/lib/plugin/kpluginmetadata.h b/src/lib/plugin/kpluginmetadata.h
+index e2bfd18797b8b4777408381b62f969c168c52ff9..59c998a09d7acfb9f61247a7c48c87409d19bbdb 100644
+--- a/src/lib/plugin/kpluginmetadata.h
++++ b/src/lib/plugin/kpluginmetadata.h
+@@ -23,6 +23,7 @@
+ class QPluginLoader;
+ struct QStaticPlugin;
+ class KPluginMetaDataPrivate;
++class KAboutComponent;
+ class KAboutPerson;
+ /*!
+   \class KPluginMetaData
+@@ -108,11 +109,20 @@ class KAboutPerson;
+         \li OtherContributors
+         \li otherContributors()
+         \li object array (KAboutPerson)
++    \row
++        \li Components
++        \li components()
++        \li object array (KAboutComponent)
+    \endtable
+ 
+   The Authors, Translators and OtherContributors keys are expected to be
+   list of objects that match the structure expected by KAboutPerson::fromJSON.
+ 
++  The Components key lists third-party components bundled with the plugin, as
++  objects with the keys Name, Description, Version, Website and either License
++  (a license identifier known to KAboutLicense::byKeyword()) or LicenseFile (a
++  path to the license text, relative to the directory of the metadata file).
++
+   An example metadata json file could look like this:
+   \badcode
+   {
+@@ -182,6 +192,12 @@ class KCOREADDONS_EXPORT KPluginMetaData
+      */
+     Q_PROPERTY(QList<KAboutPerson> otherContributors READ otherContributors CONSTANT)
+ 
++    /*!
++     * \property KPluginMetaData::components
++     * \since 6.34
++     */
++    Q_PROPERTY(QList<KAboutComponent> components READ components CONSTANT)
++
+     /*!
+      * \property KPluginMetaData::category
+      */
+@@ -404,6 +420,13 @@ public:
+      */
+     QList<KAboutPerson> otherContributors() const;
+ 
++    /*!
++     * Returns the third-party components bundled with this plugin.
++     *
++     * \since 6.34
++     */
++    QList<KAboutComponent> components() const;
++
+     /*!
+      * Returns the categories of this plugin (e.g. "playlist/skin").
+      */
+diff --git a/src/lib/util/ksandbox.cpp b/src/lib/util/ksandbox.cpp
+index 1fa0568a0ffa5e6fff9296847f650857eb1bb155..1867f6a0188d72625ff545da1e0282948fab895c 100644
+--- a/src/lib/util/ksandbox.cpp
++++ b/src/lib/util/ksandbox.cpp
+@@ -8,6 +8,21 @@
+ 
+ #include <kcoreaddons_debug.h>
+ 
++#ifdef Q_OS_LINUX
++#define _FILE_OFFSET_BITS 64
++#include <QDirListing>
++#include <QFile>
++#include <QJsonDocument>
++#include <QJsonObject>
++#include <QJsonParseError>
++#include <QRegularExpression>
++#include <QStandardPaths>
++#include <optional>
++#include <sys/stat.h>
++#endif
++
++using namespace Qt::StringLiterals;
++
+ bool KSandbox::isInside()
+ {
+     static const bool isInside = isFlatpak() || isSnap();
+@@ -74,3 +89,104 @@ KCOREADDONS_EXPORT void KSandbox::startHostProcess(QProcess &process, QProcess::
+     process.start(context.program, context.arguments, mode);
+ }
+ #endif
++
++#ifdef Q_OS_LINUX
++namespace
++{
++
++std::optional<qint64> pidNamespaceForProcess(qint64 pid)
++{
++    const QByteArray pidNamespacePath = "/proc/"_ba + QByteArray::number(pid) + "/ns/pid";
++    struct stat statResult{};
++    const auto ret = stat(pidNamespacePath.data(), &statResult);
++    if (ret == -1) {
++        // The process is probably running under another user so it's not necessarily an error, don't log anything
++        return std::nullopt;
++    }
++    return static_cast<qint64>(statResult.st_ino);
++}
++
++std::optional<qint64> pidNamespaceForFlatpakInstance(QStringView flatpakInstanceId)
++{
++    QFile bwrapinfoFile(u"%1/.flatpak/%2/bwrapinfo.json"_s.arg(QStandardPaths::writableLocation(QStandardPaths::RuntimeLocation), flatpakInstanceId));
++    if (!bwrapinfoFile.open(QIODevice::ReadOnly)) {
++        qCWarning(KCOREADDONS_DEBUG) << "Failed to open" << bwrapinfoFile.fileName();
++        return std::nullopt;
++    }
++    const auto bwrapinfo = QJsonDocument::fromJson(bwrapinfoFile.readAll());
++    if (const auto pidNamespace = bwrapinfo["pid-namespace"_L1]; pidNamespace.isDouble()) {
++        return pidNamespace.toInteger();
++    }
++    // pid-namespace key might be missing if the application was launched from another flatpak instance using flatpak portal
++    // In this case we get the namespace from the child-pid
++    const auto childPid = bwrapinfo["child-pid"_L1];
++    if (!childPid.isDouble()) {
++        qCWarning(KCOREADDONS_DEBUG) << bwrapinfoFile.fileName() << "has no child-pid key";
++        return std::nullopt;
++    }
++    const auto pidNamespace = pidNamespaceForProcess(childPid.toInteger());
++    if (!pidNamespace.has_value()) {
++        qCWarning(KCOREADDONS_DEBUG) << "Failed to determine pid namespace for child-pid" << childPid.toInteger() << "from" << bwrapinfoFile.fileName();
++    }
++    return pidNamespace;
++}
++
++std::optional<quint64> lastPidFromNSpid(QStringView nspidLine)
++{
++    // Extract the last pid from the string while also requiring that there is more than one (the first one is the pid in the root namespace)
++    static const QRegularExpression regex("(?:\\d+\\s+)+(\\d+)"_L1);
++    const auto match = regex.matchView(nspidLine);
++    if (!match.hasMatch()) {
++        qCWarning(KCOREADDONS_DEBUG) << "Failed to get pid in namespace from NSpid line" << nspidLine;
++        return std::nullopt;
++    }
++    return match.capturedView(1).toLongLong();
++}
++
++std::optional<qint64> pidInNamespaceForProcess(qint64 pid)
++{
++    QFile status(u"/proc/%1/status"_s.arg(pid));
++    if (!status.open(QIODevice::ReadOnly)) {
++        qCWarning(KCOREADDONS_DEBUG) << "Failed to open" << status.fileName();
++        return std::nullopt;
++    }
++    QByteArray line{};
++    while (status.readLineInto(&line)) {
++        if (line.startsWith("NSpid:")) {
++            return lastPidFromNSpid(QString::fromUtf8(line));
++        }
++    }
++    qCWarning(KCOREADDONS_DEBUG) << "Did not find NSpid field in" << status.fileName();
++    return std::nullopt;
++}
++
++}
++#endif
++
++KCOREADDONS_EXPORT qint64 KSandbox::translateFlatpakPidToRootNamespace(qint64 pidInsideSandbox, QStringView flatpakInstanceId)
++{
++#ifdef Q_OS_LINUX
++    const auto pidNamespace = pidNamespaceForFlatpakInstance(flatpakInstanceId);
++    if (!pidNamespace.has_value()) {
++        qCWarning(KCOREADDONS_DEBUG) << "Failed to determine pid namespace for flatpak instance" << flatpakInstanceId;
++        return pidInsideSandbox;
++    }
++    for (const auto &entry : QDirListing(u"/proc"_s, QDirListing::IteratorFlag::DirsOnly)) {
++        bool ok{};
++        const auto currentPid = entry.fileName().toLongLong(&ok);
++        if (!ok) {
++            continue;
++        }
++        if (pidNamespaceForProcess(currentPid) == pidNamespace && pidInNamespaceForProcess(currentPid) == pidInsideSandbox) {
++            qCDebug(KCOREADDONS_DEBUG) << "Translated PID" << pidInsideSandbox << "to" << currentPid << "for flatpak instance" << flatpakInstanceId;
++            return currentPid;
++        }
++    }
++    qCWarning(KCOREADDONS_DEBUG) << "Did not find pid" << pidInsideSandbox << "in namespace" << *pidNamespace;
++    return pidInsideSandbox;
++#else
++    Q_UNUSED(flatpakInstanceId);
++    qCWarning(KCOREADDONS_DEBUG) << "translateFlatpakPidToRootNamespace can only be called on Linux";
++    return pidInsideSandbox;
++#endif
++}
+diff --git a/src/lib/util/ksandbox.h b/src/lib/util/ksandbox.h
+index af98a21ecd7255c87a211c4001285eeb402e5285..c5329f5268efdfdedcf8b8f51e70e8c5316d8f2b 100644
+--- a/src/lib/util/ksandbox.h
++++ b/src/lib/util/ksandbox.h
+@@ -8,6 +8,7 @@
+ #if QT_CONFIG(process)
+ #include <QProcess>
+ #endif
++#include <QStringView>
+ 
+ #include <kcoreaddons_export.h>
+ 
+@@ -68,6 +69,14 @@ KCOREADDONS_EXPORT KSandbox::ProcessContext makeHostContext(const QProcess &proc
+ KCOREADDONS_EXPORT void startHostProcess(QProcess &process, QProcess::OpenMode mode = QProcess::ReadWrite);
+ #endif
+ 
++/*!
++ * Translates \a pidInsideSandbox running in the sandbox of Flatpak instance with id \a flatpakInstanceId to the root PID namespace.
++ * Returns \a pidInsideSandbox unchanged if translation fails.
++ * Must be called from outside of the sandbox.
++ * \since 6.34
++ */
++KCOREADDONS_EXPORT qint64 translateFlatpakPidToRootNamespace(qint64 pidInsideSandbox, QStringView flatpakInstanceId);
++
+ } // namespace KSandbox
+ 
+ #endif // KSANDBOX_H

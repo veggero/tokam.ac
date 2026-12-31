@@ -1,0 +1,58 @@
+From 4f0e930c39d6092e8497fbb2868f605001e1f40f Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Tue, 29 Dec 2026 17:59:32 +0000
+Subject: [PATCH] suspendcontroller: wake up fully after Wake-on-LAN or Bluetooth input
+
+Wired Ethernet and USB Bluetooth wakeups counted as Network, so a PC
+woken with Wake-on-LAN or a Bluetooth keyboard kept its screen off and
+slept again after 30 seconds. Leave them out; phones are unaffected.
+---
+diff --git a/daemon/controllers/suspendcontroller.cpp b/daemon/controllers/suspendcontroller.cpp
+index d9f2b6d7290451080519cc4e063b2bca8cd9eeea..0dafb3d1e53eb32c9d8e510408d9a34d5b20331b 100644
+--- a/daemon/controllers/suspendcontroller.cpp
++++ b/daemon/controllers/suspendcontroller.cpp
+@@ -23,6 +23,7 @@
+ #include <QFile>
+ 
+ #include <algorithm>
++#include <net/if_arp.h>
+ #include <time.h>
+ #include <utility>
+ 
+@@ -247,6 +248,20 @@ void SuspendController::snapshotWakeupCounts(bool active)
+ }
+ #endif
+ 
++// Wi-Fi, modem data paths and the like. Wired Ethernet does not count: it only wakes us when
++// somebody asked for it with Wake-on-LAN, so the computer should wake up fully and stay awake.
++static bool hasWirelessNetworkInterface(const QString &wakeupDevice)
++{
++    const QFileInfoList interfaces = QDir(wakeupDevice + u"/net"_s).entryInfoList(QDir::Dirs | QDir::NoDotAndDotDot);
++    return std::ranges::any_of(interfaces, [](const QFileInfo &interface) {
++        QFile type(interface.filePath() + u"/type"_s);
++        QFile uevent(interface.filePath() + u"/uevent"_s);
++        const bool isEthernet = type.open(QIODevice::ReadOnly) && type.readAll().trimmed().toInt() == ARPHRD_ETHER;
++        // Wi-Fi and mobile broadband have the Ethernet type too, but also a DEVTYPE
++        return !isEthernet || (uevent.open(QIODevice::ReadOnly) && uevent.readAll().contains("DEVTYPE="));
++    });
++}
++
+ // A Bluetooth controller wakes us through its transport (UART, USB, SDIO), with the HCI below it.
+ // Hubs and host controllers that also serve other wakeup devices (e.g. a keyboard) do not count.
+ static bool isBluetoothTransport(const QString &wakeupDevice)
+@@ -290,10 +305,10 @@ SuspendController::WakeupSources SuspendController::lastWakeupType()
+             if (!m_timerWakeupRuledOut) {
+                 sources |= WakeupSource::Timer;
+             }
+-        } else if (device.driver().contains(u"ath"_s) || device.driver().contains(u"iwl"_s) || QDir(wakeupDevice + u"/net"_s).exists()
+-                   || isBluetoothTransport(wakeupDevice)) {
+-            // any device with a network interface, e.g. Wi-Fi, Ethernet or a modem data path,
+-            // or a Bluetooth controller woken by a connected peer such as a watch
++        } else if (device.driver().contains(u"ath"_s) || device.driver().contains(u"iwl"_s) || hasWirelessNetworkInterface(wakeupDevice)
++                   || (device.subsystem() != u"usb"_s && isBluetoothTransport(wakeupDevice))) {
++            // Wi-Fi, a modem data path, or a phone's Bluetooth controller woken by a connected peer such as a watch.
++            // A computer's USB Bluetooth controller wakes us for a keyboard or mouse, so that is somebody using it.
+             sources |= WakeupSource::Network;
+         }
+     }
+

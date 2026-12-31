@@ -1,0 +1,253 @@
+From df515e11f608c9908f1576485595021693ea285d Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Thu, 26 Nov 2026 17:19:30 +0000
+Subject: [PATCH] daemon, kcm: add a setting for the screen brightness change step
+
+Brightness keys and scrolling over the Brightness and Color widget
+always changed the brightness by 5%. Add a "Brightness change step"
+setting to the advanced power settings, like the one for volume.
+
+BUG: 432366
+---
+diff --git a/PowerDevilGlobalSettings.kcfg b/PowerDevilGlobalSettings.kcfg
+index f8e9f55219de86c9f9f57a19640949a4c01720d7..3db802fb199683327c386861bf2e137f47023b29 100644
+--- a/PowerDevilGlobalSettings.kcfg
++++ b/PowerDevilGlobalSettings.kcfg
+@@ -16,6 +16,11 @@
+     <entry name="pausePlayersOnSuspend" type="Bool">
+       <default>true</default>
+     </entry>
++    <entry name="BrightnessStep" type="Int">
++      <default>5</default>
++      <min>1</min>
++      <max>20</max>
++    </entry>
+   </group>
+ 
+   <group name="BatteryManagement">
+diff --git a/daemon/controllers/screenbrightnesscontroller.cpp b/daemon/controllers/screenbrightnesscontroller.cpp
+index 0120c1643ea00649f8501071f2b50832d986be65..00e1afe820838303c6b4a0e504cee66e734a93ef 100644
+--- a/daemon/controllers/screenbrightnesscontroller.cpp
++++ b/daemon/controllers/screenbrightnesscontroller.cpp
+@@ -135,6 +135,7 @@ void ScreenBrightnessController::onDetectorDisplaysChanged()
+                     .edidData = display->edidData(),
+                 },
+         };
++        info.brightnessLogic.setStepPercent(m_stepPercent);
+         info.brightnessLogic.setValueRange(display->knownSafeMinBrightness(), display->maxBrightness());
+         info.brightnessLogic.setValue(display->brightness());
+         m_sortedDisplayIds.push_back(displayId);
+@@ -439,6 +440,14 @@ int ScreenBrightnessController::brightnessSteps(const QString &displayId) const
+     return 1;
+ }
+ 
++void ScreenBrightnessController::setStepPercent(int stepPercent)
++{
++    m_stepPercent = stepPercent;
++    for (auto &[displayId, info] : m_displaysById) {
++        info.brightnessLogic.setStepPercent(stepPercent);
++    }
++}
++
+ void ScreenBrightnessController::setDimmingRatio(const QString &dimmingId, double ratio)
+ {
+     const double boundedRatio = std::clamp(ratio, 0.0, 1.0);
+diff --git a/daemon/controllers/screenbrightnesscontroller.h b/daemon/controllers/screenbrightnesscontroller.h
+index defdf22b6869cc24339781bcf05085dba8fb36ce..0c698af506fa8a753acd7fecf13c7c44b4eb9e68 100644
+--- a/daemon/controllers/screenbrightnesscontroller.h
++++ b/daemon/controllers/screenbrightnesscontroller.h
+@@ -164,6 +164,12 @@ public:
+      */
+     void setDimmingRatio(const QString &dimmingId, double ratio);
+ 
++    /**
++     * Set the size of a regular brightness step for adjustBrightnessStep(), in percent.
++     * Applies to all current and future displays.
++     */
++    void setStepPercent(int stepPercent);
++
+     // legacy API without displayId parameter, kept for backward compatibility
+     QStringList legacyDisplayIds() const;
+     int knownSafeMinBrightness() const;
+@@ -232,4 +238,5 @@ private:
+         double ratio = 1.0;
+     };
+     std::unordered_map<QString, DimmingLimit> m_dimmingLimits;
++    int m_stepPercent = 5;
+ };
+diff --git a/daemon/powerdevilbrightnesslogic.cpp b/daemon/powerdevilbrightnesslogic.cpp
+index 5857939ebebca9427467f3a24ee9f9bb9a68f489..7ec9226392e6e16b14c3a46d0fb7a666435f7410 100644
+--- a/daemon/powerdevilbrightnesslogic.cpp
++++ b/daemon/powerdevilbrightnesslogic.cpp
+@@ -38,6 +38,13 @@ void BrightnessLogic::setValueRange(int valueMin, int valueMax)
+     }
+ }
+ 
++void BrightnessLogic::updateSteps()
++{
++    if (m_current.valueMax > 0) {
++        m_current.steps = calculateSteps(m_current.valueMax);
++    }
++}
++
+ int BrightnessLogic::adjusted(StepAdjustmentAction adjustment) const
+ {
+     switch (adjustment) {
+diff --git a/daemon/powerdevilbrightnesslogic.h b/daemon/powerdevilbrightnesslogic.h
+index ae959fdf9f5b5be4770fbe97f13f8653d774d42a..e69e5e3235d24db29c0393c55915933fb2a811e8 100644
+--- a/daemon/powerdevilbrightnesslogic.h
++++ b/daemon/powerdevilbrightnesslogic.h
+@@ -163,6 +163,11 @@ protected:
+      */
+     virtual int calculateSteps(int valueMax) const = 0;
+ 
++    /**
++     * Recalculate the number of brightness steps, e.g. after a change that affects calculateSteps().
++     */
++    void updateSteps();
++
+ private:
+     BrightnessInfo m_current;
+ };
+diff --git a/daemon/powerdevilcore.cpp b/daemon/powerdevilcore.cpp
+index 7cc2e17c0df86f0679523832a715f157d9cbb539..7a36640cbc0c46c60c773d14f5eec999dbe57ea0 100644
+--- a/daemon/powerdevilcore.cpp
++++ b/daemon/powerdevilcore.cpp
+@@ -290,6 +290,7 @@ void Core::refreshStatus()
+ void Core::reparseConfiguration()
+ {
+     m_globalSettings->load();
++    m_screenBrightnessController->setStepPercent(m_globalSettings->brightnessStep());
+ 
+     // Config reloaded
+     Q_EMIT configurationReloaded();
+diff --git a/daemon/powerdevilscreenbrightnesslogic.cpp b/daemon/powerdevilscreenbrightnesslogic.cpp
+index 18943a8fc937c35896030e7f99f625411bb40752..0a598e9fefddba96330d2761970af97bdb1b23db 100644
+--- a/daemon/powerdevilscreenbrightnesslogic.cpp
++++ b/daemon/powerdevilscreenbrightnesslogic.cpp
+@@ -8,19 +8,38 @@
+ #include "powerdevil_debug.h"
+ #include <QDebug>
+ 
++#include <algorithm>
++#include <cmath>
++
+ namespace PowerDevil
+ {
+ 
++void ScreenBrightnessLogic::setStepPercent(int stepPercent)
++{
++    stepPercent = std::clamp(stepPercent, 1, 100);
++    if (stepPercent != m_stepPercent) {
++        m_stepPercent = stepPercent;
++        updateSteps();
++    }
++}
++
+ int ScreenBrightnessLogic::calculateSteps(int maxValue) const
+ {
+-    // We assume that the preferred number of steps for screen brightness is 20, but we don't want more.
++    // The preferred number of steps for screen brightness follows the configured step size
++    // (20 for the default 5%), but we don't want more.
++    const int preferredSteps = std::round(100.0 / m_stepPercent);
+ 
+-    if (maxValue <= 20) {
++    if (maxValue <= preferredSteps) {
+         // Too few steps, return the number of actual steps.
+         // Those would be uniform, but not round in some cases.
+         return maxValue;
+     }
+ 
++    if (preferredSteps != 20) {
++        // The rest is tuned for 20 steps, use other step sizes as they are.
++        return preferredSteps;
++    }
++
+     if (maxValue >= 100 || maxValue % 20 == 0 || (maxValue >= 80 && maxValue % 4 == 0)) {
+         // In this case all 20 steps are perfect.
+         return 20;
+diff --git a/daemon/powerdevilscreenbrightnesslogic.h b/daemon/powerdevilscreenbrightnesslogic.h
+index f64c05c5135d0f7d551ad3eadf770bb8387674f3..5f0a5fdbd7e890b553c2e85abd5c1bba5c83fe40 100644
+--- a/daemon/powerdevilscreenbrightnesslogic.h
++++ b/daemon/powerdevilscreenbrightnesslogic.h
+@@ -12,7 +12,18 @@ namespace PowerDevil
+ {
+ class ScreenBrightnessLogic : public BrightnessLogic
+ {
++public:
++    /**
++     * Sets the preferred size of a regular brightness step, in percent.
++     *
++     * @param stepPercent Step size, from 1 to 100
++     */
++    void setStepPercent(int stepPercent);
++
+ protected:
+     int calculateSteps(int valueMax) const override;
++
++private:
++    int m_stepPercent = 5;
+ };
+ }
+diff --git a/kcm/ui/GlobalConfig.qml b/kcm/ui/GlobalConfig.qml
+index 6bb0912eaa6f5f53ca583bd0b5f04c7873023c60..709ac646b53a80a96e903d0f2e56cce28ef374bd 100644
+--- a/kcm/ui/GlobalConfig.qml
++++ b/kcm/ui/GlobalConfig.qml
+@@ -47,7 +47,8 @@ Kirigami.ScrollablePage {
+         batteryCriticalSpin.implicitWidth,
+         peripheralBatteryLowSpin.implicitWidth,
+         chargeStopThresholdSpin.implicitWidth,
+-        chargeStartThresholdSpin.implicitWidth
++        chargeStartThresholdSpin.implicitWidth,
++        brightnessStepSpin.implicitWidth
+     )
+ 
+     Kirigami.Form {
+@@ -443,6 +444,46 @@ Kirigami.ScrollablePage {
+         Kirigami.FormGroup {
+             title: batteryLevels.visible || chargeLimit.visible ? i18nc("@title:group Miscellaneous power management settings that didn't fit elsewhere", "Other Settings") : ""
+ 
++            Kirigami.FormEntry {
++                title: i18nc("@label:spinbox", "&Brightness change step:")
++                visible: kcm.supportedActions["BrightnessControl"] === true
++                clickEnabled: brightnessStepSpin.enabled
++                contentItem: RowLayout {
++                    Kirigami.FormData.buddyFor: brightnessStepSpin
++                    spacing: Kirigami.Units.smallSpacing
++
++                    QQC2.SpinBox {
++                        id: brightnessStepSpin
++                        Accessible.name: i18nc("@accessible:name:spinbox", "Brightness change step")
++                        Accessible.description: brightnessStepContextualHelp.toolTipText
++                        Layout.preferredWidth: root.maxImplicitWidthOfSpinBoxes
++                        from: 1
++                        to: 20
++
++                        KCM.SettingStateBinding {
++                            configObject: root.globalSettings
++                            settingName: "BrightnessStep"
++                        }
++                        value: root.globalSettings.brightnessStep
++                        onValueModified: {
++                            root.globalSettings.brightnessStep = value;
++                            // In Qt 6.6, SpinBox breaks the value binding on keyboard input. Restore it again.
++                            value = Qt.binding(() => root.globalSettings.brightnessStep);
++                        }
++
++                        editable: true
++                        validator: percentageValidator
++                        textFromValue: root.formatPercent
++                        valueFromText: root.extractPercent
++                    }
++
++                    Kirigami.ContextualHelpButton {
++                        id: brightnessStepContextualHelp
++                        toolTipText: i18nc("@info:whatsthis", "Screen brightness changes by this amount when pressing brightness keys or scrolling over the Brightness and Color widget.")
++                    }
++                }
++            }
++
+             Kirigami.FormEntry {
+                 title: i18nc("@label:checkbox", "&Media playback:")
+                 clickEnabled: contentItem.enabled
+

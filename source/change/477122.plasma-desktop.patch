@@ -1,0 +1,217 @@
+From 9c4ca7f026ccd98fb1d8600ed2374013705c557f Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Thu, 24 Dec 2026 17:30:17 +0000
+Subject: [PATCH] desktoppackage: draw screens to scale where they really are
+
+Manage Panels and Desktops showed all screens as same-size cards in one
+flowing list, unrelated to their real arrangement. Connected screens are
+now drawn to scale at their positions, with disconnected ones below.
+
+BUG: 477122
+---
+diff --git a/desktoppackage/contents/configuration/ShellContainmentConfiguration.qml b/desktoppackage/contents/configuration/ShellContainmentConfiguration.qml
+index 6b468a93f539eb8149a09f2036250b912c7579d1..1aedc06c59f8b10c65737513cecb78a0807edbe8 100644
+--- a/desktoppackage/contents/configuration/ShellContainmentConfiguration.qml
++++ b/desktoppackage/contents/configuration/ShellContainmentConfiguration.qml
+@@ -58,6 +58,18 @@ Kirigami.AbstractApplicationWindow {
+         }
+     }
+ 
++    // Finds the screen under a point of item, among both connected and disconnected screens
++    function delegateAt(item: Item, x: real, y: real): Item {
++        for (const container of [screenLayout, disconnectedLayout]) {
++            const pos = item.mapToItem(container, x, y);
++            const child = container.childAt(pos.x, pos.y);
++            if (child) {
++                return child;
++            }
++        }
++        return null;
++    }
++
+     Kirigami.ScrollablePage {
+         id: mainPage
+         anchors.fill: parent
+@@ -67,17 +79,75 @@ Kirigami.AbstractApplicationWindow {
+         rightPadding: 0
+         bottomPadding: 0
+ 
+-        Flow {
+-            id: mainGrid
++        ColumnLayout {
+             width: mainPage.flickable.width
+             spacing: 0
+ 
+-            Repeater {
+-                id: repeater
+-                model: ShellContainmentModel
++            // Connected screens, drawn to scale where they really are
++            Item {
++                id: screenLayout
++                property rect bounds
+ 
+-                delegate: Delegate {
+-                    viewPort: mainPage
++                function updateBounds(): void {
++                    let left = Infinity;
++                    let top = Infinity;
++                    let right = -Infinity;
++                    let bottom = -Infinity;
++                    for (let i = 0; i < repeater.count; ++i) {
++                        const item = repeater.itemAt(i);
++                        if (item && item.isConnected) {
++                            const geometry = item.screenGeometry;
++                            left = Math.min(left, geometry.x);
++                            top = Math.min(top, geometry.y);
++                            right = Math.max(right, geometry.x + geometry.width);
++                            bottom = Math.max(bottom, geometry.y + geometry.height);
++                        }
++                    }
++                    bounds = left < right ? Qt.rect(left, top, right - left, bottom - top) : Qt.rect(0, 0, 0, 0);
++                }
++
++                readonly property real scale: Math.max(Kirigami.Units.gridUnit / 160,
++                    Math.min(Kirigami.Units.gridUnit / 64, mainPage.flickable.width / bounds.width, (mainPage.flickable.height - separator.height - disconnectedLayout.height) / bounds.height))
++
++                Layout.alignment: Qt.AlignHCenter
++                implicitWidth: bounds.width * scale
++                implicitHeight: bounds.height * scale
++
++                Repeater {
++                    id: repeater
++                    model: ShellContainmentModel
++                    onItemAdded: screenLayout.updateBounds()
++                    onItemRemoved: screenLayout.updateBounds()
++
++                    delegate: Delegate {
++                        visible: isConnected
++                        x: (screenGeometry.x - screenLayout.bounds.x) * screenLayout.scale
++                        y: (screenGeometry.y - screenLayout.bounds.y) * screenLayout.scale
++                        width: screenGeometry.width * screenLayout.scale
++                        height: screenGeometry.height * screenLayout.scale
++                    }
++                }
++            }
++
++            Kirigami.Separator {
++                id: separator
++                Layout.fillWidth: true
++                visible: disconnectedLayout.implicitHeight > 0
++            }
++
++            // Disconnected screens that still have desktops or panels
++            Flow {
++                id: disconnectedLayout
++                Layout.fillWidth: true
++
++                Repeater {
++                    model: ShellContainmentModel
++
++                    delegate: Delegate {
++                        visible: !isConnected
++                        width: Kirigami.Units.gridUnit * 12
++                        height: width / 1.6
++                    }
+                 }
+             }
+         }
+diff --git a/desktoppackage/contents/configuration/shellcontainmentconfiguration/Delegate.qml b/desktoppackage/contents/configuration/shellcontainmentconfiguration/Delegate.qml
+index 9da4bf0b407b0a6d2ff648c0a3692d86638fe290..19a09ce51aefaff93059dec5cea2c6804dd7e843 100644
+--- a/desktoppackage/contents/configuration/shellcontainmentconfiguration/Delegate.qml
++++ b/desktoppackage/contents/configuration/shellcontainmentconfiguration/Delegate.qml
+@@ -7,29 +7,22 @@
+ 
+ import QtQuick
+ import QtQuick.Controls as QQC2
+-import QtQuick.Layouts
+ import QtQuick.Window
+ 
+ import org.kde.kirigami as Kirigami
+ 
+ QQC2.Control {
+     id: delegate
+-    property Item viewPort
+     readonly property string screenName: model.screenName
+     readonly property int screenId: model.screenId
++    readonly property bool isConnected: model.isEnabled
++    readonly property rect screenGeometry: model.screenGeometry
+     property bool containsDrag
+-    property alias contentsLayout: contentsLayout
+-
+-    width: Math.min(Kirigami.Units.gridUnit * 25, Math.floor(viewPort.width / Math.min(repeater.count, Math.floor(viewPort.width / (Kirigami.Units.gridUnit * 12)))))
+-
+-    contentItem: ColumnLayout {
+-        id: contentsLayout
+-        width: Math.min(parent.width, Kirigami.Units.gridUnit * 15)
+ 
++    contentItem: Item {
+         Rectangle {
+             id: screenRect
+-            Layout.fillWidth: true
+-            Layout.preferredHeight: width / 1.6
++            anchors.fill: parent
+             color: Kirigami.Theme.backgroundColor
+             border.color: Kirigami.Theme.textColor
+             Rectangle {
+@@ -77,6 +70,7 @@ QQC2.Control {
+                         onActiveChanged: {
+                             if (active) {
+                                 delegate.z = 1;
++                                delegate.parent.z = 1;
+                             } else {
+                                 if (targetDelegate) {
+                                     resetAnim.restart();
+@@ -96,8 +90,7 @@ QQC2.Control {
+                                 }
+                                 return;
+                             }
+-                            let pos = contRect.mapToItem(delegate.parent, dragHandler.centroid.position.x, dragHandler.centroid.position.y);
+-                            let otherDelegate = delegate.parent.childAt(pos.x, pos.y);
++                            let otherDelegate = root.delegateAt(contRect, dragHandler.centroid.position.x, dragHandler.centroid.position.y);
+                             if (targetDelegate && targetDelegate !== otherDelegate) {
+                                 targetDelegate.containsDrag = false;
+                             }
+@@ -114,7 +107,7 @@ QQC2.Control {
+                     SequentialAnimation {
+                         id: resetAnim
+                         property var targetDelegatePos: dragHandler.targetDelegate
+-                                ? dragHandler.targetDelegate.contentsLayout.mapToItem(delegate.contentsLayout, 0, 0)
++                                ? dragHandler.targetDelegate.contentItem.mapToItem(delegate.contentItem, 0, 0)
+                                 : Qt.point(0, 0)
+                         ParallelAnimation {
+                             XAnimator {
+@@ -137,6 +130,11 @@ QQC2.Control {
+                             property: "z"
+                             value: 0
+                         }
++                        PropertyAction {
++                            target: delegate.parent
++                            property: "z"
++                            value: 0
++                        }
+                     }
+ 
+                     Image {
+@@ -272,13 +270,20 @@ QQC2.Control {
+             }
+         }
+         QQC2.Label {
+-            Layout.fillWidth: true
++            anchors.centerIn: parent
++            width: Math.min(implicitWidth, parent.width - Kirigami.Units.largeSpacing * 2)
++            z: 2
++            padding: Kirigami.Units.smallSpacing
+             horizontalAlignment: Text.AlignHCenter
+             wrapMode: Text.WordWrap
+             text: model.isPrimary
+                 ? i18ndc("plasma_shell_org.kde.plasma.desktop", "@info % is screen name", "%1 (primary)", model.screenName)
+                 : model.screenName
+             textFormat: Text.PlainText
++            background: Rectangle {
++                color: Kirigami.Theme.backgroundColor
++                radius: Kirigami.Units.cornerRadius
++            }
+         }
+     }
+ }
+

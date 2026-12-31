@@ -1,0 +1,4649 @@
+From 2f2674cc0772452dff8a2eb722f673a7bab0e544 Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Tue, 22 Dec 2026 22:04:24 +0000
+Subject: [PATCH] plugins/focusveil: Add an effect that blurs what is around windows, menus and tooltips
+
+
+---
+diff --git a/autotests/effect/CMakeLists.txt b/autotests/effect/CMakeLists.txt
+index b691f3fa1e3fcae276539b22bc25da6760e9b788..d6025dd128540f1ccb0502cb1e1ea0043daa35e4 100644
+--- a/autotests/effect/CMakeLists.txt
++++ b/autotests/effect/CMakeLists.txt
+@@ -20,6 +20,12 @@ target_include_directories(kawasetest PRIVATE ${PROJECT_SOURCE_DIR}/src/plugins/
+ target_link_libraries(kawasetest Qt::Test)
+ ecm_mark_as_test(kawasetest)
+ 
++add_executable(veilfadetest veilfadetest.cpp)
++add_test(NAME kwineffects-veilfadetest COMMAND veilfadetest)
++target_include_directories(veilfadetest PRIVATE ${PROJECT_SOURCE_DIR}/src/plugins/focusveil)
++target_link_libraries(veilfadetest Qt::Test kwin)
++ecm_mark_as_test(veilfadetest)
++
+ add_executable(kwinglplatformtest kwinglplatformtest.cpp ../../src/opengl/glplatform.cpp ../../src/utils/version.cpp)
+ add_test(NAME kwineffects-kwinglplatformtest COMMAND kwinglplatformtest)
+ target_link_libraries(kwinglplatformtest Qt::Test Qt::Gui KF6::ConfigCore)
+diff --git a/autotests/effect/veilfadetest.cpp b/autotests/effect/veilfadetest.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..26f0b52a7875cdacaeea7e3df56a8b4c3797f002
+--- /dev/null
++++ b/autotests/effect/veilfadetest.cpp
+@@ -0,0 +1,214 @@
++/*
++    SPDX-FileCopyrightText: 2026 Niccolò Venerandi <niccolo@venerandi.com>
++
++    SPDX-License-Identifier: GPL-2.0-or-later
++*/
++
++#include "veilfade.h"
++
++#include <QTest>
++
++using namespace std::chrono_literals;
++using namespace KWin;
++
++class VeilFadeTest : public QObject
++{
++    Q_OBJECT
++
++private Q_SLOTS:
++    void init();
++    void testClock();
++    void testFollowsOpacity();
++    void testConstantOpacity();
++    void testAnimatedLater();
++    void testWindowGoneTooEarly();
++    void testFollowsCrossFade();
++    void testTwoWindows();
++    void testStrength();
++
++private:
++    static constexpr std::chrono::milliseconds s_duration = 150ms;
++
++    void start(qreal target);
++    /**
++     * Paints one frame, in which the window has the given state, unless it's gone. Returns the progress.
++     */
++    qreal frame(const std::optional<PaintedWindow> &window = PaintedWindow{});
++    /**
++     * Paints frames for the given time, and returns the progress in each of them.
++     */
++    QList<qreal> run(std::chrono::nanoseconds duration, const std::optional<PaintedWindow> &window = PaintedWindow{});
++
++    VeilFade m_fade;
++    qreal m_target = 1;
++    std::chrono::nanoseconds m_timestamp = 1s;
++    std::optional<PaintedWindow> m_before;
++};
++
++void VeilFadeTest::init()
++{
++    m_fade = VeilFade();
++}
++
++void VeilFadeTest::start(qreal target)
++{
++    m_target = target;
++    m_before.reset();
++    m_fade.start(s_duration);
++}
++
++qreal VeilFadeTest::frame(const std::optional<PaintedWindow> &window)
++{
++    if (!window) {
++        m_fade.stopFollowing(this);
++    } else if (m_before) {
++        m_fade.follow(this, m_target, *m_before, *window);
++    }
++    m_fade.advance(m_timestamp);
++    m_before = window;
++    m_timestamp += 5ms;
++    return m_fade.progress();
++}
++
++QList<qreal> VeilFadeTest::run(std::chrono::nanoseconds duration, const std::optional<PaintedWindow> &window)
++{
++    QList<qreal> ret;
++    for (const auto end = m_timestamp + duration; m_timestamp <= end;) {
++        ret.append(frame(window));
++    }
++    return ret;
++}
++
++void VeilFadeTest::testClock()
++{
++    // This test verifies that the veils take their own time if nothing animates a window.
++    QVERIFY(m_fade.done());
++    for (const auto &window : {std::make_optional(PaintedWindow{}), std::optional<PaintedWindow>()}) {
++        start(window ? 1 : 0);
++        QVERIFY(!m_fade.done());
++        const auto progress = run(s_duration, window);
++        QCOMPARE(progress.first(), 0);
++        QCOMPARE_GT(progress[progress.size() / 2], 0.4);
++        QCOMPARE_LT(progress[progress.size() - 2], 1);
++        QCOMPARE(progress.last(), 1);
++        QVERIFY(std::ranges::is_sorted(progress));
++        QVERIFY(m_fade.done());
++    }
++}
++
++void VeilFadeTest::testFollowsOpacity()
++{
++    start(1);
++    for (qreal opacity : {0.0, 0.1, 0.4, 0.8, 1.0}) {
++        QCOMPARE(frame(PaintedWindow{.opacity = opacity}), opacity);
++    }
++    QVERIFY(m_fade.done());
++
++    // If the window becomes translucent later on, that doesn't change anything.
++    QCOMPARE(frame(PaintedWindow{.opacity = 0.8}), 1);
++
++    start(0);
++    for (qreal opacity : {1.0, 0.9, 0.5, 0.1, 0.0}) {
++        QCOMPARE(frame(PaintedWindow{.opacity = opacity}), 1 - opacity);
++    }
++    QVERIFY(m_fade.done());
++}
++
++void VeilFadeTest::testConstantOpacity()
++{
++    // This test verifies that it gets to the end if the window is translucent, but not animated, or only up to
++    // that point.
++    start(1);
++    QCOMPARE(run(s_duration, PaintedWindow{.opacity = 0.8}).last(), 1);
++
++    start(1);
++    for (qreal opacity : {0.0, 0.4, 0.8}) {
++        QCOMPARE(frame(PaintedWindow{.opacity = opacity}), opacity);
++    }
++    const auto progress = run(s_duration, PaintedWindow{.opacity = 0.8});
++    QCOMPARE(progress.first(), 0.8);
++    QCOMPARE(progress.last(), 1);
++    QVERIFY(std::ranges::is_sorted(progress));
++}
++
++void VeilFadeTest::testAnimatedLater()
++{
++    // This test verifies that it starts on its own if nothing animates the window yet, and that it goes on from
++    // there as soon as something does.
++    start(1);
++    const qreal progress = run(70ms, PaintedWindow{.opacity = 0.2}).last();
++    QCOMPARE_GT(progress, 0);
++    QCOMPARE_LT(progress, 1);
++    QCOMPARE(frame(PaintedWindow{.opacity = 0.6}), std::lerp(progress, 1, 0.5));
++    QCOMPARE(frame(PaintedWindow{.opacity = 1}), 1);
++}
++
++void VeilFadeTest::testWindowGoneTooEarly()
++{
++    // This test verifies that there is no jump if the window is gone before it's transparent, and that the rest
++    // only takes the time that is left.
++    start(0);
++    for (qreal opacity : {1.0, 0.8, 0.6}) {
++        frame(PaintedWindow{.opacity = opacity});
++    }
++    const auto progress = run(s_duration * 6 / 10, std::nullopt);
++    QCOMPARE(progress.first(), 0.4);
++    QCOMPARE_LT(progress[progress.size() - 2], 1);
++    QCOMPARE(progress.last(), 1);
++    QVERIFY(std::ranges::is_sorted(progress));
++}
++
++void VeilFadeTest::testFollowsCrossFade()
++{
++    // The maximize effect fades from the previous contents of the window to the current ones.
++    start(1);
++    for (qreal progress : {0.0, 0.3, 0.7, 0.95}) {
++        QCOMPARE(frame(PaintedWindow{.crossFadeProgress = progress}), progress);
++    }
++    QCOMPARE(frame(PaintedWindow{}), 1);
++
++    start(0);
++    for (qreal progress : {0.0, 0.3, 0.7, 1.0}) {
++        QCOMPARE(frame(PaintedWindow{.crossFadeProgress = progress}), progress);
++    }
++}
++
++void VeilFadeTest::testTwoWindows()
++{
++    // This test verifies that it only follows one window at a time.
++    const int opened = 0;
++    const int closed = 0;
++    m_fade.start(s_duration);
++    m_fade.follow(&opened, 1, {.opacity = 0}, {.opacity = 0.2});
++    m_fade.follow(&closed, 0, {.opacity = 1}, {.opacity = 0.5});
++    QCOMPARE(m_fade.progress(), 0.2);
++
++    // but the other one is still there when the first one is gone
++    m_fade.stopFollowing(&opened);
++    m_fade.follow(&closed, 0, {.opacity = 0.5}, {.opacity = 0.25});
++    QCOMPARE(m_fade.progress(), 0.6);
++    m_fade.stopFollowing(&opened);
++    m_fade.follow(&closed, 0, {.opacity = 0.25}, {.opacity = 0});
++    QVERIFY(m_fade.done());
++}
++
++void VeilFadeTest::testStrength()
++{
++    const VeilStrength in{.from = 0.2, .to = 1};
++    const VeilStrength out{.from = 1, .to = 0};
++    QCOMPARE(in.at(0), 0.2);
++    QCOMPARE(in.at(1), 1);
++    QCOMPARE(out.at(0), 1);
++    QCOMPARE(out.at(1), 0);
++    QCOMPARE((VeilStrength{.from = 1, .to = 1}.at(0.3)), 1);
++
++    // There's always something of an old and a new veil
++    const VeilStrength next{.from = 0, .to = 1};
++    for (qreal progress = 0; progress <= 1; progress += 0.05) {
++        QCOMPARE_LT((1 - out.at(progress)) * (1 - next.at(progress)), 0.07);
++    }
++}
++
++QTEST_GUILESS_MAIN(VeilFadeTest)
++
++#include "veilfadetest.moc"
+diff --git a/autotests/integration/effects/CMakeLists.txt b/autotests/integration/effects/CMakeLists.txt
+index 3d9bb8db5605dfbeebb22c8e8e35b9e4f663a648..c9948b7643aaf0b0b3f123ab850c6ad82d6fe7f4 100644
+--- a/autotests/integration/effects/CMakeLists.txt
++++ b/autotests/integration/effects/CMakeLists.txt
+@@ -5,6 +5,9 @@ integrationTest(NAME testPopupOpenCloseAnimation SRCS popup_open_close_animation
+ integrationTest(NAME testDesktopSwitchingAnimation SRCS desktop_switching_animation_test.cpp BUILTIN_EFFECTS)
+ integrationTest(NAME testMinimizeAnimation SRCS minimize_animation_test.cpp BUILTIN_EFFECTS)
+ integrationTest(NAME testMaximizeAnimation SRCS maximize_animation_test.cpp BUILTIN_EFFECTS)
++integrationTest(NAME testBackgroundEffects SRCS background_effects_test.cpp BUILTIN_EFFECTS)
++integrationTest(NAME testVeilSource SRCS veilsource_test.cpp ${PROJECT_SOURCE_DIR}/src/plugins/focusveil/veilsource.cpp)
++target_include_directories(testVeilSource PRIVATE ${PROJECT_SOURCE_DIR}/src/plugins/focusveil)
+ 
+ if(KWIN_BUILD_X11)
+     integrationTest(NAME testTranslucency SRCS translucency_test.cpp LIBS XCB::ICCCM BUILTIN_EFFECTS)
+diff --git a/autotests/integration/effects/background_effects_test.cpp b/autotests/integration/effects/background_effects_test.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..3733a12d36536ef76b07cd56262b439bf7df50f1
+--- /dev/null
++++ b/autotests/integration/effects/background_effects_test.cpp
+@@ -0,0 +1,1860 @@
++/*
++    SPDX-FileCopyrightText: 2026 Niccolò Venerandi <niccolo@venerandi.com>
++
++    SPDX-License-Identifier: GPL-2.0-or-later
++*/
++
++#include "kwin_wayland_test.h"
++
++#include "backends/virtual/virtual_layer.h"
++#include "core/outputbackend.h"
++#include "core/outputlayer.h"
++#include "effect/effecthandler.h"
++#include "effect/effectloader.h"
++#include "options.h"
++#include "scene/item.h"
++#include "scene/windowitem.h"
++#include "scene/workspacescene.h"
++#include "wayland-client/viewporter.h"
++#include "wayland_server.h"
++#include "window.h"
++#include "workspace.h"
++
++#include <KConfigGroup>
++#include <KWayland/Client/compositor.h>
++#include <KWayland/Client/region.h>
++#include <KWayland/Client/shm_pool.h>
++#include <KWayland/Client/surface.h>
++#include <KWindowEffects>
++
++#include <QPainter>
++#include <QPointer>
++#include <QRasterWindow>
++#include <QSignalSpy>
++
++#include <numbers>
++
++namespace KWin
++{
++
++/**
++ * This test verifies that the effects that read what's below a window only paint what has changed,
++ * and that the result is the same as if everything was painted.
++ */
++class BackgroundEffectsTest : public QObject
++{
++    Q_OBJECT
++
++private Q_SLOTS:
++    void initTestCase();
++    void init();
++    void cleanup();
++
++    void testPartialRepaint_data();
++    void testPartialRepaint();
++    void testStatic_data();
++    void testStatic();
++    void testVeilLooksRight();
++    void testVeilFadesOut_data();
++    void testVeilFadesOut();
++    void testVeilMovesToOtherWindow_data();
++    void testVeilMovesToOtherWindow();
++    void testVeilFollowsAnimation_data();
++    void testVeilFollowsAnimation();
++    void testVeilFollowsOpacity();
++    void testVeilFadesEvenly_data();
++    void testVeilFadesEvenly();
++    void testDialogReplacesDialog_data();
++    void testDialogReplacesDialog();
++    void testVeilLeavesFocusedWindow_data();
++    void testVeilLeavesFocusedWindow();
++    void testOriginPicture_data();
++    void testOriginPicture();
++    void testOldOriginPicture_data();
++    void testOldOriginPicture();
++    void testOriginWithoutPicture_data();
++    void testOriginWithoutPicture();
++    void testBackgroundFilter();
++    void testSurfaceShape_data();
++    void testSurfaceShape();
++
++private:
++    void configure(const QString &effect, const QVariantMap &config, qreal scale);
++    QImage screenshot() const;
++    QImage fullRepaint() const;
++    bool waitForIdle() const;
++    std::unique_ptr<Test::XdgToplevelWindow> showWindow(const QImage &image, const QPointF &position) const;
++    int sharpnessNextToWindow() const;
++    static double sharpness(const QImage &image);
++
++    struct OriginScene
++    {
++        /// What is painted onto the window, and what the compositor is told about it.
++        QImage item;
++        QImage picture;
++        qreal scale = 1;
++        qreal opacity = 1;
++        bool translucent = false;
++        /// Whether there's a blurred background behind the window.
++        bool frosted = false;
++        bool covered = false;
++        /// How far the veil has faded in.
++        qreal strength = 1;
++        /// Whether the colors of the window aren't those of the screen.
++        bool wideGamut = false;
++        /// Whether there's nothing but black behind the item, and no veil.
++        bool onBlack = false;
++    };
++    QImage originScreenshot(const OriginScene &scene) const;
++};
++
++class ImageDescription : public QtWayland::wp_image_description_v1
++{
++public:
++    using QtWayland::wp_image_description_v1::wp_image_description_v1;
++    ~ImageDescription() override
++    {
++        destroy();
++    }
++
++    bool isReady = false;
++
++protected:
++    void wp_image_description_v1_ready2(uint32_t identityHigh, uint32_t identityLow) override
++    {
++        isReady = true;
++    }
++};
++
++class BlurredWindow : public QRasterWindow
++{
++public:
++    explicit BlurredWindow(const Rect &geometry, const std::optional<KWindowEffects::BackgroundFilter> &filter)
++    {
++        QSurfaceFormat format;
++        format.setAlphaBufferSize(8);
++        setFormat(format);
++        setFlags(Qt::FramelessWindowHint);
++        setGeometry(geometry);
++        KWindowEffects::setBackgroundFilter(this, filter);
++        // the upper half
++        KWindowEffects::enableBlurBehind(this, true, QRegion(0, 0, geometry.width(), geometry.height() / 2));
++    }
++
++protected:
++    void paintEvent(QPaintEvent *event) override
++    {
++        QPainter painter(this);
++        painter.setCompositionMode(QPainter::CompositionMode_Source);
++        painter.fillRect(0, 0, width(), height(), QColor(255, 255, 255, 30));
++    }
++};
++
++/**
++ * Paints a window somewhere else, like the effects that animate it.
++ */
++class TransformEffect : public Effect
++{
++public:
++    explicit TransformEffect(Window *window, const QPointF &translation, qreal scale)
++        : m_window(window->effectWindow())
++        , m_translation(translation)
++        , m_scale(scale)
++    {
++    }
++
++    void prePaintWindow(RenderView *view, EffectWindow *w, WindowPrePaintData &data) override
++    {
++        if (w == m_window) {
++            data.setTransformed();
++        }
++        effects->prePaintWindow(view, w, data);
++    }
++
++    bool paintWindow(const RenderTarget &renderTarget, const RenderViewport &viewport, EffectWindow *w, int mask, const Region &deviceRegion, WindowPaintData &data) override
++    {
++        if (w == m_window) {
++            data += m_translation;
++            data *= m_scale;
++        }
++        return effects->paintWindow(renderTarget, viewport, w, mask, deviceRegion, data);
++    }
++
++    int requestedEffectChainPosition() const override
++    {
++        return 60;
++    }
++
++private:
++    EffectWindow *const m_window;
++    const QPointF m_translation;
++    const qreal m_scale;
++};
++
++/**
++ * Changes the opacity of a window a bit in each frame, by default much slower than a veil fades on its own.
++ */
++class SlowFadeEffect : public Effect
++{
++public:
++    static constexpr qreal s_step = 0.02;
++
++    explicit SlowFadeEffect(Window *window, qreal step = s_step)
++        : m_window(window->effectWindow())
++        , m_windowItem(m_window->windowItem())
++        , m_step(step)
++    {
++        connect(effects, &EffectsHandler::windowClosed, this, [this](EffectWindow *w) {
++            if (w == m_window) {
++                m_deletedRef = EffectWindowDeletedRef(w);
++                m_step = -std::abs(m_step);
++            }
++        });
++    }
++
++    /**
++     * Doesn't let the window appear, it's only animated when it's closed.
++     */
++    void setOpaque()
++    {
++        m_opacity = 1;
++    }
++
++    qreal opacity() const
++    {
++        return m_opacity;
++    }
++
++    bool isDone() const
++    {
++        return m_step > 0 ? m_opacity >= 1 : m_opacity <= 0;
++    }
++
++    void prePaintScreen(ScreenPrePaintData &data) override
++    {
++        m_opacity = std::clamp(m_opacity + m_step, 0.0, 1.0);
++        effects->prePaintScreen(data);
++    }
++
++    void prePaintWindow(RenderView *view, EffectWindow *w, WindowPrePaintData &data) override
++    {
++        if (w == m_window) {
++            data.setTranslucent();
++        }
++        effects->prePaintWindow(view, w, data);
++    }
++
++    bool paintWindow(const RenderTarget &renderTarget, const RenderViewport &viewport, EffectWindow *w, int mask, const Region &deviceRegion, WindowPaintData &data) override
++    {
++        if (w == m_window) {
++            data.multiplyOpacity(m_opacity);
++        }
++        return effects->paintWindow(renderTarget, viewport, w, mask, deviceRegion, data);
++    }
++
++    void postPaintScreen() override
++    {
++        if (m_window) {
++            m_window->addRepaintFull();
++        }
++        if (m_step < 0 && isDone()) {
++            m_window = nullptr;
++            m_windowItem = ItemEffect();
++            m_deletedRef = EffectWindowDeletedRef();
++        }
++        effects->postPaintScreen();
++    }
++
++    int requestedEffectChainPosition() const override
++    {
++        return 60;
++    }
++
++private:
++    EffectWindow *m_window;
++    ItemEffect m_windowItem;
++    EffectWindowDeletedRef m_deletedRef;
++    qreal m_opacity = 0;
++    qreal m_step;
++};
++
++/**
++ * Fills the image with strokes that are as thin and as close to each other as the ones of small text.
++ */
++static QImage textPattern(const QSize &size)
++{
++    QImage ret(size, QImage::Format_RGB32);
++    ret.fill(Qt::white);
++    QPainter painter(&ret);
++    painter.setRenderHint(QPainter::Antialiasing);
++    painter.setPen(QPen(QColor(30, 30, 30), 1.2));
++    for (int y = 4; y < size.height(); y += 18) {
++        for (int x = 4, i = 0; x < size.width(); x += 7 + (i % 6 ? 0 : 5), i++) {
++            painter.drawEllipse(QRectF(x, y + 3, 5, 6));
++            if (i % 3) {
++                painter.drawLine(QPointF(x, y), QPointF(x, y + 9));
++            }
++        }
++    }
++    return ret;
++}
++
++static QImage pattern(const QSize &size, const QColor &color)
++{
++    QImage ret(size, QImage::Format_RGB32);
++    ret.fill(Qt::white);
++    QPainter painter(&ret);
++    for (int y = 0; y < size.height(); y += 12) {
++        for (int x = (y / 12) % 3 * 5; x < size.width(); x += 17) {
++            painter.fillRect(x, y, 3 + (x + y) % 11, 7, (x * y) % 5 ? color : Qt::black);
++        }
++    }
++    return ret;
++}
++
++static int maximumDifference(const QImage &a, const QImage &b)
++{
++    if (a.size() != b.size()) {
++        return 255;
++    }
++    int ret = 0;
++    for (int y = 0; y < a.height(); y++) {
++        const auto lineA = reinterpret_cast<const QRgb *>(a.constScanLine(y));
++        const auto lineB = reinterpret_cast<const QRgb *>(b.constScanLine(y));
++        for (int x = 0; x < a.width(); x++) {
++            ret = std::max({ret, std::abs(qRed(lineA[x]) - qRed(lineB[x])), std::abs(qGreen(lineA[x]) - qGreen(lineB[x])), std::abs(qBlue(lineA[x]) - qBlue(lineB[x]))});
++        }
++    }
++    return ret;
++}
++
++void BackgroundEffectsTest::initTestCase()
++{
++    qRegisterMetaType<KWin::Window *>();
++    QVERIFY(waylandServer()->init(qAppName()));
++
++    // disable all effects - we don't want to have it interact with the rendering
++    auto config = KSharedConfig::openConfig(QString(), KConfig::SimpleConfig);
++    KConfigGroup plugins(config, QStringLiteral("Plugins"));
++    const auto builtinNames = EffectLoader().listOfKnownEffects();
++    for (const QString &name : builtinNames) {
++        plugins.writeEntry(name + QStringLiteral("Enabled"), false);
++    }
++    config->sync();
++    kwinApp()->setConfig(config);
++
++    kwinApp()->start();
++    Cursors::self()->hideCursor();
++}
++
++void BackgroundEffectsTest::init()
++{
++    QVERIFY(Test::setupWaylandConnection(Test::AdditionalWaylandInterface::PresentationTime
++                                         | Test::AdditionalWaylandInterface::BackgroundEffectV1
++                                         | Test::AdditionalWaylandInterface::ColorManagement
++                                         | Test::AdditionalWaylandInterface::SurfaceEffectsV1
++                                         | Test::AdditionalWaylandInterface::XdgDialogV1));
++}
++
++void BackgroundEffectsTest::cleanup()
++{
++    effects->unloadAllEffects();
++    Test::destroyWaylandConnection();
++}
++
++void BackgroundEffectsTest::configure(const QString &effect, const QVariantMap &config, qreal scale)
++{
++    Test::setOutputConfig({Test::OutputInfo{
++        .scale = scale,
++        .modes = {{QSize(1000, 700), 60'000ul, OutputModeline::Flag::Preferred}},
++    }});
++    KConfigGroup group = kwinApp()->config()->group(QStringLiteral("Effect-") + effect);
++    group.deleteGroup();
++    for (const auto &[key, value] : config.asKeyValueRange()) {
++        group.writeEntry(key, value);
++    }
++    group.sync();
++    QVERIFY(effects->isEffectLoaded(effect) || effects->loadEffect(effect));
++    effects->reconfigureEffect(effect);
++}
++
++QImage BackgroundEffectsTest::screenshot() const
++{
++    const auto layer = static_cast<VirtualLayer *>(workspace()->outputs().front()->backendOutput()->compatibleOutputLayers().front());
++    return layer->download().convertToFormat(QImage::Format_RGB32);
++}
++
++bool BackgroundEffectsTest::waitForIdle() const
++{
++    QSignalSpy frameRenderedSpy(kwinApp()->scene(), &WorkspaceScene::frameRendered);
++    for (int i = 0; i < 20; i++) {
++        if (!frameRenderedSpy.wait(200)) {
++            return true;
++        }
++    }
++    return false;
++}
++
++QImage BackgroundEffectsTest::fullRepaint() const
++{
++    kwinApp()->scene()->addRepaintFull();
++    waitForIdle();
++    return screenshot();
++}
++
++std::unique_ptr<Test::XdgToplevelWindow> BackgroundEffectsTest::showWindow(const QImage &image, const QPointF &position) const
++{
++    auto ret = std::make_unique<Test::XdgToplevelWindow>();
++    if (!ret->show(image)) {
++        return nullptr;
++    }
++    ret->m_window->move(position);
++    return ret;
++}
++
++/**
++ * Returns how sharp it is on the left side of a window at 400, 250 with a size of 200x200.
++ */
++int BackgroundEffectsTest::sharpnessNextToWindow() const
++{
++    const QImage image = screenshot().copy(QRect(340, 250, 60, 200));
++    int ret = 0;
++    for (int y = 0; y < image.height(); y++) {
++        for (int x = 1; x < image.width(); x++) {
++            const int step = qGreen(image.pixel(x, y)) - qGreen(image.pixel(x - 1, y));
++            ret += step * step;
++        }
++    }
++    return ret;
++}
++
++/**
++ * The largest change of a veil from one frame to the next, as a part of all of it. The steepest part
++ * of the fade is the slope of its InOutSine (pi / 2) times the one of the strength (2, see VeilStrength),
++ * and the 150 ms of the fade are 9 frames at 60 Hz. Anything above it is a jump.
++ */
++static constexpr double s_largestStep = std::numbers::pi / 9;
++
++static const SurfaceVeil s_veil{
++    .reach = 200,
++    .blurRadius = 2,
++    .saturation = 0.88,
++};
++
++static void addEffects()
++{
++    QTest::addColumn<QString>("effect");
++    QTest::addColumn<std::optional<KWindowEffects::BackgroundFilter>>("filter");
++    QTest::addColumn<qreal>("scale");
++
++    const KWindowEffects::BackgroundFilter filter{
++        .blurRadius = 27,
++        .saturation = 1.5,
++        .contrast = 1.28,
++        .brightness = 1,
++    };
++    for (const qreal scale : {1.0, 1.25, 1.5}) {
++        QTest::addRow("focusveil %g", scale) << QStringLiteral("focusveil") << std::make_optional(filter) << scale;
++        QTest::addRow("blur %g", scale) << QStringLiteral("blur") << std::make_optional(filter) << scale;
++        QTest::addRow("configured blur %g", scale) << QStringLiteral("blur") << std::optional<KWindowEffects::BackgroundFilter>() << scale;
++    }
++}
++
++void BackgroundEffectsTest::testPartialRepaint_data()
++{
++    addEffects();
++}
++
++void BackgroundEffectsTest::testPartialRepaint()
++{
++    QFETCH(QString, effect);
++    QFETCH(std::optional<KWindowEffects::BackgroundFilter>, filter);
++    QFETCH(qreal, scale);
++    configure(effect, {{QStringLiteral("NoiseStrength"), 0}}, scale);
++
++    QImage image = pattern(QSize(420, 380), Qt::red);
++    const auto below = showWindow(image, QPointF(10, 15));
++    QVERIFY(below);
++    const auto opaque = showWindow(pattern(QSize(200, 150), Qt::blue), QPointF(260, 200));
++    QVERIFY(opaque);
++    const auto surfaceEffects = Test::createSurfaceEffectsV1(opaque->m_surface.get());
++    surfaceEffects->setVeil(s_veil);
++    opaque->m_surface->commit(KWayland::Client::Surface::CommitFlag::None);
++    BlurredWindow blurred(Rect(120, 60, 180, 200), filter);
++    blurred.show();
++    QTRY_VERIFY(workspace()->findInternal(&blurred));
++    workspace()->findInternal(&blurred)->move(QPointF(120, 60));
++    workspace()->activateWindow(opaque->m_window);
++    QVERIFY(waitForIdle());
++    QVERIFY(maximumDifference(screenshot(), fullRepaint()) <= 1);
++
++    const auto change = [&](const QRect &rect, const QColor &color) {
++        QPainter(&image).fillRect(rect, color);
++        below->m_surface->attachBuffer(Test::waylandShmPool()->createBuffer(image));
++        below->m_surface->damage(rect);
++        below->m_surface->commit(KWayland::Client::Surface::CommitFlag::None);
++    };
++
++    // changes next to the window, partially below it, and in the middle of it
++    const QList<QRect> changes{
++        QRect(95, 60, 9, 11),
++        QRect(240, 150, 30, 60),
++        QRect(150, 80, 20, 10),
++        QRect(300, 220, 40, 40),
++        QRect(0, 0, 3, 3),
++    };
++    for (const QRect &rect : changes) {
++        QSignalSpy frameRenderedSpy(kwinApp()->scene(), &WorkspaceScene::frameRendered);
++        change(rect, Qt::darkGreen);
++        QVERIFY(frameRenderedSpy.wait());
++        QVERIFY(waitForIdle());
++        const QImage partial = screenshot();
++        const QImage full = fullRepaint();
++        const int difference = maximumDifference(partial, full);
++        if (difference > 1) {
++            partial.save(QStringLiteral("partial-%1.png").arg(effect));
++            full.save(QStringLiteral("full-%1.png").arg(effect));
++        }
++        QVERIFY2(difference <= 1, qPrintable(QStringLiteral("%1 x: %2").arg(difference).arg(rect.x())));
++    }
++
++    // what's below the opaque window was changed while it wasn't visible
++    opaque->m_window->move(QPointF(290, 230));
++    QVERIFY(waitForIdle());
++    QVERIFY(maximumDifference(screenshot(), fullRepaint()) <= 1);
++}
++
++void BackgroundEffectsTest::testStatic_data()
++{
++    addEffects();
++}
++
++void BackgroundEffectsTest::testStatic()
++{
++    // This test verifies that there are no repaints if nothing changes.
++    QFETCH(QString, effect);
++    QFETCH(std::optional<KWindowEffects::BackgroundFilter>, filter);
++    QFETCH(qreal, scale);
++    configure(effect, {{QStringLiteral("NoiseStrength"), 0}}, scale);
++
++    const auto window = showWindow(pattern(QSize(420, 380), Qt::red), QPointF(10, 15));
++    QVERIFY(window);
++    const auto surfaceEffects = Test::createSurfaceEffectsV1(window->m_surface.get());
++    surfaceEffects->setVeil(s_veil);
++    window->m_surface->commit(KWayland::Client::Surface::CommitFlag::None);
++    BlurredWindow blurred(Rect(120, 60, 180, 200), filter);
++    blurred.show();
++    QTRY_VERIFY(workspace()->findInternal(&blurred));
++    QVERIFY(waitForIdle());
++
++    QSignalSpy frameRenderedSpy(kwinApp()->scene(), &WorkspaceScene::frameRendered);
++    QVERIFY(!frameRenderedSpy.wait(500));
++}
++
++void BackgroundEffectsTest::testVeilLooksRight()
++{
++    // This test verifies that the veil blurs what's next to the active window, and nothing else.
++    configure(QStringLiteral("focusveil"), {}, 1);
++
++    const QImage image = pattern(QSize(1000, 700), Qt::red);
++    const auto below = showWindow(image, QPointF(0, 0));
++    QVERIFY(below);
++    const auto active = showWindow(pattern(QSize(200, 200), Qt::blue), QPointF(400, 250));
++    QVERIFY(active);
++    QVERIFY(waitForIdle());
++    const QImage sharp = screenshot();
++
++    // nothing happens unless a window asks for it
++    QVERIFY(!effects->activeEffects().contains(QStringLiteral("focusveil")));
++
++    const auto surfaceEffects = Test::createSurfaceEffectsV1(active->m_surface.get());
++    surfaceEffects->setVeil({.reach = 100, .blurRadius = 2, .saturation = 0.88});
++    active->m_surface->commit(KWayland::Client::Surface::CommitFlag::None);
++    Test::flushWaylandConnection();
++    QVERIFY(waitForIdle());
++    const QImage veiled = screenshot();
++
++    const auto difference = [&](const QRect &rect) {
++        return maximumDifference(veiled.copy(rect), sharp.copy(rect));
++    };
++    QCOMPARE(difference(QRect(400, 250, 200, 200)), 0);
++    QCOMPARE(difference(QRect(0, 0, 250, 700)), 0);
++    QVERIFY(difference(QRect(380, 250, 20, 200)) > 60);
++    QVERIFY(difference(QRect(380, 250, 20, 200)) > difference(QRect(320, 250, 20, 200)));
++
++    surfaceEffects->unset_veil();
++    active->m_surface->commit(KWayland::Client::Surface::CommitFlag::None);
++    Test::flushWaylandConnection();
++    QVERIFY(waitForIdle());
++    QCOMPARE(maximumDifference(screenshot(), sharp), 0);
++    QVERIFY(!effects->activeEffects().contains(QStringLiteral("focusveil")));
++}
++
++void BackgroundEffectsTest::testVeilFadesOut_data()
++{
++    QTest::addColumn<QString>("how");
++
++    for (const char *how : {"close", "minimize", "deactivate"}) {
++        QTest::addRow("%s", how) << QString::fromLatin1(how);
++    }
++}
++
++void BackgroundEffectsTest::testVeilFadesOut()
++{
++    // This test verifies that the veil goes away smoothly, even if nothing else animates the window.
++    configure(QStringLiteral("focusveil"), {}, 1);
++
++    const auto below = showWindow(pattern(QSize(1000, 700), Qt::red), QPointF(0, 0));
++    QVERIFY(below);
++    const auto active = showWindow(pattern(QSize(200, 200), Qt::blue), QPointF(400, 250));
++    QVERIFY(active);
++    const auto surfaceEffects = Test::createSurfaceEffectsV1(active->m_surface.get());
++    surfaceEffects->setVeil(s_veil);
++    active->m_surface->commit(KWayland::Client::Surface::CommitFlag::None);
++    Test::flushWaylandConnection();
++    QVERIFY(waitForIdle());
++
++    const auto sharpness = [this]() {
++        return sharpnessNextToWindow();
++    };
++    const int veiled = sharpness();
++
++    QSignalSpy frameRenderedSpy(kwinApp()->scene(), &WorkspaceScene::frameRendered);
++    QFETCH(QString, how);
++    if (how == QLatin1StringView("close")) {
++        QVERIFY(active->unmapAndWaitForClosed());
++    } else if (how == QLatin1StringView("minimize")) {
++        active->m_window->setMinimized(true);
++    } else {
++        // This also raises it above the window that has the veil.
++        workspace()->activateWindow(below->m_window);
++    }
++    QList<int> frames;
++    while (frames.size() < 200 && (!frameRenderedSpy.isEmpty() || frameRenderedSpy.wait(300))) {
++        frameRenderedSpy.clear();
++        frames.append(sharpness());
++    }
++    const int sharp = frames.last();
++    QVERIFY(!effects->activeEffects().contains(QStringLiteral("focusveil")));
++
++    QCOMPARE_GT(sharp, 2 * veiled);
++    QCOMPARE_LT(frames.first() - veiled, (sharp - veiled) / 4);
++    // It only gets sharper, in steps that one doesn't see as a jump. In the first frame, the window
++    // itself can change what is measured by a tiny bit.
++    for (qsizetype i = 1; i < frames.size(); ++i) {
++        QCOMPARE_GT(frames[i] - frames[i - 1], -(sharp - veiled) / 100);
++        QCOMPARE_LT(frames[i] - frames[i - 1], (sharp - veiled) * s_largestStep);
++    }
++    QCOMPARE_GT(std::ranges::count_if(frames, [&](int frame) {
++        return frame > veiled && frame < sharp;
++    }),
++                3);
++}
++
++void BackgroundEffectsTest::testVeilMovesToOtherWindow_data()
++{
++    QTest::addColumn<bool>("veil");
++    QTest::addColumn<qreal>("scale");
++
++    for (const qreal scale : {1.0, 1.25}) {
++        QTest::addRow("other window with veil, %g", scale) << true << scale;
++        QTest::addRow("other window without veil, %g", scale) << false << scale;
++    }
++}
++
++void BackgroundEffectsTest::testVeilMovesToOtherWindow()
++{
++    // This test verifies that there are no rims around the windows while the veil goes from one window to
++    // another one that is raised above it.
++    QFETCH(qreal, scale);
++    configure(QStringLiteral("focusveil"), {}, scale);
++
++    const auto plainWindow = [this](const QRect &geometry, const QColor &color) {
++        QImage image(geometry.size(), QImage::Format_RGB32);
++        image.fill(color);
++        return showWindow(image, geometry.topLeft());
++    };
++    const auto below = plainWindow(QRect(0, 0, 800, 560), QColor(200, 200, 200));
++    QVERIFY(below);
++    const QRect otherGeometry(350, 150, 300, 250);
++    const auto other = plainWindow(otherGeometry, QColor(120, 120, 120));
++    QVERIFY(other);
++    const QRect geometry(200, 200, 300, 150);
++    const auto active = plainWindow(geometry, QColor(20, 20, 20));
++    QVERIFY(active);
++
++    const auto setVeil = [](Test::XdgToplevelWindow *window) {
++        auto surfaceEffects = Test::createSurfaceEffectsV1(window->m_surface.get());
++        surfaceEffects->setVeil(s_veil);
++        window->m_surface->commit(KWayland::Client::Surface::CommitFlag::None);
++        Test::flushWaylandConnection();
++        return surfaceEffects;
++    };
++    const auto activeEffects = setVeil(active.get());
++    QFETCH(bool, veil);
++    const auto otherEffects = veil ? setVeil(other.get()) : nullptr;
++    QVERIFY(waitForIdle());
++
++    // The pixels around both windows and at their edges, where a blur can make a difference
++    const auto edge = [scale](const QRect &geometry, int inner, int outer) {
++        const QRect device(std::round(geometry.x() * scale), std::round(geometry.y() * scale), std::round(geometry.width() * scale), std::round(geometry.height() * scale));
++        return QRegion(device.adjusted(-outer, -outer, outer, outer)) - device.adjusted(inner, inner, -inner, -inner);
++    };
++    const QRegion otherShape = edge(otherGeometry, otherGeometry.width(), 0);
++    const auto valuesAt = [](const QImage &image, const QRegion &region) {
++        QList<int> ret;
++        for (const QRect &rect : region) {
++            for (int y = rect.top(); y <= rect.bottom(); y++) {
++                for (int x = rect.left(); x <= rect.right(); x++) {
++                    ret.append(qGreen(image.pixel(x, y)));
++                }
++            }
++        }
++        return ret;
++    };
++    // The other window gets on top right away, so what's next to its edge and what it covers changes at once
++    const QRegion around = edge(geometry, 0, 12) - otherShape - edge(otherGeometry, 0, 12);
++    const QRegion inActive = edge(geometry, geometry.width(), 0) - otherShape - edge(otherGeometry, 0, 12);
++    const QRegion inOther = otherShape;
++
++    const QImage before = screenshot();
++    QList<QImage> frames;
++    QSignalSpy frameRenderedSpy(kwinApp()->scene(), &WorkspaceScene::frameRendered);
++    workspace()->activateWindow(other->m_window);
++    while (frames.size() < 200 && (!frameRenderedSpy.isEmpty() || frameRenderedSpy.wait(300))) {
++        frameRenderedSpy.clear();
++        frames.append(screenshot());
++    }
++    const QImage after = frames.last();
++    QCOMPARE_GT(frames.size(), 5);
++
++    for (const QRegion &region : {around, inActive}) {
++        const QList<int> valuesBefore = valuesAt(before, region);
++        const QList<int> valuesAfter = valuesAt(after, region);
++        for (const QImage &frame : std::as_const(frames)) {
++            const QList<int> values = valuesAt(frame, region);
++            int outside = 0;
++            for (int i = 0; i < values.size(); i++) {
++                const auto [low, high] = std::minmax(valuesBefore[i], valuesAfter[i]);
++                outside = std::max({outside, low - values[i], values[i] - high});
++            }
++            QCOMPARE_LE(outside, 1);
++        }
++    }
++    for (const QImage &frame : std::as_const(frames)) {
++        // Nothing of what is behind it gets into the window that is on top now
++        const auto [low, high] = std::ranges::minmax(valuesAt(frame, inOther));
++        QCOMPARE_GE(low, 119);
++        QCOMPARE_LE(high, 121);
++    }
++}
++
++void BackgroundEffectsTest::testVeilFollowsAnimation_data()
++{
++    QTest::addColumn<QPointF>("translation");
++    QTest::addColumn<qreal>("scale");
++    QTest::addColumn<RectF>("painted");
++
++    QTest::addRow("moved") << QPointF(100, 50) << 1.0 << RectF(400, 250, 200, 200);
++    QTest::addRow("scaled") << QPointF(0, 0) << 1.5 << RectF(300, 200, 300, 300);
++}
++
++void BackgroundEffectsTest::testVeilFollowsAnimation()
++{
++    // This test verifies that the veil is around the place where a window is painted while other effects
++    // animate it, for example when it's maximized.
++    configure(QStringLiteral("focusveil"), {}, 1);
++
++    const auto below = showWindow(pattern(QSize(1000, 700), Qt::red), QPointF(0, 0));
++    QVERIFY(below);
++
++    const auto screenshotWithWindow = [this](const RectF &geometry, const std::function<void(Window *)> &setup) {
++        QImage image(geometry.size().toSize(), QImage::Format_RGB32);
++        image.fill(Qt::blue);
++        const auto window = showWindow(image, geometry.topLeft());
++        const auto surfaceEffects = Test::createSurfaceEffectsV1(window->m_surface.get());
++        surfaceEffects->setVeil(s_veil);
++        window->m_surface->commit(KWayland::Client::Surface::CommitFlag::None);
++        Test::flushWaylandConnection();
++        waitForIdle();
++        setup(window->m_window);
++        const QImage ret = screenshot();
++        window->unmapAndWaitForClosed();
++        waitForIdle();
++        return ret;
++    };
++
++    QFETCH(QPointF, translation);
++    QFETCH(qreal, scale);
++    QFETCH(RectF, painted);
++    const QImage expected = screenshotWithWindow(painted, [](Window *) { });
++    QImage settled;
++    const QImage original = screenshotWithWindow(RectF(300, 200, 200, 200), [](Window *) { });
++    const QImage transformed = screenshotWithWindow(RectF(300, 200, 200, 200), [&](Window *window) {
++        auto loader = effects->findChild<AbstractEffectLoader *>();
++        Q_EMIT loader->effectLoaded(new TransformEffect(window, translation, scale), QStringLiteral("transform"));
++        // the veil learns what the effect does when the window is painted, it follows a frame later
++        fullRepaint();
++        fullRepaint();
++        settled = screenshot();
++        effects->unloadEffect(QStringLiteral("transform"));
++        waitForIdle();
++    });
++
++    QCOMPARE_LE(maximumDifference(settled, expected), 1);
++    // and it's where it belongs afterwards
++    QCOMPARE_LE(maximumDifference(transformed, original), 1);
++}
++
++void BackgroundEffectsTest::testVeilFollowsOpacity()
++{
++    // This test verifies that a veil fades in and out together with its window if an effect animates that.
++    configure(QStringLiteral("focusveil"), {}, 1);
++
++    const auto below = showWindow(pattern(QSize(1000, 700), Qt::red), QPointF(0, 0));
++    QVERIFY(below);
++    const auto active = showWindow(pattern(QSize(200, 200), Qt::blue), QPointF(400, 250));
++    QVERIFY(active);
++    QVERIFY(waitForIdle());
++    const int sharp = sharpnessNextToWindow();
++
++    const auto effect = new SlowFadeEffect(active->m_window);
++    Q_EMIT effects->findChild<AbstractEffectLoader *>()->effectLoaded(effect, QStringLiteral("slowfade"));
++    const auto surfaceEffects = Test::createSurfaceEffectsV1(active->m_surface.get());
++    surfaceEffects->setVeil(s_veil);
++    active->m_surface->commit(KWayland::Client::Surface::CommitFlag::None);
++    Test::flushWaylandConnection();
++
++    QSignalSpy frameRenderedSpy(kwinApp()->scene(), &WorkspaceScene::frameRendered);
++    const auto run = [&]() {
++        QList<int> ret;
++        do {
++            if (!frameRenderedSpy.wait()) {
++                break;
++            }
++            ret.append(sharpnessNextToWindow());
++        } while (!effect->isDone());
++        return ret;
++    };
++    const QList<int> in = run();
++    const int veiled = in.last();
++    QCOMPARE_LT(veiled, sharp / 2);
++    QCOMPARE_GT(in.size(), 30);
++    QVERIFY(std::ranges::is_sorted(in, std::greater{}));
++    // It rises early, see VeilStrength, but not at once
++    QCOMPARE_GT(in[in.size() / 8], (sharp + veiled) / 2);
++
++    QVERIFY(active->unmapAndWaitForClosed());
++    QList<int> out = run();
++    // The window isn't painted any more with an opacity of 0, the rest goes on its own
++    QVERIFY(waitForIdle());
++    out.append(sharpnessNextToWindow());
++    QCOMPARE(out.last(), sharp);
++    QCOMPARE_GT(out.size(), 30);
++    // In the first frame, the window itself can change what is measured by a tiny bit
++    for (qsizetype i = 1; i < out.size(); ++i) {
++        QCOMPARE_GT(out[i] - out[i - 1], -(sharp - veiled) / 100);
++    }
++    // and falls late
++    QCOMPARE_GT(out[out.size() * 7 / 8], (sharp + veiled) / 2);
++}
++
++/**
++ * Returns the standard deviation of what's left of the lines and edges in the @a image.
++ */
++double BackgroundEffectsTest::sharpness(const QImage &image)
++{
++    double sum = 0;
++    for (int y = 1; y < image.height() - 1; y++) {
++        for (int x = 1; x < image.width() - 1; x++) {
++            const auto value = [&](int dx, int dy) {
++                return qGreen(image.pixel(x + dx, y + dy));
++            };
++            const double laplacian = value(1, 0) + value(-1, 0) + value(0, 1) + value(0, -1) - 4 * value(0, 0);
++            sum += laplacian * laplacian;
++        }
++    }
++    return std::sqrt(sum);
++}
++
++void BackgroundEffectsTest::testVeilFadesEvenly_data()
++{
++    QTest::addColumn<qreal>("scale");
++
++    for (const qreal scale : {1.0, 1.25, 1.5, 2.0}) {
++        QTest::addRow("%g", scale) << scale;
++    }
++}
++
++void BackgroundEffectsTest::testVeilFadesEvenly()
++{
++    // This test verifies that the text around a window gets blurred and sharp again evenly, and not in a few
++    // frames of the animation, no matter how far away it is, and also if the animation is interrupted by
++    // another window.
++    QFETCH(qreal, scale);
++    configure(QStringLiteral("focusveil"), {}, scale);
++
++    const QSize size = (QSizeF(1000, 700) / scale).toSize();
++    const auto below = showWindow(textPattern(size), QPointF(0, 0));
++    QVERIFY(below);
++    const QRect geometry(size.width() / 2 - 100, size.height() / 2 - 100, 200, 200);
++
++    // Text that is that far away from the window
++    constexpr std::array distances{5, 60, 115};
++    using Sharpness = std::array<double, distances.size()>;
++    const auto sharpness = [&]() {
++        const QImage image = screenshot();
++        Sharpness ret;
++        std::ranges::transform(distances, ret.begin(), [&](int distance) {
++            const QRectF spot(geometry.x() - distance - 30, geometry.y(), 30, geometry.height());
++            return BackgroundEffectsTest::sharpness(image.copy(QRectF(spot.topLeft() * scale, spot.size() * scale).toRect()));
++        });
++        return ret;
++    };
++
++    struct Frame
++    {
++        Sharpness sharpness;
++        qreal opacity;
++        // Frames are also painted while a window is shown or closed, they aren't in the list
++        int number;
++    };
++    constexpr qreal step = 1.0 / 9;
++    QPointer<SlowFadeEffect> effect;
++    QSignalSpy frameRenderedSpy(kwinApp()->scene(), &WorkspaceScene::frameRendered);
++    const auto run = [&](int frames) {
++        QList<Frame> ret;
++        for (int i = 0; i < frames && frameRenderedSpy.wait(500); i++) {
++            const Sharpness current = sharpness();
++            ret.append(Frame{.sharpness = current, .opacity = effect->opacity(), .number = int(frameRenderedSpy.count())});
++        }
++        return ret;
++    };
++    std::vector<std::unique_ptr<Test::SurfaceEffectsV1>> surfaceEffects;
++    const auto open = [&](const char *name) {
++        QImage image(geometry.size(), QImage::Format_RGB32);
++        image.fill(Qt::blue);
++        auto window = showWindow(image, geometry.topLeft());
++        effect = new SlowFadeEffect(window->m_window, step);
++        Q_EMIT effects->findChild<AbstractEffectLoader *>()->effectLoaded(effect, QString::fromLatin1(name));
++        surfaceEffects.push_back(Test::createSurfaceEffectsV1(window->m_surface.get()));
++        surfaceEffects.back()->setVeil(s_veil);
++        window->m_surface->commit(KWayland::Client::Surface::CommitFlag::None);
++        Test::flushWaylandConnection();
++        return window;
++    };
++
++    QVERIFY(waitForIdle());
++    const Sharpness sharp = sharpness();
++    QList<Frame> frames;
++
++    auto first = open("first");
++    frames += run(20);
++    const Sharpness veiled = frames.last().sharpness;
++    QCOMPARE_LT(veiled[0], sharp[0] / 4);
++    const int closed = frames.size();
++    QVERIFY(first->unmapAndWaitForClosed());
++    frames += run(20);
++    const int reopened = frames.size();
++
++    // closed, and another one is opened before it's gone
++    auto second = open("second");
++    frames += run(20);
++    QVERIFY(second->unmapAndWaitForClosed());
++    frames += run(6);
++    auto third = open("third");
++    frames += run(20);
++    // closed while it's being opened
++    QVERIFY(third->unmapAndWaitForClosed());
++    frames += run(20);
++    auto fourth = open("fourth");
++    frames += run(4);
++    QVERIFY(fourth->unmapAndWaitForClosed());
++    frames += run(20);
++
++    for (int i = 0; i < int(distances.size()); i++) {
++        QStringList percent;
++        double largestStep = 0;
++        double largestLag = 0;
++        double last = 1;
++        for (int frame = 0; frame < frames.size(); frame++) {
++            const double current = (frames[frame].sharpness[i] - veiled[i]) / (sharp[i] - veiled[i]);
++            percent.append(QString::number(std::lround(100 * current)));
++            const int passed = frame == 0 ? 1 : frames[frame].number - frames[frame - 1].number;
++            largestStep = std::max(largestStep, std::abs(current - last) / passed);
++            if (frame >= closed && frame < reopened) {
++                // The veil falls with the square of the progress, see VeilStrength
++                largestLag = std::max(largestLag, std::abs(current - std::pow(1 - frames[frame].opacity, 2)));
++            }
++            last = current;
++        }
++        qDebug().noquote() << distances[i] << "px:" << percent.join(QLatin1Char(' '));
++        qDebug() << "largest step:" << largestStep << "from the window:" << largestLag;
++        QCOMPARE_LT(largestStep, s_largestStep);
++        // It follows the window, whatever the curve of its animation is. Sharpness isn't the same as the strength.
++        QCOMPARE_LT(largestLag, 0.25);
++        QCOMPARE_LT(std::abs(last - 1), 0.01);
++    }
++}
++
++void BackgroundEffectsTest::testDialogReplacesDialog_data()
++{
++    QTest::addColumn<qreal>("scale");
++    QTest::addColumn<int>("duration");
++    QTest::addColumn<int>("closing");
++
++    for (const qreal scale : {1.0, 1.5, 2.0}) {
++        // The first dialog is just gone after 9 frames
++        for (const int closing : {2, 5, 7, 9}) {
++            QTest::addRow("%g, %d of 9 frames", scale, closing) << scale << 9 << closing;
++        }
++        // The veil of the parent is already back while the dialog is still being closed
++        for (const int closing : {8, 13, 18, 22}) {
++            QTest::addRow("%g, %d of 24 frames", scale, closing) << scale << 24 << closing;
++        }
++    }
++}
++
++void BackgroundEffectsTest::testDialogReplacesDialog()
++{
++    // This test verifies that the text doesn't jump if another dialog is opened while the previous one is
++    // still being closed. Then there are three veils, the one of the parent has just started to come back.
++    // The parent itself is only below the veils of the dialogs, but the window behind it is below all of them.
++    QFETCH(qreal, scale);
++    QFETCH(int, duration);
++    configure(QStringLiteral("focusveil"), {}, scale);
++
++    const QSize size = (QSizeF(1000, 700) / scale).toSize();
++    const auto below = showWindow(textPattern(size), QPointF(0, 0));
++    QVERIFY(below);
++    const QRect parentGeometry(QPoint(size.width() / 2, 0), QSize(size.width() / 2, size.height()));
++    const auto parent = showWindow(textPattern(parentGeometry.size()), parentGeometry.topLeft());
++    QVERIFY(parent);
++    std::vector<std::unique_ptr<Test::SurfaceEffectsV1>> surfaceEffects;
++    const auto setVeil = [&](Test::XdgToplevelWindow *window) {
++        surfaceEffects.push_back(Test::createSurfaceEffectsV1(window->m_surface.get()));
++        surfaceEffects.back()->setVeil(s_veil);
++    };
++    setVeil(parent.get());
++    parent->m_surface->commit(KWayland::Client::Surface::CommitFlag::None);
++    Test::flushWaylandConnection();
++
++    const QRect geometry(size.width() / 2 - 100, size.height() / 2 - 100, 200, 200);
++    using Sharpness = std::array<double, 2>;
++    const auto sharpness = [&]() {
++        const QImage image = screenshot();
++        const auto at = [&](const QRectF &spot) {
++            return BackgroundEffectsTest::sharpness(image.copy(QRectF(spot.topLeft() * scale, spot.size() * scale).toRect()));
++        };
++        return Sharpness{at(QRectF(geometry.right() + 6, geometry.y(), 30, geometry.height())), at(QRectF(geometry.x() - 35, geometry.y(), 30, geometry.height()))};
++    };
++
++    struct Frame
++    {
++        Sharpness sharpness;
++        int number;
++    };
++    QSignalSpy frameRenderedSpy(kwinApp()->scene(), &WorkspaceScene::frameRendered);
++    const auto run = [&](int frames) {
++        QList<Frame> ret;
++        for (int i = 0; i < frames && frameRenderedSpy.wait(500); i++) {
++            const Sharpness current = sharpness();
++            ret.append(Frame{.sharpness = current, .number = int(frameRenderedSpy.count())});
++        }
++        return ret;
++    };
++    const auto open = [&](const char *name) {
++        connect(workspace(), &Workspace::windowAdded, this, [name, duration](Window *window) {
++            Q_EMIT effects->findChild<AbstractEffectLoader *>()->effectLoaded(new SlowFadeEffect(window, 1.0 / duration), QString::fromLatin1(name));
++        }, Qt::SingleShotConnection);
++        auto window = std::make_unique<Test::XdgToplevelWindow>([&](Test::XdgToplevel *toplevel) {
++            toplevel->set_parent(parent->m_toplevel->object());
++        });
++        setVeil(window.get());
++        window->show(geometry.size());
++        window->m_window->move(geometry.topLeft());
++        return window;
++    };
++
++    QVERIFY(waitForIdle());
++    const Sharpness sharp = sharpness();
++    auto first = open("first");
++    run(duration + 11);
++    const Sharpness veiled = sharpness();
++    QCOMPARE_LT(veiled[0], sharp[0] / 4);
++
++    QFETCH(int, closing);
++    QVERIFY(first->unmapAndWaitForClosed());
++    workspace()->activateWindow(parent->m_window);
++    QList<Frame> frames = run(closing);
++    const int reopened = frames.size();
++    auto second = open("second");
++    frames += run(duration + 11);
++    QCOMPARE_LT(std::abs(frames.last().sharpness[0] - veiled[0]), 0.01 * sharp[0]);
++
++    for (int i = 0; i < 2; i++) {
++        bool isMonotonic = true;
++        QStringList percent;
++        double largestStep = 0;
++        double last = 0;
++        const double reference = std::max(sharp[0], sharp[1]) - veiled[i];
++        for (int frame = 0; frame < frames.size(); frame++) {
++            const double current = (frames[frame].sharpness[i] - veiled[i]) / reference;
++            percent.append(QString::number(std::lround(100 * current)));
++            const int passed = frame == 0 ? 1 : frames[frame].number - frames[frame - 1].number;
++            largestStep = std::max(largestStep, std::abs(current - last) / passed);
++            if (frame == reopened) {
++                percent.last().prepend(QLatin1Char('|'));
++            } else if (frame > reopened + 1) {
++                isMonotonic &= current - last < 0.05;
++            }
++            last = current;
++        }
++        qDebug().noquote() << (i == 0 ? "parent:" : "behind it:") << percent.join(QLatin1Char(' ')) << "largest step:" << largestStep;
++        QVERIFY(isMonotonic);
++        QCOMPARE_LT(largestStep, 0.2);
++    }
++}
++
++void BackgroundEffectsTest::testVeilLeavesFocusedWindow_data()
++{
++    QTest::addColumn<QString>("how");
++    QTest::addColumn<qreal>("scale");
++
++    for (const qreal scale : {1.0, 1.5, 2.0}) {
++        for (const char *how : {"raised", "other window minimized", "dialog closed", "animated dialog closed", "modal dialog closed", "animated modal dialog closed"}) {
++            QTest::addRow("%s, %g", how, scale) << QString::fromLatin1(how) << scale;
++        }
++    }
++}
++
++void BackgroundEffectsTest::testVeilLeavesFocusedWindow()
++{
++    // This test verifies that the text of a window gets sharp evenly when the window gets the focus, and that
++    // the text that is below the old and the new veil stays blurred all the time.
++    QFETCH(QString, how);
++    QFETCH(qreal, scale);
++    configure(QStringLiteral("focusveil"), {}, scale);
++
++    // Slower than usual, so that it doesn't matter if a frame is late
++    constexpr int slowness = 3;
++    const auto setSlowness = [](int factor) {
++        KConfigGroup(kwinApp()->config(), QStringLiteral("KDE")).writeEntry("AnimationDurationFactor", double(factor));
++        options->loadConfig();
++    };
++    setSlowness(slowness);
++    const auto resetSlowness = qScopeGuard([&]() {
++        setSlowness(1);
++    });
++
++    const QSize size = (QSizeF(1000, 700) / scale).toSize();
++    const auto below = showWindow(textPattern(size), QPointF(0, 0));
++    QVERIFY(below);
++
++    std::vector<std::unique_ptr<Test::SurfaceEffectsV1>> surfaceEffects;
++    const auto setVeil = [&](Test::XdgToplevelWindow *window) {
++        surfaceEffects.push_back(Test::createSurfaceEffectsV1(window->m_surface.get()));
++        surfaceEffects.back()->setVeil(s_veil);
++        window->m_surface->commit(KWayland::Client::Surface::CommitFlag::None);
++        Test::flushWaylandConnection();
++    };
++    const auto toDevice = [scale](const RectF &rect) {
++        return QRectF(QPointF(rect.topLeft()) * scale, rect.size() * scale).toRect();
++    };
++
++    const auto window = showWindow(textPattern(QSize(240, 160)), QPointF(100, 100));
++    QVERIFY(window);
++    setVeil(window.get());
++
++    // It covers the lower half of the window
++    const RectF otherGeometry(160, 180, 220, 120);
++    const bool isDialog = how.contains(QLatin1StringView("dialog"));
++    Test::XdgToplevelWindow other([&](Test::XdgToplevel *toplevel) {
++        if (isDialog) {
++            toplevel->set_parent(window->m_toplevel->object());
++        }
++    });
++    QVERIFY(other.show(otherGeometry.size().toSize()));
++    other.m_window->move(otherGeometry.topLeft());
++    setVeil(&other);
++    std::unique_ptr<Test::XdgDialogV1> xdgDialog;
++    if (how.contains(QLatin1StringView("modal"))) {
++        xdgDialog = Test::createXdgDialogV1(other.m_toplevel.get());
++        xdgDialog->set_modal();
++        Test::flushWaylandConnection();
++    }
++    // Both veils fade in before that, for longer than it usually takes
++    QVERIFY(waitForIdle() || waitForIdle() || waitForIdle() || waitForIdle());
++
++    // The part of the text that nothing covers, and the background close to both windows
++    const QRect text = toDevice(RectF(110, 110, 220, 60));
++    const QRect around = toDevice(RectF(170, 60, 120, 38));
++    const QImage before = screenshot();
++
++    if (how.startsWith(QLatin1StringView("animated"))) {
++        const auto effect = new SlowFadeEffect(other.m_window, 1.0 / (9 * slowness));
++        Q_EMIT effects->findChild<AbstractEffectLoader *>()->effectLoaded(effect, QStringLiteral("slowfade"));
++        effect->setOpaque();
++    }
++    QSignalSpy frameRenderedSpy(kwinApp()->scene(), &WorkspaceScene::frameRendered);
++    if (how == QLatin1StringView("raised")) {
++        workspace()->activateWindow(window->m_window);
++    } else if (how == QLatin1StringView("other window minimized")) {
++        other.m_window->setMinimized(true);
++    } else {
++        QVERIFY(other.unmapAndWaitForClosed());
++    }
++    QList<QImage> frames;
++    while (frames.size() < 200 && (!frameRenderedSpy.isEmpty() || frameRenderedSpy.wait(300))) {
++        frameRenderedSpy.clear();
++        frames.append(screenshot());
++    }
++    QCOMPARE(workspace()->activeWindow(), window->m_window);
++    QCOMPARE_GT(frames.size(), 10);
++    const QImage after = frames.last();
++
++    const double veiled = sharpness(before.copy(text));
++    const double sharp = sharpness(after.copy(text));
++    QCOMPARE_LT(veiled, sharp / 4);
++    const double aroundBefore = sharpness(before.copy(around));
++    const double aroundAfter = sharpness(after.copy(around));
++    const double aroundSharp = sharpness(textPattern(QSize(120, 38)));
++
++    QStringList percent;
++    QList<double> values(slowness, veiled);
++    double largest = 0;
++    double sharpestAround = 0;
++    for (const QImage &frame : std::as_const(frames)) {
++        values.append(sharpness(frame.copy(text)));
++        percent.append(QString::number(std::lround(100 * (values.last() - veiled) / (sharp - veiled))));
++        largest = std::max(largest, std::abs(values.last() - values[values.size() - 1 - slowness]) / (sharp - veiled));
++        sharpestAround = std::max(sharpestAround, sharpness(frame.copy(around)));
++    }
++    qDebug().noquote() << percent.join(QLatin1Char(' '));
++    qDebug() << "around:" << aroundBefore << aroundAfter << sharpestAround << aroundSharp;
++    // that's one frame at the normal speed
++    QCOMPARE_LT(largest, s_largestStep);
++    // what is below both veils is never clearly visible, see VeilStrength
++    QCOMPARE_LT(sharpestAround, std::max(aroundBefore, aroundAfter) + 0.06 * aroundSharp);
++}
++
++enum class Origin {
++    Icon,
++    OtherIcon,
++    Text,
++    Highlight,
++    PressedHighlight,
++    Opaque,
++    HighlightedIcon,
++    PressedIcon,
++};
++
++/// Where the item is on its window, in device pixels.
++static const QRect s_itemRect(230, 100, 100, 60);
++
++/**
++ * Paints the item onto an image with the given @a size, without anything behind it.
++ */
++static QImage paintItem(Origin item, const QSize &size, const QPoint &offset = QPoint())
++{
++    QImage ret(size, QImage::Format_ARGB32_Premultiplied);
++    ret.fill(Qt::transparent);
++    QPainter painter(&ret);
++    painter.setRenderHint(QPainter::Antialiasing);
++    const QRectF rect = s_itemRect.translated(offset);
++
++    const auto highlight = [&](qreal strength) {
++        painter.setPen(QPen(QColor(255, 255, 255, 110 * strength), 1));
++        painter.setBrush(QColor(255, 255, 255, 40 * strength));
++        painter.drawRoundedRect(rect.adjusted(0.5, 0.5, -0.5, -0.5), 8, 8);
++        painter.setPen(Qt::NoPen);
++    };
++    const auto icon = [&](const QColor &from, const QColor &to) {
++        QLinearGradient gradient(rect.topLeft(), rect.bottomRight());
++        gradient.setColorAt(0, from);
++        gradient.setColorAt(1, to);
++        painter.setBrush(gradient);
++        painter.setPen(Qt::NoPen);
++        painter.drawEllipse(rect.center(), 24, 24);
++    };
++    const auto pressed = [&]() {
++        painter.translate(rect.center());
++        painter.scale(0.96, 0.96);
++        painter.translate(-rect.center());
++    };
++
++    switch (item) {
++    case Origin::Icon:
++        icon(QColor(20, 60, 200), QColor(0, 0, 40));
++        break;
++    case Origin::OtherIcon:
++        painter.setPen(QPen(QColor(250, 200, 0), 7));
++        painter.drawEllipse(rect.center(), 18, 18);
++        break;
++    case Origin::Text: {
++        painter.setPen(QPen(Qt::black, 1.3));
++        for (int x = 8; x < 92; x += 9) {
++            painter.drawLine(QPointF(rect.x() + x, rect.y() + 20), QPointF(rect.x() + x + (x % 4) * 2, rect.y() + 34));
++            painter.drawEllipse(QPointF(rect.x() + x, rect.y() + 40), 2.5, 3.5);
++        }
++        break;
++    }
++    case Origin::Highlight:
++        highlight(1);
++        break;
++    case Origin::PressedHighlight:
++        pressed();
++        highlight(1.5);
++        break;
++    case Origin::Opaque:
++        painter.fillRect(rect, Qt::darkGreen);
++        break;
++    case Origin::HighlightedIcon:
++        highlight(1);
++        icon(QColor(20, 60, 200), QColor(0, 0, 40));
++        break;
++    case Origin::PressedIcon:
++        pressed();
++        highlight(1.5);
++        icon(QColor(20, 60, 200), QColor(0, 0, 40));
++        break;
++    }
++    return ret;
++}
++
++/**
++ * Returns a picture of a window with an item, and next to it one with a veil that was opened from the item.
++ */
++QImage BackgroundEffectsTest::originScreenshot(const OriginScene &scene) const
++{
++    const auto toLogical = [&scene](const QRectF &rect) {
++        return RectF(QRectF(rect.topLeft() / scene.scale, rect.size() / scene.scale));
++    };
++    const QSize size(400, 300);
++    const QSize logicalSize = (QSizeF(size) / scene.scale).toSize();
++    const QPointF position = QPointF(200, 150) / scene.scale;
++
++    const auto wallpaper = showWindow(pattern(QSize(1000, 700), Qt::darkCyan), QPointF(0, 0));
++
++    QImage image = pattern(size, Qt::red).convertToFormat(QImage::Format_ARGB32_Premultiplied);
++    {
++        QPainter painter(&image);
++        if (scene.translucent) {
++            painter.setCompositionMode(QPainter::CompositionMode_DestinationIn);
++            painter.fillRect(image.rect(), QColor(0, 0, 0, 150));
++            painter.setCompositionMode(QPainter::CompositionMode_SourceOver);
++        }
++        if (scene.onBlack) {
++            painter.fillRect(image.rect(), Qt::black);
++        }
++        painter.drawImage(0, 0, scene.item);
++    }
++    const auto window = showWindow(QImage(logicalSize, QImage::Format_ARGB32_Premultiplied), position);
++    window->m_viewport->setDestination(logicalSize);
++    window->m_surface->attachBuffer(Test::waylandShmPool()->createBuffer(image));
++    window->m_surface->damage(QRect(QPoint(0, 0), logicalSize));
++    std::unique_ptr<ImageDescription> imageDescription;
++    std::unique_ptr<QtWayland::wp_color_management_surface_v1, void (*)(QtWayland::wp_color_management_surface_v1 *)> colorSurface(nullptr, [](QtWayland::wp_color_management_surface_v1 *surface) {
++        surface->destroy();
++        delete surface;
++    });
++    if (scene.wideGamut) {
++        QtWayland::wp_image_description_creator_params_v1 creator(Test::colorManager()->create_parametric_creator());
++        creator.set_primaries_named(WP_COLOR_MANAGER_V1_PRIMARIES_BT2020);
++        creator.set_tf_named(WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_GAMMA22);
++        imageDescription = std::make_unique<ImageDescription>(creator.create());
++        QTest::qWaitFor([&]() {
++            return imageDescription->isReady;
++        });
++        colorSurface.reset(new QtWayland::wp_color_management_surface_v1(Test::colorManager()->get_surface(*window->m_surface)));
++        colorSurface->set_image_description(imageDescription->object(), WP_COLOR_MANAGER_V1_RENDER_INTENT_PERCEPTUAL);
++    }
++    window->m_surface->commit(KWayland::Client::Surface::CommitFlag::None);
++    window->m_window->setOpacity(scene.opacity);
++    const auto windowEffects = Test::createSurfaceEffectsV1(window->m_surface.get());
++    std::unique_ptr<Test::BackgroundEffectSurfaceV1> backgroundEffect;
++    if (scene.frosted) {
++        backgroundEffect = Test::createBackgroundEffectSurfaceV1(window->m_surface.get());
++        backgroundEffect->set_blur_region(*Test::waylandCompositor()->createRegion(QRegion(QRect(QPoint(0, 0), logicalSize))));
++        windowEffects->setBackgroundFilter({.blurRadius = 20});
++    }
++
++    std::unique_ptr<Test::XdgToplevelWindow> cover;
++    if (scene.covered) {
++        QImage image(toLogical(QRectF(0, 0, 60, 100)).size().toSize(), QImage::Format_RGB32);
++        image.fill(Qt::lightGray);
++        cover = showWindow(image, position + toLogical(QRectF(s_itemRect.topLeft() + QPoint(55, 20), QSizeF(1, 1))).topLeft());
++    }
++
++    QImage popupImage(toLogical(QRectF(0, 0, 200, 100)).size().toSize(), QImage::Format_RGB32);
++    popupImage.fill(Qt::blue);
++    const auto popup = showWindow(popupImage, position + toLogical(QRectF(s_itemRect.bottomLeft() + QPoint(20, 12), QSizeF(1, 1))).topLeft());
++    const auto popupEffects = Test::createSurfaceEffectsV1(popup->m_surface.get());
++    popup->m_window->setOpacity(scene.strength);
++    if (!scene.onBlack) {
++        popupEffects->setVeil(s_veil);
++    }
++    popupEffects->setOrigin(window->m_surface.get(), SurfaceShape{.rect = toLogical(s_itemRect)});
++    popup->m_surface->commit(KWayland::Client::Surface::CommitFlag::None);
++
++    const QRect pictureRect = s_itemRect.adjusted(-15, -15, 15, 15);
++    QSignalSpy originChangedSpy(popup->m_window, &Window::originChanged);
++    windowEffects->setOriginPicture(popupEffects.get(), scene.picture.copy(pictureRect), toLogical(pictureRect));
++    window->m_surface->commit(KWayland::Client::Surface::CommitFlag::None);
++    Test::flushWaylandConnection();
++    QTest::qWaitFor([&originChangedSpy]() {
++        return !originChangedSpy.isEmpty();
++    });
++    waitForIdle();
++    const QImage ret = screenshot();
++
++    for (Test::XdgToplevelWindow *window : {popup.get(), cover.get(), window.get(), wallpaper.get()}) {
++        if (window) {
++            window->unmapAndWaitForClosed();
++        }
++    }
++    return ret;
++}
++
++struct Difference
++{
++    qreal mean = 0;
++    int p99 = 0;
++    int maximum = 0;
++    /// How much brighter or darker it is on average, a halo is visible even if it's weak
++    qreal bias = 0;
++};
++
++/**
++ * Compares the pixels of two images that the @a filter accepts.
++ */
++static Difference compare(const QImage &actual, const QImage &expected, const std::function<bool(int x, int y)> &filter)
++{
++    QList<int> differences;
++    qreal sum = 0;
++    qreal bias = 0;
++    for (int y = 0; y < actual.height(); y++) {
++        for (int x = 0; x < actual.width(); x++) {
++            if (!filter(x, y)) {
++                continue;
++            }
++            const QRgb a = actual.pixel(x, y);
++            const QRgb b = expected.pixel(x, y);
++            for (const int difference : {qRed(a) - qRed(b), qGreen(a) - qGreen(b), qBlue(a) - qBlue(b)}) {
++                differences.append(std::abs(difference));
++                sum += std::abs(difference);
++                bias += difference;
++            }
++        }
++    }
++    std::ranges::sort(differences);
++    return Difference{
++        .mean = sum / differences.size(),
++        .p99 = differences[differences.size() * 99 / 100],
++        .maximum = differences.last(),
++        .bias = bias / differences.size(),
++    };
++}
++
++/**
++ * Puts the @a item on top of the @a background, at the place where the window is.
++ */
++static QImage withItem(const QImage &background, const QImage &item, const QPoint &position, qreal opacity)
++{
++    QImage ret = background;
++    QPainter painter(&ret);
++    painter.setOpacity(opacity);
++    painter.drawImage(position, item);
++    return ret;
++}
++
++/**
++ * Puts an item on top of the @a background. The colors are those of the item @a onBlack, the transparency is
++ * the one of the @a picture at @a position.
++ */
++static QImage onTop(const QImage &background, const QImage &onBlack, const QImage &picture, const QPoint &position)
++{
++    QImage ret = background;
++    for (int y = 0; y < picture.height(); y++) {
++        for (int x = 0; x < picture.width(); x++) {
++            const int alpha = qAlpha(picture.pixel(x, y));
++            if (alpha == 0) {
++                continue;
++            }
++            const QPoint pos = position + QPoint(x, y);
++            const QRgb below = background.pixel(pos);
++            const QRgb item = onBlack.pixel(pos);
++            const auto blend = [alpha](int item, int below) {
++                return std::min(255, item + (255 - alpha) * below / 255);
++            };
++            ret.setPixel(pos, qRgb(blend(qRed(item), qRed(below)), blend(qGreen(item), qGreen(below)), blend(qBlue(item), qBlue(below))));
++        }
++    }
++    return ret;
++}
++
++void BackgroundEffectsTest::testOriginPicture_data()
++{
++    QTest::addColumn<int>("item");
++    QTest::addColumn<OriginScene>("scene");
++
++    QTest::addRow("icon") << int(Origin::Icon) << OriginScene{};
++    QTest::addRow("text") << int(Origin::Text) << OriginScene{};
++    QTest::addRow("highlight") << int(Origin::Highlight) << OriginScene{};
++    QTest::addRow("icon with highlight") << int(Origin::HighlightedIcon) << OriginScene{};
++    QTest::addRow("opaque") << int(Origin::Opaque) << OriginScene{};
++    QTest::addRow("icon, scale 1.25") << int(Origin::HighlightedIcon) << OriginScene{.scale = 1.25};
++    QTest::addRow("text, scale 1.25") << int(Origin::Text) << OriginScene{.scale = 1.25};
++    QTest::addRow("icon, scale 1.6") << int(Origin::HighlightedIcon) << OriginScene{.scale = 1.6};
++    QTest::addRow("icon, scale 2") << int(Origin::HighlightedIcon) << OriginScene{.scale = 2};
++    QTest::addRow("icon, half transparent window") << int(Origin::HighlightedIcon) << OriginScene{.opacity = 0.5};
++    QTest::addRow("icon, translucent contents") << int(Origin::HighlightedIcon) << OriginScene{.translucent = true};
++    QTest::addRow("icon, frosted window") << int(Origin::HighlightedIcon) << OriginScene{.translucent = true, .frosted = true};
++    QTest::addRow("icon, frosted and half transparent window") << int(Origin::HighlightedIcon) << OriginScene{.opacity = 0.5, .translucent = true, .frosted = true};
++    QTest::addRow("icon, covered") << int(Origin::HighlightedIcon) << OriginScene{.covered = true};
++    QTest::addRow("icon, fading") << int(Origin::HighlightedIcon) << OriginScene{.strength = 0.5};
++    QTest::addRow("icon, other colors") << int(Origin::HighlightedIcon) << OriginScene{.wideGamut = true};
++    QTest::addRow("text, other colors") << int(Origin::Text) << OriginScene{.wideGamut = true};
++}
++
++void BackgroundEffectsTest::testOriginPicture()
++{
++    // This test verifies that a veil looks as if the item that a window was opened from was on top of it, as if
++    // the item had not been there when its background was blurred.
++    QFETCH(int, item);
++    QFETCH(OriginScene, scene);
++    configure(QStringLiteral("focusveil"), {}, scene.scale);
++    if (scene.frosted) {
++        configure(QStringLiteral("blur"), {}, scene.scale);
++    }
++
++    const QImage nothing = paintItem(Origin::Icon, QSize(400, 300), QPoint(1000, 1000));
++    const QImage picture = paintItem(Origin(item), QSize(400, 300));
++    scene.item = nothing;
++    scene.picture = nothing;
++    const QImage background = originScreenshot(scene);
++    scene.item = picture;
++    scene.picture = picture;
++    const QImage actual = originScreenshot(scene);
++
++    const QPoint position(std::round(std::round(200 / scene.scale * 1000) / 1000 * scene.scale), std::round(std::round(150 / scene.scale * 1000) / 1000 * scene.scale));
++    QImage expected = withItem(background, picture, position, scene.opacity);
++    if (scene.wideGamut) {
++        // KWin has to say what the colors are on the screen
++        scene.onBlack = true;
++        expected = onTop(background, originScreenshot(scene), picture, position);
++    }
++    const QRect coverRect = QRect(position + s_itemRect.topLeft() + QPoint(55, 20), QSize(60, 100));
++    if (scene.covered) {
++        QPainter(&expected).drawImage(coverRect, background, coverRect);
++    }
++    const auto alpha = [&](int x, int y) {
++        const QPoint inPicture = QPoint(x, y) - position;
++        return picture.rect().contains(inPicture) && !(scene.covered && coverRect.contains(x, y)) ? qAlpha(picture.pixel(inPicture)) : 0;
++    };
++    const QRect itemRect = s_itemRect.translated(position).adjusted(-12, -12, 12, 12);
++    const Difference around = compare(actual, expected, [&](int x, int y) {
++        return itemRect.contains(x, y) && alpha(x, y) == 0;
++    });
++    const Difference onItem = compare(actual, expected, [&](int x, int y) {
++        return itemRect.contains(x, y) && alpha(x, y) > 0;
++    });
++    const Difference elsewhere = compare(actual, expected, [&](int x, int y) {
++        return !itemRect.contains(x, y);
++    });
++
++    const auto describe = [](const char *where, const Difference &difference) {
++        qInfo("%-10s mean %5.2f  99%% %3d  max %3d  bias %5.2f", where, difference.mean, difference.p99, difference.maximum, difference.bias);
++    };
++    describe("around", around);
++    describe("item", onItem);
++    describe("elsewhere", elsewhere);
++    const QString name = QString::fromUtf8(QTest::currentDataTag()).replace(QLatin1Char(' '), QLatin1Char('-'));
++    const QString directory = qEnvironmentVariable("KWIN_TEST_IMAGES");
++    if (!directory.isEmpty()) {
++        background.save(directory + QLatin1Char('/') + name + QStringLiteral("-background.png"));
++        actual.save(directory + QLatin1Char('/') + name + QStringLiteral("-actual.png"));
++        expected.save(directory + QLatin1Char('/') + name + QStringLiteral("-expected.png"));
++    }
++
++    // Nothing of the item is in the blur around it. It only lacks what the item hides.
++    QCOMPARE_LT(around.mean, 1.0);
++    QCOMPARE_LT(std::abs(around.bias), 0.8);
++    QCOMPARE_LE(elsewhere.maximum, 1);
++    // There's nothing of the window behind an item in a translucent window, and the picture is only exact
++    // where the screen can show the colors. The expected image is wrong in both cases.
++    if (scene.opacity == 1 && !scene.wideGamut) {
++        QCOMPARE_LT(onItem.mean, 3.0);
++        QCOMPARE_LT(std::abs(onItem.bias), 1.5);
++    }
++}
++
++void BackgroundEffectsTest::testOldOriginPicture_data()
++{
++    QTest::addColumn<int>("before");
++    QTest::addColumn<int>("after");
++    QTest::addColumn<QPoint>("moved");
++
++    QTest::addRow("hover starts") << int(Origin::Icon) << int(Origin::HighlightedIcon) << QPoint();
++    QTest::addRow("hover ends") << int(Origin::HighlightedIcon) << int(Origin::Icon) << QPoint();
++    QTest::addRow("pressed") << int(Origin::HighlightedIcon) << int(Origin::PressedIcon) << QPoint();
++    QTest::addRow("released") << int(Origin::PressedIcon) << int(Origin::HighlightedIcon) << QPoint();
++    QTest::addRow("changed") << int(Origin::Icon) << int(Origin::OtherIcon) << QPoint();
++    QTest::addRow("scrolled icon") << int(Origin::Icon) << int(Origin::Icon) << QPoint(0, 10);
++    QTest::addRow("scrolled text") << int(Origin::Text) << int(Origin::Text) << QPoint(0, 10);
++}
++
++void BackgroundEffectsTest::testOldOriginPicture()
++{
++    // This test verifies that the item is still painted as it is now if the client doesn't replace the picture
++    // when it changes, like after the window that was opened from it is closed, while the veil fades out.
++    QFETCH(int, before);
++    QFETCH(int, after);
++    QFETCH(QPoint, moved);
++    configure(QStringLiteral("focusveil"), {}, 1);
++
++    const QImage nothing = paintItem(Origin::Icon, QSize(400, 300), QPoint(1000, 1000));
++    const QImage oldPicture = paintItem(Origin(before), QSize(400, 300));
++    const QImage newPicture = paintItem(Origin(after), QSize(400, 300), moved);
++    const QImage background = originScreenshot({.item = nothing, .picture = nothing});
++    const QImage old = originScreenshot({.item = oldPicture, .picture = oldPicture});
++    const QImage current = originScreenshot({.item = newPicture, .picture = newPicture});
++    const QImage actual = originScreenshot({.item = newPicture, .picture = oldPicture});
++
++    const QPoint position(200, 150);
++    const QRect itemRect = s_itemRect.translated(position).adjusted(-12, -12, 12, 12);
++    const Difference around = compare(actual, background, [&](int x, int y) {
++        return itemRect.contains(x, y) && qAlpha(oldPicture.pixel(QPoint(x, y) - position)) == 0 && qAlpha(newPicture.pixel(QPoint(x, y) - position)) == 0;
++    });
++    const Difference everything = compare(actual, current, [&](int x, int y) {
++        return itemRect.contains(x, y);
++    });
++    const Difference change = compare(old, current, [&](int x, int y) {
++        return itemRect.contains(x, y);
++    });
++    const auto describe = [](const char *where, const Difference &difference) {
++        qInfo("%-10s mean %5.2f  99%% %3d  max %3d  bias %5.2f", where, difference.mean, difference.p99, difference.maximum, difference.bias);
++    };
++    describe("around", around);
++    describe("everything", everything);
++    describe("change", change);
++    const QString name = QString::fromUtf8(QTest::currentDataTag()).replace(QLatin1Char(' '), QLatin1Char('-'));
++    const QString directory = qEnvironmentVariable("KWIN_TEST_IMAGES");
++    if (!directory.isEmpty()) {
++        current.save(directory + QStringLiteral("/old-") + name + QStringLiteral("-current.png"));
++        actual.save(directory + QStringLiteral("/old-") + name + QStringLiteral("-actual.png"));
++    }
++
++    QCOMPARE_LT(everything.mean, 0.7 * change.mean);
++    QCOMPARE_LT(around.mean, 4.0);
++}
++
++void BackgroundEffectsTest::testOriginWithoutPicture_data()
++{
++    QTest::addColumn<qreal>("scale");
++
++    QTest::addRow("1") << 1.0;
++    QTest::addRow("1.5") << 1.5;
++}
++
++void BackgroundEffectsTest::testOriginWithoutPicture()
++{
++    // This test verifies that everything inside of the shape of the item stays as it is if there is no picture of
++    // it, and nothing else, and that nothing of the item is in the blur around it.
++    QFETCH(qreal, scale);
++    configure(QStringLiteral("focusveil"), {}, scale);
++
++    const QRect shape(300, 200, 120, 40);
++    // In the pixels of the screen, as a client draws: a buffer scaled by the compositor would also have some of
++    // the item's color in the pixels around it, which are outside of its shape and rightly blurred
++    const QSize size(600, 400);
++    const auto onScreen = [scale](const QRect &rect) {
++        return QRectF(rect.topLeft() * scale, rect.size() * scale).toRect();
++    };
++    QImage image = pattern(onScreen(QRect(QPoint(0, 0), size)).size(), Qt::red);
++    QPainter(&image).fillRect(onScreen(shape), Qt::green);
++    const auto window = showWindow(QImage(size, QImage::Format_ARGB32_Premultiplied), QPointF(0, 0));
++    QVERIFY(window);
++    window->m_viewport->setDestination(size);
++    window->m_surface->attachBuffer(Test::waylandShmPool()->createBuffer(image));
++    window->m_surface->damage(QRect(QPoint(0, 0), size));
++    window->m_surface->commit(KWayland::Client::Surface::CommitFlag::None);
++    Test::flushWaylandConnection();
++    QImage popupImage(200, 100, QImage::Format_RGB32);
++    popupImage.fill(Qt::blue);
++    const auto popup = showWindow(popupImage, QPointF(300, 250));
++    QVERIFY(popup);
++    QVERIFY(waitForIdle());
++    const QImage sharp = screenshot();
++
++    const auto windowEffects = Test::createSurfaceEffectsV1(window->m_surface.get());
++    const auto popupEffects = Test::createSurfaceEffectsV1(popup->m_surface.get());
++    popupEffects->setVeil(s_veil);
++    popupEffects->setOrigin(window->m_surface.get(), SurfaceShape{.rect = shape});
++    popup->m_surface->commit(KWayland::Client::Surface::CommitFlag::None);
++    Test::flushWaylandConnection();
++    QVERIFY(waitForIdle());
++    const QImage veiled = screenshot();
++
++    if (const QString directory = qEnvironmentVariable("KWIN_TEST_IMAGES"); !directory.isEmpty()) {
++        const QString name = QString::fromUtf8(QTest::currentDataTag());
++        sharp.save(directory + QStringLiteral("/without-picture-") + name + QStringLiteral("-sharp.png"));
++        veiled.save(directory + QStringLiteral("/without-picture-") + name + QStringLiteral("-veiled.png"));
++    }
++    QCOMPARE_LE(maximumDifference(veiled.copy(onScreen(shape)), sharp.copy(onScreen(shape))), 1);
++    for (const QRect &beside : {QRect(296, 200, 4, 40), QRect(420, 200, 4, 40), QRect(300, 196, 120, 4)}) {
++        const QImage blurred = veiled.copy(onScreen(beside));
++        QCOMPARE_GT(maximumDifference(blurred, sharp.copy(onScreen(beside))), 40);
++        for (int y = 0; y < blurred.height(); ++y) {
++            for (int x = 0; x < blurred.width(); ++x) {
++                // All other colors have as much green as blue
++                QCOMPARE_LE(std::abs(qGreen(blurred.pixel(x, y)) - qBlue(blurred.pixel(x, y))), 2);
++            }
++        }
++    }
++    QCOMPARE_LE(maximumDifference(fullRepaint(), veiled), 1);
++}
++
++void BackgroundEffectsTest::testBackgroundFilter()
++{
++    // This test verifies that a surface can have a blur that looks different from the configured one.
++    const auto look = [](int strength, int saturation, int noise) {
++        return QVariantMap{
++            {QStringLiteral("BlurStrength"), strength},
++            {QStringLiteral("Saturation"), saturation},
++            {QStringLiteral("NoiseStrength"), noise},
++        };
++    };
++    configure(QStringLiteral("blur"), look(3, 200, 0), 1);
++
++    const auto below = showWindow(pattern(QSize(420, 380), Qt::red), QPointF(10, 15));
++    QVERIFY(below);
++    QImage image(QSize(180, 200), QImage::Format_ARGB32_Premultiplied);
++    image.fill(Qt::transparent);
++    const auto window = showWindow(image, QPointF(120, 60));
++    QVERIFY(window);
++    QVERIFY(waitForIdle());
++    const QImage sharp = fullRepaint();
++
++    const auto commit = [&]() {
++        window->m_surface->commit(KWayland::Client::Surface::CommitFlag::None);
++        Test::flushWaylandConnection();
++        return waitForIdle();
++    };
++
++    const auto effect = Test::createBackgroundEffectSurfaceV1(window->m_surface.get());
++    const auto region = Test::waylandCompositor()->createRegion(QRegion(QRect(QPoint(0, 0), image.size())));
++    effect->set_blur_region(*region);
++    QVERIFY(commit());
++    const QImage configured = screenshot();
++    QVERIFY(maximumDifference(configured, sharp) > 60);
++
++    auto surfaceEffects = Test::createSurfaceEffectsV1(window->m_surface.get());
++    surfaceEffects->setBackgroundFilter({.blurRadius = 24, .saturation = 1.5, .contrast = 1.25, .brightness = 0.75});
++    QVERIFY(commit());
++    const QImage filtered = screenshot();
++    QCOMPARE_GT(maximumDifference(filtered, configured), 40);
++    QCOMPARE_LE(maximumDifference(filtered, fullRepaint()), 1);
++
++    // the configured look comes back when the filter is gone
++    surfaceEffects->unset_background_filter();
++    QVERIFY(commit());
++    QCOMPARE_LE(maximumDifference(screenshot(), configured), 1);
++
++    // it has no influence on the filter
++    configure(QStringLiteral("blur"), look(15, 50, 30), 1);
++    QVERIFY(waitForIdle());
++    QCOMPARE_GT(maximumDifference(screenshot(), configured), 40);
++    surfaceEffects->setBackgroundFilter({.blurRadius = 24, .saturation = 1.5, .contrast = 1.25, .brightness = 0.75});
++    QVERIFY(commit());
++    QCOMPARE_LE(maximumDifference(screenshot(), filtered), 1);
++}
++
++void BackgroundEffectsTest::testSurfaceShape_data()
++{
++    QTest::addColumn<qreal>("scale");
++
++    QTest::addRow("1") << 1.0;
++    QTest::addRow("1.25") << 1.25;
++    QTest::addRow("2") << 2.0;
++}
++
++void BackgroundEffectsTest::testSurfaceShape()
++{
++    // This test verifies that the blurred background is clipped to the shape of the surface, with
++    // smooth edges, and that there's never more blur than what the client has asked for.
++    QFETCH(qreal, scale);
++    configure(QStringLiteral("blur"), {}, scale);
++
++    QImage white(QSize(300, 250), QImage::Format_RGB32);
++    white.fill(Qt::white);
++    const auto below = showWindow(white, QPointF(0, 0));
++    QVERIFY(below);
++    QImage image(QSize(160, 120), QImage::Format_ARGB32_Premultiplied);
++    image.fill(Qt::transparent);
++    const auto window = showWindow(image, QPointF(40, 40));
++    QVERIFY(window);
++    const auto effect = Test::createBackgroundEffectSurfaceV1(window->m_surface.get());
++    const auto region = Test::waylandCompositor()->createRegion(QRegion(QRect(0, 0, 160, 100)));
++    effect->set_blur_region(*region);
++    const auto surfaceEffects = Test::createSurfaceEffectsV1(window->m_surface.get());
++    surfaceEffects->setBackgroundFilter({.blurRadius = 8, .brightness = 0});
++
++    // the blurred background is black, returns how much of it there is in logical pixels
++    const auto blurredArea = [&](const RectF &rect) {
++        const RectF nativeRect = rect.translated(40, 40).scaled(scale).rounded();
++        const QImage part = screenshot().copy(QRect(nativeRect.x(), nativeRect.y(), nativeRect.width(), nativeRect.height()));
++        qreal ret = 0;
++        for (int y = 0; y < part.height(); y++) {
++            for (int x = 0; x < part.width(); x++) {
++                ret += (255 - qRed(part.pixel(x, y))) / 255.0;
++            }
++        }
++        return ret / (scale * scale);
++    };
++    const auto commit = [&]() {
++        window->m_surface->commit(KWayland::Client::Surface::CommitFlag::None);
++        Test::flushWaylandConnection();
++        return waitForIdle();
++    };
++    const auto corner = [](qreal radius) {
++        return radius * radius * std::numbers::pi / 4;
++    };
++    const RectF everything(-20, -20, 200, 160);
++
++    QVERIFY(waitForIdle());
++    fullRepaint();
++    QVERIFY(commit());
++    QCOMPARE(blurredArea(everything), 160 * 100);
++
++    surfaceEffects->setShape({RectF(0, 0, 160, 120), BorderRadius(20, 10.4, 0, 0)});
++    QVERIFY(commit());
++    QCOMPARE_LE(std::abs(blurredArea(RectF(0, 0, 20, 20)) - corner(20)), 2);
++    QCOMPARE_LE(std::abs(blurredArea(RectF(140, 0, 20, 20)) - (400 - 10.4 * 10.4 + corner(10.4))), 2);
++    QCOMPARE(blurredArea(RectF(0, 80, 160, 20)), 160 * 20);
++    QCOMPARE(blurredArea(RectF(0, 100, 160, 20)), 0);
++    QCOMPARE_LE(maximumDifference(screenshot(), fullRepaint()), 1);
++
++    // smooth edges
++    const QImage screen = screenshot();
++    int intermediate = 0;
++    for (int i = 0; i < 20 * scale; i++) {
++        const int value = qRed(screen.pixel(40 * scale + i, 40 * scale + 1));
++        intermediate += value > 20 && value < 235;
++    }
++    QCOMPARE_GT(intermediate, 0);
++
++    // a shape that is smaller than the region
++    surfaceEffects->setShape({.rect = RectF(20, 20, 40, 60)});
++    QVERIFY(commit());
++    QCOMPARE_LE(std::abs(blurredArea(everything) - 40 * 60), 1);
++
++    surfaceEffects->unset_shape();
++    QVERIFY(commit());
++    QCOMPARE(blurredArea(everything), 160 * 100);
++}
++
++} // namespace KWin
++
++WAYLANDTEST_MAIN(KWin::BackgroundEffectsTest)
++#include "background_effects_test.moc"
+diff --git a/autotests/integration/effects/veilsource_test.cpp b/autotests/integration/effects/veilsource_test.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..2a8119d4932ad9cfacd2d79f31da335503625b03
+--- /dev/null
++++ b/autotests/integration/effects/veilsource_test.cpp
+@@ -0,0 +1,510 @@
++/*
++    SPDX-FileCopyrightText: 2026 Niccolò Venerandi <niccolo@venerandi.com>
++
++    SPDX-License-Identifier: GPL-2.0-or-later
++*/
++
++#include "kwin_wayland_test.h"
++
++#include "effect/effecthandler.h"
++#include "effect/effectwindow.h"
++#include "veilsource.h"
++#include "wayland_server.h"
++#include "window.h"
++#include "workspace.h"
++
++#include <KWayland/Client/plasmashell.h>
++#include <KWayland/Client/seat.h>
++#include <KWayland/Client/surface.h>
++
++#include <QSignalSpy>
++
++namespace KWin
++{
++
++class VeilSourceTest : public QObject
++{
++    Q_OBJECT
++
++private Q_SLOTS:
++    void initTestCase();
++    void init();
++    void cleanup();
++
++    void testActiveWindow();
++    void testWithoutVeil();
++    void testShape();
++    void testCoversOutput();
++    void testTiledWindows();
++    void testModalDialog();
++    void testPopup_data();
++    void testPopup();
++    void testPopupOfFullScreenWindow();
++    void testSubmenu_data();
++    void testSubmenu();
++    void testAppletPopup();
++    void testLauncher();
++    void testPopupOfPanel();
++
++private:
++    struct TestWindow
++    {
++        std::unique_ptr<KWayland::Client::Surface> surface;
++        std::unique_ptr<Test::XdgToplevel> toplevel;
++        std::unique_ptr<Test::LayerSurfaceV1> layerSurface;
++        std::unique_ptr<Test::XdgPopup> popup;
++        std::unique_ptr<KWayland::Client::PlasmaShellSurface> plasmaSurface;
++        std::unique_ptr<Test::SurfaceEffectsV1> surfaceEffects;
++        Window *window = nullptr;
++
++        std::optional<VeilSource> source() const
++        {
++            return VeilSource::forWindow(window->effectWindow());
++        }
++    };
++    TestWindow createWindow(const RectF &geometry, const std::function<void(Test::XdgToplevel *)> &setup = {});
++    TestWindow createLayerWindow(const QString &scope, const QSize &size, uint32_t anchor, bool focusable);
++    TestWindow createPopup(const TestWindow &parent, bool grab, const SurfaceVeil &veil);
++};
++
++static const SurfaceVeil s_veil{
++    .reach = 200,
++    .blurRadius = 2,
++    .saturation = 0.875,
++};
++
++void VeilSourceTest::initTestCase()
++{
++    qRegisterMetaType<KWin::Window *>();
++    QVERIFY(waylandServer()->init(qAppName()));
++
++    kwinApp()->start();
++    Test::setOutputConfig({
++        Rect(0, 0, 1280, 1024),
++        Rect(1280, 0, 1280, 1024),
++    });
++}
++
++void VeilSourceTest::init()
++{
++    QVERIFY(Test::setupWaylandConnection(Test::AdditionalWaylandInterface::Seat
++                                         | Test::AdditionalWaylandInterface::PlasmaShell
++                                         | Test::AdditionalWaylandInterface::LayerShellV1
++                                         | Test::AdditionalWaylandInterface::XdgDialogV1
++                                         | Test::AdditionalWaylandInterface::SurfaceEffectsV1));
++    workspace()->setActiveOutput(QPoint(640, 512));
++}
++
++void VeilSourceTest::cleanup()
++{
++    Test::destroyWaylandConnection();
++}
++
++VeilSourceTest::TestWindow VeilSourceTest::createWindow(const RectF &geometry, const std::function<void(Test::XdgToplevel *)> &setup)
++{
++    TestWindow ret;
++    ret.surface = Test::createSurface();
++    ret.surfaceEffects = Test::createSurfaceEffectsV1(ret.surface.get());
++    ret.surfaceEffects->setVeil(s_veil);
++    if (setup) {
++        ret.toplevel = Test::createXdgToplevelSurface(ret.surface.get(), setup);
++    } else {
++        ret.toplevel = Test::createXdgToplevelSurface(ret.surface.get());
++    }
++    ret.window = Test::renderAndWaitForShown(ret.surface.get(), geometry.size().toSize(), Qt::blue);
++    if (ret.window) {
++        ret.window->move(geometry.topLeft());
++    }
++    return ret;
++}
++
++VeilSourceTest::TestWindow VeilSourceTest::createLayerWindow(const QString &scope, const QSize &size, uint32_t anchor, bool focusable)
++{
++    TestWindow ret;
++    ret.surface = Test::createSurface();
++    ret.surfaceEffects = Test::createSurfaceEffectsV1(ret.surface.get());
++    ret.layerSurface = Test::createLayerSurfaceV1(ret.surface.get(), scope);
++    ret.layerSurface->set_size(size.width(), size.height());
++    ret.layerSurface->set_anchor(anchor);
++    ret.layerSurface->set_keyboard_interactivity(focusable ? 1 : 0);
++    ret.surface->commit(KWayland::Client::Surface::CommitFlag::None);
++
++    QSignalSpy configureRequestedSpy(ret.layerSurface.get(), &Test::LayerSurfaceV1::configureRequested);
++    if (!configureRequestedSpy.wait()) {
++        return ret;
++    }
++    ret.layerSurface->ack_configure(configureRequestedSpy.last().at(0).toUInt());
++    ret.window = Test::renderAndWaitForShown(ret.surface.get(), size, Qt::red);
++    return ret;
++}
++
++VeilSourceTest::TestWindow VeilSourceTest::createPopup(const TestWindow &parent, bool grab, const SurfaceVeil &veil)
++{
++    auto positioner = Test::createXdgPositioner();
++    positioner->set_size(100, 80);
++    positioner->set_anchor_rect(10, 10, 40, 20);
++    positioner->set_anchor(Test::XdgPositioner::anchor_bottom_right);
++    positioner->set_gravity(Test::XdgPositioner::gravity_bottom_right);
++
++    TestWindow ret;
++    ret.surface = Test::createSurface();
++    ret.surfaceEffects = Test::createSurfaceEffectsV1(ret.surface.get());
++    ret.surfaceEffects->setVeil(veil);
++    if (parent.toplevel || parent.popup) {
++        Test::XdgSurface *parentSurface = parent.toplevel ? parent.toplevel->xdgSurface() : parent.popup->xdgSurface();
++        ret.popup = Test::createXdgPopupSurface(ret.surface.get(), parentSurface, positioner.get(), Test::CreationSetup::CreateOnly);
++    } else {
++        ret.popup = Test::createXdgPopupSurface(ret.surface.get(), nullptr, positioner.get(), Test::CreationSetup::CreateOnly);
++        parent.layerSurface->get_popup(ret.popup->object());
++    }
++    if (grab) {
++        ret.popup->grab(*Test::waylandSeat(), 0);
++    }
++    ret.surfaceEffects->setOrigin(parent.surface.get(), {RectF(10, 10, 40, 20), BorderRadius(4)});
++
++    QSignalSpy configureRequestedSpy(ret.popup->xdgSurface(), &Test::XdgSurface::configureRequested);
++    ret.surface->commit(KWayland::Client::Surface::CommitFlag::None);
++    if (!configureRequestedSpy.wait()) {
++        return ret;
++    }
++    ret.popup->xdgSurface()->ack_configure(configureRequestedSpy.last().at(0).toUInt());
++    ret.window = Test::renderAndWaitForShown(ret.surface.get(), QSize(100, 80), Qt::green);
++    return ret;
++}
++
++void VeilSourceTest::testActiveWindow()
++{
++    // This test verifies that there's a veil around the active window, and only around that one.
++
++    const auto first = createWindow(RectF(100, 50, 400, 300));
++    QVERIFY(first.window);
++    QVERIFY(first.window->isActive());
++    QCOMPARE(first.source(), (VeilSource{
++                                 .veil = s_veil,
++                                 .anchor = first.window->effectWindow(),
++                                 .center = first.window->effectWindow(),
++                                 .shape = {.rect = RectF(100, 50, 400, 300)},
++                             }));
++
++    const auto second = createWindow(RectF(600, 50, 400, 300));
++    QVERIFY(second.window);
++    QVERIFY(second.window->isActive());
++    QCOMPARE(first.source(), std::nullopt);
++    QVERIFY(second.source());
++
++    second.window->setMinimized(true);
++    QCOMPARE(second.source(), std::nullopt);
++    QVERIFY(first.window->isActive());
++    QVERIFY(first.source());
++}
++
++void VeilSourceTest::testWithoutVeil()
++{
++    // This test verifies that there's no veil unless the window asks for it.
++
++    const auto window = createWindow(RectF(100, 50, 400, 300));
++    QVERIFY(window.source());
++
++    QSignalSpy veilChangedSpy(window.window, &Window::surfaceDescriptionChanged);
++    window.surfaceEffects->unset_veil();
++    window.surface->commit(KWayland::Client::Surface::CommitFlag::None);
++    QVERIFY(veilChangedSpy.wait());
++    QCOMPARE(window.source(), std::nullopt);
++
++    window.surfaceEffects->setVeil({.reach = 0, .blurRadius = 2});
++    window.surface->commit(KWayland::Client::Surface::CommitFlag::None);
++    QVERIFY(veilChangedSpy.wait());
++    QCOMPARE(window.source(), std::nullopt);
++}
++
++void VeilSourceTest::testShape()
++{
++    // This test verifies that the veil has the shape that the client has specified.
++
++    const auto window = createWindow(RectF(100, 50, 400, 300));
++    QVERIFY(window.window);
++    QVERIFY(window.source());
++
++    QSignalSpy shapeChangedSpy(window.window, &Window::surfaceDescriptionChanged);
++    window.surfaceEffects->setShape({RectF(10.5, 20, 200, 100), BorderRadius(7.5, 0, 4, 0)});
++    window.surface->commit(KWayland::Client::Surface::CommitFlag::None);
++    QVERIFY(shapeChangedSpy.wait());
++    QCOMPARE(window.source()->shape, (SurfaceShape{RectF(110.5, 70, 200, 100), BorderRadius(7.5, 0, 4, 0)}));
++
++    window.window->move(QPointF(0, 0));
++    QCOMPARE(window.source()->shape.rect, RectF(10.5, 20, 200, 100));
++}
++
++void VeilSourceTest::testCoversOutput()
++{
++    // This test verifies that there's no veil if there's nothing around the window.
++
++    const auto window = createWindow(RectF(0, 0, 1280, 1024));
++    QVERIFY(window.window);
++    QCOMPARE(window.source(), std::nullopt);
++
++    window.window->move(QPointF(0, 10));
++    QVERIFY(window.source());
++}
++
++void VeilSourceTest::testTiledWindows()
++{
++    // This test verifies that windows that are tiled on the same output stay sharp.
++
++    const auto left = createWindow(RectF(100, 50, 400, 300));
++    QVERIFY(left.window);
++    const auto right = createWindow(RectF(600, 50, 400, 300));
++    QVERIFY(right.window);
++    const auto floating = createWindow(RectF(300, 50, 400, 300));
++    QVERIFY(floating.window);
++
++    const auto tile = [](const TestWindow &window, QuickTileMode mode) {
++        QSignalSpy tileChangedSpy(window.window->effectWindow(), &EffectWindow::windowTileChanged);
++        QSignalSpy configureRequestedSpy(window.toplevel->xdgSurface(), &Test::XdgSurface::configureRequested);
++        QSignalSpy toplevelConfigureRequestedSpy(window.toplevel.get(), &Test::XdgToplevel::configureRequested);
++        window.window->setQuickTileModeAtCurrentPosition(mode);
++        while (toplevelConfigureRequestedSpy.isEmpty() || toplevelConfigureRequestedSpy.last().at(0).toSize() != QSize(640, 1024)) {
++            if (!configureRequestedSpy.wait()) {
++                return false;
++            }
++        }
++        window.toplevel->xdgSurface()->ack_configure(configureRequestedSpy.last().at(0).toUInt());
++        Test::render(window.surface.get(), QSize(640, 1024), Qt::blue);
++        return !tileChangedSpy.isEmpty() || tileChangedSpy.wait();
++    };
++    QVERIFY(tile(left, QuickTileFlag::Left));
++    QVERIFY(tile(right, QuickTileFlag::Right));
++
++    workspace()->activateWindow(left.window);
++    QTRY_COMPARE(left.window->frameGeometry(), RectF(0, 0, 640, 1024));
++    QTRY_COMPARE(right.window->frameGeometry(), RectF(640, 0, 640, 1024));
++    const auto source = left.source();
++    QVERIFY(source);
++    QCOMPARE(source->shape.rect, RectF(0, 0, 640, 1024));
++    QCOMPARE(source->items, (QList{VeilSource::Item{
++                                .window = right.window->effectWindow(),
++                                .shape = {.rect = RectF(640, 0, 640, 1024)},
++                            }}));
++
++    // a window that isn't tiled covers the tiled ones as usual
++    workspace()->activateWindow(floating.window);
++    QVERIFY(floating.source());
++    QVERIFY(floating.source()->items.isEmpty());
++}
++
++void VeilSourceTest::testModalDialog()
++{
++    // This test verifies that the veil of a modal dialog covers all of its parent.
++
++    const auto parent = createWindow(RectF(100, 50, 600, 500));
++    QVERIFY(parent.window);
++    const auto dialog = createWindow(RectF(200, 100, 300, 200), [&parent](Test::XdgToplevel *toplevel) {
++        toplevel->set_parent(parent.toplevel->object());
++    });
++    QVERIFY(dialog.window);
++    QCOMPARE(dialog.window->transientFor(), parent.window);
++    QVERIFY(dialog.source());
++    QCOMPARE(dialog.source()->shape.rect, RectF(200, 100, 300, 200));
++
++    QSignalSpy modalityChangedSpy(dialog.window->effectWindow(), &EffectWindow::windowModalityChanged);
++    auto xdgDialog = Test::createXdgDialogV1(dialog.toplevel.get());
++    xdgDialog->set_modal();
++    Test::flushWaylandConnection();
++    QVERIFY(modalityChangedSpy.wait());
++
++    QCOMPARE(dialog.source(), (VeilSource{
++                                  .veil = s_veil,
++                                  .anchor = dialog.window->effectWindow(),
++                                  .center = parent.window->effectWindow(),
++                                  .shape = {.rect = RectF(100, 50, 600, 500)},
++                              }));
++}
++
++void VeilSourceTest::testPopup_data()
++{
++    QTest::addColumn<bool>("grab");
++
++    QTest::addRow("menu") << true;
++    QTest::addRow("tooltip") << false;
++}
++
++void VeilSourceTest::testPopup()
++{
++    // This test verifies that there's a veil around popups, and that it doesn't cover the item that
++    // the popup belongs to.
++
++    const auto parent = createWindow(RectF(100, 50, 400, 300));
++    QVERIFY(parent.window);
++
++    QFETCH(bool, grab);
++    const SurfaceVeil veil{.reach = 110, .blurRadius = 1.5, .saturation = 0.75};
++    const auto popup = createPopup(parent, grab, veil);
++    QVERIFY(popup.window);
++    QCOMPARE(popup.source(), (VeilSource{
++                                 .veil = veil,
++                                 .anchor = popup.window->effectWindow(),
++                                 .center = popup.window->effectWindow(),
++                                 .shape = {.rect = RectF(150, 80, 100, 80)},
++                                 .items = {VeilSource::Item{
++                                     .window = parent.window->effectWindow(),
++                                     .shape = {.rect = RectF(110, 60, 40, 20), .cornerRadius = BorderRadius(4)},
++                                 }},
++                             }));
++
++    // the window below it keeps its own veil
++    QVERIFY(parent.source());
++}
++
++void VeilSourceTest::testSubmenu_data()
++{
++    QTest::addColumn<bool>("grab");
++
++    QTest::addRow("submenu") << true;
++    QTest::addRow("tooltip") << false;
++}
++
++void VeilSourceTest::testSubmenu()
++{
++    // This test verifies that a menu tree has one veil, the one of its first menu, so that the menus
++    // stay readable among each other. The same goes for the list of a combo box in a popup.
++
++    const auto parent = createWindow(RectF(100, 50, 400, 300));
++    QVERIFY(parent.window);
++    const auto menu = createPopup(parent, true, s_veil);
++    QVERIFY(menu.window);
++    const auto source = menu.source();
++    QVERIFY(source);
++
++    QFETCH(bool, grab);
++    const auto submenu = createPopup(menu, grab, s_veil);
++    QVERIFY(submenu.window);
++    QCOMPARE(submenu.source(), std::nullopt);
++    // the submenu is above the veil of the first menu, which stays as it was
++    QCOMPARE(menu.source(), source);
++    const auto stackingOrder = effects->stackingOrder();
++    QCOMPARE_GT(stackingOrder.indexOf(submenu.window->effectWindow()), stackingOrder.indexOf(source->anchor));
++}
++
++void VeilSourceTest::testPopupOfFullScreenWindow()
++{
++    const auto parent = createWindow(RectF(100, 50, 400, 300));
++    QVERIFY(parent.window);
++
++    QSignalSpy fullScreenChangedSpy(parent.window, &Window::fullScreenChanged);
++    QSignalSpy configureRequestedSpy(parent.toplevel->xdgSurface(), &Test::XdgSurface::configureRequested);
++    QSignalSpy toplevelConfigureRequestedSpy(parent.toplevel.get(), &Test::XdgToplevel::configureRequested);
++    parent.window->setFullScreen(true);
++    // the window may be activated first
++    QTRY_VERIFY(!toplevelConfigureRequestedSpy.isEmpty() && toplevelConfigureRequestedSpy.last().at(1).value<Test::XdgToplevel::States>().testFlag(Test::XdgToplevel::State::Fullscreen));
++    parent.toplevel->xdgSurface()->ack_configure(configureRequestedSpy.last().at(0).toUInt());
++    Test::render(parent.surface.get(), QSize(1280, 1024), Qt::blue);
++    QVERIFY(fullScreenChangedSpy.wait());
++    QCOMPARE(parent.source(), std::nullopt);
++
++    const auto popup = createPopup(parent, true, s_veil);
++    QVERIFY(popup.window);
++    QCOMPARE(popup.source(), std::nullopt);
++}
++
++void VeilSourceTest::testAppletPopup()
++{
++    // This test verifies that a panel stays above the veil of what is opened from it.
++
++    const auto panel = createLayerWindow(QStringLiteral("dock"), QSize(1280, 40), Test::LayerSurfaceV1::anchor_bottom, false);
++    QVERIFY(panel.window);
++    QVERIFY(panel.window->isDock());
++    QCOMPARE(panel.source(), std::nullopt);
++    const auto isAbove = [](EffectWindow *above, EffectWindow *below) {
++        return effects->stackingOrder().indexOf(above) > effects->stackingOrder().indexOf(below);
++    };
++
++    // a toplevel window can't be a child of the panel
++    TestWindow popup;
++    popup.surface = Test::createSurface();
++    popup.surfaceEffects = Test::createSurfaceEffectsV1(popup.surface.get());
++    popup.surfaceEffects->setOrigin(panel.surface.get(), {.rect = RectF(100, 0, 40, 40)});
++    popup.surfaceEffects->setVeil(s_veil);
++    popup.plasmaSurface.reset(Test::waylandPlasmaShell()->createSurface(popup.surface.get()));
++    popup.plasmaSurface->setRole(KWayland::Client::PlasmaShellSurface::Role::AppletPopup);
++    popup.toplevel = Test::createXdgToplevelSurface(popup.surface.get());
++    popup.window = Test::renderAndWaitForShown(popup.surface.get(), QSize(300, 200), Qt::green);
++    QVERIFY(popup.window);
++    QVERIFY(popup.window->isAppletPopup());
++    workspace()->activateWindow(popup.window);
++
++    const auto source = popup.source();
++    QVERIFY(source);
++    QVERIFY(!isAbove(source->anchor, panel.window->effectWindow()));
++    QVERIFY(!isAbove(source->anchor, popup.window->effectWindow()));
++    QCOMPARE(source->shape.rect, popup.window->frameGeometry());
++    // the item is above the veil already
++    QVERIFY(source->items.isEmpty());
++
++    // the veil of a menu in the popup could only cover what the popup has a veil for already
++    const auto menu = createPopup(popup, true, s_veil);
++    QVERIFY(menu.window);
++    QCOMPARE(menu.source(), std::nullopt);
++    QVERIFY(popup.source());
++
++    // nor could the one of a tool tip in it
++    const auto tooltip = createPopup(popup, false, s_veil);
++    QVERIFY(tooltip.window);
++    QCOMPARE(tooltip.source(), std::nullopt);
++}
++
++void VeilSourceTest::testLauncher()
++{
++    // This test verifies that there's a veil around layer shell windows, whether they're active or not.
++
++    const auto launcher = createLayerWindow(QStringLiteral("launcher"), QSize(600, 60), Test::LayerSurfaceV1::anchor_top, true);
++    QVERIFY(launcher.window);
++    QCOMPARE(launcher.source(), std::nullopt);
++
++    QSignalSpy veilChangedSpy(launcher.window, &Window::surfaceDescriptionChanged);
++    launcher.surfaceEffects->setVeil(s_veil);
++    launcher.surface->commit(KWayland::Client::Surface::CommitFlag::None);
++    QVERIFY(veilChangedSpy.wait());
++    const VeilSource expected{
++        .veil = s_veil,
++        .anchor = launcher.window->effectWindow(),
++        .center = launcher.window->effectWindow(),
++        .shape = {.rect = RectF(340, 0, 600, 60)},
++    };
++    QCOMPARE(launcher.source(), expected);
++
++    const auto window = createWindow(RectF(100, 50, 400, 300));
++    QVERIFY(window.window);
++    workspace()->activateWindow(window.window);
++    QVERIFY(!launcher.window->isActive());
++    QCOMPARE(launcher.source(), expected);
++}
++
++void VeilSourceTest::testPopupOfPanel()
++{
++    // This test verifies that the veil of a tooltip covers the panel, in contrast to the one of a menu.
++
++    const auto panel = createLayerWindow(QStringLiteral("dock"), QSize(1280, 40), Test::LayerSurfaceV1::anchor_top, false);
++    QVERIFY(panel.window);
++
++    const auto tooltip = createPopup(panel, false, s_veil);
++    QVERIFY(tooltip.window);
++    const auto source = tooltip.source();
++    QVERIFY(source);
++    QCOMPARE(source->anchor, tooltip.window->effectWindow());
++    QCOMPARE(source->items, (QList{VeilSource::Item{
++                                .window = panel.window->effectWindow(),
++                                .shape = {.rect = RectF(10, 10, 40, 20), .cornerRadius = BorderRadius(4)},
++                            }}));
++
++    // while the panel stays above the veil of a menu
++    const auto menu = createPopup(panel, true, s_veil);
++    QVERIFY(menu.window);
++    QVERIFY(menu.source());
++    QCOMPARE(menu.source()->anchor, panel.window->effectWindow());
++    QVERIFY(menu.source()->items.isEmpty());
++}
++
++} // namespace KWin
++
++WAYLANDTEST_MAIN(KWin::VeilSourceTest)
++#include "veilsource_test.moc"
+diff --git a/src/plugins/CMakeLists.txt b/src/plugins/CMakeLists.txt
+index 24f5e3ff13fe809b3654ad6aeac06e566a74600b..25aaaab776fe0981c14f42ad44acc03dbf25196f 100644
+--- a/src/plugins/CMakeLists.txt
++++ b/src/plugins/CMakeLists.txt
+@@ -63,6 +63,7 @@ add_subdirectory(fade)
+ add_subdirectory(fadedesktop)
+ add_subdirectory(fadingpopups)
+ add_subdirectory(fallapart)
++add_subdirectory(focusveil)
+ add_subdirectory(frozenapp)
+ add_subdirectory(fullscreen)
+ add_subdirectory(glide)
+diff --git a/src/plugins/dialogparent/package/contents/code/main.js b/src/plugins/dialogparent/package/contents/code/main.js
+index 25c6a421429831692bbea98a5fd7862c8ec06661..e983483e29ae783acc0f79aa62a0fdb1d92acd1b 100644
+--- a/src/plugins/dialogparent/package/contents/code/main.js
++++ b/src/plugins/dialogparent/package/contents/code/main.js
+@@ -30,8 +30,16 @@ var dialogParentEffect = {
+             dialogParentEffect.dialogGotModality(window);
+         }
+     },
++    isVeiled: function (dialog) {
++        "use strict";
++        return dialog.hasVeil && effects.isEffectLoaded("focusveil");
++    },
+     dialogGotModality: function (window) {
+         "use strict";
++        if (dialogParentEffect.isVeiled(window)) {
++            // The veil of the dialog covers its parent already
++            return;
++        }
+         var mainWindows = window.mainWindows();
+         for (var i = 0; i < mainWindows.length; ++i) {
+             dialogParentEffect.startAnimation(mainWindows[i]);
+@@ -118,7 +126,11 @@ var dialogParentEffect = {
+     },
+     restartAnimation: function (window) {
+         "use strict";
+-        if (window === null || window.findModal() === null) {
++        if (window === null) {
++            return;
++        }
++        const dialog = window.findModal();
++        if (dialog === null || dialogParentEffect.isVeiled(dialog)) {
+             return;
+         }
+         dialogParentEffect.startAnimation(window);
+diff --git a/src/plugins/focusveil/CMakeLists.txt b/src/plugins/focusveil/CMakeLists.txt
+new file mode 100644
+index 0000000000000000000000000000000000000000..9c4312d420220978e4234ad14a22566583d8c817
+--- /dev/null
++++ b/src/plugins/focusveil/CMakeLists.txt
+@@ -0,0 +1,12 @@
++#######################################
++# Effect
++
++set(focusveil_SOURCES
++    focusveil.cpp
++    focusveil.qrc
++    main.cpp
++    veilsource.cpp
++)
++
++kwin_add_builtin_effect(focusveil ${focusveil_SOURCES})
++target_link_libraries(focusveil PRIVATE kwin)
+diff --git a/src/plugins/focusveil/focusveil.cpp b/src/plugins/focusveil/focusveil.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..cf2d9ae120c10c32bf84d7925fff9e2a13e7a4d5
+--- /dev/null
++++ b/src/plugins/focusveil/focusveil.cpp
+@@ -0,0 +1,1071 @@
++/*
++    SPDX-FileCopyrightText: 2026 Niccolò Venerandi <niccolo@venerandi.com>
++
++    SPDX-License-Identifier: GPL-2.0-or-later
++*/
++
++#include "focusveil.h"
++#include "compositor.h"
++#include "core/gpumanager.h"
++#include "core/rendertarget.h"
++#include "core/renderviewport.h"
++#include "effect/effecthandler.h"
++#include "effect/effectwindow.h"
++#include "opengl/eglcontext.h"
++#include "scene/backgroundeffectitem.h"
++#include "scene/imageitem.h"
++#include "scene/itemrenderer.h"
++#include "scene/scene.h"
++#include "scene/surfaceitem.h"
++#include "scene/windowitem.h"
++#include "scene/workspacescene.h"
++#include "window.h"
++
++#include <QLoggingCategory>
++#include <QMatrix4x4>
++
++#include <limits>
++#include <ranges>
++#include <span>
++
++using namespace std::chrono_literals;
++
++Q_LOGGING_CATEGORY(KWIN_FOCUSVEIL, "kwin_effect_focusveil", QtWarningMsg)
++
++static void ensureResources()
++{
++    // Must initialize resources manually because the effect is a static lib.
++    Q_INIT_RESOURCE(focusveil);
++}
++
++namespace KWin
++{
++
++/**
++ * The blur is done in half of the resolution. For that, the background is scaled down with a gaussian
++ * over 4x4 pixels, and the result is scaled up with one over 4x4 texels. Both are a part of the blur,
++ * these are their variances in square pixels. They follow from the standard deviations in
++ * downscale.frag and veil.frag, 1.1 pixels and 0.65 texels, for this few samples.
++ *
++ * A weaker blur is a mix of the blurred background and the original one.
++ */
++static constexpr float scaleVariance = 0.859 + 1.653;
++
++/**
++ * Clients can ask for any radius, but the number of samples grows with it. This is far beyond
++ * anything that still looks like a veil, and at a scale of 2 it takes 2 * 48 samples for a pixel.
++ */
++static constexpr qreal maxBlurRadius = 16;
++
++/**
++ * The layers of a veil are items of the window that they are next to, below or above all of its other
++ * items: the shadow, the decoration, the surfaces and whatever effects add to it.
++ */
++static constexpr int s_belowWindowZ = std::numeric_limits<int>::min() / 2;
++static constexpr int s_aboveWindowZ = std::numeric_limits<int>::max() / 2;
++
++/**
++ * Returns the variance of the blur next to the window, in square pixels.
++ */
++static float blurVariance(const SurfaceVeil &veil, qreal scale)
++{
++    const qreal radius = std::min(veil.blurRadius, maxBlurRadius) * scale;
++    return radius * radius;
++}
++
++/**
++ * Returns how many texels of the texture with half of the resolution the blur samples in each
++ * direction next to the window, where it's strongest. Keep in sync with blur.frag.
++ */
++static int blurReach(float variance)
++{
++    variance = (variance - scaleVariance) / 4;
++    return variance > 0 ? std::ceil(3 * std::sqrt(variance)) + 1 : 0;
++}
++
++/**
++ * Returns the texels of a texture with half of the resolution that touch the @a region.
++ */
++static Region halfResolutionRegion(const Region &region)
++{
++    Region ret;
++    for (const Rect &rect : region.rects()) {
++        const int left = rect.x() / 2;
++        const int top = rect.y() / 2;
++        ret |= Rect(left, top, (rect.x() + rect.width() + 1) / 2 - left, (rect.y() + rect.height() + 1) / 2 - top);
++    }
++    return ret;
++}
++
++static Region grownRegion(const Region &region, int horizontal, int vertical)
++{
++    if (region.isEmpty()) {
++        return region;
++    }
++    return region.grownBy(QMargins(horizontal, vertical, horizontal, vertical));
++}
++
++/**
++ * Returns the area that a veil around the @a shape of the @a window covers, clipped to its outputs.
++ */
++static RegionF veilRegion(EffectWindow *window, const RectF &box, qreal reach)
++{
++    const RectF rect = box.adjusted(-reach, -reach, reach, reach);
++    RegionF ret;
++    const auto screens = effects->screens();
++    for (LogicalOutput *screen : screens) {
++        if (window->window()->isOnOutput(screen)) {
++            ret |= rect & RectF(screen->geometry());
++        }
++    }
++    return ret;
++}
++
++/**
++ * Returns the sum of the positions of the @a item and its parents, up to the @a ancestor. The scene rounds
++ * every one of them to whole pixels.
++ */
++static QPointF devicePosition(const Item *item, const Item *ancestor, qreal scale)
++{
++    QPointF ret;
++    for (; item && item != ancestor; item = item->parentItem()) {
++        ret += QPointF(std::round(item->position().x() * scale), std::round(item->position().y() * scale));
++    }
++    return ret;
++}
++
++/**
++ * The OriginPictureItem is the picture of the item that a window was opened from. It isn't a part of the
++ * scene, but it's painted like the surface that the picture is on, with the same pixels.
++ */
++class OriginPictureItem : public ImageItem
++{
++public:
++    using ImageItem::releaseResources;
++
++    void setPicture(const OriginPicture &picture)
++    {
++        m_position = picture.rect.topLeft();
++        setImage(picture.image);
++        setSize(picture.rect.size());
++        setColorDescription(picture.colorDescription);
++        setRenderingIntent(picture.renderingIntent);
++    }
++
++    /**
++     * Has to be called before it's painted. Returns where that is, in the device pixels of the scene.
++     */
++    RectF moveTo(const WindowItem *window, const WindowPaintData &data, qreal scale)
++    {
++        const SurfaceItem *surface = window->surfaceItem();
++        const QPointF windowPosition = devicePosition(window, nullptr, scale);
++        const QPointF inWindow = devicePosition(surface, window, scale) + QPointF(std::round(m_position.x() * scale), std::round(m_position.y() * scale));
++        // The paint data is applied in between
++        setPosition(windowPosition / scale);
++        setTransform(QTransform::fromTranslate(inWindow.x() / scale, inWindow.y() / scale));
++
++        qreal opacity = 1;
++        for (const Item *item = surface; item; item = item->parentItem()) {
++            opacity *= item->opacity();
++        }
++        setOpacity(opacity);
++
++        return RectF(data.toMatrix(scale).mapRect(QRectF(inWindow, size() * scale)).translated(windowPosition));
++    }
++
++private:
++    QPointF m_position;
++};
++
++FocusVeilEffect::FocusVeilEffect()
++{
++    m_updateTimer.setSingleShot(true);
++    m_updateTimer.setInterval(0);
++    connect(&m_updateTimer, &QTimer::timeout, this, &FocusVeilEffect::updateVeils);
++    ensureResources();
++
++    connect(effects, &EffectsHandler::windowAdded, this, &FocusVeilEffect::windowAdded);
++    connect(effects, &EffectsHandler::windowDeleted, this, &FocusVeilEffect::windowDeleted);
++    connect(effects, &EffectsHandler::windowClosed, this, &FocusVeilEffect::scheduleUpdate);
++    connect(effects, &EffectsHandler::windowActivated, this, &FocusVeilEffect::scheduleUpdate);
++    connect(effects, &EffectsHandler::stackingOrderChanged, this, &FocusVeilEffect::scheduleUpdate);
++    connect(effects, &EffectsHandler::desktopChanged, this, &FocusVeilEffect::scheduleUpdate);
++    connect(effects, &EffectsHandler::currentActivityChanged, this, &FocusVeilEffect::scheduleUpdate);
++    connect(effects, &EffectsHandler::virtualScreenGeometryChanged, this, &FocusVeilEffect::scheduleUpdate);
++    connect(effects, &EffectsHandler::screenLockingChanged, this, &FocusVeilEffect::scheduleUpdate);
++    connect(effects, &EffectsHandler::activeFullScreenEffectChanged, this, &FocusVeilEffect::scheduleUpdate);
++    connect(effects, &EffectsHandler::viewRemoved, this, &FocusVeilEffect::viewRemoved);
++    connect(GpuManager::self(), &GpuManager::renderDeviceRemoved, this, [this](RenderDevice *device) {
++        m_shaders.erase(device);
++        for (const auto &veil : m_veils) {
++            if (veil->originPicture) {
++                veil->originPicture->releaseResources(device);
++            }
++        }
++    });
++
++    const auto stackingOrder = effects->stackingOrder();
++    for (EffectWindow *window : stackingOrder) {
++        windowAdded(window);
++    }
++}
++
++FocusVeilEffect::~FocusVeilEffect() = default;
++
++FocusVeilEffect::Veil::Veil() = default;
++FocusVeilEffect::Veil::~Veil() = default;
++
++FocusVeilEffect::VeilRenderData::~VeilRenderData()
++{
++    if (context) {
++        std::ignore = context->makeCurrent();
++    }
++}
++
++FocusVeilEffect::ViewRenderData::~ViewRenderData()
++{
++    if (context) {
++        std::ignore = context->makeCurrent();
++    }
++}
++
++FocusVeilEffect::Shaders::~Shaders()
++{
++    if (context) {
++        std::ignore = context->makeCurrent();
++    }
++}
++
++bool FocusVeilEffect::enabledByDefault()
++{
++    const auto context = Compositor::self()->primaryDevice()->eglContext();
++    return context && !context->isSoftwareRenderer();
++}
++
++void FocusVeilEffect::windowAdded(EffectWindow *w)
++{
++    connect(w, &EffectWindow::windowFrameGeometryChanged, this, &FocusVeilEffect::scheduleUpdate);
++    connect(w, &EffectWindow::windowMaximizedStateChanged, this, &FocusVeilEffect::scheduleUpdate);
++    connect(w, &EffectWindow::windowFullScreenChanged, this, &FocusVeilEffect::scheduleUpdate);
++    connect(w, &EffectWindow::windowTileChanged, this, &FocusVeilEffect::scheduleUpdate);
++    connect(w, &EffectWindow::windowModalityChanged, this, &FocusVeilEffect::scheduleUpdate);
++    connect(w, &EffectWindow::minimizedChanged, this, &FocusVeilEffect::scheduleUpdate);
++    connect(w, &EffectWindow::windowHiddenChanged, this, &FocusVeilEffect::scheduleUpdate);
++    connect(w, &EffectWindow::windowDesktopsChanged, this, &FocusVeilEffect::scheduleUpdate);
++    connect(w->window(), &Window::transientChanged, this, &FocusVeilEffect::scheduleUpdate);
++    connect(w->window(), &Window::surfaceDescriptionChanged, this, &FocusVeilEffect::scheduleUpdate);
++    connect(w->window(), &Window::originChanged, this, &FocusVeilEffect::scheduleUpdate);
++    // the animation of a window that has been hidden is over
++    connect(w->windowItem(), &Item::visibleChanged, this, &FocusVeilEffect::scheduleUpdate);
++
++    scheduleUpdate();
++}
++
++/**
++ * Many things that change the veils come together, for example when a window is opened. They're
++ * looked at once, at the latest before the next frame is painted.
++ */
++void FocusVeilEffect::scheduleUpdate()
++{
++    m_updateTimer.start();
++}
++
++void FocusVeilEffect::windowDeleted(EffectWindow *w)
++{
++    for (const auto &veil : m_veils) {
++        if (veil->window == w) {
++            veil->window = nullptr;
++        }
++        if (veil->source.center == w) {
++            veil->source.center = nullptr;
++        }
++        if (veil->source.anchor == w) {
++            veil->source.anchor = nullptr;
++        }
++        veil->source.items.removeIf([w](const VeilSource::Item &item) {
++            return item.window == w;
++        });
++        std::erase_if(veil->layers, [w](const Layer &layer) {
++            return layer.neighbor == w;
++        });
++        veil->covered.removeOne(w);
++    }
++    for (auto &[view, data] : m_viewRenderData) {
++        data.paintData.erase(w);
++        data.fading.erase(w);
++    }
++    m_fade.stopFollowing(w);
++    updateVeils();
++}
++
++void FocusVeilEffect::viewRemoved(RenderView *view)
++{
++    for (const auto &veil : m_veils) {
++        for (Layer &layer : veil->layers) {
++            layer.renderData.erase(view);
++        }
++    }
++    m_viewRenderData.erase(view);
++    if (m_currentView == view) {
++        m_currentView = nullptr;
++    }
++}
++
++void FocusVeilEffect::updateVeils()
++{
++    m_updateTimer.stop();
++    if (effects->isScreenLocked() || effects->activeFullScreenEffect()) {
++        m_veils.clear();
++        m_viewRenderData.clear();
++        return;
++    }
++
++    std::unordered_map<EffectWindow *, VeilSource> sources;
++    const auto stackingOrder = effects->stackingOrder();
++    for (EffectWindow *window : stackingOrder) {
++        if (const auto source = VeilSource::forWindow(window)) {
++            sources[window] = *source;
++        }
++    }
++
++    const bool isChanged = std::ranges::any_of(m_veils, [&](const auto &veil) {
++        return sources.contains(veil->window) != (veil->strength.to > 0);
++    }) || std::ranges::any_of(sources, [&](const auto &source) {
++        return !std::ranges::contains(m_veils, source.first, &Veil::window);
++    });
++    if (isChanged) {
++        // All of them go on from where they are
++        for (const auto &veil : m_veils) {
++            veil->strength = VeilStrength{
++                .from = veil->strength.at(m_fade.progress()),
++                .to = sources.contains(veil->window) ? 1.0 : 0.0,
++            };
++        }
++        for (auto &[view, data] : m_viewRenderData) {
++            data.fading.clear();
++        }
++        m_fade.start(animationTime(150ms));
++    }
++
++    for (const auto &veil : m_veils) {
++        if (const auto it = sources.find(veil->window); it != sources.end()) {
++            updateVeil(veil.get(), it->second);
++            sources.erase(it);
++        }
++    }
++    for (const auto &[window, source] : sources) {
++        auto veil = std::make_unique<Veil>();
++        veil->window = window;
++        updateVeil(veil.get(), source);
++        m_veils.push_back(std::move(veil));
++    }
++
++    std::erase_if(m_veils, [&](const auto &veil) {
++        if (veil->strength.to > 0) {
++            return false;
++        }
++        if (EffectWindow *center = veil->source.center; center && !center->isDeleted()) {
++            veil->source.shape = windowOutline(center);
++            veil->region = veilRegion(center, veil->source.shape.rect, veil->source.veil.reach);
++        }
++        setLayers(veil.get(), fadingLayers(veil.get()));
++        // otherwise there's nothing left that it could cover
++        return veil->layers.empty();
++    });
++}
++
++void FocusVeilEffect::updateVeil(Veil *veil, const VeilSource &source)
++{
++    veil->region = veilRegion(source.center, source.shape.rect, source.veil.reach);
++    veil->sampleRadius = 0;
++    const auto screens = effects->screens();
++    for (LogicalOutput *screen : screens) {
++        if (!source.center->window()->isOnOutput(screen)) {
++            continue;
++        }
++        // 4 pixels because of the upscaling, 2 for the downscaling and up to 2 to get to a whole texel
++        veil->sampleRadius = std::max(veil->sampleRadius, (2 * blurReach(blurVariance(source.veil, screen->scale())) + 8) / screen->scale());
++    }
++
++    VeilSource previous = std::exchange(veil->source, source);
++    std::vector<Layer> layers;
++    layers.push_back(Layer{
++        .neighbor = source.anchor,
++    });
++    setLayers(veil, std::move(layers));
++    BackgroundEffectItem *item = veil->layers.front().item.get();
++    const auto picture = std::ranges::find_if(source.items, [](const VeilSource::Item &item) {
++        return item.picture.has_value();
++    });
++    if (picture == source.items.end()) {
++        veil->originPicture.reset();
++    } else {
++        if (!veil->originPicture) {
++            veil->originPicture = std::make_unique<OriginPictureItem>();
++        }
++        veil->originPicture->setPicture(*picture->picture);
++    }
++
++    if (previous.items.size() == source.items.size()) {
++        // Most of the time it's only one of the items, for example while the pointer is moved over it
++        for (int i = 0; i < source.items.size(); ++i) {
++            if (previous.items[i] == source.items[i]) {
++                continue;
++            }
++            for (const VeilSource::Item &changed : {previous.items[i], source.items[i]}) {
++                const RectF rect = changed.picture ? changed.picture->rect.translated(changed.window->window()->mapFromLocal(QPointF(0, 0))) : changed.shape.rect;
++                const qreal radius = veil->sampleRadius;
++                item->scheduleRepaint(rect.adjusted(-radius, -radius, radius, radius).translated(-source.anchor->frameGeometry().topLeft()));
++            }
++        }
++        previous.items = source.items;
++    }
++    if (previous != source) {
++        item->scheduleRepaint(item->boundingRect());
++    }
++}
++
++/**
++ * Replaces the layers of the @a veil. The ones that are still there keep what they have painted.
++ */
++void FocusVeilEffect::setLayers(Veil *veil, std::vector<Layer> &&layers)
++{
++    for (Layer &layer : layers) {
++        const auto old = std::ranges::find_if(veil->layers, [&layer](const Layer &other) {
++            return other.neighbor == layer.neighbor && other.isAboveNeighbor == layer.isAboveNeighbor && other.clip.has_value() == layer.clip.has_value();
++        });
++        if (old != veil->layers.end()) {
++            layer.item = std::move(old->item);
++            layer.renderData = std::move(old->renderData);
++        } else {
++            layer.item = std::make_unique<BackgroundEffectItem>(layer.neighbor->windowItem());
++            // It goes below the background of the window, or above everything that belongs to it
++            layer.item->setZ(layer.isAboveNeighbor ? s_aboveWindowZ : s_belowWindowZ);
++            layer.item->setOverflowing(true);
++        }
++        const RegionF region = layer.clip ? veil->region & layer.clip->rect : veil->region;
++        layer.item->setSampleRadius(veil->sampleRadius);
++        layer.item->setEffectRegion(region.translated(-layer.neighbor->frameGeometry().topLeft()));
++        if (veil->strength.from != veil->strength.to) {
++            layer.item->scheduleRepaint(layer.item->boundingRect());
++        }
++    }
++    veil->layers = std::move(layers);
++}
++
++/**
++ * Returns the layers that cover all windows that the @a veil has covered, and no others. The anchor may
++ * still be there, for example if another window has been activated, or if it's animated while it's closed.
++ */
++std::vector<FocusVeilEffect::Layer> FocusVeilEffect::fadingLayers(const Veil *veil) const
++{
++    std::vector<Layer> ret;
++    EffectWindow *top = nullptr;
++    bool isRaised = false;
++    const auto stackingOrder = effects->stackingOrder();
++    for (EffectWindow *window : stackingOrder) {
++        // This is also used while a window is being deleted, which is still in the stacking order then
++        const bool isGone = window->isDeleted() && window != veil->source.anchor;
++        if (isGone || !window->windowItem()->isVisible()) {
++            continue;
++        }
++        if (!veil->covered.contains(window)) {
++            if (!isRaised && top) {
++                ret.push_back(Layer{
++                    .neighbor = window,
++                });
++            }
++            isRaised = true;
++        } else if (isRaised) {
++            const SurfaceShape outline = windowOutline(window);
++            if (!(veil->region & outline.rect).isEmpty()) {
++                ret.push_back(Layer{
++                    .neighbor = window,
++                    .isAboveNeighbor = true,
++                    .clip = outline,
++                });
++            }
++        } else {
++            top = window;
++        }
++    }
++    if (!isRaised && top) {
++        ret.push_back(Layer{
++            .neighbor = top,
++            .isAboveNeighbor = true,
++        });
++    }
++    return ret;
++}
++
++void FocusVeilEffect::prePaintScreen(ScreenPrePaintData &data)
++{
++    m_currentView = data.view;
++    if (m_updateTimer.isActive()) {
++        m_updateTimer.stop();
++        updateVeils();
++    }
++    effects->prePaintScreen(data);
++}
++
++bool FocusVeilEffect::paintScreen(const RenderTarget &renderTarget, const RenderViewport &viewport, int mask, const Region &deviceRegion, LogicalOutput *screen)
++{
++    updateFade();
++
++    return effects->paintScreen(renderTarget, viewport, mask, deviceRegion, screen);
++}
++
++/**
++ * Returns what the other effects have done to the @a window when it was painted the last time.
++ */
++WindowPaintData FocusVeilEffect::lastPaintData(EffectWindow *window) const
++{
++    if (const auto view = m_viewRenderData.find(m_currentView); view != m_viewRenderData.end()) {
++        if (const auto data = view->second.paintData.find(window); data != view->second.paintData.end()) {
++            return *data->second;
++        }
++    }
++    return WindowPaintData{};
++}
++
++/**
++ * Returns where the @a shape of something on the @a window is painted.
++ */
++SurfaceShape FocusVeilEffect::paintedShape(EffectWindow *window, const SurfaceShape &shape) const
++{
++    const WindowPaintData data = lastPaintData(window);
++    if (data.toMatrix(1).isIdentity()) {
++        return shape;
++    }
++    const QPointF origin = window->frameGeometry().topLeft();
++    const RectF rect = shape.rect.translated(-origin);
++    return SurfaceShape{
++        .rect = RectF(rect.x() * data.xScale(), rect.y() * data.yScale(), rect.width() * data.xScale(), rect.height() * data.yScale()).translated(origin + QPointF(data.xTranslation(), data.yTranslation())),
++        .cornerRadius = shape.cornerRadius.scaled(std::min(data.xScale(), data.yScale())),
++    };
++}
++
++/**
++ * The veils do what other effects do to their windows, one frame later.
++ */
++void FocusVeilEffect::updateFade()
++{
++    // If several windows are animated, the last one that was opened counts. A veil that was already on
++    // its way when the change came belongs to an animation that started before, which may end any moment.
++    for (const auto &veil : m_veils | std::views::reverse) {
++        veil->shape = paintedShape(veil->source.center, veil->source.shape);
++        const bool wasOnItsWay = veil->strength.from > 0.01 && veil->strength.from < 0.99;
++        if (veil->strength.from == veil->strength.to || wasOnItsWay || !veil->window) {
++            continue;
++        }
++
++        ViewRenderData &data = m_viewRenderData[m_currentView];
++        if (!veil->window->windowItem()->isVisible()) {
++            m_fade.stopFollowing(veil->window);
++        } else if (const auto it = data.paintData.find(veil->window); it != data.paintData.end()) {
++            const PaintedWindow now{
++                .opacity = it->second->opacity(),
++                .crossFadeProgress = it->second->crossFadeProgress(),
++            };
++            PaintedWindow &before = data.fading.try_emplace(veil->window, now).first->second;
++            m_fade.follow(veil->window, veil->strength.to, std::exchange(before, now), now);
++        }
++    }
++    m_fade.advance(m_currentView);
++}
++
++void FocusVeilEffect::postPaintScreen()
++{
++    const auto stackingOrder = effects->stackingOrder();
++    for (const auto &veil : m_veils) {
++        if (m_fade.done()) {
++            veil->strength.from = veil->strength.to;
++        }
++        if (veil->strength.from != veil->strength.to) {
++            // The items of the layers can't ask for the next frame while this one is still being painted
++            effects->addRepaint(veil->region.boundingRect());
++        }
++        if (veil->shape != veil->source.shape) {
++            // It was painted somewhere else than its region
++            effects->addRepaintFull();
++        }
++        if (veil->strength.to > 0) {
++            veil->covered = stackingOrder.first(std::max<qsizetype>(stackingOrder.indexOf(veil->source.anchor), 0));
++            veil->covered.removeIf([](const EffectWindow *window) {
++                return !window->windowItem()->isVisible();
++            });
++        }
++    }
++    std::erase_if(m_veils, [](const auto &veil) {
++        return veil->strength.from == 0 && veil->strength.to == 0;
++    });
++    if (m_veils.empty()) {
++        m_viewRenderData.clear();
++    }
++
++    effects->postPaintScreen();
++}
++
++bool FocusVeilEffect::paintWindow(const RenderTarget &renderTarget, const RenderViewport &viewport, EffectWindow *w, int mask, const Region &deviceRegion, WindowPaintData &data)
++{
++    const auto paintLayers = [&](bool isAboveNeighbor) {
++        for (const auto &veil : m_veils) {
++            for (Layer &layer : veil->layers) {
++                if (layer.neighbor == w && layer.isAboveNeighbor == isAboveNeighbor) {
++                    paintVeil(renderTarget, viewport, veil.get(), &layer, deviceRegion);
++                }
++            }
++        }
++    };
++
++    paintLayers(false);
++    const bool ret = effects->paintWindow(renderTarget, viewport, w, mask, deviceRegion, data);
++    // This is the first effect, so all others have changed the data by now
++    m_viewRenderData[m_currentView].paintData[w].emplace(data);
++    paintLayers(true);
++
++    return ret;
++}
++
++bool FocusVeilEffect::OffscreenTexture::ensure(const QSize &size, GLenum format, bool *changed)
++{
++    if (changed) {
++        *changed = false;
++    }
++    if (texture && texture->size() == size && texture->internalFormat() == format) {
++        return true;
++    }
++    if (changed) {
++        *changed = true;
++    }
++    framebuffer.reset();
++    texture = GLTexture::allocate(format, size);
++    if (!texture) {
++        qCWarning(KWIN_FOCUSVEIL) << "Failed to allocate an offscreen texture";
++        return false;
++    }
++    texture->setFilter(GL_LINEAR);
++    texture->setWrapMode(GL_MIRRORED_REPEAT);
++    framebuffer = std::make_unique<GLFramebuffer>(texture.get());
++    if (!framebuffer->valid()) {
++        qCWarning(KWIN_FOCUSVEIL) << "Failed to create an offscreen framebuffer";
++        framebuffer.reset();
++        texture.reset();
++        return false;
++    }
++    return true;
++}
++
++FocusVeilEffect::Shaders *FocusVeilEffect::ensureShaders(RenderDevice *device)
++{
++    auto it = m_shaders.find(device);
++    if (it == m_shaders.end()) {
++        Shaders &shaders = m_shaders[device];
++        shaders.context = EglContext::currentContext()->shared_from_this();
++        const auto load = [](const QString &name) {
++            return ShaderManager::instance()->generateShaderFromFile(ShaderTrait::MapTexture,
++                                                                     QStringLiteral(":/effects/focusveil/shaders/vertex.vert"),
++                                                                     QStringLiteral(":/effects/focusveil/shaders/%1").arg(name));
++        };
++        shaders.downscale = load(QStringLiteral("downscale.frag"));
++        shaders.blur = load(QStringLiteral("blur.frag"));
++        shaders.veil = load(QStringLiteral("veil.frag"));
++        if (!shaders.downscale || !shaders.blur || !shaders.veil) {
++            qCWarning(KWIN_FOCUSVEIL) << "Failed to load the shaders";
++        }
++        it = m_shaders.find(device);
++    }
++    Shaders &shaders = it->second;
++    return shaders.downscale && shaders.blur && shaders.veil ? &shaders : nullptr;
++}
++
++/**
++ * Binds the @a texture to the texture @a unit of the @a sampler.
++ */
++static void bindTexture(GLShader *shader, const char *sampler, int unit, GLTexture *texture)
++{
++    glActiveTexture(GL_TEXTURE0 + unit);
++    texture->bind();
++    shader->setUniform(sampler, unit);
++}
++
++/**
++ * Paints everything that stays on top of the veil the way that the scene has painted it. The veil needs that
++ * to tell it from what's behind it. Returns nothing if there isn't anything within the @a bounds.
++ */
++std::optional<FocusVeilEffect::PaintedPicture> FocusVeilEffect::paintPicture(const RenderTarget &renderTarget, const RenderViewport &viewport, const Rect &bounds, const Veil *veil, const Layer &layer, VeilRenderData &data)
++{
++    const qreal scale = viewport.scale();
++    const auto toView = [&](EffectWindow *window, const SurfaceShape &shape) {
++        const SurfaceShape painted = paintedShape(window, shape);
++        return SurfaceShape{
++            // the scene paints windows at whole pixels
++            .rect = RectF(viewport.mapToDeviceCoordinates(painted.rect).translated(-viewport.renderOffset()).rounded()),
++            .cornerRadius = painted.cornerRadius.scaled(scale),
++        };
++    };
++
++    const auto stackingOrder = effects->stackingOrder();
++    const auto below = stackingOrder.first(stackingOrder.indexOf(layer.neighbor) + (layer.isAboveNeighbor ? 1 : 0));
++    RectF contents;
++    for (const VeilSource::Item &item : veil->source.items) {
++        if (!below.contains(item.window)) {
++            continue;
++        }
++        if (item.picture) {
++            contents |= veil->originPicture->moveTo(item.window->windowItem(), lastPaintData(item.window), scale).translated(-viewport.scaledRenderRect().topLeft());
++        } else {
++            contents |= toView(item.window, item.shape).rect;
++        }
++    }
++    PaintedPicture ret;
++    ret.contents = contents.roundedOut() & bounds;
++    if (ret.contents.isEmpty()) {
++        return std::nullopt;
++    }
++    // One texel of the half resolution can reach that far beyond it, see downscale.frag
++    const int margin = 4;
++    ret.rect = ret.contents.adjusted(-margin, -margin, margin, margin) & Rect(QPoint(0, 0), viewport.deviceSize());
++
++    if (!data.picture.ensure(ret.rect.size(), GL_RGBA16F) || !data.pictureBackground.ensure(ret.rect.size(), renderTarget.texture()->internalFormat())) {
++        return std::nullopt;
++    }
++    // The veil is painted onto what it needs, so that has to be copied first
++    const RenderViewport deviceViewport(RectF(QPointF(0, 0), viewport.deviceSize()), 1.0, renderTarget, viewport.renderOffset());
++    data.pictureBackground.framebuffer->blitFromRenderTarget(renderTarget, deviceViewport, ret.rect, Rect(QPoint(0, 0), ret.rect.size()));
++
++    const RenderTarget pictureTarget(data.picture.framebuffer.get(), renderTarget.colorDescription());
++    const RenderViewport pictureViewport(RectF(ret.rect.translated(viewport.scaledRenderRect().topLeft())).scaled(1 / scale), scale, pictureTarget, QPoint(0, 0));
++    const auto paintShape = [&](const SurfaceShape &shape, ShaderTrait trait, GLenum sourceFactor) {
++        const RectF rect = shape.rect.translated(-QPointF(ret.rect.topLeft()));
++        // The rounded corners are antialiased with the derivative of the distance, which is twice as large at a
++        // corner without a radius: its pixels would be cut. A rectangle in whole pixels doesn't need that at all.
++        const bool isRounded = !shape.cornerRadius.isNull();
++        ShaderBinder binder(isRounded ? trait | ShaderTrait::RoundedCorners : trait);
++        GLShader *shader = binder.shader();
++        QMatrix4x4 matrix;
++        matrix.ortho(QRectF(QPointF(0, 0), ret.rect.size()));
++        shader->setUniform(GLShader::Mat4Uniform::ModelViewProjectionMatrix, matrix);
++        if (isRounded) {
++            shader->setUniform(GLShader::Vec4Uniform::Box, QVector4D(rect.horizontalCenter(), rect.verticalCenter(), rect.width() / 2, rect.height() / 2));
++            shader->setUniform(GLShader::Vec4Uniform::CornerRadius, shape.cornerRadius.toVector());
++        }
++        shader->setUniform(GLShader::ColorUniform::Color, QColor(Qt::black));
++        const bool wasScissored = glIsEnabled(GL_SCISSOR_TEST);
++        GLint scissor[4];
++        glGetIntegerv(GL_SCISSOR_BOX, scissor);
++        if (!isRounded) {
++            const Rect pixels = rect.rounded() & Rect(QPoint(0, 0), ret.rect.size());
++            glEnable(GL_SCISSOR_TEST);
++            glScissor(pixels.x(), ret.rect.height() - pixels.y() - pixels.height(), pixels.width(), pixels.height());
++        }
++        glEnable(GL_BLEND);
++        glBlendFunc(sourceFactor, GL_ONE_MINUS_SRC_ALPHA);
++        data.pictureBackground.texture->render(ret.rect.size());
++        glDisable(GL_BLEND);
++        if (!isRounded) {
++            glScissor(scissor[0], scissor[1], scissor[2], scissor[3]);
++            if (!wasScissored) {
++                glDisable(GL_SCISSOR_TEST);
++            }
++        }
++    };
++
++    GLFramebuffer::pushFramebuffer(data.picture.framebuffer.get());
++    glClearColor(0, 0, 0, 0);
++    glClear(GL_COLOR_BUFFER_BIT);
++    for (EffectWindow *window : below) {
++        if (!window->windowItem()->isVisible()) {
++            continue;
++        }
++        // It covers what is below it
++        paintShape(toView(window, windowOutline(window)), ShaderTrait::UniformColor, GL_ZERO);
++        for (const VeilSource::Item &item : veil->source.items) {
++            if (item.window != window) {
++                continue;
++            }
++            if (item.picture) {
++                std::ignore = effects->scene()->renderer(m_currentView->renderDevice())->renderItem(pictureTarget, pictureViewport, veil->originPicture.get(), 0, Region::infinite(), lastPaintData(window), {}, {});
++            } else {
++                paintShape(toView(window, item.shape), ShaderTrait::MapTexture, GL_ONE);
++            }
++        }
++    }
++    GLFramebuffer::popFramebuffer();
++    return ret;
++}
++
++void FocusVeilEffect::paintVeil(const RenderTarget &renderTarget, const RenderViewport &viewport, const Veil *veil, Layer *layer, const Region &deviceRegion)
++{
++    const qreal strength = veil->strength.at(m_fade.progress());
++    if (!m_currentView || strength <= 0 || !renderTarget.texture()) {
++        return;
++    }
++
++    // Everything is done in the device pixels of the view
++    const Rect viewRect(QPoint(0, 0), viewport.deviceSize());
++    const auto toView = [&viewport](const RectF &rect) {
++        return viewport.mapToDeviceCoordinates(rect).translated(-viewport.renderOffset());
++    };
++
++    Region painted = viewRect;
++    if (deviceRegion != Region::infinite()) {
++        const Region occluded = layer->isAboveNeighbor ? Region() : layer->item->occludedDeviceRegion();
++        painted &= (deviceRegion - occluded).translated(-viewport.renderOffset());
++    }
++    const RectF &box = veil->shape.rect;
++    RegionF veiled = veil->shape == veil->source.shape ? veil->region : veilRegion(veil->source.center, box, veil->source.veil.reach);
++    std::optional<SurfaceShape> clip;
++    if (layer->clip) {
++        veiled &= layer->clip->rect;
++        clip = SurfaceShape{
++            // the scene paints windows at whole pixels
++            .rect = RectF(toView(layer->clip->rect).rounded()),
++            .cornerRadius = layer->clip->cornerRadius.scaled(viewport.scale()),
++        };
++    }
++    Region region;
++    for (const RectF &rect : veiled.rects()) {
++        region |= painted & toView(rect).rounded();
++    }
++    if (region.isEmpty()) {
++        return;
++    }
++
++    Shaders *shaders = ensureShaders(m_currentView->renderDevice());
++    if (!shaders) {
++        return;
++    }
++
++    VeilRenderData &veilData = layer->renderData[m_currentView];
++    ViewRenderData &viewData = m_viewRenderData[m_currentView];
++    if (!veilData.context) {
++        veilData.context = EglContext::currentContext()->shared_from_this();
++    }
++    if (!viewData.context) {
++        viewData.context = EglContext::currentContext()->shared_from_this();
++    }
++
++    const float variance = blurVariance(veil->source.veil, viewport.scale());
++    // Where the item is that the window was opened from, and at the edge of a clip, the texels only have a
++    // part of the weight
++    const GLenum format = clip || !veil->source.items.isEmpty() ? GL_RGBA16F : renderTarget.texture()->internalFormat();
++    ViewRenderData::Blur &blurData = viewData.blurs[format];
++    const Rect halfRect(0, 0, (viewRect.width() + 1) / 2, (viewRect.height() + 1) / 2);
++    bool backgroundLost = false;
++    if (!veilData.background.ensure(halfRect.size(), format, &backgroundLost) || !blurData.horizontal.ensure(halfRect.size(), format) || !blurData.blurred.ensure(halfRect.size(), format)) {
++        return;
++    }
++
++    if (backgroundLost) {
++        // only a part of the background may have been painted
++        layer->item->scheduleRepaint(m_currentView, RegionF(layer->item->boundingRect()));
++    }
++
++    const bool wasBlending = glIsEnabled(GL_BLEND);
++    glDisable(GL_BLEND);
++
++    const RenderViewport deviceViewport(RectF(viewRect), 1.0, renderTarget, viewport.renderOffset());
++    const std::optional<PaintedPicture> picture = paintPicture(renderTarget, viewport, toView(veiled.boundingRect()).roundedOut(), veil, *layer, veilData);
++
++    QList<GLVertex2D> vertices;
++    struct DrawCall
++    {
++        int first = 0;
++        int count = 0;
++    };
++    const auto addRegion = [&vertices](const Region &region, const auto &texcoord) {
++        const auto addVertex = [&](float x, float y) {
++            vertices.append(GLVertex2D{
++                .position = QVector2D(x, y),
++                .texcoord = QVector2D(texcoord(QPointF(x, y))),
++            });
++        };
++        const int first = vertices.size();
++        for (const Rect &rect : region.rects()) {
++            const float x0 = rect.x();
++            const float y0 = rect.y();
++            const float x1 = rect.x() + rect.width();
++            const float y1 = rect.y() + rect.height();
++            addVertex(x0, y0);
++            addVertex(x1, y1);
++            addVertex(x0, y1);
++            addVertex(x0, y0);
++            addVertex(x1, y0);
++            addVertex(x1, y1);
++        }
++        return DrawCall{
++            .first = first,
++            .count = int(vertices.size()) - first,
++        };
++    };
++
++    // the position in logical pixels, from the center of the window that the veil is around
++    const QPointF center = toView(box).center();
++    const auto boxPosition = [&](const QPointF &position) {
++        return (position - center) / viewport.scale();
++    };
++    const auto halfBoxPosition = [&](const QPointF &position) {
++        return boxPosition(position * 2);
++    };
++    // the position in the texture of the render target
++    const auto backgroundPosition = [matrix = deviceViewport.projectionMatrix()](const QPointF &position) {
++        return matrix.map(position * 2) / 2 + QPointF(0.5, 0.5);
++    };
++
++    // the position in the textures of the picture, which start at the bottom
++    const Rect pictureRect = picture ? picture->rect : Rect();
++    const auto picturePosition = [&](const QPointF &position) {
++        const QPointF inPicture = position * 2 - pictureRect.topLeft();
++        return QPointF(inPicture.x() / pictureRect.width(), 1.0 - inPicture.y() / pictureRect.height());
++    };
++
++    // What hasn't been painted now may already have a veil, so the texels that would need such pixels
++    // keep their contents. What has changed is further away, see sampleRadius.
++    const int radius = blurReach(variance);
++    const Region neededRegion = halfResolutionRegion(grownRegion(region, 2 * radius + 4, 2 * radius + 4) & viewRect);
++    // Nothing outside of the clip has a veil from this layer, or any weight.
++    const Region unpainted = Region(clip ? clip->rect.rounded() & viewRect : viewRect) - painted;
++    const Region unpaintedRegion = halfResolutionRegion(grownRegion(unpainted, 2, 2) & viewRect);
++    const Region downscaleRegion = (neededRegion - unpaintedRegion) & halfRect;
++    const Region pictureRegion = halfResolutionRegion(grownRegion(picture ? picture->contents : Rect(), 1, 1) & viewRect);
++    const DrawCall downscaleCall = addRegion(downscaleRegion - pictureRegion, backgroundPosition);
++    const DrawCall pictureDownscaleCall = addRegion(downscaleRegion & pictureRegion, picturePosition);
++
++    // The upscaling needs two texels on each side, and the vertical blur samples the horizontal one
++    const Region verticalRegion = halfResolutionRegion(grownRegion(region, 4, 4) & viewRect) & halfRect;
++    const Region horizontalRegion = grownRegion(verticalRegion, 0, radius) & halfRect;
++    const DrawCall horizontalCall = addRegion(horizontalRegion, halfBoxPosition);
++    const DrawCall verticalCall = addRegion(verticalRegion, halfBoxPosition);
++    const DrawCall paintCall = addRegion(region - pictureRect, boxPosition);
++    const DrawCall picturePaintCall = addRegion(region & pictureRect, boxPosition);
++
++    GLVertexBuffer *vbo = GLVertexBuffer::streamingBuffer();
++    vbo->reset();
++    vbo->setAttribLayout(std::span(GLVertexBuffer::GLVertex2DLayout), sizeof(GLVertex2D));
++    if (auto map = vbo->map<GLVertex2D>(vertices.size())) {
++        std::ranges::copy(vertices, map->begin());
++        vbo->unmap();
++    } else {
++        qCWarning(KWIN_FOCUSVEIL) << "Failed to map a vertex buffer";
++        if (wasBlending) {
++            glEnable(GL_BLEND);
++        }
++        return;
++    }
++    vbo->bindArrays();
++
++    const QVector2D halfSize(halfRect.width(), halfRect.height());
++
++    const auto projectionMatrix = [](const Rect &rect) {
++        QMatrix4x4 matrix;
++        matrix.ortho(QRectF(QPointF(0, 0), rect.size()));
++        return matrix;
++    };
++
++    const auto setClipUniforms = [&](GLShader *shader) {
++        shader->setUniform("clipped", clip.has_value());
++        if (clip) {
++            shader->setUniform("clipBox", QVector4D(clip->rect.horizontalCenter(), clip->rect.verticalCenter(), clip->rect.width() / 2, clip->rect.height() / 2));
++            shader->setUniform("clipRadius", clip->cornerRadius.toVector());
++        }
++    };
++    {
++        GLTexture *texture = renderTarget.texture();
++        const GLenum filter = texture->filter();
++        texture->setFilter(GL_LINEAR);
++
++        GLShader *shader = shaders->downscale.get();
++        ShaderBinder binder(shader);
++        shader->setUniform("modelViewProjectionMatrix", projectionMatrix(halfRect));
++        shader->setUniform("pixel", QVector2D(backgroundPosition(QPointF(0.5, 0.5)) - backgroundPosition(QPointF(0, 0))));
++        setClipUniforms(shader);
++        shader->setUniform("hasPicture", false);
++        bindTexture(shader, "texUnit", 0, texture);
++
++        GLFramebuffer::pushFramebuffer(veilData.background.framebuffer.get());
++        vbo->draw(GL_TRIANGLES, downscaleCall.first, downscaleCall.count);
++        if (picture) {
++            shader->setUniform("pixel", QVector2D(1.0 / pictureRect.width(), -1.0 / pictureRect.height()));
++            shader->setUniform("hasPicture", true);
++            bindTexture(shader, "picture", 1, veilData.picture.texture.get());
++            bindTexture(shader, "texUnit", 0, veilData.pictureBackground.texture.get());
++            vbo->draw(GL_TRIANGLES, pictureDownscaleCall.first, pictureDownscaleCall.count);
++        }
++        GLFramebuffer::popFramebuffer();
++
++        texture->setFilter(filter);
++    }
++
++    // One texel of the smaller textures has 4 square pixels
++    const auto setVeilUniforms = [&](GLShader *shader, float texel) {
++        shader->setUniform("extents", QVector2D(box.width() / 2, box.height() / 2));
++        shader->setUniform("cornerRadius", veil->shape.cornerRadius.toVector());
++        shader->setUniform("reach", float(veil->source.veil.reach));
++        shader->setUniform("variance", variance / texel);
++        shader->setUniform("scaleVariance", scaleVariance / texel);
++    };
++    {
++        GLShader *shader = shaders->blur.get();
++        ShaderBinder binder(shader);
++        shader->setUniform("modelViewProjectionMatrix", projectionMatrix(halfRect));
++        shader->setUniform("textureSize", halfSize);
++        setVeilUniforms(shader, 4);
++
++        const auto blur = [&](const OffscreenTexture &from, const OffscreenTexture &to, const QVector2D &direction, const DrawCall &call) {
++            bindTexture(shader, "texUnit", 0, from.texture.get());
++            shader->setUniform("direction", direction);
++            GLFramebuffer::pushFramebuffer(to.framebuffer.get());
++            vbo->draw(GL_TRIANGLES, call.first, call.count);
++            GLFramebuffer::popFramebuffer();
++        };
++        blur(veilData.background, blurData.horizontal, QVector2D(1, 0), horizontalCall);
++        blur(blurData.horizontal, blurData.blurred, QVector2D(0, 1), verticalCall);
++    }
++
++    {
++        GLShader *shader = shaders->veil.get();
++        ShaderBinder binder(shader);
++        shader->setUniform("modelViewProjectionMatrix", deviceViewport.projectionMatrix());
++        setVeilUniforms(shader, 1);
++        shader->setUniform("saturation", float(veil->source.veil.saturation));
++        shader->setUniform("strength", float(strength));
++        setClipUniforms(shader);
++
++        shader->setUniform("halfSize", halfSize);
++
++        shader->setUniform("hasPicture", false);
++        bindTexture(shader, "blurred", 0, blurData.blurred.texture.get());
++
++        glEnable(GL_BLEND);
++        glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
++        vbo->draw(GL_TRIANGLES, paintCall.first, paintCall.count);
++        if (picture) {
++            shader->setUniform("hasPicture", true);
++            shader->setUniform("pictureRect", QVector4D(pictureRect.x(), pictureRect.y(), pictureRect.width(), pictureRect.height()));
++            bindTexture(shader, "picture", 2, veilData.picture.texture.get());
++            bindTexture(shader, "pictureBackground", 1, veilData.pictureBackground.texture.get());
++            glActiveTexture(GL_TEXTURE0);
++            vbo->draw(GL_TRIANGLES, picturePaintCall.first, picturePaintCall.count);
++        }
++    }
++
++    if (!wasBlending) {
++        glDisable(GL_BLEND);
++    }
++    vbo->unbindArrays();
++}
++
++bool FocusVeilEffect::isActive() const
++{
++    return !m_veils.empty();
++}
++
++bool FocusVeilEffect::blocksDirectScanout() const
++{
++    return false;
++}
++
++} // namespace KWin
++
++#include "moc_focusveil.cpp"
+diff --git a/src/plugins/focusveil/focusveil.h b/src/plugins/focusveil/focusveil.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..bd3bbe4f1d46057de401b3d3f94bda24e34b6476
+--- /dev/null
++++ b/src/plugins/focusveil/focusveil.h
+@@ -0,0 +1,189 @@
++/*
++    SPDX-FileCopyrightText: 2026 Niccolò Venerandi <niccolo@venerandi.com>
++
++    SPDX-License-Identifier: GPL-2.0-or-later
++*/
++
++#pragma once
++
++#include "effect/effect.h"
++#include "opengl/glutils.h"
++#include "veilfade.h"
++#include "veilsource.h"
++
++#include <QTimer>
++
++#include <memory>
++#include <unordered_map>
++#include <vector>
++
++namespace KWin
++{
++
++class BackgroundEffectItem;
++class OriginPictureItem;
++
++/**
++ * The FocusVeilEffect blurs and desaturates what's around windows that ask for it, see Window::veil().
++ * The effect falls off with the distance.
++ *
++ * A veil is painted right below its anchor window, over everything that has already been painted at
++ * that point. When it fades out, the windows that it has covered may already be above others that it
++ * hasn't covered, for example after one of them has been activated by a click. Each of those gets a
++ * layer of its own then, which is painted right above the window and doesn't go beyond its outline.
++ */
++class FocusVeilEffect : public Effect
++{
++    Q_OBJECT
++
++public:
++    FocusVeilEffect();
++    ~FocusVeilEffect() override;
++
++    static bool enabledByDefault();
++
++    void prePaintScreen(ScreenPrePaintData &data) override;
++    bool paintScreen(const RenderTarget &renderTarget, const RenderViewport &viewport, int mask, const Region &deviceRegion, LogicalOutput *screen) override;
++    bool paintWindow(const RenderTarget &renderTarget, const RenderViewport &viewport, EffectWindow *w, int mask, const Region &deviceRegion, WindowPaintData &data) override;
++    void postPaintScreen() override;
++
++    int requestedEffectChainPosition() const override;
++    bool isActive() const override;
++    bool blocksDirectScanout() const override;
++
++private:
++    struct OffscreenTexture
++    {
++        std::unique_ptr<GLTexture> texture;
++        std::unique_ptr<GLFramebuffer> framebuffer;
++
++        /**
++         * Makes sure that there is a texture with the given size and format. If @a changed is set,
++         * it's set to @c true if the texture has lost its contents.
++         */
++        bool ensure(const QSize &size, GLenum format, bool *changed = nullptr);
++    };
++
++    /**
++     * Where the picture is that has been painted, in the device pixels of the view.
++     */
++    struct PaintedPicture
++    {
++        /// Everything that isn't transparent is in there.
++        Rect contents;
++        /// This is what the texture covers.
++        Rect rect;
++    };
++
++    struct VeilRenderData
++    {
++        ~VeilRenderData();
++
++        std::shared_ptr<EglContext> context;
++        /// What's below the veil, in half of the resolution. It's kept, as only the parts that have
++        /// changed are painted again.
++        OffscreenTexture background;
++
++        /// What stays on top of the veil, and everything that is on the screen there before the veil
++        /// is painted.
++        OffscreenTexture picture;
++        OffscreenTexture pictureBackground;
++    };
++
++    struct ViewRenderData
++    {
++        ~ViewRenderData();
++
++        std::shared_ptr<EglContext> context;
++        struct Blur
++        {
++            /// The background after the horizontal blur, and after both of them.
++            OffscreenTexture horizontal;
++            OffscreenTexture blurred;
++        };
++        std::unordered_map<GLenum, Blur> blurs;
++
++        /// What the other effects have done to the windows when they were painted the last time.
++        std::unordered_map<EffectWindow *, std::optional<WindowPaintData>> paintData;
++        /// What the VeilFade has seen of them since the last change.
++        std::unordered_map<EffectWindow *, PaintedWindow> fading;
++    };
++
++    struct Layer
++    {
++        /// The window that the layer is painted together with, right above or right below it.
++        EffectWindow *neighbor = nullptr;
++        bool isAboveNeighbor = false;
++        /// If it's set, nothing outside of this shape is painted, and nothing outside of it is blurred
++        /// into it either. It's in the global screen coordinates.
++        std::optional<SurfaceShape> clip;
++
++        std::unique_ptr<BackgroundEffectItem> item;
++        std::unordered_map<RenderView *, VeilRenderData> renderData;
++    };
++
++    struct Veil
++    {
++        Veil();
++        ~Veil();
++
++        /// The window that asks for the veil, or @c nullptr if it doesn't exist any more.
++        EffectWindow *window = nullptr;
++        VeilSource source;
++        /// The picture of the item that the window was opened from, if there is one.
++        std::unique_ptr<OriginPictureItem> originPicture;
++        /// Where the shape of the source is painted at the moment.
++        SurfaceShape shape;
++        /// The windows that were below the veil in the last frame in which its window was in focus.
++        QList<EffectWindow *> covered;
++        /// The area that is covered by the veil, clipped to the outputs, in global coordinates.
++        RegionF region;
++        qreal sampleRadius = 0;
++        VeilStrength strength;
++
++        /// There's only one while the veil doesn't fade out.
++        std::vector<Layer> layers;
++    };
++
++    struct Shaders
++    {
++        ~Shaders();
++
++        std::shared_ptr<EglContext> context;
++        std::unique_ptr<GLShader> downscale;
++        std::unique_ptr<GLShader> blur;
++        std::unique_ptr<GLShader> veil;
++    };
++
++    void windowAdded(EffectWindow *w);
++    void windowDeleted(EffectWindow *w);
++    void viewRemoved(RenderView *view);
++
++    void scheduleUpdate();
++    void updateVeils();
++    void updateVeil(Veil *veil, const VeilSource &source);
++    void setLayers(Veil *veil, std::vector<Layer> &&layers);
++    std::vector<Layer> fadingLayers(const Veil *veil) const;
++    void updateFade();
++
++    WindowPaintData lastPaintData(EffectWindow *window) const;
++    SurfaceShape paintedShape(EffectWindow *window, const SurfaceShape &shape) const;
++    std::optional<PaintedPicture> paintPicture(const RenderTarget &renderTarget, const RenderViewport &viewport, const Rect &bounds, const Veil *veil, const Layer &layer, VeilRenderData &data);
++    Shaders *ensureShaders(RenderDevice *device);
++    void paintVeil(const RenderTarget &renderTarget, const RenderViewport &viewport, const Veil *veil, Layer *layer, const Region &deviceRegion);
++
++    std::vector<std::unique_ptr<Veil>> m_veils;
++    VeilFade m_fade;
++    QTimer m_updateTimer;
++    RenderView *m_currentView = nullptr;
++    std::unordered_map<RenderView *, ViewRenderData> m_viewRenderData;
++    std::unordered_map<RenderDevice *, Shaders> m_shaders;
++};
++
++inline int FocusVeilEffect::requestedEffectChainPosition() const
++{
++    // The veil goes below everything that other effects paint for a window
++    return 5;
++}
++
++} // namespace KWin
+diff --git a/src/plugins/focusveil/focusveil.qrc b/src/plugins/focusveil/focusveil.qrc
+new file mode 100644
+index 0000000000000000000000000000000000000000..b94e8838710aa88e03ebf4ac4e253396652ceb22
+--- /dev/null
++++ b/src/plugins/focusveil/focusveil.qrc
+@@ -0,0 +1,11 @@
++<!DOCTYPE RCC><RCC version="1.0">
++<qresource prefix="/effects/focusveil/">
++  <file>shaders/blur.frag</file>
++  <file>shaders/downscale.frag</file>
++  <file>shaders/vertex.vert</file>
++  <file>shaders/veil.frag</file>
++</qresource>
++<qresource prefix="/opengl/">
++  <file alias="focusveil.glsl">shaders/focusveil.glsl</file>
++</qresource>
++</RCC>
+diff --git a/src/plugins/focusveil/main.cpp b/src/plugins/focusveil/main.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..73cdbe61d5e45ad4a7008f903a69090fdba41b0c
+--- /dev/null
++++ b/src/plugins/focusveil/main.cpp
+@@ -0,0 +1,18 @@
++/*
++    SPDX-FileCopyrightText: 2026 Niccolò Venerandi <niccolo@venerandi.com>
++
++    SPDX-License-Identifier: GPL-2.0-or-later
++*/
++
++#include "focusveil.h"
++
++namespace KWin
++{
++
++KWIN_EFFECT_FACTORY_ENABLED(FocusVeilEffect,
++                            "metadata.json.stripped",
++                            return FocusVeilEffect::enabledByDefault();)
++
++} // namespace KWin
++
++#include "main.moc"
+diff --git a/src/plugins/focusveil/metadata.json b/src/plugins/focusveil/metadata.json
+new file mode 100644
+index 0000000000000000000000000000000000000000..f1e7942083efc0ee647b9711b46c320282e141e1
+--- /dev/null
++++ b/src/plugins/focusveil/metadata.json
+@@ -0,0 +1,12 @@
++{
++    "KPlugin": {
++        "Category": "Focus",
++        "Description": "Blur what is around windows, menus and tooltips whose style asks for it",
++        "EnabledByDefault": true,
++        "License": "GPL",
++        "Name": "Focus Veil"
++    },
++    "org.kde.kwin.effect": {
++        "enabledByDefaultMethod": true
++    }
++}
+diff --git a/src/plugins/focusveil/shaders/blur.frag b/src/plugins/focusveil/shaders/blur.frag
+new file mode 100644
+index 0000000000000000000000000000000000000000..6a730c5af43c640cac16c1173e15125045acfda5
+--- /dev/null
++++ b/src/plugins/focusveil/shaders/blur.frag
+@@ -0,0 +1,37 @@
++#version 140
++
++#include "focusveil.glsl"
++
++uniform sampler2D texUnit;
++uniform vec2 textureSize;
++uniform vec2 direction;
++
++in vec2 pixelPosition;
++in vec2 localPosition; // from the center of the box
++
++out vec4 fragColor;
++
++void main(void)
++{
++    // The radius of the blur changes slowly enough with the distance that a horizontal and a vertical
++    // blur with a different radius for every pixel look like one in both directions.
++    float blurVariance = amountAt(localPosition) * variance - scaleVariance;
++    vec2 uv = vec2(pixelPosition.x, textureSize.y - pixelPosition.y) / textureSize;
++    vec4 sum = texture(texUnit, uv);
++    if (blurVariance > 0.01) {
++        float exponent = -0.5 / blurVariance;
++        float radius = 3.0 * sqrt(blurVariance);
++        float weights = 1.0;
++        for (float i = 1.0; i <= radius; i += 2.0) {
++            // the samples are between two texels, the linear filtering takes both of them into account
++            float inner = exp(exponent * i * i);
++            float outer = exp(exponent * (i + 1.0) * (i + 1.0));
++            float weight = inner + outer;
++            vec2 offset = direction / textureSize * (i + outer / weight);
++            sum += (texture(texUnit, uv + offset) + texture(texUnit, uv - offset)) * weight;
++            weights += 2.0 * weight;
++        }
++        sum /= weights;
++    }
++    fragColor = sum;
++}
+diff --git a/src/plugins/focusveil/shaders/downscale.frag b/src/plugins/focusveil/shaders/downscale.frag
+new file mode 100644
+index 0000000000000000000000000000000000000000..3049c2604e54bc496d604290ad374e581fdc3071
+--- /dev/null
++++ b/src/plugins/focusveil/shaders/downscale.frag
+@@ -0,0 +1,46 @@
++#version 140
++
++#include "sdf.glsl"
++
++uniform sampler2D texUnit;
++uniform vec2 pixel; // the size of a pixel in the texture, which may be upside down
++
++uniform bool clipped;
++uniform vec4 clipBox; // center and half of the size, in pixels
++uniform vec4 clipRadius;
++
++uniform bool hasPicture;
++uniform sampler2D picture; // of what stays on top of the veil
++
++in vec2 localPosition;
++in vec2 pixelPosition; // in the texels of the smaller texture
++
++out vec4 fragColor;
++
++vec4 samplePixels(vec2 offset)
++{
++    // the linear filtering must not go beyond the edge of the texture
++    vec2 margin = 0.5 * abs(pixel);
++    vec2 position = clamp(localPosition + offset * pixel, margin, 1.0 - margin);
++    vec4 color = vec4(texture(texUnit, position).rgb, 1.0);
++    if (hasPicture) {
++        // What's behind it, with the weight that it has. An opaque item hides it entirely.
++        vec4 item = texture(picture, position);
++        color.a = 1.0 - item.a;
++        color.rgb = clamp(color.rgb - item.rgb, 0.0, color.a);
++    }
++    if (clipped) {
++        // It must not reach into the pixels on the other side of the edge either
++        color *= step(sdfRoundedBox(pixelPosition * 2.0 + offset, clipBox.xy, clipBox.zw, clipRadius), -0.5);
++    }
++    return color;
++}
++
++void main(void)
++{
++    // A gaussian over 4x4 pixels with a standard deviation of 1.1 pixels. The samples are between two
++    // pixels in each direction, the linear filtering takes all of them into account.
++    const float offset = 0.8043;
++    fragColor = 0.25 * (samplePixels(vec2(offset, offset)) + samplePixels(vec2(-offset, offset))
++                        + samplePixels(vec2(offset, -offset)) + samplePixels(vec2(-offset, -offset)));
++}
+diff --git a/src/plugins/focusveil/shaders/focusveil.glsl b/src/plugins/focusveil/shaders/focusveil.glsl
+new file mode 100644
+index 0000000000000000000000000000000000000000..352e535a873c3ebe1964e78251df192e1cf4ac4a
+--- /dev/null
++++ b/src/plugins/focusveil/shaders/focusveil.glsl
+@@ -0,0 +1,16 @@
++#include "sdf.glsl"
++
++uniform vec2 extents; // half of the size of the box that the veil is around
++uniform vec4 cornerRadius;
++uniform float reach;
++uniform float variance; // of the blur next to the box, in square pixels or in square texels
++uniform float scaleVariance; // the least blur that there is, a weaker one is a mix with the original
++
++// Returns which part of the variance next to the box the blur has at the position, which is relative to the
++// center of the box. The radius falls off linearly.
++float amountAt(vec2 position)
++{
++    float distance = max(sdfRoundedBox(position, vec2(0.0), extents, cornerRadius), 0.0);
++    float falloff = max(1.0 - distance / reach, 0.0);
++    return falloff * falloff;
++}
+diff --git a/src/plugins/focusveil/shaders/veil.frag b/src/plugins/focusveil/shaders/veil.frag
+new file mode 100644
+index 0000000000000000000000000000000000000000..a446cb0563bdf47ba4f42d88a45e3a1c723b9ad8
+--- /dev/null
++++ b/src/plugins/focusveil/shaders/veil.frag
+@@ -0,0 +1,76 @@
++#version 140
++
++#include "focusveil.glsl"
++
++uniform sampler2D blurred; // has half of the resolution
++uniform vec2 halfSize;
++uniform float saturation; // next to the box
++uniform float strength; // the opacity of the veil
++
++uniform bool hasPicture;
++uniform sampler2D picture; // of what stays on top of the veil
++uniform sampler2D pictureBackground; // everything that is already on the screen there
++uniform vec4 pictureRect; // position and size, in pixels
++
++uniform bool clipped;
++uniform vec4 clipBox; // center and half of the size, in pixels
++uniform vec4 clipRadius;
++
++in vec2 localPosition; // from the center of the box
++in vec2 pixelPosition;
++
++out vec4 fragColor;
++
++// Scales the texture up with a gaussian over 4x4 texels
++vec4 upscaled()
++{
++    // The texels start at the top left corner, also if the size of the screen is odd
++    vec2 position = vec2(pixelPosition.x / 2.0, halfSize.y - pixelPosition.y / 2.0) - 0.5;
++    vec2 texel = floor(position);
++    vec2 offset = position - texel;
++
++    // the samples are between two texels, the linear filtering takes both of them into account
++    const float falloff = -0.5 / (0.65 * 0.65); // the standard deviation is 0.65 texels
++    vec2 w0 = exp(falloff * (offset + 1.0) * (offset + 1.0));
++    vec2 w1 = exp(falloff * offset * offset);
++    vec2 w2 = exp(falloff * (1.0 - offset) * (1.0 - offset));
++    vec2 w3 = exp(falloff * (2.0 - offset) * (2.0 - offset));
++    vec2 low = (texel - 0.5 + w1 / (w0 + w1)) / halfSize;
++    vec2 high = (texel + 1.5 + w3 / (w2 + w3)) / halfSize;
++    vec2 weight = (w2 + w3) / (w0 + w1 + w2 + w3);
++
++    return mix(mix(texture(blurred, low), texture(blurred, vec2(high.x, low.y)), weight.x),
++               mix(texture(blurred, vec2(low.x, high.y)), texture(blurred, high), weight.x),
++               weight.y);
++}
++
++void main(void)
++{
++    float amount = amountAt(localPosition);
++    // Scaling the background down and up blurs it already, a weaker blur is a mix with the original
++    float opacity = min(amount * variance / scaleVariance, 1.0) * strength;
++    if (clipped) {
++        opacity *= clamp(0.5 - sdfRoundedBox(pixelPosition, clipBox.xy, clipBox.zw, clipRadius), 0.0, 1.0);
++    }
++
++    if (opacity <= 0.0) {
++        discard;
++    }
++
++    vec4 color = upscaled();
++    // There may be no background at all in the middle of an opaque item
++    color.rgb /= max(color.a, 0.001);
++    float luminance = dot(color.rgb, vec3(0.2126, 0.7152, 0.0722));
++    color.rgb = mix(vec3(luminance), color.rgb, pow(saturation, amount));
++
++    if (hasPicture) {
++        vec2 position = vec2(pixelPosition.x - pictureRect.x, pictureRect.y + pictureRect.w - pixelPosition.y) / pictureRect.zw;
++        vec4 item = texture(picture, position);
++        float transparency = 1.0 - item.a;
++        // Only the background of the item is replaced. Everything else stays as it is on the screen, also if
++        // the picture is not up to date.
++        vec3 screen = texture(pictureBackground, position).rgb;
++        color.rgb = screen - clamp(screen - item.rgb, 0.0, transparency) + transparency * color.rgb;
++    }
++    fragColor = vec4(color.rgb, 1.0) * opacity;
++}
+diff --git a/src/plugins/focusveil/shaders/vertex.vert b/src/plugins/focusveil/shaders/vertex.vert
+new file mode 100644
+index 0000000000000000000000000000000000000000..f62434332a338ad081b7ab2f108a97d2ad4a495c
+--- /dev/null
++++ b/src/plugins/focusveil/shaders/vertex.vert
+@@ -0,0 +1,16 @@
++#version 140
++
++uniform mat4 modelViewProjectionMatrix;
++
++in vec2 position;
++in vec2 texcoord;
++
++out vec2 pixelPosition;
++out vec2 localPosition;
++
++void main(void)
++{
++    gl_Position = modelViewProjectionMatrix * vec4(position, 0.0, 1.0);
++    pixelPosition = position;
++    localPosition = texcoord;
++}
+diff --git a/src/plugins/focusveil/veilfade.h b/src/plugins/focusveil/veilfade.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..6e54084deb9f5ff4ecc72f86d824116cee481684
+--- /dev/null
++++ b/src/plugins/focusveil/veilfade.h
+@@ -0,0 +1,161 @@
++/*
++    SPDX-FileCopyrightText: 2026 Niccolò Venerandi <niccolo@venerandi.com>
++
++    SPDX-License-Identifier: GPL-2.0-or-later
++*/
++
++#pragma once
++
++#include "effect/timeline.h"
++
++#include <algorithm>
++#include <cmath>
++
++namespace KWin
++{
++
++/**
++ * How a window is painted at the moment, with everything that other effects do to it.
++ */
++struct PaintedWindow
++{
++    qreal opacity = 1;
++    qreal crossFadeProgress = 0;
++};
++
++/**
++ * The strength of a veil goes from one value to another one with the progress of the VeilFade.
++ *
++ * It rises early and falls late. Two half transparent veils hide less than one that is opaque, so something
++ * that is below an old and a new veil would become clearly visible in between otherwise.
++ */
++struct VeilStrength
++{
++    qreal from = 0;
++    qreal to = 1;
++
++    qreal at(qreal progress) const
++    {
++        const qreal rest = 1 - progress;
++        return std::lerp(from, to, to > from ? 1 - rest * rest : progress * progress);
++    }
++};
++
++/**
++ * The VeilFade is the progress of the last change of the veils, from 0 to 1. There's one for all of them, so
++ * that they always fit together. While an effect animates a window whose veil comes or goes, it follows this
++ * window, and it takes its own time otherwise. It always continues from the progress that it has at that time.
++ */
++class VeilFade
++{
++public:
++    VeilFade()
++    {
++        m_timeLine.setEasingCurve(QEasingCurve::InOutSine);
++    }
++
++    /**
++     * Has to be called when something changes. It takes the @a duration if nothing animates a window.
++     */
++    void start(std::chrono::nanoseconds duration)
++    {
++        m_duration = duration;
++        m_progress = 0;
++        m_followed = nullptr;
++        startClock();
++    }
++
++    /**
++     * Has to be called when a @a window has been painted whose veil goes to the strength @a target.
++     *
++     * @param before how it was painted in the frame before
++     * @param now how it was painted in this frame
++     */
++    void follow(const void *window, qreal target, const PaintedWindow &before, const PaintedWindow &now)
++    {
++        if (done() || (m_followed && m_followed != window)) {
++            return;
++        }
++
++        const auto isCloser = [](qreal target, qreal before, qreal now) {
++            return std::abs(target - now) < std::abs(target - before);
++        };
++        if (!m_followed) {
++            const bool isFading = isCloser(target, before.opacity, now.opacity);
++            if (!isFading && now.crossFadeProgress <= before.crossFadeProgress) {
++                return;
++            }
++            m_followed = window;
++            m_isCrossFade = !isFading;
++            m_first = isFading ? before.opacity : before.crossFadeProgress;
++            m_start = m_progress;
++        }
++        // A cross-fade always goes from the previous contents to the current ones
++        const qreal end = m_isCrossFade ? 1 : target;
++        const qreal previous = m_isCrossFade ? before.crossFadeProgress : before.opacity;
++        const qreal current = m_isCrossFade ? now.crossFadeProgress : now.opacity;
++        if (isCloser(end, previous, current)) {
++            m_progress = std::lerp(m_start, 1, std::clamp((current - m_first) / (end - m_first), 0.0, 1.0));
++        } else if (m_isCrossFade && current < previous) {
++            // The cross-fade is over, and the window is painted normally again
++            m_progress = 1;
++        } else {
++            stopFollowing(window);
++        }
++    }
++
++    /**
++     * Has to be called when the @a window isn't painted any more. There may still be something left to do.
++     */
++    void stopFollowing(const void *window)
++    {
++        if (m_followed == window) {
++            m_followed = nullptr;
++            startClock();
++        }
++    }
++
++    /**
++     * Has to be called in each frame.
++     */
++    template<typename... Args>
++    void advance(Args... args)
++    {
++        if (!m_followed && !done()) {
++            m_timeLine.advance(args...);
++            m_progress = m_timeLine.done() ? 1 : std::lerp(m_start, 1, m_timeLine.value());
++        }
++    }
++
++    qreal progress() const
++    {
++        return m_progress;
++    }
++
++    bool done() const
++    {
++        return m_progress >= 1;
++    }
++
++private:
++    void startClock()
++    {
++        m_start = m_progress;
++        m_timeLine.reset();
++        // The rest only takes the time that is left
++        m_timeLine.setDuration(std::max(std::chrono::nanoseconds(std::llround(m_duration.count() * (1 - m_progress))), std::chrono::nanoseconds(1)));
++    }
++
++    std::chrono::nanoseconds m_duration{0};
++    TimeLine m_timeLine;
++    qreal m_progress = 1;
++    /// The progress when the clock was started, or when the window was followed for the first time.
++    qreal m_start = 0;
++
++    const void *m_followed = nullptr;
++    bool m_isCrossFade = false;
++    /// What the window had at the start.
++    qreal m_first = 0;
++};
++
++} // namespace KWin
+diff --git a/src/plugins/focusveil/veilsource.cpp b/src/plugins/focusveil/veilsource.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..95ab9ef5396a210f388b2a27c6a672e061daa40a
+--- /dev/null
++++ b/src/plugins/focusveil/veilsource.cpp
+@@ -0,0 +1,149 @@
++/*
++    SPDX-FileCopyrightText: 2026 Niccolò Venerandi <niccolo@venerandi.com>
++
++    SPDX-License-Identifier: GPL-2.0-or-later
++*/
++
++#include "veilsource.h"
++#include "effect/effecthandler.h"
++#include "effect/effectwindow.h"
++#include "window.h"
++
++namespace KWin
++{
++
++SurfaceShape windowOutline(const EffectWindow *window)
++{
++    return window->window()->shape().value_or(SurfaceShape{
++        .rect = window->frameGeometry(),
++    });
++}
++
++static bool coversOutput(const RectF &rect)
++{
++    const auto screens = effects->screens();
++    return std::ranges::any_of(screens, [&rect](LogicalOutput *screen) {
++        return rect.contains(RectF(screen->geometry()));
++    });
++}
++
++/**
++ * Returns the veil of a window that is in focus. Popups, tool tips and the windows of the desktop
++ * shell are in focus as long as they're there, everything else while it's active.
++ */
++static std::optional<SurfaceVeil> activeVeil(const EffectWindow *window)
++{
++    if (window->isDeleted() || !window->isVisible()) {
++        return std::nullopt;
++    }
++    const bool needsActivation = !window->isPopupWindow() && !window->isLayerShell();
++    if (needsActivation && window != effects->activeWindow()) {
++        return std::nullopt;
++    }
++    const std::optional<SurfaceVeil> veil = window->window()->veil();
++    return veil && veil->reach > 0 ? veil : std::nullopt;
++}
++
++/**
++ * Returns the window that the given @a window was opened from, the one that this window was opened
++ * from, and so on.
++ */
++static QList<EffectWindow *> parentsOf(EffectWindow *window)
++{
++    QList<EffectWindow *> ret;
++    while (true) {
++        EffectWindow *parent = window->transientFor();
++        if (!parent) {
++            // A toplevel window can't be a transient of a layer shell surface
++            if (const auto origin = window->window()->origin()) {
++                parent = origin->window->effectWindow();
++            }
++        }
++        if (!parent || parent == window || ret.contains(parent)) {
++            return ret;
++        }
++        ret.append(parent);
++        window = parent;
++    }
++}
++
++/**
++ * Returns whether the @a window belongs to what it was opened from: a popup, the popup of an applet, or a
++ * window of the desktop shell. Nobody works in it for long.
++ */
++static bool isPopupLike(const EffectWindow *window)
++{
++    return window->isPopupWindow() || window->isAppletPopup() || window->isLayerShell();
++}
++
++/**
++ * Returns whether the @a window is a tool tip. Many are only popups that don't take the input.
++ */
++static bool isToolTip(const EffectWindow *window)
++{
++    return window->isTooltip() || (window->isPopupWindow() && !window->window()->hasPopupGrab());
++}
++
++std::optional<VeilSource> VeilSource::forWindow(EffectWindow *window)
++{
++    const std::optional<SurfaceVeil> veil = activeVeil(window);
++    if (!veil) {
++        return std::nullopt;
++    }
++
++    const bool isModal = window->isModal() && window->transientFor();
++    EffectWindow *center = isModal ? window->transientFor() : window;
++    VeilSource ret{
++        .veil = *veil,
++        .anchor = window,
++        .center = center,
++        .shape = windowOutline(center),
++    };
++
++    // Everything that is opened from a full screen window belongs to its contents
++    const QList<EffectWindow *> parents = parentsOf(window);
++    if (window->isFullScreen() || std::ranges::any_of(parents, &EffectWindow::isFullScreen)) {
++        return std::nullopt;
++    }
++    if (!isModal && (window->window()->maximizeMode() == MaximizeFull || coversOutput(ret.shape.rect))) {
++        return std::nullopt;
++    }
++
++    // A tree of popups has one veil, the one of its first popup. Submenus, the menus of a popup and the list
++    // of a combo box in it are above that veil, so they stay readable among each other.
++    if (std::ranges::any_of(parents, [](const EffectWindow *parent) {
++            return isPopupLike(parent) && activeVeil(parent);
++        })) {
++        return std::nullopt;
++    }
++
++    // The panel is usually still in use while something is opened from it, but not next to a tool tip
++    const auto stackingOrder = effects->stackingOrder();
++    if (EffectWindow *panel = parents.isEmpty() ? nullptr : parents.last(); panel && panel->isDock() && !isToolTip(window)) {
++        if (stackingOrder.indexOf(panel) < stackingOrder.indexOf(window)) {
++            ret.anchor = panel;
++        }
++    }
++
++    // The windows that are tiled next to it are used together with it
++    if (window->tile() && !isModal) {
++        for (EffectWindow *other : stackingOrder) {
++            if (other != window && other->tile() && !other->isDeleted() && other->isVisible() && other->screen() == window->screen()) {
++                ret.items.append(Item{.window = other, .shape = windowOutline(other)});
++            }
++        }
++    }
++
++    // There's nothing to do if the item is above the veil
++    if (const auto origin = window->window()->origin(); origin && stackingOrder.indexOf(origin->window->effectWindow()) < stackingOrder.indexOf(ret.anchor)) {
++        ret.items.append(Item{
++            .window = origin->window->effectWindow(),
++            .shape = origin->shape,
++            .picture = origin->picture,
++        });
++    }
++
++    return ret;
++}
++
++} // namespace KWin
+diff --git a/src/plugins/focusveil/veilsource.h b/src/plugins/focusveil/veilsource.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..8f081214b243c35f8e878b8153fa36728977d42a
+--- /dev/null
++++ b/src/plugins/focusveil/veilsource.h
+@@ -0,0 +1,64 @@
++/*
++    SPDX-FileCopyrightText: 2026 Niccolò Venerandi <niccolo@venerandi.com>
++
++    SPDX-License-Identifier: GPL-2.0-or-later
++*/
++
++#pragma once
++
++#include "scene/surfacedescription.h"
++
++#include <QList>
++
++#include <optional>
++
++namespace KWin
++{
++
++class EffectWindow;
++
++/**
++ * The VeilSource describes the veil that is around a window at the moment. Everything is in the global
++ * screen coordinates.
++ */
++struct VeilSource
++{
++    /// What the veil looks like.
++    SurfaceVeil veil;
++
++    /// The window that is above the veil. The veil covers everything that is below it.
++    EffectWindow *anchor = nullptr;
++
++    /// The window that the veil is around, and its shape.
++    EffectWindow *center = nullptr;
++    SurfaceShape shape;
++
++    /**
++     * Something that stays on top of the veil although its window is below the anchor.
++     */
++    struct Item
++    {
++        EffectWindow *window = nullptr;
++        SurfaceShape shape;
++        /// Without a picture, everything inside of the shape is a part of it.
++        std::optional<OriginPicture> picture;
++
++        bool operator==(const Item &other) const = default;
++    };
++    /// What the window was opened from, and the windows that are tiled next to it.
++    QList<Item> items;
++
++    bool operator==(const VeilSource &other) const = default;
++
++    /**
++     * Returns the veil that is around the @a window at the moment, if any.
++     */
++    static std::optional<VeilSource> forWindow(EffectWindow *window);
++};
++
++/**
++ * Returns the shape of the @a window in the global screen coordinates.
++ */
++SurfaceShape windowOutline(const EffectWindow *window);
++
++} // namespace KWin
+

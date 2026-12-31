@@ -1,0 +1,162 @@
+From 130eac54f8716872c2fe884cd7ed315859419853 Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Sat, 21 Nov 2026 16:12:48 +0000
+Subject: [PATCH] applets/pager: Drag a stand-in instead of the window outline itself
+
+Dragging reparented the outline and every release reset the model, so a
+dropped outline flashed back on its old desktop until KWin moved it.
+Drag a separate rectangle that stays where it was dropped until then.
+
+BUG: 524124
+---
+diff --git a/applets/pager/qml/main.qml b/applets/pager/qml/main.qml
+index a52fba32edfddc617d229088d8c9eef63a429a47..1adeb0840ae2d254c93fdb1ed85b72160df51834 100644
+--- a/applets/pager/qml/main.qml
++++ b/applets/pager/qml/main.qml
+@@ -448,6 +448,32 @@ PlasmoidItem {
+             value: Math.min(Math.floor(root.switchHeight * pager.aspectRatio), Kirigami.Units.gridUnit * 20)
+         }
+ 
++        // Stand-in for the window outline being dragged, so the real outline stays in its desktop
++        // and the model never has to be reset to put it back
++        Rectangle {
++            id: dragProxy
++
++            // The outline being dragged, or dropped and waiting for its window to leave its desktop
++            property Item source: null
++
++            visible: source !== null
++            z: 1000
++
++            // In case the window doesn't move after all
++            Timer {
++                id: dropTimeout
++                interval: 1000
++                onTriggered: dragProxy.source = null
++            }
++
++            Component.onCompleted: {
++                windowIconComponent.createObject(dragProxy, {
++                    decoration: Qt.binding(() => dragProxy.source?.decoration),
++                    visible: Qt.binding(() => Plasmoid.configuration.showWindowIcons),
++                });
++            }
++        }
++
+         Grid {
+             id: pagerItemGrid
+ 
+@@ -778,6 +804,7 @@ PlasmoidItem {
+                                 width: Math.round(geometry.width * pagerItemGrid.widthScaleFactor)
+                                 height: Math.round(geometry.height * pagerItemGrid.heightScaleFactor)
+                                 visible: Plasmoid.configuration.showWindowOutlines && !minimized
++                                opacity: dragProxy.source === windowRect ? 0 : 1
+                                 color: {
+                                     if (desktop.isCurrent) {
+                                         if (isActive) {
+@@ -808,13 +835,26 @@ PlasmoidItem {
+ 
+                                     property point pressPosition
+ 
+-                                    drag.target: windowRect
++                                    drag.target: dragProxy
+                                     drag.threshold: 1
+                                     drag.axis: Drag.XAndYAxis
+                                     drag.minimumX: 0
+-                                    drag.maximumX: pager.width - windowRect.width
++                                    drag.maximumX: pager.width - dragProxy.width
+                                     drag.minimumY: 0
+-                                    drag.maximumY: pager.height - windowRect.height
++                                    drag.maximumY: pager.height - dragProxy.height
++
++                                    onPressed: mouse => {
++                                        pressPosition = mapToItem(pager, mouse.x, mouse.y);
++
++                                        const topLeft = windowRect.mapToItem(pager, 0, 0);
++                                        dragProxy.x = topLeft.x;
++                                        dragProxy.y = topLeft.y;
++                                        dragProxy.width = windowRect.width;
++                                        dragProxy.height = windowRect.height;
++                                        dragProxy.color = windowRect.color;
++                                        dragProxy.border.width = windowRect.border.width;
++                                        dragProxy.border.color = windowRect.border.color;
++                                    }
+ 
+                                     drag.onActiveChanged: {
+                                         root.dragging = drag.active;
+@@ -822,45 +862,42 @@ PlasmoidItem {
+                                         desktopMouseArea.enabled = !drag.active;
+ 
+                                         if (drag.active) {
+-                                            // Reparent to allow drags outside of this desktop.
+-                                            const value = pager.mapFromItem(clipRect, windowRect.x, windowRect.y);
+-                                            windowRect.parent = pager;
+-                                            windowRect.x = value.x;
+-                                            windowRect.y = value.y;
++                                            dropTimeout.stop();
++                                            dragProxy.source = windowRect;
+                                         }
+                                     }
+ 
+-                                    onPressed: mouse => pressPosition = mapToItem(pager, mouse.x, mouse.y)
+-
+                                     onReleased: mouse => {
+-                                        if (root.dragging) {
+-                                            windowRect.visible = false;
+-                                            const windowCenter = Qt.point(windowRect.x + windowRect.width / 2, windowRect.y + windowRect.height / 2);
+-                                            const pagerItem = pagerItemGrid.childAt(windowCenter.x, windowCenter.y) as DesktopDelegate;
+-
+-                                            const releasePosition = mapToItem(pager, mouse.x, mouse.y);
+-                                            const moved = Math.hypot(releasePosition.x - pressPosition.x, releasePosition.y - pressPosition.y);
+-
+-                                            if (pagerItem?.desktopId === root.dragId && moved < Qt.styleHints.startDragDistance) {
+-                                                // A tap that wobbled just enough to start a drag still switches desktop.
+-                                                desktopMouseArea.clicked(mouse);
+-                                            } else if (pagerItem) {
+-                                                const relativeTopLeft = pager.mapToItem(pagerItem, windowRect.x, windowRect.y);
+-
+-                                                const modelIndex = windowRectRepeater.model.index(windowRect.index, 0)
+-                                                pagerModel.moveWindow(modelIndex, relativeTopLeft.x, relativeTopLeft.y,
+-                                                    pagerItem.desktopId, root.dragId,
+-                                                    pagerItemGrid.widthScaleFactor, pagerItemGrid.heightScaleFactor);
+-                                            }
+-
+-                                            // Will reset the model, destroying the reparented drag delegate that
+-                                            // is no longer bound to model.Geometry.
+-                                            root.dragging = false;
+-                                            pagerModel.refresh();
+-                                        } else {
++                                        if (!root.dragging) {
+                                             // When there is no dragging (just a click), the event is passed
+                                             // to the desktop MouseArea.
+                                             desktopMouseArea.clicked(mouse);
++                                            return;
++                                        }
++
++                                        const proxyCenter = Qt.point(dragProxy.x + dragProxy.width / 2, dragProxy.y + dragProxy.height / 2);
++                                        const pagerItem = pagerItemGrid.childAt(proxyCenter.x, proxyCenter.y) as DesktopDelegate;
++
++                                        const releasePosition = mapToItem(pager, mouse.x, mouse.y);
++                                        const moved = Math.hypot(releasePosition.x - pressPosition.x, releasePosition.y - pressPosition.y);
++
++                                        // Windows on all desktops can't be moved to one
++                                        const canMove = root.isActivityPager || !windowRect.model.IsOnAllVirtualDesktops;
++                                        if (pagerItem?.desktopId === root.dragId && moved < Qt.styleHints.startDragDistance) {
++                                            // A tap that wobbled just enough to start a drag still switches desktop.
++                                            dragProxy.source = null;
++                                            desktopMouseArea.clicked(mouse);
++                                        } else if (pagerItem && pagerItem.desktopId !== root.dragId && canMove) {
++                                            const relativeTopLeft = pager.mapToItem(pagerItem, dragProxy.x, dragProxy.y);
++                                            const modelIndex = windowRectRepeater.model.index(windowRect.index, 0);
++                                            pagerModel.moveWindow(modelIndex, relativeTopLeft.x, relativeTopLeft.y,
++                                                pagerItem.desktopId, root.dragId,
++                                                pagerItemGrid.widthScaleFactor, pagerItemGrid.heightScaleFactor);
++                                            // Keep showing the stand-in where it was dropped until this outline goes away
++                                            // (which clears dragProxy.source) because the window left this desktop
++                                            dropTimeout.restart();
++                                        } else {
++                                            dragProxy.source = null;
+                                         }
+                                     }
+                                 }
+

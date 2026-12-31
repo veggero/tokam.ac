@@ -1,0 +1,90 @@
+From 7d57bcc192a52ff4e28fb329220166c6f8ece73b Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Thu, 31 Dec 2026 02:31:31 +0000
+Subject: [PATCH] StyleTransition: Don't keep what nobody has seen
+
+When a target changed back and forth many times in a frame, each new spring kept the previous one, and colors depended on all of them. That was a stack overflow in the end.
+---
+diff --git a/autotests/TestTransition.cpp b/autotests/TestTransition.cpp
+index 76d3261eeb3e1f6fcaf133126d11459c87d16269..a51db6dd8075924fb28735eb82ba8d54d6464d3c 100644
+--- a/autotests/TestTransition.cpp
++++ b/autotests/TestTransition.cpp
+@@ -179,10 +179,37 @@ private Q_SLOTS:
+         // Somewhere else, so this takes the full time.
+         style.setTarget(withScale(3.5, transition), 50ms);
+         QCOMPARE(scale(style), 1.5);
++        // Nothing in between if it changes again at once.
++        style.setTarget(withScale(9.0, transition), 50ms);
++        style.setTarget(withScale(3.5, transition), 50ms);
++        QCOMPARE(scale(style), 1.5);
+         style.advance(100ms);
+         QCOMPARE(scale(style), 2.5);
+     }
+ 
++    void testBackAndForth()
++    {
++        const auto transition = Transition{.property = "background", .duration = 100ms, .easing = Transition::Spring};
++        const auto start = create({transition});
++        start->setBackground(std::make_unique<BackgroundPropertyGroup>());
++        start->background()->setColor(Black);
++        const auto end = create({transition});
++        end->setBackground(std::make_unique<BackgroundPropertyGroup>());
++        end->background()->setColor(White);
++
++        StyleTransition style;
++        style.setTarget(start, 0ms);
++        style.setTarget(end, 0ms);
++        style.advance(20ms);
++        const auto color = style.properties()->background()->color()->toQColor();
++        for (int i = 0; i < 100000; ++i) {
++            style.setTarget(start, 20ms);
++            style.setTarget(end, 20ms);
++        }
++        // Does not depend on all of them, which would need too much stack.
++        QCOMPARE(style.properties()->background()->color()->toQColor(), color);
++    }
++
+     void testOnlyListed()
+     {
+         const auto transition = Transition{.property = "background", .duration = 100ms, .easing = Transition::Linear};
+diff --git a/src/StyleTransition.cpp b/src/StyleTransition.cpp
+index c86856d397f64879956f2f98dbf38a2818e20906..2ae20229ea47b7379bcc57b6b18abc89a428fbb6 100644
+--- a/src/StyleTransition.cpp
++++ b/src/StyleTransition.cpp
+@@ -180,6 +180,7 @@ struct RunningTransition {
+     qsizetype image = 0;
+     TransitionValue from;
+     TransitionValue to;
++    std::chrono::milliseconds created{0};
+     double start = 0.0;
+     double duration = 0.0;
+     Transition::Easing easing;
+@@ -289,6 +290,19 @@ void StyleTransitionPrivate::setTarget(const TransitionProperty &property,
+         return;
+     }
+ 
++    // Nothing was in between if the previous one started at the same moment. If that was
++    // kept too, colors could end up depending on thousands of others when something
++    // changes back and forth.
++    if (isRunning && existing->created == now) {
++        existing->to = to;
++        existing->start = now.count() + delay;
++        existing->duration = duration;
++        existing->easing = transition.easing;
++        existing->reversingStart = from;
++        existing->reversingFactor = 1.0;
++        return;
++    }
++
+     const auto interrupted = isRunning && transition.easing.isSpring ? std::make_shared<RunningTransition>(*existing) : nullptr;
+     auto &result = isRunning ? *existing : running.emplaceBack();
+     result.property = &property;
+@@ -310,6 +324,7 @@ void StyleTransitionPrivate::setTarget(const TransitionProperty &property,
+ 
+     result.from = from;
+     result.to = to;
++    result.created = now;
+     result.start = now.count() + delay;
+     result.duration = duration;
+     result.easing = transition.easing;
+

@@ -1,0 +1,3638 @@
+From 9f8475610a19ae4b3f5a720958a9d9205db6cda3 Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Tue, 22 Dec 2026 12:09:01 +0000
+Subject: [PATCH] Support lists of images for backgrounds and borders
+
+A background could only have a color and a single image from a file. As on
+the web, it is now a list of images, each of them a file or a gradient.
+Borders can have images as well, which can also cover the entire element
+with "fill" and are painted on top of the background.
+
+border-image-opacity and border-image-proximity say how visible each image
+of the border is, and how much more it is while the pointer is close. This
+is what light at the edge of an element needs, without a property that is
+only for that.
+
+The outputs only draw images from files for now, as before.
+---
+diff --git a/autotests/input/TestCssLoader.cpp b/autotests/input/TestCssLoader.cpp
+index 53bddab3fdf368d1b45180d5be8a2e1c1b5e92da..8fa08b7cbf001fc7cacbeba8d2bc2c5a69404d29 100644
+--- a/autotests/input/TestCssLoader.cpp
++++ b/autotests/input/TestCssLoader.cpp
+@@ -14,6 +14,8 @@ using namespace Qt::StringLiterals;
+ 
+ namespace fs = std::filesystem;
+ 
++using GradientList = QList<Gradient>;
++
+ class TestCssLoader : public QObject
+ {
+     Q_OBJECT
+@@ -67,6 +69,33 @@ private:
+         return {shape(corners->topLeft()), shape(corners->topRight()), shape(corners->bottomRight()), shape(corners->bottomLeft())};
+     }
+ 
++    static ImageLayerList images(const StylePropertyGroup *properties)
++    {
++        return properties->safePropertyLookup(ImageLayerList{}, &StylePropertyGroup::background, &BackgroundPropertyGroup::images);
++    }
++
++    static GradientList gradients(const StylePropertyGroup *properties)
++    {
++        GradientList result;
++        for (const auto &image : images(properties)) {
++            if (const auto gradient = std::get_if<Gradient>(&image.content)) {
++                result.append(*gradient);
++            }
++        }
++        return result;
++    }
++
++    // The first image that comes from a file.
++    static std::optional<ImageLayer::Picture> picture(const StylePropertyGroup *properties)
++    {
++        for (const auto &image : images(properties)) {
++            if (const auto picture = std::get_if<ImageLayer::Picture>(&image.content)) {
++                return *picture;
++            }
++        }
++        return std::nullopt;
++    }
++
+     QTemporaryDir m_directory;
+     int m_styleCount = 0;
+     Style::Ptr m_style;
+@@ -342,6 +371,161 @@ private Q_SLOTS:
+         QVERIFY(!properties->shadow());
+     }
+ 
++    void testGradients_data()
++    {
++        QTest::addColumn<QByteArray>("value");
++        QTest::addColumn<GradientList>("expected");
++
++        using Length = Gradient::Length;
++        const auto black = Color::rgba(0, 0, 0, 255);
++        const auto white = Color::rgba(255, 255, 255, 255);
++        const QList<Gradient::Stop> stops{{white, {}}, {black, {}}};
++
++        QTest::addRow("none") << "none"_ba << GradientList{};
++        QTest::addRow("default") << "linear-gradient(#ffffff, #000000)"_ba << GradientList{{.stops = stops}};
++        QTest::addRow("angle") << "linear-gradient(135deg, var(--white), #000000)"_ba << GradientList{{.angle = 135, .stops = stops}};
++        QTest::addRow("side") << "linear-gradient(to left, #ffffff, #000000)"_ba << GradientList{{.to = Qt::LeftEdge, .stops = stops}};
++        QTest::addRow("corner") << "linear-gradient(to top right, #ffffff, #000000)"_ba << GradientList{{.to = Qt::TopEdge | Qt::RightEdge, .stops = stops}};
++        QTest::addRow("positions") << "linear-gradient(#ffffff 0 42%, #000000 14px)"_ba
++                                   << GradientList{{.stops = {{white, Length{}}, {white, Length{.fraction = 0.42f}}, {black, Length{.pixels = 14}}}}};
++        QTest::addRow("list") << "linear-gradient(0deg, #ffffff, #000000), var(--gradient)"_ba
++                              << GradientList{{.angle = 0, .stops = stops}, {.angle = 90, .stops = stops}};
++
++        Gradient radial;
++        radial.type = Gradient::Type::Radial;
++        radial.stops = stops;
++        QTest::addRow("radial") << "radial-gradient(#ffffff, #000000)"_ba << GradientList{radial};
++
++        radial.centerX = Length{.pixels = 10};
++        radial.centerY = Length{.fraction = 1.0};
++        QTest::addRow("position") << "radial-gradient(at 10px bottom, #ffffff, #000000)"_ba << GradientList{radial};
++        radial.centerX = Length{.fraction = 0.0};
++        QTest::addRow("two keywords") << "radial-gradient(at bottom left, #ffffff, #000000)"_ba << GradientList{radial};
++        QTest::addRow("two keywords in the other order") << "radial-gradient(at left bottom, #ffffff, #000000)"_ba << GradientList{radial};
++        radial.centerX = Length{.fraction = 0.5};
++        QTest::addRow("center first") << "radial-gradient(at center bottom, #ffffff, #000000)"_ba << GradientList{radial};
++        QTest::addRow("center last") << "radial-gradient(at bottom center, #ffffff, #000000)"_ba << GradientList{radial};
++        QTest::addRow("one keyword") << "radial-gradient(at bottom, #ffffff, #000000)"_ba << GradientList{radial};
++
++        radial.centerX = Length{.fraction = 1.0, .pixels = -10};
++        radial.centerY = Length{.fraction = 0.25};
++        QTest::addRow("distance from edges") << "radial-gradient(at right 10px top 25%, #ffffff, #000000)"_ba << GradientList{radial};
++        QTest::addRow("swapped distance from edges") << "radial-gradient(at top 25% right 10px, #ffffff, #000000)"_ba << GradientList{radial};
++
++        radial.centerX = Length{.fraction = 0.5};
++        radial.centerY = Length{.fraction = 0.5};
++        radial.isCircle = true;
++        radial.extent = Gradient::Extent::ClosestSide;
++        QTest::addRow("circle") << "radial-gradient(circle closest-side, #ffffff, #000000)"_ba << GradientList{radial};
++
++        radial.extent = Gradient::Extent::FarthestCorner;
++        radial.radius = std::pair{Length{.pixels = 20}, Length{.pixels = 20}};
++        QTest::addRow("circle with radius") << "radial-gradient(20px at center, #ffffff, #000000)"_ba << GradientList{radial};
++        radial.isCircle = false;
++        radial.radius = std::pair{Length{.pixels = 20}, Length{.fraction = 0.5}};
++        QTest::addRow("ellipse with radius") << "radial-gradient(ellipse 20px 50%, #ffffff, #000000)"_ba << GradientList{radial};
++    }
++
++    void testGradients()
++    {
++        QFETCH(QByteArray, value);
++        QFETCH(GradientList, expected);
++
++        for (const auto &property : {"background-image: "_ba, "background: "_ba}) {
++            const auto properties = load(property + value + ";",
++                                         "--white: #ffffff; --gradient: "
++                                         "linear-gradient(90deg, #ffffff, #000000);");
++            QVERIFY(properties);
++            QVERIFY(!m_style->hasErrors());
++            QVERIFY(properties->background());
++            QCOMPARE(gradients(properties), expected);
++        }
++    }
++
++    void testInvalidGradients_data()
++    {
++        QTest::addColumn<QByteArray>("value");
++
++        QTest::addRow("single color") << "linear-gradient(#000000)"_ba;
++        QTest::addRow("no angle") << "linear-gradient(10px, #000000, #ffffff)"_ba;
++        QTest::addRow("opposite sides") << "linear-gradient(to left right, #000000, #ffffff)"_ba;
++        QTest::addRow("three positions") << "linear-gradient(#000000 1px 2px 3px, #ffffff)"_ba;
++        QTest::addRow("relative circle") << "radial-gradient(circle 50%, #000000, #ffffff)"_ba;
++        QTest::addRow("unknown extent") << "radial-gradient(circle nearest-side, #000000, #ffffff)"_ba;
++        QTest::addRow("vertical position first") << "radial-gradient(at bottom 10px, #000000, #ffffff)"_ba;
++        QTest::addRow("space instead of comma") << "linear-gradient(#000000 #ffffff)"_ba;
++        QTest::addRow("no comma after the angle") << "linear-gradient(90deg #000000, #ffffff)"_ba;
++        QTest::addRow("no arguments") << "linear-gradient()"_ba;
++        QTest::addRow("other gradient") << "conic-gradient(#000000, #ffffff)"_ba;
++        QTest::addRow("valid and invalid") << "linear-gradient(#000000, #ffffff), linear-gradient(#000000)"_ba;
++        QTest::addRow("mask of a gradient") << "linear-gradient(#000000, #ffffff) mask"_ba;
++        QTest::addRow("two vertical positions") << "radial-gradient(at top bottom, #000000, #ffffff)"_ba;
++    }
++
++    void testInvalidGradients()
++    {
++        QFETCH(QByteArray, value);
++
++        for (const auto &property : {"background-image: "_ba, "background: "_ba}) {
++            const auto properties = loadInvalid(property + value);
++            QVERIFY(properties);
++            QVERIFY(!properties->background());
++        }
++    }
++
++    void testBackgroundLayers()
++    {
++        const auto black = Color::rgba(0, 0, 0, 255);
++        const auto white = Color::rgba(255, 255, 255, 255);
++
++        // A color after the images is the background color.
++        auto properties = load("background: linear-gradient(#ffffff, #000000), #000000;");
++        QVERIFY(properties && properties->background());
++        QCOMPARE(gradients(properties).size(), 1);
++        QCOMPARE(properties->background()->color(), black);
++
++        // But a color after "mask" belongs to the image.
++        QFile image{m_directory.filePath(u"image.svg"_s)};
++        QVERIFY(image.open(QIODevice::WriteOnly));
++        image.close();
++        properties = load(
++            "background: url(\"../../../image.svg\") mask #ffffff, "
++            "linear-gradient(#ffffff, #000000), #000000;");
++        QVERIFY(properties && properties->background() && picture(properties));
++        QVERIFY(fs::equivalent(picture(properties)->source, image.fileName().toStdString()));
++        QCOMPARE(picture(properties)->flags, ImageFlags{ImageFlag::Mask});
++        QCOMPARE(picture(properties)->maskColor, white);
++        QCOMPARE(gradients(properties).size(), 1);
++        QCOMPARE(properties->background()->color(), black);
++
++        // The source of an image can change on its own.
++        properties = load(
++            "background-image: url(\"../../../missing.svg\") mask #000000; "
++            "background-image-mask-color: #ffffff; "
++            "background-image-source: url(\"../../../image.svg\");");
++        QVERIFY(properties && properties->background() && picture(properties));
++        QVERIFY(fs::equivalent(picture(properties)->source, image.fileName().toStdString()));
++        QCOMPARE(picture(properties)->maskColor, white);
++
++        // The color can be in the last item, but not in any other.
++        properties = load(
++            "background: linear-gradient(#ffffff, #000000), #000000 "
++            "linear-gradient(#ffffff, #000000);");
++        QVERIFY(properties && properties->background());
++        QCOMPARE(gradients(properties).size(), 2);
++        QCOMPARE(properties->background()->color(), black);
++        properties = loadInvalid("background: #000000, linear-gradient(#ffffff, #000000)");
++        QVERIFY(properties && !properties->background());
++
++        // A color removes any gradient.
++        properties = load(
++            "background-image: linear-gradient(#ffffff, #000000); "
++            "background: #ffffff;");
++        QVERIFY(properties && properties->background());
++        QCOMPARE(gradients(properties), GradientList{});
++        QCOMPARE(properties->background()->color(), white);
++    }
++
+     void testIcon()
+     {
+         const auto source = [](const StylePropertyGroup *properties) {
+diff --git a/autotests/properties/CMakeLists.txt b/autotests/properties/CMakeLists.txt
+index 83e645b5fc572b8a2dcbff5c90414262675072e6..04c6ab1a9dd83fddaacf85f5da0364578ab2f950 100644
+--- a/autotests/properties/CMakeLists.txt
++++ b/autotests/properties/CMakeLists.txt
+@@ -7,7 +7,6 @@
+ ecm_add_tests(
+     TestStylePropertyGroup.cpp
+     TestSizePropertyGroup.cpp
+-    TestImagePropertyGroup.cpp
+     TestLinePropertyGroup.cpp
+     TestCornerPropertyGroup.cpp
+     TestDisplayPropertyGroup.cpp
+diff --git a/autotests/properties/CreateTestInstances.h b/autotests/properties/CreateTestInstances.h
+index a533beba3272ed914824b340895b0162a2256626..857e0b999aeb24b8c44c41f52913c01de10ed978 100644
+--- a/autotests/properties/CreateTestInstances.h
++++ b/autotests/properties/CreateTestInstances.h
+@@ -16,7 +16,6 @@
+ #include <properties/DisplayPropertyGroup.h>
+ #include <properties/FontPropertyGroup.h>
+ #include <properties/IconPropertyGroup.h>
+-#include <properties/ImagePropertyGroup.h>
+ #include <properties/LayoutPropertyGroup.h>
+ #include <properties/LinePropertyGroup.h>
+ #include <properties/OutlinePropertyGroup.h>
+@@ -49,7 +48,6 @@ QFont testQFontInstance()
+ 
+ std::unique_ptr<StylePropertyGroup> testStylePropertyGroupInstance();
+ std::unique_ptr<SizePropertyGroup> testSizePropertyGroupInstance();
+-std::unique_ptr<ImagePropertyGroup> testImagePropertyGroupInstance();
+ std::unique_ptr<LinePropertyGroup> testLinePropertyGroupInstance();
+ std::unique_ptr<CornerPropertyGroup> testCornerPropertyGroupInstance();
+ std::unique_ptr<DisplayPropertyGroup> testDisplayPropertyGroupInstance();
+@@ -93,21 +91,6 @@ std::unique_ptr<SizePropertyGroup> testSizePropertyGroupInstance()
+     return instance;
+ }
+ 
+-std::unique_ptr<ImagePropertyGroup> testImagePropertyGroupInstance()
+-{
+-    auto instance = std::make_unique<ImagePropertyGroup>();
+-
+-    instance->setSource(std::filesystem::path{});
+-    instance->setWidth(testQrealInstance());
+-    instance->setHeight(testQrealInstance());
+-    instance->setXOffset(testQrealInstance());
+-    instance->setYOffset(testQrealInstance());
+-    instance->setFlags(Union::Properties::ImageFlags{});
+-    instance->setMaskColor(Union::Color{});
+-
+-    return instance;
+-}
+-
+ std::unique_ptr<LinePropertyGroup> testLinePropertyGroupInstance()
+ {
+     auto instance = std::make_unique<LinePropertyGroup>();
+@@ -214,7 +197,9 @@ std::unique_ptr<BackgroundPropertyGroup> testBackgroundPropertyGroupInstance()
+     auto instance = std::make_unique<BackgroundPropertyGroup>();
+ 
+     instance->setColor(Union::Color{});
+-    instance->setImage(testImagePropertyGroupInstance());
++    instance->setImages(Union::ImageLayerList{});
++    instance->setImageSource(std::filesystem::path{});
++    instance->setImageMaskColor(Union::Color{});
+ 
+     return instance;
+ }
+@@ -227,6 +212,10 @@ std::unique_ptr<BorderPropertyGroup> testBorderPropertyGroupInstance()
+     instance->setRight(testLinePropertyGroupInstance());
+     instance->setTop(testLinePropertyGroupInstance());
+     instance->setBottom(testLinePropertyGroupInstance());
++    instance->setImages(Union::ImageLayerList{});
++    instance->setImageWidth(testQrealInstance());
++    instance->setImageOpacity(testQrealInstance());
++    instance->setImageProximity(Union::ImageProximityList{});
+ 
+     return instance;
+ }
+diff --git a/autotests/properties/TestBackgroundPropertyGroup.cpp b/autotests/properties/TestBackgroundPropertyGroup.cpp
+index 5602d2f82c6bb1fc32480627b07380fffd1acbe7..3491d5c11ddeecb21aa277eeadd9786081a64fa8 100644
+--- a/autotests/properties/TestBackgroundPropertyGroup.cpp
++++ b/autotests/properties/TestBackgroundPropertyGroup.cpp
+@@ -23,7 +23,9 @@ private Q_SLOTS:
+ 
+         // A null instance should not have any values for its properties.
+         QVERIFY(!property->color().has_value());
+-        QVERIFY(!property->image());
++        QVERIFY(!property->images().has_value());
++        QVERIFY(!property->imageSource().has_value());
++        QVERIFY(!property->imageMaskColor().has_value());
+     }
+ 
+     void testEmpty()
+@@ -32,7 +34,9 @@ private Q_SLOTS:
+ 
+         // An empty instance should only have values that are considered "empty".
+         QCOMPARE(property->color().value(), emptyValue<Union::Color>());
+-        QCOMPARE(*property->image(), *ImagePropertyGroup::empty());
++        QCOMPARE(property->images().value(), emptyValue<Union::ImageLayerList>());
++        QCOMPARE(property->imageSource().value(), emptyValue<std::filesystem::path>());
++        QCOMPARE(property->imageMaskColor().value(), emptyValue<Union::Color>());
+     }
+ 
+     void testHasAnyValue()
+@@ -50,14 +54,24 @@ private Q_SLOTS:
+             QVERIFY(!property->hasAnyValue());
+         }
+         {
+-            // Assigning an empty value to a property should have no effect.
+-            property->setImage(std::make_unique<ImagePropertyGroup>());
+-            QVERIFY(!property->hasAnyValue());
+-
+-            property->setImage(testImagePropertyGroupInstance());
++            Union::ImageLayerList value;
++            property->setImages(value);
+             QVERIFY(property->hasAnyValue());
+-
+-            property->setImage(nullptr);
++            property->setImages(std::nullopt);
++            QVERIFY(!property->hasAnyValue());
++        }
++        {
++            std::filesystem::path value;
++            property->setImageSource(value);
++            QVERIFY(property->hasAnyValue());
++            property->setImageSource(std::nullopt);
++            QVERIFY(!property->hasAnyValue());
++        }
++        {
++            Union::Color value;
++            property->setImageMaskColor(value);
++            QVERIFY(property->hasAnyValue());
++            property->setImageMaskColor(std::nullopt);
+             QVERIFY(!property->hasAnyValue());
+         }
+     }
+@@ -76,7 +90,9 @@ private Q_SLOTS:
+         QVERIFY(!destination->hasAnyValue());
+ 
+         source->setColor(Union::Color{});
+-        source->setImage(testImagePropertyGroupInstance());
++        source->setImages(Union::ImageLayerList{});
++        source->setImageSource(std::filesystem::path{});
++        source->setImageMaskColor(Union::Color{});
+ 
+         QVERIFY(source->hasAnyValue());
+         QVERIFY(!destination->hasAnyValue());
+@@ -86,7 +102,9 @@ private Q_SLOTS:
+         QVERIFY(destination->hasAnyValue());
+ 
+         QCOMPARE(destination->color(), source->color());
+-        QCOMPARE(*destination->image(), *source->image());
++        QCOMPARE(destination->images(), source->images());
++        QCOMPARE(destination->imageSource(), source->imageSource());
++        QCOMPARE(destination->imageMaskColor(), source->imageMaskColor());
+     }
+ 
+     void testDataStream()
+diff --git a/autotests/properties/TestBorderPropertyGroup.cpp b/autotests/properties/TestBorderPropertyGroup.cpp
+index d8fd9800f17f1a8e3d435a2333b1f69aecdc0974..e734ef362c20990aa8e105d49e670feffd184b8c 100644
+--- a/autotests/properties/TestBorderPropertyGroup.cpp
++++ b/autotests/properties/TestBorderPropertyGroup.cpp
+@@ -26,6 +26,10 @@ private Q_SLOTS:
+         QVERIFY(!property->right());
+         QVERIFY(!property->top());
+         QVERIFY(!property->bottom());
++        QVERIFY(!property->images().has_value());
++        QVERIFY(!property->imageWidth().has_value());
++        QVERIFY(!property->imageOpacity().has_value());
++        QVERIFY(!property->imageProximity().has_value());
+     }
+ 
+     void testEmpty()
+@@ -37,6 +41,10 @@ private Q_SLOTS:
+         QCOMPARE(*property->right(), *LinePropertyGroup::empty());
+         QCOMPARE(*property->top(), *LinePropertyGroup::empty());
+         QCOMPARE(*property->bottom(), *LinePropertyGroup::empty());
++        QCOMPARE(property->images().value(), emptyValue<Union::ImageLayerList>());
++        QCOMPARE(property->imageWidth().value(), emptyValue<qreal>());
++        QCOMPARE(property->imageOpacity().value(), emptyValue<qreal>());
++        QCOMPARE(property->imageProximity().value(), emptyValue<Union::ImageProximityList>());
+     }
+ 
+     void testHasAnyValue()
+@@ -90,6 +98,34 @@ private Q_SLOTS:
+             property->setBottom(nullptr);
+             QVERIFY(!property->hasAnyValue());
+         }
++        {
++            Union::ImageLayerList value;
++            property->setImages(value);
++            QVERIFY(property->hasAnyValue());
++            property->setImages(std::nullopt);
++            QVERIFY(!property->hasAnyValue());
++        }
++        {
++            qreal value;
++            property->setImageWidth(value);
++            QVERIFY(property->hasAnyValue());
++            property->setImageWidth(std::nullopt);
++            QVERIFY(!property->hasAnyValue());
++        }
++        {
++            qreal value;
++            property->setImageOpacity(value);
++            QVERIFY(property->hasAnyValue());
++            property->setImageOpacity(std::nullopt);
++            QVERIFY(!property->hasAnyValue());
++        }
++        {
++            Union::ImageProximityList value;
++            property->setImageProximity(value);
++            QVERIFY(property->hasAnyValue());
++            property->setImageProximity(std::nullopt);
++            QVERIFY(!property->hasAnyValue());
++        }
+     }
+ 
+     void testResolveProperties()
+@@ -109,6 +145,10 @@ private Q_SLOTS:
+         source->setRight(testLinePropertyGroupInstance());
+         source->setTop(testLinePropertyGroupInstance());
+         source->setBottom(testLinePropertyGroupInstance());
++        source->setImages(Union::ImageLayerList{});
++        source->setImageWidth(qreal{});
++        source->setImageOpacity(qreal{});
++        source->setImageProximity(Union::ImageProximityList{});
+ 
+         QVERIFY(source->hasAnyValue());
+         QVERIFY(!destination->hasAnyValue());
+@@ -121,6 +161,10 @@ private Q_SLOTS:
+         QCOMPARE(*destination->right(), *source->right());
+         QCOMPARE(*destination->top(), *source->top());
+         QCOMPARE(*destination->bottom(), *source->bottom());
++        QCOMPARE(destination->images(), source->images());
++        QCOMPARE(destination->imageWidth(), source->imageWidth());
++        QCOMPARE(destination->imageOpacity(), source->imageOpacity());
++        QCOMPARE(destination->imageProximity(), source->imageProximity());
+     }
+ 
+     void testDataStream()
+diff --git a/autotests/properties/TestImagePropertyGroup.cpp b/autotests/properties/TestImagePropertyGroup.cpp
+deleted file mode 100644
+index d213f8d1ddffc050eba14f764d9f17ddb29242da..0000000000000000000000000000000000000000
+--- a/autotests/properties/TestImagePropertyGroup.cpp
++++ /dev/null
+@@ -1,165 +0,0 @@
+-// SPDX-License-Identifier: LGPL-2.1-only OR LGPL-3.0-only OR LicenseRef-KDE-Accepted-LGPL
+-// SPDX-FileCopyrightText: 2024 Arjen Hiemstra <ahiemstra@heimr.nl>
+-//
+-// This file is automatically generated from autotest.cpp.j2.
+-// To regenerate, run `tools/propertygenerator/generate_properties.py`.
+-
+-#include <QtTest>
+-
+-#include <properties/ImagePropertyGroup.h>
+-
+-#include "CreateTestInstances.h"
+-
+-using namespace Union::Properties;
+-using namespace Qt::StringLiterals;
+-
+-class TestImagePropertyGroup : public QObject
+-{
+-    Q_OBJECT
+-private Q_SLOTS:
+-    void testNull()
+-    {
+-        auto property = std::make_unique<ImagePropertyGroup>();
+-
+-        // A null instance should not have any values for its properties.
+-        QVERIFY(!property->source().has_value());
+-        QVERIFY(!property->width().has_value());
+-        QVERIFY(!property->height().has_value());
+-        QVERIFY(!property->xOffset().has_value());
+-        QVERIFY(!property->yOffset().has_value());
+-        QVERIFY(!property->flags().has_value());
+-        QVERIFY(!property->maskColor().has_value());
+-    }
+-
+-    void testEmpty()
+-    {
+-        auto property = ImagePropertyGroup::empty();
+-
+-        // An empty instance should only have values that are considered "empty".
+-        QCOMPARE(property->source().value(), emptyValue<std::filesystem::path>());
+-        QCOMPARE(property->width().value(), emptyValue<qreal>());
+-        QCOMPARE(property->height().value(), emptyValue<qreal>());
+-        QCOMPARE(property->xOffset().value(), emptyValue<qreal>());
+-        QCOMPARE(property->yOffset().value(), emptyValue<qreal>());
+-        QCOMPARE(property->flags().value(), emptyValue<Union::Properties::ImageFlags>());
+-        QCOMPARE(property->maskColor().value(), emptyValue<Union::Color>());
+-    }
+-
+-    void testHasAnyValue()
+-    {
+-        auto property = std::make_unique<ImagePropertyGroup>();
+-
+-        // An empty instance should not have any values for its properties.
+-        QVERIFY(!property->hasAnyValue());
+-
+-        {
+-            std::filesystem::path value;
+-            property->setSource(value);
+-            QVERIFY(property->hasAnyValue());
+-            property->setSource(std::nullopt);
+-            QVERIFY(!property->hasAnyValue());
+-        }
+-        {
+-            qreal value;
+-            property->setWidth(value);
+-            QVERIFY(property->hasAnyValue());
+-            property->setWidth(std::nullopt);
+-            QVERIFY(!property->hasAnyValue());
+-        }
+-        {
+-            qreal value;
+-            property->setHeight(value);
+-            QVERIFY(property->hasAnyValue());
+-            property->setHeight(std::nullopt);
+-            QVERIFY(!property->hasAnyValue());
+-        }
+-        {
+-            qreal value;
+-            property->setXOffset(value);
+-            QVERIFY(property->hasAnyValue());
+-            property->setXOffset(std::nullopt);
+-            QVERIFY(!property->hasAnyValue());
+-        }
+-        {
+-            qreal value;
+-            property->setYOffset(value);
+-            QVERIFY(property->hasAnyValue());
+-            property->setYOffset(std::nullopt);
+-            QVERIFY(!property->hasAnyValue());
+-        }
+-        {
+-            Union::Properties::ImageFlags value;
+-            property->setFlags(value);
+-            QVERIFY(property->hasAnyValue());
+-            property->setFlags(std::nullopt);
+-            QVERIFY(!property->hasAnyValue());
+-        }
+-        {
+-            Union::Color value;
+-            property->setMaskColor(value);
+-            QVERIFY(property->hasAnyValue());
+-            property->setMaskColor(std::nullopt);
+-            QVERIFY(!property->hasAnyValue());
+-        }
+-    }
+-
+-    void testResolveProperties()
+-    {
+-        auto source = std::make_unique<ImagePropertyGroup>();
+-        auto destination = std::make_unique<ImagePropertyGroup>();
+-
+-        QVERIFY(!source->hasAnyValue());
+-        QVERIFY(!destination->hasAnyValue());
+-
+-        // Calling resolve on empty source and destination should have no effect.
+-        ImagePropertyGroup::resolveProperties(source.get(), destination.get());
+-
+-        QVERIFY(!destination->hasAnyValue());
+-
+-        source->setSource(std::filesystem::path{});
+-        source->setWidth(qreal{});
+-        source->setHeight(qreal{});
+-        source->setXOffset(qreal{});
+-        source->setYOffset(qreal{});
+-        source->setFlags(Union::Properties::ImageFlags{});
+-        source->setMaskColor(Union::Color{});
+-
+-        QVERIFY(source->hasAnyValue());
+-        QVERIFY(!destination->hasAnyValue());
+-
+-        ImagePropertyGroup::resolveProperties(source.get(), destination.get());
+-
+-        QVERIFY(destination->hasAnyValue());
+-
+-        QCOMPARE(destination->source(), source->source());
+-        QCOMPARE(destination->width(), source->width());
+-        QCOMPARE(destination->height(), source->height());
+-        QCOMPARE(destination->xOffset(), source->xOffset());
+-        QCOMPARE(destination->yOffset(), source->yOffset());
+-        QCOMPARE(destination->flags(), source->flags());
+-        QCOMPARE(destination->maskColor(), source->maskColor());
+-    }
+-
+-    void testDataStream()
+-    {
+-        auto group = testImagePropertyGroupInstance();
+-
+-        QByteArray data;
+-        QDataStream writeStream(&data, QIODevice::WriteOnly);
+-        writeStream << group.get();
+-
+-        QCOMPARE(writeStream.status(), QDataStream::Status::Ok);
+-        QVERIFY(data.size() > 0);
+-
+-        QDataStream readStream(data);
+-        auto readGroup = std::make_unique<ImagePropertyGroup>();
+-        readStream >> readGroup;
+-
+-        QCOMPARE(readStream.status(), QDataStream::Status::Ok);
+-        QCOMPARE(*readGroup, *group);
+-    }
+-};
+-
+-QTEST_MAIN(TestImagePropertyGroup)
+-
+-#include "TestImagePropertyGroup.moc"
+\ No newline at end of file
+diff --git a/doc/css/css-properties.qdoc b/doc/css/css-properties.qdoc
+index 085ed7c66975043cf052f5a4a95f9708cb8c114c..320d885b5d939714e905aff8c7e31ecb721b33ec 100644
+--- a/doc/css/css-properties.qdoc
++++ b/doc/css/css-properties.qdoc
+@@ -345,12 +345,12 @@ The background properties all relate to the background of an element. An element
+ background is a layer rendered over any shadows but underneath everything else.
+ 
+ 
+-\section3 background (none | <color> | <url>)
++\section3 background (none | (((<image> | <url> (mask | inverted-mask) <color>?) ,)* (<color> || (<image> | <url> (mask | inverted-mask) <color>?))))
+ 
+ A shorthand to set a background for an element. Setting this to "none" will
+ explicitly disable any background. Setting this to a color value will use that
+-color as background. Setting it to a url will use that as image source for the
+-background.
++color as background and remove any image. Setting it to a list of images will do
++the same as background-image, the last item of that list can also have a color.
+ 
+ 
+ 
+@@ -360,49 +360,36 @@ background.
+ The background color to use for an element.
+ 
+ 
+-\section2 background-image
++\section3 background-image (none | (<image> | <url> (mask | inverted-mask) <color>?)#)
+ 
+-\brief A property group describing properties of an image.
++A comma separated list of images to use as background for an element, on
++top of its background color. The first image is drawn on top of the
++others. Each image is one of these:
+ 
+-\section3 background-image ((<url> (mask | inverted-mask) <color>) | <url>)
+-
+-A shorthand to set a background image for an element, potentially as a masked
+-image with a specified color.
++\list
++    \li A \c{linear-gradient()} or \c{radial-gradient()}, with the same
++        parameters as on the web. The opacity of a color can be separate, as
++        in \c{cross-fade(white 20%)}, so that a transition also changes it
++        separately.
++    \li A \c{url()}, potentially as a mask with a specified color.
++\endlist
+ 
++A radial gradient can also be \c{at pointer}, for example
++\c{radial-gradient(160px circle at pointer, white, transparent)}. That is
++like a light: from the first to the last color, it changes slowly at both
++ends. Without a pointer in the window, the last color is everywhere. If the
++pointer moves, only what looks different is painted again.
+ 
+ 
+ 
+ \section3 background-image-source (<url>)
+ 
+-The path to an image to use as source for this image.
+-
+-
+-\section3 background-image-width (<length>)
+-
+-The width to use for the image. If unset, the source's image width is used.
+-
+-
+-\section3 background-image-height (<length>)
+-
+-The height to use for the image. If unset, the source's image height is used.
+-
+-
+-\section3 background-image-offset-x (<length>)
+-
+-An offset on placement of the image horizontally.
+-
+-
+-\section3 background-image-offset-y (<length>)
+-
+-An offset on placement of the image vertically.
+-
+-
++Replaces the source of the images that have one. If it is empty, it has no effect.
+ 
+ 
+ \section3 background-image-mask-color (<color>)
+ 
+-The color to use for rendering the image when the image is used as a mask.
+-
++Replaces the color of the images that are masks. If it is not valid, it has no effect.
+ 
+ 
+ 
+@@ -544,6 +531,45 @@ The style of the line.
+ 
+ 
+ 
++\section3 border-image ((none | <image> fill?)#)
++
++A comma separated list of images that are drawn along the edge of an element,
++with the first one on top. These are the same as for background-image, except
++that there are no urls. An image with \c{fill} covers all of the element.
++
++Unlike on the web, this follows the corners of the element, and it is drawn on
++top of the background, the inset shadows and the border instead of replacing
++the latter.
++
++
++
++\section3 border-image-width (<length [0,∞]>)
++
++How wide the images of the border are. The default is the width of the border.
++
++
++\section3 border-image-opacity (<percentage [0,100]>)
++
++How much of the images of the border is visible, for example only something
++while the element is hovered.
++
++Only the innermost of several elements that the pointer is on is lit: if the
++pointer is on another element inside of this one, and that has a visible
++gradient \c{at pointer}, then those of this one are only as visible as
++\c{border-image-proximity} says.
++
++
++
++\section3 border-image-proximity (none | (<length [0,∞]> <percentage [0,100]>)#)
++
++How visible the images of the border are if the pointer is close, starting
++with the first image. If the pointer is on the element or right next to it,
++that is the percentage, unless they already are more visible than that. It is
++less with the distance to the element, and from the length on the pointer
++does nothing.
++
++
++
+ 
+ \section2 outline
+ 
+diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
+index fba1e0a402c71eed7556cb5d32629b5fd3b16305..6131a1b265dfa96bd87c393f5aa7ed3a0b5b50ab 100644
+--- a/src/CMakeLists.txt
++++ b/src/CMakeLists.txt
+@@ -19,6 +19,7 @@ target_sources(Union PRIVATE
+     BoxShadow.cpp
+     BoxShape.cpp
+     Gradient.cpp
++    ImageLayer.cpp
+     Length.cpp
+     PlatformPlugin.cpp
+     StyleCache.cpp
+@@ -48,6 +49,7 @@ target_sources(Union PUBLIC
+     BoxShadow.h
+     BoxShape.h
+     Gradient.h
++    ImageLayer.h
+     Length.h
+     ApplicationThread.h
+     PluginRegistry.h
+diff --git a/src/ElementQuery.cpp b/src/ElementQuery.cpp
+index 62f3ad953037a1101d28bf32e9e0d5cff77484b1..f4272380616a240258422c557289445ed12348b5 100644
+--- a/src/ElementQuery.cpp
++++ b/src/ElementQuery.cpp
+@@ -9,6 +9,49 @@
+ #include "union_query_logging.h"
+ 
+ using namespace Union;
++using namespace Union::Properties;
++
++// There are properties that only change a part of the images that are otherwise
++// specified, for example by a rule for another state.
++static void overrideImages(BackgroundPropertyGroup *background)
++{
++    if (!background || !background->images()) {
++        return;
++    }
++
++    auto images = background->images().value();
++    for (auto &image : images) {
++        const auto picture = std::get_if<ImageLayer::Picture>(&image.content);
++        if (!picture) {
++            continue;
++        }
++        if (const auto source = background->imageSource(); source && !source->empty()) {
++            picture->source = *source;
++        }
++        if (const auto color = background->imageMaskColor(); color && color->isValid()) {
++            picture->maskColor = *color;
++        }
++    }
++    background->setImages(images);
++}
++
++static void overrideImages(BorderPropertyGroup *border)
++{
++    if (!border || !border->images()) {
++        return;
++    }
++
++    const auto proximities = border->imageProximity().value_or(ImageProximityList{});
++    auto images = border->images().value();
++    for (qsizetype i = 0; i < images.size(); ++i) {
++        if (!images.at(i).isNone()) {
++            images[i].opacity = border->imageOpacity().value_or(1.0);
++            // Like on the web, a list that is too short starts again.
++            images[i].proximity = proximities.isEmpty() ? ImageLayer::Proximity{} : proximities.at(i % proximities.size());
++        }
++    }
++    border->setImages(images);
++}
+ 
+ class Union::ElementQueryPrivate
+ {
+@@ -81,6 +124,8 @@ bool ElementQuery::execute()
+     for (const auto &style : std::as_const(d->styles)) {
+         Properties::StylePropertyGroup::resolveProperties(style->properties(), d->properties.get());
+     }
++    overrideImages(d->properties->background());
++    overrideImages(d->properties->border());
+ 
+     ElementQueryPrivate::s_matchesCache.insert(cacheKey, d->properties);
+ 
+diff --git a/src/ImageLayer.cpp b/src/ImageLayer.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..b43d8e52cb252ad30449578df80e1b96288537c9
+--- /dev/null
++++ b/src/ImageLayer.cpp
+@@ -0,0 +1,122 @@
++// SPDX-License-Identifier: LGPL-2.1-only OR LGPL-3.0-only OR LicenseRef-KDE-Accepted-LGPL
++// SPDX-FileCopyrightText: 2026 Niccolò Venerandi <niccolo@venerandi.com>
++
++#include "ImageLayer.h"
++
++#include <cmath>
++
++#include <QDataStream>
++#include <QTextStream>
++
++#include "QDataStreamExtras.h"
++
++using namespace Union;
++
++bool ImageLayer::isNone() const
++{
++    const auto gradient = std::get_if<Gradient>(&content);
++    return gradient && gradient->stops.isEmpty();
++}
++
++bool ImageLayer::isAtPointer() const
++{
++    const auto gradient = std::get_if<Gradient>(&content);
++    return gradient && gradient->isAtPointer;
++}
++
++qreal ImageLayer::opacityAt(const Pointer &pointer, qreal distance) const
++{
++    // The pointer only lights the innermost of several elements that it is on, the
++    // others are merely close to it.
++    const auto base = isAtPointer() ? opacity * (1.0 - pointer.nested) : opacity;
++    return std::lerp(base, 1.0, proximity.opacity * pointer.presence * Pointer::falloff(distance, proximity.distance));
++}
++
++QTextStream &Union::operator<<(QTextStream &stream, const ImageLayer &layer)
++{
++    if (layer.isNone()) {
++        return stream << "none";
++    }
++
++    if (const auto gradient = std::get_if<Gradient>(&layer.content)) {
++        stream << *gradient;
++    } else {
++        const auto &picture = std::get<ImageLayer::Picture>(layer.content);
++        stream << "url(" << picture.source.c_str() << ')';
++        if (picture.flags != Properties::ImageFlags{}) {
++            stream << (picture.flags.testFlag(Properties::ImageFlag::Mask) ? " mask " : " inverted-mask ") << picture.maskColor.toString();
++        }
++    }
++
++    if (layer.isFill) {
++        stream << " fill";
++    }
++    if (layer.opacity != 1.0) {
++        stream << " (" << layer.opacity * 100.0 << "% visible)";
++    }
++    return stream;
++}
++
++static QTextStream &operator<<(QTextStream &stream, const ImageLayer::Proximity &proximity)
++{
++    return stream << proximity.distance << "px " << proximity.opacity * 100.0 << '%';
++}
++
++template<typename Item>
++static QTextStream &writeList(QTextStream &stream, const QList<Item> &items)
++{
++    if (items.isEmpty()) {
++        return stream << "none";
++    }
++
++    for (qsizetype i = 0; i < items.size(); ++i) {
++        stream << (i > 0 ? ", " : "") << items.at(i);
++    }
++    return stream;
++}
++
++QTextStream &Union::operator<<(QTextStream &stream, const ImageLayerList &layers)
++{
++    return writeList(stream, layers);
++}
++
++QTextStream &Union::operator<<(QTextStream &stream, const ImageProximityList &proximities)
++{
++    return writeList(stream, proximities);
++}
++
++QDataStream &operator<<(QDataStream &stream, const ImageLayer &layer)
++{
++    const auto gradient = std::get_if<Gradient>(&layer.content);
++    stream << (gradient != nullptr);
++    if (gradient) {
++        stream << *gradient;
++    } else {
++        const auto &picture = std::get<ImageLayer::Picture>(layer.content);
++        stream << picture.source << picture.flags << picture.maskColor;
++    }
++    return stream << layer.isFill << layer.opacity << layer.proximity;
++}
++
++QDataStream &operator>>(QDataStream &stream, ImageLayer &layer)
++{
++    bool isGradient = false;
++    stream >> isGradient;
++    if (isGradient) {
++        stream >> layer.content.emplace<Gradient>();
++    } else {
++        auto &picture = layer.content.emplace<ImageLayer::Picture>();
++        stream >> picture.source >> picture.flags >> picture.maskColor;
++    }
++    return stream >> layer.isFill >> layer.opacity >> layer.proximity;
++}
++
++QDataStream &operator<<(QDataStream &stream, const ImageLayer::Proximity &proximity)
++{
++    return stream << proximity.distance << proximity.opacity;
++}
++
++QDataStream &operator>>(QDataStream &stream, ImageLayer::Proximity &proximity)
++{
++    return stream >> proximity.distance >> proximity.opacity;
++}
+diff --git a/src/ImageLayer.h b/src/ImageLayer.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..fee7b4d355ab7d5dd2bf4d9bceb887f7e5c5ab78
+--- /dev/null
++++ b/src/ImageLayer.h
+@@ -0,0 +1,100 @@
++// SPDX-License-Identifier: LGPL-2.1-only OR LGPL-3.0-only OR LicenseRef-KDE-Accepted-LGPL
++// SPDX-FileCopyrightText: 2026 Niccolò Venerandi <niccolo@venerandi.com>
++
++#pragma once
++
++#include <filesystem>
++#include <variant>
++
++#include <QList>
++
++#include "Color.h"
++#include "Gradient.h"
++#include "PropertiesTypes.h"
++
++#include "union_export.h"
++
++namespace Union
++{
++
++/*!
++ * \class Union::ImageLayer
++ * \inmodule core
++ * \ingroup core-classes
++ *
++ * \brief One of the images that a background or a border consists of.
++ */
++struct UNION_EXPORT ImageLayer {
++    /*!
++     * An image that is loaded from a file.
++     */
++    struct Picture {
++        std::filesystem::path source;
++        Properties::ImageFlags flags;
++        /*!
++         * What a mask is filled with.
++         */
++        Color maskColor;
++
++        bool operator==(const Picture &other) const = default;
++    };
++
++    /*!
++     * How close the pointer needs to be for an image to become more visible.
++     */
++    struct Proximity {
++        /*!
++         * The distance to the element from which on the pointer does nothing.
++         */
++        qreal distance = 0.0;
++        /*!
++         * How much of the image is visible if the pointer is on the element or right
++         * next to it, unless it already is more than that.
++         */
++        qreal opacity = 0.0;
++
++        bool operator==(const Proximity &other) const = default;
++    };
++
++    /*!
++     * What to draw. A gradient without colors is no image at all.
++     */
++    std::variant<Gradient, Picture> content;
++    /*!
++     * Whether an image of a border covers all of the element.
++     */
++    bool isFill = false;
++    /*!
++     * How much of the image is visible, from 0 to 1.
++     */
++    qreal opacity = 1.0;
++    Proximity proximity;
++
++    bool isNone() const;
++    /*!
++     * Returns whether this is a gradient with the pointer at its center.
++     */
++    bool isAtPointer() const;
++    /*!
++     * Returns the opacity for a \p pointer that is \p distance away from the element.
++     */
++    qreal opacityAt(const Pointer &pointer, qreal distance) const;
++
++    bool operator==(const ImageLayer &other) const = default;
++};
++
++/*!
++ * Several images, starting with the topmost one.
++ */
++using ImageLayerList = QList<ImageLayer>;
++using ImageProximityList = QList<ImageLayer::Proximity>;
++
++UNION_EXPORT QTextStream &operator<<(QTextStream &stream, const ImageLayer &layer);
++UNION_EXPORT QTextStream &operator<<(QTextStream &stream, const ImageLayerList &layers);
++UNION_EXPORT QTextStream &operator<<(QTextStream &stream, const ImageProximityList &proximities);
++}
++
++UNION_EXPORT QDataStream &operator<<(QDataStream &stream, const Union::ImageLayer &layer);
++UNION_EXPORT QDataStream &operator>>(QDataStream &stream, Union::ImageLayer &layer);
++UNION_EXPORT QDataStream &operator<<(QDataStream &stream, const Union::ImageLayer::Proximity &proximity);
++UNION_EXPORT QDataStream &operator>>(QDataStream &stream, Union::ImageLayer::Proximity &proximity);
+diff --git a/src/input/css/CssLoader.cpp b/src/input/css/CssLoader.cpp
+index a1ff317463f4f702ea5972488455f4e3ebbba403..ad7ed3534ef9b52cba7fd91c4441a03479d11d6d 100644
+--- a/src/input/css/CssLoader.cpp
++++ b/src/input/css/CssLoader.cpp
+@@ -3,6 +3,8 @@
+ 
+ #include "CssLoader.h"
+ 
++#include <span>
++
+ #include <QFile>
+ #include <QGuiApplication>
+ #include <QMetaEnum>
+@@ -15,6 +17,7 @@
+ 
+ #include <CssParser.h>
+ 
++#include "CssGradient.h"
+ #include "CssHelpers.h"
+ #include "CssTypes.h"
+ 
+@@ -36,28 +39,86 @@ bool matches_keyword(const cssparser::Value &value, const QString &keyword)
+     return string.compare(keyword, Qt::CaseInsensitive) == 0;
+ }
+ 
+-template<typename T>
+-inline void setImage(T *output, const fs::path &rootPath, const cssparser::Property &property)
++static fs::path toImageSource(const cssparser::Value &value, const fs::path &rootPath)
+ {
+-    PropertyGroupBuilder image(output, &T::image, &T::setImage);
+-
+-    fs::path path = rootPath / to_path(property.value());
++    const auto path = rootPath / to_path(value);
+     if (!fs::exists(path)) {
+         qCWarning(UNION_CSS) << "Could not load image" << path.string();
+-        return;
++        return fs::path{};
+     }
++    return path;
++}
+ 
+-    image->setSource(path);
++// Set the images of a background. Returns the color, if there is one that does
++// not belong to an image.
++static std::optional<Union::Color> setImages(BackgroundPropertyGroup *output, const fs::path &rootPath, std::span<const std::vector<cssparser::Value>> images)
++{
++    using Type = cssparser::Value::Type;
+ 
+-    if (property.values().size() > 1) {
+-        auto value = property.value(1);
+-        if (matches_keyword(value, u"mask"_s)) {
+-            image->setFlags(ImageFlag::Mask);
+-        } else if (matches_keyword(value, u"inverted-mask"_s)) {
+-            image->setFlags(ImageFlag::InvertedMask);
++    Union::ImageLayerList layers;
++    std::optional<Union::Color> color;
++    for (const auto &image : images) {
++        // "none" is the only keyword that can be first.
++        if (image.front().type() == Type::String) {
++            break;
++        }
++
++        std::optional<Union::ImageLayer> layer;
++        for (const auto &value : image) {
++            const auto picture = layer ? std::get_if<Union::ImageLayer::Picture>(&layer->content) : nullptr;
++            if (value.type() == Type::String) {
++                if (picture) {
++                    picture->flags = matches_keyword(value, u"mask"_s) ? ImageFlag::Mask : ImageFlag::InvertedMask;
++                }
++            } else if (value.type() == Type::Function) {
++                layer = Union::ImageLayer{.content = to_gradient(value)};
++            } else if (value.type() == Type::Url) {
++                if (const auto source = toImageSource(value, rootPath); !source.empty()) {
++                    layer = Union::ImageLayer{.content = Union::ImageLayer::Picture{.source = source}};
++                }
++            } else if (picture && picture->flags) {
++                picture->maskColor = to_color(value);
++            } else {
++                color = to_color(value);
++            }
++        }
++        if (layer) {
++            layers.append(layer.value());
+         }
+-        image->setMaskColor(to_color(property.value(2)));
+     }
++
++    output->setImages(layers);
++    // These only apply to images that are set by something less specific.
++    output->setImageSource(fs::path{});
++    output->setImageMaskColor(Union::Color{});
++    return color;
++}
++
++static void setImages(BorderPropertyGroup *output, std::span<const std::vector<cssparser::Value>> images)
++{
++    Union::ImageLayerList layers;
++    for (const auto &image : images) {
++        auto &layer = layers.emplaceBack();
++        if (image.front().type() == cssparser::Value::Type::Function) {
++            layer.content = to_gradient(image.front());
++            layer.isFill = image.size() > 1;
++        } else if (image.front().type() == cssparser::Value::Type::Url) {
++            qCWarning(UNION_CSS) << "Only gradients can be used as images of a border";
++        }
++    }
++    output->setImages(layers);
++}
++
++static Union::ImageProximityList toImageProximity(std::span<const std::vector<cssparser::Value>> values)
++{
++    Union::ImageProximityList result;
++    for (const auto &value : values) {
++        // Otherwise it is "none".
++        if (value.size() == 2) {
++            result.append({.distance = to_px(value.front()), .opacity = to_number(value.back())});
++        }
++    }
++    return result;
+ }
+ 
+ template<typename T>
+@@ -460,28 +521,22 @@ void CssLoader::setBackgroundProperty(StylePropertyGroup *output, const cssparse
+     switchString(property
+         ,Default{[&]{ addUnsupported(property); }}
+         ,Case{"background", [&](auto &&value) {
+-            if (matches_keyword(value, u"none"_s)) {
+-                background->setColor(Union::Color{});
+-                background->setImage(ImagePropertyGroup::empty());
+-            } else if (value.type() == cssparser::Value::Type::Color) {
+-                background->setColor(to_color(value));
+-            } else if (value.type() == cssparser::Value::Type::Url) {
+-                setImage(background.instance, m_stylePath, property);
++            const auto color = setImages(background.instance, m_stylePath, property.items());
++            if (color || matches_keyword(value, u"none"_s)) {
++                background->setColor(color.value_or(Union::Color{}));
+             }
+         }}
+         ,Case{"background-color", [&](auto &&value) {
+             background->setColor(to_color(value));
+         }}
+-        ,Case{"background-image", [&](auto &&value) {
+-            if (matches_keyword(value, u"none"_s)) {
+-                background->setImage(ImagePropertyGroup::empty());
+-            } else {
+-                setImage(background.instance, m_stylePath, property);
+-            }
++        ,Case{"background-image", [&]{
++            setImages(background.instance, m_stylePath, property.items());
++        }}
++        ,Case{"background-image-source", [&](auto &&value) {
++            background->setImageSource(toImageSource(value, m_stylePath));
+         }}
+         ,Case{"background-image-mask-color", [&](auto &&value) {
+-            PropertyGroupBuilder image(background.instance, &BackgroundPropertyGroup::image, &BackgroundPropertyGroup::setImage);
+-            image->setMaskColor(to_color(value));
++            background->setImageMaskColor(to_color(value));
+         }}
+     );
+     /* clang-format on */
+@@ -537,9 +592,27 @@ void CssLoader::setBorderProperty(StylePropertyGroup *output, const cssparser::P
+         return;
+     }
+ 
+-    if (!setDirectionValue(border.instance, "border"s, property)) {
+-        addUnsupported(property);
+-    }
++    /* clang-format off */
++    switchString(property
++        ,Default{[&]{
++            if (!setDirectionValue(border.instance, "border"s, property)) {
++                addUnsupported(property);
++            }
++        }}
++        ,Case{"border-image", [&]{
++            setImages(border.instance, property.items());
++        }}
++        ,Case{"border-image-width", [&](auto &&value) {
++            border->setImageWidth(to_px(value));
++        }}
++        ,Case{"border-image-opacity", [&](auto &&value) {
++            border->setImageOpacity(to_number(value));
++        }}
++        ,Case{"border-image-proximity", [&]{
++            border->setImageProximity(toImageProximity(property.items()));
++        }}
++    );
++    /* clang-format on */
+ }
+ 
+ void CssLoader::setCornerShapeProperty(StylePropertyGroup *output, const cssparser::Property &property)
+diff --git a/src/input/css/defaults/generated-properties.css b/src/input/css/defaults/generated-properties.css
+index 488cbfd041effa6666bf3274da6434a9e403ad09..9a103c4409b6a7273c7a9a7361f599eedb83ab0d 100644
+--- a/src/input/css/defaults/generated-properties.css
++++ b/src/input/css/defaults/generated-properties.css
+@@ -180,7 +180,7 @@
+ }
+ 
+ @property background {
+-    syntax: "none | <color> | <url>";
++    syntax: "none | (((<image> | <url> (mask | inverted-mask) <color>?) ,)* (<color> || (<image> | <url> (mask | inverted-mask) <color>?)))";
+ }
+ 
+ @property background-color {
+@@ -188,29 +188,13 @@
+ }
+ 
+ @property background-image {
+-    syntax: "(<url> (mask | inverted-mask) <color>) | <url>";
++    syntax: "none | (<image> | <url> (mask | inverted-mask) <color>?)#";
+ }
+ 
+ @property background-image-source {
+     syntax: "<url>";
+ }
+ 
+-@property background-image-width {
+-    syntax: "<length>";
+-}
+-
+-@property background-image-height {
+-    syntax: "<length>";
+-}
+-
+-@property background-image-offset-x {
+-    syntax: "<length>";
+-}
+-
+-@property background-image-offset-y {
+-    syntax: "<length>";
+-}
+-
+ @property background-image-mask-color {
+     syntax: "<color>";
+ }
+@@ -295,6 +279,22 @@
+     syntax: "none | solid";
+ }
+ 
++@property border-image {
++    syntax: "(none | <image> fill?)#";
++}
++
++@property border-image-width {
++    syntax: "<length [0,∞]>";
++}
++
++@property border-image-opacity {
++    syntax: "<percentage [0,100]>";
++}
++
++@property border-image-proximity {
++    syntax: "none | (<length [0,∞]> <percentage [0,100]>)#";
++}
++
+ @property outline {
+     syntax: "none | (<length> (none | solid) <color>)";
+ }
+diff --git a/src/output/qtquick/plugin/StyledRectangle.cpp b/src/output/qtquick/plugin/StyledRectangle.cpp
+index 0a2359942a3e6ea3af4854510ad580d6b5936ff7..4da55cb753bb1886b966ed80d4af0ee95374f37f 100644
+--- a/src/output/qtquick/plugin/StyledRectangle.cpp
++++ b/src/output/qtquick/plugin/StyledRectangle.cpp
+@@ -205,7 +205,14 @@ QSGNode *StyledRectangle::updateShaderNode(QSGNode *node, const StylePropertyGro
+         backgroundNode->setRect(rect);
+         backgroundNode->setRadius(radii);
+         backgroundNode->setColor(background->color().value_or(Color{}).toQColor());
+-        backgroundNode->setImage(background->image());
++        // Only the first picture is supported.
++        std::optional<ImageLayer::Picture> image;
++        for (const auto &layer : background->images().value_or(ImageLayerList{})) {
++            if (const auto picture = std::get_if<ImageLayer::Picture>(&layer.content); picture && !image) {
++                image = *picture;
++            }
++        }
++        backgroundNode->setImage(image);
+         backgroundNode->setWindow(window());
+         backgroundNode->update();
+     }
+diff --git a/src/output/qtquick/plugin/properties/BackgroundPropertyGroupQuick.cpp b/src/output/qtquick/plugin/properties/BackgroundPropertyGroupQuick.cpp
+index 62a8585495e6ea429ceb2534dab81c07cd9b5893..5f11e8d5d21ce6aba1d1d4666c7a7c9f98920ecf 100644
+--- a/src/output/qtquick/plugin/properties/BackgroundPropertyGroupQuick.cpp
++++ b/src/output/qtquick/plugin/properties/BackgroundPropertyGroupQuick.cpp
+@@ -18,7 +18,6 @@ BackgroundPropertyGroupQuick::BackgroundPropertyGroupQuick(QuickStyle *style)
+     : QObject()
+     , m_style(style)
+ {
+-    m_image = std::make_unique<ImagePropertyGroupQuick>(m_style);
+ }
+ 
+ void BackgroundPropertyGroupQuick::update(BackgroundPropertyGroup *newState)
+@@ -30,19 +29,20 @@ void BackgroundPropertyGroupQuick::update(BackgroundPropertyGroup *newState)
+     m_state = newState;
+ 
+     if (!newState) {
+-        m_image->update(nullptr);
+     } else {
+-        m_image->update(newState->image());
+     }
+ 
+     Q_EMIT colorChanged();
++    Q_EMIT imagesChanged();
++    Q_EMIT imageSourceChanged();
++    Q_EMIT imageMaskColorChanged();
+     Q_EMIT updated();
+ }
+ 
+ void BackgroundPropertyGroupQuick::refreshColors()
+ {
+     Q_EMIT colorChanged();
+-    m_image->refreshColors();
++    Q_EMIT imageMaskColorChanged();
+ }
+ 
+ QJSValue BackgroundPropertyGroupQuick::color() const
+@@ -59,9 +59,46 @@ QJSValue BackgroundPropertyGroupQuick::color() const
+     return QJSValue(QJSValue::UndefinedValue);
+ }
+ 
+-ImagePropertyGroupQuick *BackgroundPropertyGroupQuick::image() const
++QJSValue BackgroundPropertyGroupQuick::images() const
+ {
+-    return m_image.get();
++    if (!m_state) {
++        return QJSValue(QJSValue::UndefinedValue);
++    }
++
++    auto value = m_state->images();
++    if (value) {
++        return m_style->engine()->toScriptValue(value.value());
++    }
++
++    return QJSValue(QJSValue::UndefinedValue);
++}
++
++QJSValue BackgroundPropertyGroupQuick::imageSource() const
++{
++    if (!m_state) {
++        return QJSValue(QJSValue::UndefinedValue);
++    }
++
++    auto value = m_state->imageSource();
++    if (value) {
++        return m_style->engine()->toScriptValue(value.value());
++    }
++
++    return QJSValue(QJSValue::UndefinedValue);
++}
++
++QJSValue BackgroundPropertyGroupQuick::imageMaskColor() const
++{
++    if (!m_state) {
++        return QJSValue(QJSValue::UndefinedValue);
++    }
++
++    auto value = m_state->imageMaskColor();
++    if (value) {
++        return m_style->engine()->toScriptValue(value.value().toQColor());
++    }
++
++    return QJSValue(QJSValue::UndefinedValue);
+ }
+ 
+ #include "moc_BackgroundPropertyGroupQuick.cpp"
+\ No newline at end of file
+diff --git a/src/output/qtquick/plugin/properties/BackgroundPropertyGroupQuick.h b/src/output/qtquick/plugin/properties/BackgroundPropertyGroupQuick.h
+index 5cdc09526707bda1ac96b9b257317ebcb8440b3f..53595ccecb23de72dd295555ef161e58ddd43d65 100644
+--- a/src/output/qtquick/plugin/properties/BackgroundPropertyGroupQuick.h
++++ b/src/output/qtquick/plugin/properties/BackgroundPropertyGroupQuick.h
+@@ -15,7 +15,6 @@
+ 
+ #include <properties/BackgroundPropertyGroup.h>
+ 
+-#include "ImagePropertyGroupQuick.h"
+ // clang-format on
+ 
+ namespace Union
+@@ -54,16 +53,34 @@ public:
+     Q_SIGNAL void colorChanged();
+ 
+     /*!
+-     * \qmlproperty ImagePropertyGroupQuick BackgroundPropertyGroupQuick::image
++     * \qmlproperty Union::ImageLayerList BackgroundPropertyGroupQuick::images
+      *
+-     * Exposes BackgroundPropertyGroup::ImagePropertyGroup to QML.
++     * Exposes BackgroundPropertyGroup::images to QML.
+      */
+-    Q_PROPERTY(Union::Quick::ImagePropertyGroupQuick *image READ image CONSTANT)
+-    ImagePropertyGroupQuick *image() const;
++    Q_PROPERTY(QJSValue images READ images NOTIFY imagesChanged)
++    QJSValue images() const;
++    Q_SIGNAL void imagesChanged();
++
++    /*!
++     * \qmlproperty std::filesystem::path BackgroundPropertyGroupQuick::imageSource
++     *
++     * Exposes BackgroundPropertyGroup::imageSource to QML.
++     */
++    Q_PROPERTY(QJSValue imageSource READ imageSource NOTIFY imageSourceChanged)
++    QJSValue imageSource() const;
++    Q_SIGNAL void imageSourceChanged();
++
++    /*!
++     * \qmlproperty Union::Color BackgroundPropertyGroupQuick::imageMaskColor
++     *
++     * Exposes BackgroundPropertyGroup::imageMaskColor to QML.
++     */
++    Q_PROPERTY(QJSValue imageMaskColor READ imageMaskColor NOTIFY imageMaskColorChanged)
++    QJSValue imageMaskColor() const;
++    Q_SIGNAL void imageMaskColorChanged();
+ 
+ private:
+     QuickStyle *m_style = nullptr;
+-    std::unique_ptr<ImagePropertyGroupQuick> m_image;
+ 
+     Union::Properties::BackgroundPropertyGroup *m_state = nullptr;
+ };
+diff --git a/src/output/qtquick/plugin/properties/BorderPropertyGroupQuick.cpp b/src/output/qtquick/plugin/properties/BorderPropertyGroupQuick.cpp
+index 8194ef59d1c466d0f6223c39f20d3d186b41db1a..e56600a83282b3c3305a5e0663bcc7e118fd2dca 100644
+--- a/src/output/qtquick/plugin/properties/BorderPropertyGroupQuick.cpp
++++ b/src/output/qtquick/plugin/properties/BorderPropertyGroupQuick.cpp
+@@ -44,6 +44,10 @@ void BorderPropertyGroupQuick::update(BorderPropertyGroup *newState)
+         m_bottom->update(newState->bottom());
+     }
+ 
++    Q_EMIT imagesChanged();
++    Q_EMIT imageWidthChanged();
++    Q_EMIT imageOpacityChanged();
++    Q_EMIT imageProximityChanged();
+     Q_EMIT updated();
+ }
+ 
+@@ -75,4 +79,60 @@ LinePropertyGroupQuick *BorderPropertyGroupQuick::bottom() const
+     return m_bottom.get();
+ }
+ 
++QJSValue BorderPropertyGroupQuick::images() const
++{
++    if (!m_state) {
++        return QJSValue(QJSValue::UndefinedValue);
++    }
++
++    auto value = m_state->images();
++    if (value) {
++        return m_style->engine()->toScriptValue(value.value());
++    }
++
++    return QJSValue(QJSValue::UndefinedValue);
++}
++
++QJSValue BorderPropertyGroupQuick::imageWidth() const
++{
++    if (!m_state) {
++        return QJSValue(QJSValue::UndefinedValue);
++    }
++
++    auto value = m_state->imageWidth();
++    if (value) {
++        return m_style->engine()->toScriptValue(value.value());
++    }
++
++    return QJSValue(QJSValue::UndefinedValue);
++}
++
++QJSValue BorderPropertyGroupQuick::imageOpacity() const
++{
++    if (!m_state) {
++        return QJSValue(QJSValue::UndefinedValue);
++    }
++
++    auto value = m_state->imageOpacity();
++    if (value) {
++        return m_style->engine()->toScriptValue(value.value());
++    }
++
++    return QJSValue(QJSValue::UndefinedValue);
++}
++
++QJSValue BorderPropertyGroupQuick::imageProximity() const
++{
++    if (!m_state) {
++        return QJSValue(QJSValue::UndefinedValue);
++    }
++
++    auto value = m_state->imageProximity();
++    if (value) {
++        return m_style->engine()->toScriptValue(value.value());
++    }
++
++    return QJSValue(QJSValue::UndefinedValue);
++}
++
+ #include "moc_BorderPropertyGroupQuick.cpp"
+\ No newline at end of file
+diff --git a/src/output/qtquick/plugin/properties/BorderPropertyGroupQuick.h b/src/output/qtquick/plugin/properties/BorderPropertyGroupQuick.h
+index 0670ab45c5b1ec09dbe2b55c4cc19abf4a347757..cb3905d0f43ebc2d6a61dce2afee2dfd20211502 100644
+--- a/src/output/qtquick/plugin/properties/BorderPropertyGroupQuick.h
++++ b/src/output/qtquick/plugin/properties/BorderPropertyGroupQuick.h
+@@ -79,6 +79,42 @@ public:
+     Q_PROPERTY(Union::Quick::LinePropertyGroupQuick *bottom READ bottom CONSTANT)
+     LinePropertyGroupQuick *bottom() const;
+ 
++    /*!
++     * \qmlproperty Union::ImageLayerList BorderPropertyGroupQuick::images
++     *
++     * Exposes BorderPropertyGroup::images to QML.
++     */
++    Q_PROPERTY(QJSValue images READ images NOTIFY imagesChanged)
++    QJSValue images() const;
++    Q_SIGNAL void imagesChanged();
++
++    /*!
++     * \qmlproperty qreal BorderPropertyGroupQuick::imageWidth
++     *
++     * Exposes BorderPropertyGroup::imageWidth to QML.
++     */
++    Q_PROPERTY(QJSValue imageWidth READ imageWidth NOTIFY imageWidthChanged)
++    QJSValue imageWidth() const;
++    Q_SIGNAL void imageWidthChanged();
++
++    /*!
++     * \qmlproperty qreal BorderPropertyGroupQuick::imageOpacity
++     *
++     * Exposes BorderPropertyGroup::imageOpacity to QML.
++     */
++    Q_PROPERTY(QJSValue imageOpacity READ imageOpacity NOTIFY imageOpacityChanged)
++    QJSValue imageOpacity() const;
++    Q_SIGNAL void imageOpacityChanged();
++
++    /*!
++     * \qmlproperty Union::ImageProximityList BorderPropertyGroupQuick::imageProximity
++     *
++     * Exposes BorderPropertyGroup::imageProximity to QML.
++     */
++    Q_PROPERTY(QJSValue imageProximity READ imageProximity NOTIFY imageProximityChanged)
++    QJSValue imageProximity() const;
++    Q_SIGNAL void imageProximityChanged();
++
+ private:
+     QuickStyle *m_style = nullptr;
+     std::unique_ptr<LinePropertyGroupQuick> m_left;
+diff --git a/src/output/qtquick/plugin/properties/CMakeLists.txt b/src/output/qtquick/plugin/properties/CMakeLists.txt
+index 346059f9260daba4abb796b7729ce9a6021b76df..f8ea7241713d8f2f85d0bba05cd20616e0ff6468 100644
+--- a/src/output/qtquick/plugin/properties/CMakeLists.txt
++++ b/src/output/qtquick/plugin/properties/CMakeLists.txt
+@@ -9,8 +9,6 @@ target_sources(UnionQuickImpl PRIVATE
+     StylePropertyGroupQuick.h
+     SizePropertyGroupQuick.cpp
+     SizePropertyGroupQuick.h
+-    ImagePropertyGroupQuick.cpp
+-    ImagePropertyGroupQuick.h
+     LinePropertyGroupQuick.cpp
+     LinePropertyGroupQuick.h
+     CornerPropertyGroupQuick.cpp
+diff --git a/src/output/qtquick/plugin/properties/ImagePropertyGroupQuick.cpp b/src/output/qtquick/plugin/properties/ImagePropertyGroupQuick.cpp
+deleted file mode 100644
+index 7e14fb89f0627eacf87e6e0c9dc885da56f8f0ea..0000000000000000000000000000000000000000
+--- a/src/output/qtquick/plugin/properties/ImagePropertyGroupQuick.cpp
++++ /dev/null
+@@ -1,148 +0,0 @@
+-// SPDX-License-Identifier: LGPL-2.1-only OR LGPL-3.0-only OR LicenseRef-KDE-Accepted-LGPL
+-// SPDX-FileCopyrightText: 2024 Arjen Hiemstra <ahiemstra@heimr.nl>
+-//
+-// This file is automatically generated from qml_group.cpp.j2.
+-// To regenerate, run `tools/propertygenerator/generate_properties.py`.
+-
+-#include "ImagePropertyGroupQuick.h"
+-
+-#include <QQmlEngine>
+-
+-#include "QuickStyle.h"
+-
+-using namespace Union::Properties;
+-using namespace Union::Quick;
+-using namespace Qt::StringLiterals;
+-
+-ImagePropertyGroupQuick::ImagePropertyGroupQuick(QuickStyle *style)
+-    : QObject()
+-    , m_style(style)
+-{
+-}
+-
+-void ImagePropertyGroupQuick::update(ImagePropertyGroup *newState)
+-{
+-    if (newState == m_state) {
+-        return;
+-    }
+-
+-    m_state = newState;
+-
+-    if (!newState) {
+-    } else {
+-    }
+-
+-    Q_EMIT sourceChanged();
+-    Q_EMIT widthChanged();
+-    Q_EMIT heightChanged();
+-    Q_EMIT xOffsetChanged();
+-    Q_EMIT yOffsetChanged();
+-    Q_EMIT flagsChanged();
+-    Q_EMIT maskColorChanged();
+-    Q_EMIT updated();
+-}
+-
+-void ImagePropertyGroupQuick::refreshColors()
+-{
+-    Q_EMIT maskColorChanged();
+-}
+-
+-QJSValue ImagePropertyGroupQuick::source() const
+-{
+-    if (!m_state) {
+-        return QJSValue(QJSValue::UndefinedValue);
+-    }
+-
+-    auto value = m_state->source();
+-    if (value) {
+-        return m_style->engine()->toScriptValue(value.value());
+-    }
+-
+-    return QJSValue(QJSValue::UndefinedValue);
+-}
+-
+-QJSValue ImagePropertyGroupQuick::width() const
+-{
+-    if (!m_state) {
+-        return QJSValue(QJSValue::UndefinedValue);
+-    }
+-
+-    auto value = m_state->width();
+-    if (value) {
+-        return m_style->engine()->toScriptValue(value.value());
+-    }
+-
+-    return QJSValue(QJSValue::UndefinedValue);
+-}
+-
+-QJSValue ImagePropertyGroupQuick::height() const
+-{
+-    if (!m_state) {
+-        return QJSValue(QJSValue::UndefinedValue);
+-    }
+-
+-    auto value = m_state->height();
+-    if (value) {
+-        return m_style->engine()->toScriptValue(value.value());
+-    }
+-
+-    return QJSValue(QJSValue::UndefinedValue);
+-}
+-
+-QJSValue ImagePropertyGroupQuick::xOffset() const
+-{
+-    if (!m_state) {
+-        return QJSValue(QJSValue::UndefinedValue);
+-    }
+-
+-    auto value = m_state->xOffset();
+-    if (value) {
+-        return m_style->engine()->toScriptValue(value.value());
+-    }
+-
+-    return QJSValue(QJSValue::UndefinedValue);
+-}
+-
+-QJSValue ImagePropertyGroupQuick::yOffset() const
+-{
+-    if (!m_state) {
+-        return QJSValue(QJSValue::UndefinedValue);
+-    }
+-
+-    auto value = m_state->yOffset();
+-    if (value) {
+-        return m_style->engine()->toScriptValue(value.value());
+-    }
+-
+-    return QJSValue(QJSValue::UndefinedValue);
+-}
+-
+-QJSValue ImagePropertyGroupQuick::flags() const
+-{
+-    if (!m_state) {
+-        return QJSValue(QJSValue::UndefinedValue);
+-    }
+-
+-    auto value = m_state->flags();
+-    if (value) {
+-        return m_style->engine()->toScriptValue(value.value());
+-    }
+-
+-    return QJSValue(QJSValue::UndefinedValue);
+-}
+-
+-QJSValue ImagePropertyGroupQuick::maskColor() const
+-{
+-    if (!m_state) {
+-        return QJSValue(QJSValue::UndefinedValue);
+-    }
+-
+-    auto value = m_state->maskColor();
+-    if (value) {
+-        return m_style->engine()->toScriptValue(value.value().toQColor());
+-    }
+-
+-    return QJSValue(QJSValue::UndefinedValue);
+-}
+-
+-#include "moc_ImagePropertyGroupQuick.cpp"
+\ No newline at end of file
+diff --git a/src/output/qtquick/plugin/properties/ImagePropertyGroupQuick.h b/src/output/qtquick/plugin/properties/ImagePropertyGroupQuick.h
+deleted file mode 100644
+index 1468c70ddd51b363b8d3631483b08a1821d024e6..0000000000000000000000000000000000000000
+--- a/src/output/qtquick/plugin/properties/ImagePropertyGroupQuick.h
++++ /dev/null
+@@ -1,116 +0,0 @@
+-// SPDX-License-Identifier: LGPL-2.1-only OR LGPL-3.0-only OR LicenseRef-KDE-Accepted-LGPL
+-// SPDX-FileCopyrightText: 2024 Arjen Hiemstra <ahiemstra@heimr.nl>
+-//
+-// This file is automatically generated from qml_group.h.j2.
+-// To regenerate, run `tools/propertygenerator/generate_properties.py`.
+-
+-#pragma once
+-
+-// clang-format off
+-#include <QJSValue>
+-#include <QObject>
+-#include <QProperty>
+-#include <qqmlregistration.h>
+-
+-
+-#include <properties/ImagePropertyGroup.h>
+-
+-// clang-format on
+-
+-namespace Union
+-{
+-namespace Quick
+-{
+-
+-class QuickStyle;
+-/*!
+- * \qmltype ImagePropertyGroupQuick
+- * \inqmlmodule org.kde.union.impl
+- * \ingroup qtquick-properties
+- *
+- * \brief A group object exposing the properties of ImagePropertyGroup to QML.
+- */
+-class ImagePropertyGroupQuick : public QObject
+-{
+-    Q_OBJECT
+-    QML_ANONYMOUS
+-
+-public:
+-    explicit ImagePropertyGroupQuick(QuickStyle *style);
+-
+-    void update(Union::Properties::ImagePropertyGroup *newState);
+-    Q_SIGNAL void updated();
+-
+-    void refreshColors();
+-
+-    /*!
+-     * \qmlproperty std::filesystem::path ImagePropertyGroupQuick::source
+-     *
+-     * Exposes ImagePropertyGroup::source to QML.
+-     */
+-    Q_PROPERTY(QJSValue source READ source NOTIFY sourceChanged)
+-    QJSValue source() const;
+-    Q_SIGNAL void sourceChanged();
+-
+-    /*!
+-     * \qmlproperty qreal ImagePropertyGroupQuick::width
+-     *
+-     * Exposes ImagePropertyGroup::width to QML.
+-     */
+-    Q_PROPERTY(QJSValue width READ width NOTIFY widthChanged)
+-    QJSValue width() const;
+-    Q_SIGNAL void widthChanged();
+-
+-    /*!
+-     * \qmlproperty qreal ImagePropertyGroupQuick::height
+-     *
+-     * Exposes ImagePropertyGroup::height to QML.
+-     */
+-    Q_PROPERTY(QJSValue height READ height NOTIFY heightChanged)
+-    QJSValue height() const;
+-    Q_SIGNAL void heightChanged();
+-
+-    /*!
+-     * \qmlproperty qreal ImagePropertyGroupQuick::xOffset
+-     *
+-     * Exposes ImagePropertyGroup::xOffset to QML.
+-     */
+-    Q_PROPERTY(QJSValue xOffset READ xOffset NOTIFY xOffsetChanged)
+-    QJSValue xOffset() const;
+-    Q_SIGNAL void xOffsetChanged();
+-
+-    /*!
+-     * \qmlproperty qreal ImagePropertyGroupQuick::yOffset
+-     *
+-     * Exposes ImagePropertyGroup::yOffset to QML.
+-     */
+-    Q_PROPERTY(QJSValue yOffset READ yOffset NOTIFY yOffsetChanged)
+-    QJSValue yOffset() const;
+-    Q_SIGNAL void yOffsetChanged();
+-
+-    /*!
+-     * \qmlproperty Union::Properties::ImageFlags ImagePropertyGroupQuick::flags
+-     *
+-     * Exposes ImagePropertyGroup::flags to QML.
+-     */
+-    Q_PROPERTY(QJSValue flags READ flags NOTIFY flagsChanged)
+-    QJSValue flags() const;
+-    Q_SIGNAL void flagsChanged();
+-
+-    /*!
+-     * \qmlproperty Union::Color ImagePropertyGroupQuick::maskColor
+-     *
+-     * Exposes ImagePropertyGroup::maskColor to QML.
+-     */
+-    Q_PROPERTY(QJSValue maskColor READ maskColor NOTIFY maskColorChanged)
+-    QJSValue maskColor() const;
+-    Q_SIGNAL void maskColorChanged();
+-
+-private:
+-    QuickStyle *m_style = nullptr;
+-
+-    Union::Properties::ImagePropertyGroup *m_state = nullptr;
+-};
+-
+-}
+-}
+\ No newline at end of file
+diff --git a/src/output/qtquick/plugin/scenegraph/RectangleNode.cpp b/src/output/qtquick/plugin/scenegraph/RectangleNode.cpp
+index c40ad9d883d97e8cfbe73f5c1fdf9651c1111126..1669130a04acb0557c29ba2df56fbb417659d364 100644
+--- a/src/output/qtquick/plugin/scenegraph/RectangleNode.cpp
++++ b/src/output/qtquick/plugin/scenegraph/RectangleNode.cpp
+@@ -33,7 +33,7 @@ void RectangleNode::setRadius(QVector4D radius)
+     m_changed = true;
+ }
+ 
+-void RectangleNode::setImage(Union::Properties::ImagePropertyGroup *image)
++void RectangleNode::setImage(const std::optional<ImageLayer::Picture> &image)
+ {
+     if (image == m_image) {
+         return;
+@@ -62,22 +62,15 @@ void RectangleNode::update()
+     auto shaderName = u"rectangle"_s;
+ 
+     auto maskColor = QColor(Qt::GlobalColor::transparent);
+-    if (m_image && !m_image->isEmpty()) {
+-        auto source = m_image->source();
+-        if (source.has_value()) {
+-            if (m_image->flags().has_value()) {
+-                if (m_image->flags().value().testFlag(ImageFlag::Mask)) {
+-                    shaderName += u"-mask"_s;
+-                } else if (m_image->flags().value().testFlag(ImageFlag::InvertedMask)) {
+-                    shaderName += u"-invertedmask"_s;
+-                } else {
+-                    shaderName += u"-texture"_s;
+-                }
+-                maskColor = m_image->maskColor().value_or(Color{}).toQColor();
+-            } else {
+-                shaderName += u"-texture"_s;
+-            }
++    if (m_image) {
++        if (m_image->flags.testFlag(ImageFlag::Mask)) {
++            shaderName += u"-mask"_s;
++        } else if (m_image->flags.testFlag(ImageFlag::InvertedMask)) {
++            shaderName += u"-invertedmask"_s;
++        } else {
++            shaderName += u"-texture"_s;
+         }
++        maskColor = m_image->maskColor.toQColor();
+     }
+ 
+     setShader(shaderName);
+@@ -97,8 +90,8 @@ void RectangleNode::update()
+            << ShaderNode::toPremultiplied(maskColor) // maskColor
+            << m_radius / minDimension; // radius
+ 
+-    if (m_image && m_image->source()) {
+-        setTexture(1, 1, m_image->source().value(), m_window, r.size(), TextureFlag::TextureCanUseAtlas);
++    if (m_image) {
++        setTexture(1, 1, m_image->source, m_window, r.size(), TextureFlag::TextureCanUseAtlas);
+     }
+ 
+     markDirty(QSGNode::DirtyMaterial);
+diff --git a/src/output/qtquick/plugin/scenegraph/RectangleNode.h b/src/output/qtquick/plugin/scenegraph/RectangleNode.h
+index 08a514e2082b328e364c5d325846130f9338e843..ae89b795e5ca6a07417430c34f2485d37908c00b 100644
+--- a/src/output/qtquick/plugin/scenegraph/RectangleNode.h
++++ b/src/output/qtquick/plugin/scenegraph/RectangleNode.h
+@@ -3,7 +3,9 @@
+ 
+ #pragma once
+ 
+-#include <properties/ImagePropertyGroup.h>
++#include <optional>
++
++#include <ImageLayer.h>
+ 
+ #include "ShaderNode.h"
+ 
+@@ -14,7 +16,7 @@ public:
+ 
+     void setColor(const QColor &color);
+     void setRadius(QVector4D radius);
+-    void setImage(Union::Properties::ImagePropertyGroup *image);
++    void setImage(const std::optional<Union::ImageLayer::Picture> &image);
+     void setWindow(QQuickWindow *window);
+ 
+     void update() override;
+@@ -23,6 +25,6 @@ private:
+     bool m_changed = true;
+     QColor m_color;
+     QVector4D m_radius;
+-    Union::Properties::ImagePropertyGroup *m_image = nullptr;
++    std::optional<Union::ImageLayer::Picture> m_image;
+     QQuickWindow *m_window = nullptr;
+ };
+diff --git a/src/output/qtwidgets/UnionPainter.cpp b/src/output/qtwidgets/UnionPainter.cpp
+index fbf1614faac937c35ff26a228fc4c50be5716ce6..24ef77f8f95a044765c4787aacc7a7fb4f08c3db 100644
+--- a/src/output/qtwidgets/UnionPainter.cpp
++++ b/src/output/qtwidgets/UnionPainter.cpp
+@@ -129,17 +129,24 @@ void UnionPainter::draw()
+                     safePropertyLookup(m_properties, Union::Color(), &StylePropertyGroup::background, &BackgroundPropertyGroup::color).toQColor());
+                 m_painter->drawPath(path);
+             }
+-            if (const auto image = background->image(); image && image->source()) {
++            // Gradients are not supported yet.
++            const auto layers = background->images().value_or(Union::ImageLayerList{});
++            for (auto layer = layers.crbegin(); layer != layers.crend(); ++layer) {
++                const auto image = std::get_if<Union::ImageLayer::Picture>(&layer->content);
++                if (!image) {
++                    continue;
++                }
++
+                 m_painter->save();
+                 m_painter->setClipPath(path);
+ 
+                 QSizeF imageSize;
+                 imageSize.setHeight(safePropertyLookup(m_properties, 16.0, &StylePropertyGroup::layout, &LayoutPropertyGroup::height));
+                 imageSize.setWidth(safePropertyLookup(m_properties, 16.0, &StylePropertyGroup::layout, &LayoutPropertyGroup::width));
+-                auto loadedImage = imageCache.load(image->source().value(), imageSize);
+-                if (image->flags().value().testAnyFlag(Union::Properties::ImageFlag::Mask)) {
++                auto loadedImage = imageCache.load(image->source, imageSize);
++                if (image->flags.testAnyFlag(Union::Properties::ImageFlag::Mask)) {
+                     m_painter->setBrush(Qt::transparent);
+-                    m_painter->setPen(image->maskColor()->toQColor());
++                    m_painter->setPen(image->maskColor.toQColor());
+                     QBitmap mask = QBitmap::fromImage(loadedImage.createAlphaMask());
+                     auto imageRect = innerRect;
+                     imageRect.setWidth(mask.width());
+diff --git a/src/properties/BackgroundPropertyGroup.cpp b/src/properties/BackgroundPropertyGroup.cpp
+index c263ddd8182fd04b05ad70bef6d90565d1f67c36..3b9835376745ad19665cd5a611b78fe1279522d5 100644
+--- a/src/properties/BackgroundPropertyGroup.cpp
++++ b/src/properties/BackgroundPropertyGroup.cpp
+@@ -16,7 +16,9 @@ class Union::Properties::BackgroundPropertyGroupPrivate
+ {
+ public:
+     std::optional<Union::Color> color;
+-    std::unique_ptr<ImagePropertyGroup> image;
++    std::optional<Union::ImageLayerList> images;
++    std::optional<std::filesystem::path> imageSource;
++    std::optional<Union::Color> imageMaskColor;
+ };
+ 
+ BackgroundPropertyGroup::BackgroundPropertyGroup()
+@@ -28,9 +30,9 @@ BackgroundPropertyGroup::BackgroundPropertyGroup(const BackgroundPropertyGroup &
+     : d(std::make_unique<BackgroundPropertyGroupPrivate>())
+ {
+     d->color = other.d->color;
+-    if (other.d->image) {
+-        d->image = std::make_unique<ImagePropertyGroup>(*other.d->image);
+-    }
++    d->images = other.d->images;
++    d->imageSource = other.d->imageSource;
++    d->imageMaskColor = other.d->imageMaskColor;
+ }
+ 
+ BackgroundPropertyGroup::BackgroundPropertyGroup(BackgroundPropertyGroup &&other)
+@@ -44,7 +46,9 @@ BackgroundPropertyGroup &BackgroundPropertyGroup::operator=(const BackgroundProp
+ {
+     if (this != &other) {
+         d->color = other.d->color;
+-        d->image = other.d->image ? std::make_unique<ImagePropertyGroup>(*other.d->image) : nullptr;
++        d->images = other.d->images;
++        d->imageSource = other.d->imageSource;
++        d->imageMaskColor = other.d->imageMaskColor;
+     }
+     return *this;
+ }
+@@ -69,14 +73,46 @@ void BackgroundPropertyGroup::setColor(const std::optional<Union::Color> &newVal
+     d->color = newValue;
+ }
+ 
+-ImagePropertyGroup *BackgroundPropertyGroup::image() const
++std::optional<Union::ImageLayerList> BackgroundPropertyGroup::images() const
+ {
+-    return d->image.get();
++    return d->images;
+ }
+ 
+-void BackgroundPropertyGroup::setImage(std::unique_ptr<ImagePropertyGroup> &&newValue)
++void BackgroundPropertyGroup::setImages(const std::optional<Union::ImageLayerList> &newValue)
+ {
+-    d->image = std::move(newValue);
++    if (newValue == d->images) {
++        return;
++    }
++
++    d->images = newValue;
++}
++
++std::optional<std::filesystem::path> BackgroundPropertyGroup::imageSource() const
++{
++    return d->imageSource;
++}
++
++void BackgroundPropertyGroup::setImageSource(const std::optional<std::filesystem::path> &newValue)
++{
++    if (newValue == d->imageSource) {
++        return;
++    }
++
++    d->imageSource = newValue;
++}
++
++std::optional<Union::Color> BackgroundPropertyGroup::imageMaskColor() const
++{
++    return d->imageMaskColor;
++}
++
++void BackgroundPropertyGroup::setImageMaskColor(const std::optional<Union::Color> &newValue)
++{
++    if (newValue == d->imageMaskColor) {
++        return;
++    }
++
++    d->imageMaskColor = newValue;
+ }
+ 
+ bool BackgroundPropertyGroup::hasAnyValue() const
+@@ -84,7 +120,13 @@ bool BackgroundPropertyGroup::hasAnyValue() const
+     if (d->color.has_value()) {
+         return true;
+     }
+-    if (d->image && d->image->hasAnyValue()) {
++    if (d->images.has_value()) {
++        return true;
++    }
++    if (d->imageSource.has_value()) {
++        return true;
++    }
++    if (d->imageMaskColor.has_value()) {
+         return true;
+     }
+     return false;
+@@ -99,7 +141,13 @@ bool BackgroundPropertyGroup::isEmpty() const
+     if (d->color.has_value() && d->color.value() != emptyValue<Union::Color>()) {
+         return false;
+     }
+-    if (d->image && !d->image->isEmpty()) {
++    if (d->images.has_value() && d->images.value() != emptyValue<Union::ImageLayerList>()) {
++        return false;
++    }
++    if (d->imageSource.has_value() && d->imageSource.value() != emptyValue<std::filesystem::path>()) {
++        return false;
++    }
++    if (d->imageMaskColor.has_value() && d->imageMaskColor.value() != emptyValue<Union::Color>()) {
+         return false;
+     }
+ 
+@@ -143,9 +191,21 @@ QString BackgroundPropertyGroup::toString(int indentation, ToStringFlags flags)
+     } else {
+         out << empty << maybeNewLine;
+     }
+-    out << indent(indentation, multiline, false) << "image: ";
+-    if (d->image) {
+-        out << d->image->toString(indentation + 2, flags);
++    out << indent(indentation, multiline, false) << "images: ";
++    if (d->images) {
++        out << d->images.value() << maybeNewLine;
++    } else {
++        out << empty << maybeNewLine;
++    }
++    out << indent(indentation, multiline, false) << "imageSource: ";
++    if (d->imageSource) {
++        out << d->imageSource->c_str() << maybeNewLine;
++    } else {
++        out << empty << maybeNewLine;
++    }
++    out << indent(indentation, multiline, false) << "imageMaskColor: ";
++    if (d->imageMaskColor) {
++        out << d->imageMaskColor->toString() << maybeNewLine;
+     } else {
+         out << empty << maybeNewLine;
+     }
+@@ -169,11 +229,14 @@ void BackgroundPropertyGroup::resolveProperties(const BackgroundPropertyGroup *s
+     if (!destination->d->color.has_value()) {
+         destination->d->color = source->d->color;
+     }
+-    if (source->d->image) {
+-        if (!destination->d->image) {
+-            destination->d->image = std::make_unique<ImagePropertyGroup>();
+-        }
+-        ImagePropertyGroup::resolveProperties(source->d->image.get(), destination->d->image.get());
++    if (!destination->d->images.has_value()) {
++        destination->d->images = source->d->images;
++    }
++    if (!destination->d->imageSource.has_value()) {
++        destination->d->imageSource = source->d->imageSource;
++    }
++    if (!destination->d->imageMaskColor.has_value()) {
++        destination->d->imageMaskColor = source->d->imageMaskColor;
+     }
+ }
+ 
+@@ -181,7 +244,9 @@ std::unique_ptr<BackgroundPropertyGroup> BackgroundPropertyGroup::empty()
+ {
+     auto result = std::make_unique<BackgroundPropertyGroup>();
+     result->d->color = emptyValue<Union::Color>();
+-    result->d->image = ImagePropertyGroup::empty();
++    result->d->images = emptyValue<Union::ImageLayerList>();
++    result->d->imageSource = emptyValue<std::filesystem::path>();
++    result->d->imageMaskColor = emptyValue<Union::Color>();
+     return result;
+ }
+ 
+@@ -190,11 +255,13 @@ bool Union::Properties::operator==(const BackgroundPropertyGroup &left, const Ba
+     if (left.color() != right.color()) {
+         return false;
+     }
+-    if (left.image() && right.image()) {
+-        if (*(left.image()) != *(right.image())) {
+-            return false;
+-        }
+-    } else if (left.image() != right.image()) {
++    if (left.images() != right.images()) {
++        return false;
++    }
++    if (left.imageSource() != right.imageSource()) {
++        return false;
++    }
++    if (left.imageMaskColor() != right.imageMaskColor()) {
+         return false;
+     }
+     return true;
+@@ -214,13 +281,9 @@ QDebug operator<<(QDebug debug, Union::Properties::BackgroundPropertyGroup *type
+ QDataStream &operator<<(QDataStream &stream, const Union::Properties::BackgroundPropertyGroup *type)
+ {
+     stream << type->color();
+-    {
+-        auto data = type->image();
+-        stream << bool(data);
+-        if (data) {
+-            stream << data;
+-        }
+-    }
++    stream << type->images();
++    stream << type->imageSource();
++    stream << type->imageMaskColor();
+     return stream;
+ }
+ 
+@@ -232,14 +295,19 @@ QDataStream &operator>>(QDataStream &stream, std::unique_ptr<Union::Properties::
+         type->setColor(data);
+     }
+     {
+-        bool hasData;
+-        stream >> hasData;
+-
+-        if (hasData) {
+-            auto data = std::make_unique<ImagePropertyGroup>();
+-            stream >> data;
+-            type->setImage(std::move(data));
+-        }
++        std::optional<Union::ImageLayerList> data;
++        stream >> data;
++        type->setImages(data);
++    }
++    {
++        std::optional<std::filesystem::path> data;
++        stream >> data;
++        type->setImageSource(data);
++    }
++    {
++        std::optional<Union::Color> data;
++        stream >> data;
++        type->setImageMaskColor(data);
+     }
+ 
+     return stream;
+diff --git a/src/properties/BackgroundPropertyGroup.h b/src/properties/BackgroundPropertyGroup.h
+index 96763beee4dbaac05e1fbdc812acd84a0a102978..188f5c2a330e5cd3910dd4ef7786ca23e4fa393a 100644
+--- a/src/properties/BackgroundPropertyGroup.h
++++ b/src/properties/BackgroundPropertyGroup.h
+@@ -10,9 +10,10 @@
+ 
+ #include <QDebug>
+ 
++#include <filesystem>
+ 
+ #include "../Color.h"
+-#include "ImagePropertyGroup.h"
++#include "../ImageLayer.h"
+ 
+ #include "PropertiesTypes.h"
+ 
+@@ -103,16 +104,40 @@ public:
+     void setColor(const std::optional<Union::Color> &newValue);
+ 
+     /*!
+-     * The image to use for an element.
++        The images on top of the background color, with the topmost image first.
+      */
+-    ImagePropertyGroup *image() const;
++    std::optional<Union::ImageLayerList> images() const;
+ 
+     /*!
+-     * Set the value of image.
++     * Set the value of images.
+      *
+      * \a newValue The new value or \c{std::nullopt} to unset the value.
+      */
+-    void setImage(std::unique_ptr<ImagePropertyGroup> &&newValue);
++    void setImages(const std::optional<Union::ImageLayerList> &newValue);
++
++    /*!
++        Replaces the source of the images that have one. If it is empty, it has no effect.
++     */
++    std::optional<std::filesystem::path> imageSource() const;
++
++    /*!
++     * Set the value of imageSource.
++     *
++     * \a newValue The new value or \c{std::nullopt} to unset the value.
++     */
++    void setImageSource(const std::optional<std::filesystem::path> &newValue);
++
++    /*!
++        Replaces the color of the images that are masks. If it is not valid, it has no effect.
++     */
++    std::optional<Union::Color> imageMaskColor() const;
++
++    /*!
++     * Set the value of imageMaskColor.
++     *
++     * \a newValue The new value or \c{std::nullopt} to unset the value.
++     */
++    void setImageMaskColor(const std::optional<Union::Color> &newValue);
+ 
+     /*!
+      * Returns if this property group has any value set.
+diff --git a/src/properties/BorderPropertyGroup.cpp b/src/properties/BorderPropertyGroup.cpp
+index 4d0a9bbd26c1277563efa55d5273c69a6fcb53ef..f9b3abe8ab2b08952ee666417805e6ad4fb0ed4d 100644
+--- a/src/properties/BorderPropertyGroup.cpp
++++ b/src/properties/BorderPropertyGroup.cpp
+@@ -19,6 +19,10 @@ public:
+     std::unique_ptr<LinePropertyGroup> right;
+     std::unique_ptr<LinePropertyGroup> top;
+     std::unique_ptr<LinePropertyGroup> bottom;
++    std::optional<Union::ImageLayerList> images;
++    std::optional<qreal> imageWidth;
++    std::optional<qreal> imageOpacity;
++    std::optional<Union::ImageProximityList> imageProximity;
+ };
+ 
+ BorderPropertyGroup::BorderPropertyGroup()
+@@ -41,6 +45,10 @@ BorderPropertyGroup::BorderPropertyGroup(const BorderPropertyGroup &other)
+     if (other.d->bottom) {
+         d->bottom = std::make_unique<LinePropertyGroup>(*other.d->bottom);
+     }
++    d->images = other.d->images;
++    d->imageWidth = other.d->imageWidth;
++    d->imageOpacity = other.d->imageOpacity;
++    d->imageProximity = other.d->imageProximity;
+ }
+ 
+ BorderPropertyGroup::BorderPropertyGroup(BorderPropertyGroup &&other)
+@@ -57,6 +65,10 @@ BorderPropertyGroup &BorderPropertyGroup::operator=(const BorderPropertyGroup &o
+         d->right = other.d->right ? std::make_unique<LinePropertyGroup>(*other.d->right) : nullptr;
+         d->top = other.d->top ? std::make_unique<LinePropertyGroup>(*other.d->top) : nullptr;
+         d->bottom = other.d->bottom ? std::make_unique<LinePropertyGroup>(*other.d->bottom) : nullptr;
++        d->images = other.d->images;
++        d->imageWidth = other.d->imageWidth;
++        d->imageOpacity = other.d->imageOpacity;
++        d->imageProximity = other.d->imageProximity;
+     }
+     return *this;
+ }
+@@ -107,6 +119,62 @@ void BorderPropertyGroup::setBottom(std::unique_ptr<LinePropertyGroup> &&newValu
+     d->bottom = std::move(newValue);
+ }
+ 
++std::optional<Union::ImageLayerList> BorderPropertyGroup::images() const
++{
++    return d->images;
++}
++
++void BorderPropertyGroup::setImages(const std::optional<Union::ImageLayerList> &newValue)
++{
++    if (newValue == d->images) {
++        return;
++    }
++
++    d->images = newValue;
++}
++
++std::optional<qreal> BorderPropertyGroup::imageWidth() const
++{
++    return d->imageWidth;
++}
++
++void BorderPropertyGroup::setImageWidth(std::optional<qreal> newValue)
++{
++    if (newValue == d->imageWidth) {
++        return;
++    }
++
++    d->imageWidth = newValue;
++}
++
++std::optional<qreal> BorderPropertyGroup::imageOpacity() const
++{
++    return d->imageOpacity;
++}
++
++void BorderPropertyGroup::setImageOpacity(std::optional<qreal> newValue)
++{
++    if (newValue == d->imageOpacity) {
++        return;
++    }
++
++    d->imageOpacity = newValue;
++}
++
++std::optional<Union::ImageProximityList> BorderPropertyGroup::imageProximity() const
++{
++    return d->imageProximity;
++}
++
++void BorderPropertyGroup::setImageProximity(const std::optional<Union::ImageProximityList> &newValue)
++{
++    if (newValue == d->imageProximity) {
++        return;
++    }
++
++    d->imageProximity = newValue;
++}
++
+ bool BorderPropertyGroup::hasAnyValue() const
+ {
+     if (d->left && d->left->hasAnyValue()) {
+@@ -121,6 +189,18 @@ bool BorderPropertyGroup::hasAnyValue() const
+     if (d->bottom && d->bottom->hasAnyValue()) {
+         return true;
+     }
++    if (d->images.has_value()) {
++        return true;
++    }
++    if (d->imageWidth.has_value()) {
++        return true;
++    }
++    if (d->imageOpacity.has_value()) {
++        return true;
++    }
++    if (d->imageProximity.has_value()) {
++        return true;
++    }
+     return false;
+ }
+ 
+@@ -142,6 +222,18 @@ bool BorderPropertyGroup::isEmpty() const
+     if (d->bottom && !d->bottom->isEmpty()) {
+         return false;
+     }
++    if (d->images.has_value() && d->images.value() != emptyValue<Union::ImageLayerList>()) {
++        return false;
++    }
++    if (d->imageWidth.has_value() && d->imageWidth.value() != emptyValue<qreal>()) {
++        return false;
++    }
++    if (d->imageOpacity.has_value() && d->imageOpacity.value() != emptyValue<qreal>()) {
++        return false;
++    }
++    if (d->imageProximity.has_value() && d->imageProximity.value() != emptyValue<Union::ImageProximityList>()) {
++        return false;
++    }
+ 
+     return true;
+ }
+@@ -201,6 +293,30 @@ QString BorderPropertyGroup::toString(int indentation, ToStringFlags flags) cons
+     } else {
+         out << empty << maybeNewLine;
+     }
++    out << indent(indentation, multiline, false) << "images: ";
++    if (d->images) {
++        out << d->images.value() << maybeNewLine;
++    } else {
++        out << empty << maybeNewLine;
++    }
++    out << indent(indentation, multiline, false) << "imageWidth: ";
++    if (d->imageWidth) {
++        out << d->imageWidth.value() << maybeNewLine;
++    } else {
++        out << empty << maybeNewLine;
++    }
++    out << indent(indentation, multiline, false) << "imageOpacity: ";
++    if (d->imageOpacity) {
++        out << d->imageOpacity.value() << maybeNewLine;
++    } else {
++        out << empty << maybeNewLine;
++    }
++    out << indent(indentation, multiline, false) << "imageProximity: ";
++    if (d->imageProximity) {
++        out << d->imageProximity.value() << maybeNewLine;
++    } else {
++        out << empty << maybeNewLine;
++    }
+ 
+     if (types) {
+         out << indent(indentation - 2, multiline, true) << ")";
+@@ -242,6 +358,18 @@ void BorderPropertyGroup::resolveProperties(const BorderPropertyGroup *source, B
+         }
+         LinePropertyGroup::resolveProperties(source->d->bottom.get(), destination->d->bottom.get());
+     }
++    if (!destination->d->images.has_value()) {
++        destination->d->images = source->d->images;
++    }
++    if (!destination->d->imageWidth.has_value()) {
++        destination->d->imageWidth = source->d->imageWidth;
++    }
++    if (!destination->d->imageOpacity.has_value()) {
++        destination->d->imageOpacity = source->d->imageOpacity;
++    }
++    if (!destination->d->imageProximity.has_value()) {
++        destination->d->imageProximity = source->d->imageProximity;
++    }
+ }
+ 
+ std::unique_ptr<BorderPropertyGroup> BorderPropertyGroup::empty()
+@@ -251,6 +379,10 @@ std::unique_ptr<BorderPropertyGroup> BorderPropertyGroup::empty()
+     result->d->right = LinePropertyGroup::empty();
+     result->d->top = LinePropertyGroup::empty();
+     result->d->bottom = LinePropertyGroup::empty();
++    result->d->images = emptyValue<Union::ImageLayerList>();
++    result->d->imageWidth = emptyValue<qreal>();
++    result->d->imageOpacity = emptyValue<qreal>();
++    result->d->imageProximity = emptyValue<Union::ImageProximityList>();
+     return result;
+ }
+ 
+@@ -274,6 +406,11 @@ QMarginsF BorderPropertyGroup::sizes() const
+     return result;
+ }
+ 
++QMarginsF BorderPropertyGroup::imageSizes() const
++{
++    return d->imageWidth ? QMarginsF{*d->imageWidth, *d->imageWidth, *d->imageWidth, *d->imageWidth} : sizes();
++}
++
+ bool Union::Properties::operator==(const BorderPropertyGroup &left, const BorderPropertyGroup &right)
+ {
+     if (left.left() && right.left()) {
+@@ -304,6 +441,18 @@ bool Union::Properties::operator==(const BorderPropertyGroup &left, const Border
+     } else if (left.bottom() != right.bottom()) {
+         return false;
+     }
++    if (left.images() != right.images()) {
++        return false;
++    }
++    if (left.imageWidth() != right.imageWidth()) {
++        return false;
++    }
++    if (left.imageOpacity() != right.imageOpacity()) {
++        return false;
++    }
++    if (left.imageProximity() != right.imageProximity()) {
++        return false;
++    }
+     return true;
+ }
+ 
+@@ -348,6 +497,10 @@ QDataStream &operator<<(QDataStream &stream, const Union::Properties::BorderProp
+             stream << data;
+         }
+     }
++    stream << type->images();
++    stream << type->imageWidth();
++    stream << type->imageOpacity();
++    stream << type->imageProximity();
+     return stream;
+ }
+ 
+@@ -393,6 +546,26 @@ QDataStream &operator>>(QDataStream &stream, std::unique_ptr<Union::Properties::
+             type->setBottom(std::move(data));
+         }
+     }
++    {
++        std::optional<Union::ImageLayerList> data;
++        stream >> data;
++        type->setImages(data);
++    }
++    {
++        std::optional<qreal> data;
++        stream >> data;
++        type->setImageWidth(data);
++    }
++    {
++        std::optional<qreal> data;
++        stream >> data;
++        type->setImageOpacity(data);
++    }
++    {
++        std::optional<Union::ImageProximityList> data;
++        stream >> data;
++        type->setImageProximity(data);
++    }
+ 
+     return stream;
+ }
+\ No newline at end of file
+diff --git a/src/properties/BorderPropertyGroup.h b/src/properties/BorderPropertyGroup.h
+index c1a3a47a9d92b24b2d8b59512125520a25440caa..166ff57eb683e2b9dbd211a1bf4335a5377b1eda 100644
+--- a/src/properties/BorderPropertyGroup.h
++++ b/src/properties/BorderPropertyGroup.h
+@@ -12,6 +12,7 @@
+ 
+ #include <QMarginsF>
+ 
++#include "../ImageLayer.h"
+ #include "LinePropertyGroup.h"
+ 
+ #include "PropertiesTypes.h"
+@@ -138,6 +139,54 @@ public:
+      */
+     void setBottom(std::unique_ptr<LinePropertyGroup> &&newValue);
+ 
++    /*!
++        The gradients on top of the border or the whole element, with the topmost one first.
++     */
++    std::optional<Union::ImageLayerList> images() const;
++
++    /*!
++     * Set the value of images.
++     *
++     * \a newValue The new value or \c{std::nullopt} to unset the value.
++     */
++    void setImages(const std::optional<Union::ImageLayerList> &newValue);
++
++    /*!
++        How wide the images of the border are. The default is the width of the border.
++     */
++    std::optional<qreal> imageWidth() const;
++
++    /*!
++     * Set the value of imageWidth.
++     *
++     * \a newValue The new value or \c{std::nullopt} to unset the value.
++     */
++    void setImageWidth(std::optional<qreal> newValue);
++
++    /*!
++        How much of the images of the border is visible. If it is not set, that is all of it.
++     */
++    std::optional<qreal> imageOpacity() const;
++
++    /*!
++     * Set the value of imageOpacity.
++     *
++     * \a newValue The new value or \c{std::nullopt} to unset the value.
++     */
++    void setImageOpacity(std::optional<qreal> newValue);
++
++    /*!
++        How close the pointer needs to be for the images of the border to become more visible.
++     */
++    std::optional<Union::ImageProximityList> imageProximity() const;
++
++    /*!
++     * Set the value of imageProximity.
++     *
++     * \a newValue The new value or \c{std::nullopt} to unset the value.
++     */
++    void setImageProximity(const std::optional<Union::ImageProximityList> &newValue);
++
+     /*!
+      * Returns if this property group has any value set.
+      *
+@@ -186,6 +235,8 @@ public:
+ 
+     /*! Returns the size of all borders */
+     QMarginsF sizes() const;
++    /*! Returns the size of the area that is covered by the images. */
++    QMarginsF imageSizes() const;
+ 
+ private:
+     std::unique_ptr<BorderPropertyGroupPrivate> d;
+diff --git a/src/properties/CMakeLists.txt b/src/properties/CMakeLists.txt
+index 6ba14bef6fc436c20d304570287a24162aa4175c..9799a617c8ff0bab50c7d3803f94e4411aab06e0 100644
+--- a/src/properties/CMakeLists.txt
++++ b/src/properties/CMakeLists.txt
+@@ -7,7 +7,6 @@
+ target_sources(Union PRIVATE
+     StylePropertyGroup.cpp
+     SizePropertyGroup.cpp
+-    ImagePropertyGroup.cpp
+     LinePropertyGroup.cpp
+     CornerPropertyGroup.cpp
+     DisplayPropertyGroup.cpp
+@@ -28,7 +27,6 @@ target_sources(Union PUBLIC
+     FILES
+     StylePropertyGroup.h
+     SizePropertyGroup.h
+-    ImagePropertyGroup.h
+     LinePropertyGroup.h
+     CornerPropertyGroup.h
+     DisplayPropertyGroup.h
+diff --git a/src/properties/ImagePropertyGroup.cpp b/src/properties/ImagePropertyGroup.cpp
+deleted file mode 100644
+index f3c1f696fe5657d84ac949edc43a8873c9dbbfc3..0000000000000000000000000000000000000000
+--- a/src/properties/ImagePropertyGroup.cpp
++++ /dev/null
+@@ -1,440 +0,0 @@
+-// SPDX-License-Identifier: LGPL-2.1-only OR LGPL-3.0-only OR LicenseRef-KDE-Accepted-LGPL
+-// SPDX-FileCopyrightText: 2024 Arjen Hiemstra <ahiemstra@heimr.nl>
+-//
+-// This file is automatically generated from property.cpp.j2.
+-// To regenerate, run `tools/propertygenerator/generate_properties.py`.
+-
+-#include "ImagePropertyGroup.h"
+-
+-#include "PropertiesTypes.h"
+-#include "QDataStreamExtras.h"
+-
+-using namespace Union::Properties;
+-using namespace Qt::StringLiterals;
+-
+-class Union::Properties::ImagePropertyGroupPrivate
+-{
+-public:
+-    std::optional<std::filesystem::path> source;
+-    std::optional<qreal> width;
+-    std::optional<qreal> height;
+-    std::optional<qreal> xOffset;
+-    std::optional<qreal> yOffset;
+-    std::optional<Union::Properties::ImageFlags> flags;
+-    std::optional<Union::Color> maskColor;
+-};
+-
+-ImagePropertyGroup::ImagePropertyGroup()
+-    : d(std::make_unique<ImagePropertyGroupPrivate>())
+-{
+-}
+-
+-ImagePropertyGroup::ImagePropertyGroup(const ImagePropertyGroup &other)
+-    : d(std::make_unique<ImagePropertyGroupPrivate>())
+-{
+-    d->source = other.d->source;
+-    d->width = other.d->width;
+-    d->height = other.d->height;
+-    d->xOffset = other.d->xOffset;
+-    d->yOffset = other.d->yOffset;
+-    d->flags = other.d->flags;
+-    d->maskColor = other.d->maskColor;
+-}
+-
+-ImagePropertyGroup::ImagePropertyGroup(ImagePropertyGroup &&other)
+-    : d(std::move(other.d))
+-{
+-}
+-
+-ImagePropertyGroup::~ImagePropertyGroup() = default;
+-
+-ImagePropertyGroup &ImagePropertyGroup::operator=(const ImagePropertyGroup &other)
+-{
+-    if (this != &other) {
+-        d->source = other.d->source;
+-        d->width = other.d->width;
+-        d->height = other.d->height;
+-        d->xOffset = other.d->xOffset;
+-        d->yOffset = other.d->yOffset;
+-        d->flags = other.d->flags;
+-        d->maskColor = other.d->maskColor;
+-    }
+-    return *this;
+-}
+-
+-ImagePropertyGroup &ImagePropertyGroup::operator=(ImagePropertyGroup &&other)
+-{
+-    std::swap(d, other.d);
+-    return *this;
+-}
+-
+-std::optional<std::filesystem::path> ImagePropertyGroup::source() const
+-{
+-    return d->source;
+-}
+-
+-void ImagePropertyGroup::setSource(const std::optional<std::filesystem::path> &newValue)
+-{
+-    if (newValue == d->source) {
+-        return;
+-    }
+-
+-    d->source = newValue;
+-}
+-
+-std::optional<qreal> ImagePropertyGroup::width() const
+-{
+-    return d->width;
+-}
+-
+-void ImagePropertyGroup::setWidth(std::optional<qreal> newValue)
+-{
+-    if (newValue == d->width) {
+-        return;
+-    }
+-
+-    d->width = newValue;
+-}
+-
+-std::optional<qreal> ImagePropertyGroup::height() const
+-{
+-    return d->height;
+-}
+-
+-void ImagePropertyGroup::setHeight(std::optional<qreal> newValue)
+-{
+-    if (newValue == d->height) {
+-        return;
+-    }
+-
+-    d->height = newValue;
+-}
+-
+-std::optional<qreal> ImagePropertyGroup::xOffset() const
+-{
+-    return d->xOffset;
+-}
+-
+-void ImagePropertyGroup::setXOffset(std::optional<qreal> newValue)
+-{
+-    if (newValue == d->xOffset) {
+-        return;
+-    }
+-
+-    d->xOffset = newValue;
+-}
+-
+-std::optional<qreal> ImagePropertyGroup::yOffset() const
+-{
+-    return d->yOffset;
+-}
+-
+-void ImagePropertyGroup::setYOffset(std::optional<qreal> newValue)
+-{
+-    if (newValue == d->yOffset) {
+-        return;
+-    }
+-
+-    d->yOffset = newValue;
+-}
+-
+-std::optional<Union::Properties::ImageFlags> ImagePropertyGroup::flags() const
+-{
+-    return d->flags;
+-}
+-
+-void ImagePropertyGroup::setFlags(std::optional<Union::Properties::ImageFlags> newValue)
+-{
+-    if (newValue == d->flags) {
+-        return;
+-    }
+-
+-    d->flags = newValue;
+-}
+-
+-std::optional<Union::Color> ImagePropertyGroup::maskColor() const
+-{
+-    return d->maskColor;
+-}
+-
+-void ImagePropertyGroup::setMaskColor(const std::optional<Union::Color> &newValue)
+-{
+-    if (newValue == d->maskColor) {
+-        return;
+-    }
+-
+-    d->maskColor = newValue;
+-}
+-
+-bool ImagePropertyGroup::hasAnyValue() const
+-{
+-    if (d->source.has_value()) {
+-        return true;
+-    }
+-    if (d->width.has_value()) {
+-        return true;
+-    }
+-    if (d->height.has_value()) {
+-        return true;
+-    }
+-    if (d->xOffset.has_value()) {
+-        return true;
+-    }
+-    if (d->yOffset.has_value()) {
+-        return true;
+-    }
+-    if (d->flags.has_value()) {
+-        return true;
+-    }
+-    if (d->maskColor.has_value()) {
+-        return true;
+-    }
+-    return false;
+-}
+-
+-bool ImagePropertyGroup::isEmpty() const
+-{
+-    if (!hasAnyValue()) {
+-        return true;
+-    }
+-
+-    if (d->source.has_value() && d->source.value() != emptyValue<std::filesystem::path>()) {
+-        return false;
+-    }
+-    if (d->width.has_value() && d->width.value() != emptyValue<qreal>()) {
+-        return false;
+-    }
+-    if (d->height.has_value() && d->height.value() != emptyValue<qreal>()) {
+-        return false;
+-    }
+-    if (d->xOffset.has_value() && d->xOffset.value() != emptyValue<qreal>()) {
+-        return false;
+-    }
+-    if (d->yOffset.has_value() && d->yOffset.value() != emptyValue<qreal>()) {
+-        return false;
+-    }
+-    if (d->flags.has_value() && d->flags.value() != emptyValue<Union::Properties::ImageFlags>()) {
+-        return false;
+-    }
+-    if (d->maskColor.has_value() && d->maskColor.value() != emptyValue<Union::Color>()) {
+-        return false;
+-    }
+-
+-    return true;
+-}
+-
+-QString ImagePropertyGroup::toString(int indentation, ToStringFlags flags) const
+-{
+-    if (!hasAnyValue()) {
+-        return u"(empty)"_s;
+-    }
+-
+-    const bool multiline = flags & ToStringFlag::MultiLine;
+-    const bool types = flags & ToStringFlag::Types;
+-
+-    QString result;
+-    QTextStream out(&result);
+-
+-    constexpr auto indent = [](int amount, bool multiline, bool first) {
+-        if (multiline) {
+-            return QByteArray(amount, ' ');
+-        } else if (!first) {
+-            return QByteArray(", ");
+-        } else {
+-            return QByteArray(" ");
+-        }
+-    };
+-
+-    const QByteArray maybeNewLine = multiline ? "\n" : "";
+-    const QByteArray empty = "(empty)";
+-
+-    if (types) {
+-        out << "ImagePropertyGroup(" << maybeNewLine;
+-    } else if (indentation > 0) {
+-        out << maybeNewLine;
+-    }
+-
+-    out << indent(indentation, multiline, true) << "source: ";
+-    if (d->source) {
+-        out << d->source->c_str() << maybeNewLine;
+-    } else {
+-        out << empty << maybeNewLine;
+-    }
+-    out << indent(indentation, multiline, false) << "width: ";
+-    if (d->width) {
+-        out << d->width.value() << maybeNewLine;
+-    } else {
+-        out << empty << maybeNewLine;
+-    }
+-    out << indent(indentation, multiline, false) << "height: ";
+-    if (d->height) {
+-        out << d->height.value() << maybeNewLine;
+-    } else {
+-        out << empty << maybeNewLine;
+-    }
+-    out << indent(indentation, multiline, false) << "xOffset: ";
+-    if (d->xOffset) {
+-        out << d->xOffset.value() << maybeNewLine;
+-    } else {
+-        out << empty << maybeNewLine;
+-    }
+-    out << indent(indentation, multiline, false) << "yOffset: ";
+-    if (d->yOffset) {
+-        out << d->yOffset.value() << maybeNewLine;
+-    } else {
+-        out << empty << maybeNewLine;
+-    }
+-    out << indent(indentation, multiline, false) << "flags: ";
+-    if (d->flags) {
+-        out << d->flags.value() << maybeNewLine;
+-    } else {
+-        out << empty << maybeNewLine;
+-    }
+-    out << indent(indentation, multiline, false) << "maskColor: ";
+-    if (d->maskColor) {
+-        out << d->maskColor->toString() << maybeNewLine;
+-    } else {
+-        out << empty << maybeNewLine;
+-    }
+-
+-    if (types) {
+-        out << indent(indentation - 2, multiline, true) << ")";
+-    }
+-    out << maybeNewLine;
+-
+-    out.flush();
+-
+-    return result;
+-}
+-
+-void ImagePropertyGroup::resolveProperties(const ImagePropertyGroup *source, ImagePropertyGroup *destination)
+-{
+-    if (!source || !destination) {
+-        return;
+-    }
+-
+-    if (!destination->d->source.has_value()) {
+-        destination->d->source = source->d->source;
+-    }
+-    if (!destination->d->width.has_value()) {
+-        destination->d->width = source->d->width;
+-    }
+-    if (!destination->d->height.has_value()) {
+-        destination->d->height = source->d->height;
+-    }
+-    if (!destination->d->xOffset.has_value()) {
+-        destination->d->xOffset = source->d->xOffset;
+-    }
+-    if (!destination->d->yOffset.has_value()) {
+-        destination->d->yOffset = source->d->yOffset;
+-    }
+-    if (!destination->d->flags.has_value()) {
+-        destination->d->flags = source->d->flags;
+-    }
+-    if (!destination->d->maskColor.has_value()) {
+-        destination->d->maskColor = source->d->maskColor;
+-    }
+-}
+-
+-std::unique_ptr<ImagePropertyGroup> ImagePropertyGroup::empty()
+-{
+-    auto result = std::make_unique<ImagePropertyGroup>();
+-    result->d->source = emptyValue<std::filesystem::path>();
+-    result->d->width = emptyValue<qreal>();
+-    result->d->height = emptyValue<qreal>();
+-    result->d->xOffset = emptyValue<qreal>();
+-    result->d->yOffset = emptyValue<qreal>();
+-    result->d->flags = emptyValue<Union::Properties::ImageFlags>();
+-    result->d->maskColor = emptyValue<Union::Color>();
+-    return result;
+-}
+-
+-bool Union::Properties::operator==(const ImagePropertyGroup &left, const ImagePropertyGroup &right)
+-{
+-    if (left.source() != right.source()) {
+-        return false;
+-    }
+-    if (left.width() != right.width()) {
+-        return false;
+-    }
+-    if (left.height() != right.height()) {
+-        return false;
+-    }
+-    if (left.xOffset() != right.xOffset()) {
+-        return false;
+-    }
+-    if (left.yOffset() != right.yOffset()) {
+-        return false;
+-    }
+-    if (left.flags() != right.flags()) {
+-        return false;
+-    }
+-    if (left.maskColor() != right.maskColor()) {
+-        return false;
+-    }
+-    return true;
+-}
+-
+-QDebug operator<<(QDebug debug, Union::Properties::ImagePropertyGroup *type)
+-{
+-    QDebugStateSaver saver(debug);
+-    if (!type) {
+-        debug << "ImagePropertyGroup(nullptr)";
+-    } else {
+-        debug.nospace() << qPrintable(type->toString(0, ToStringFlag::Types));
+-    }
+-    return debug;
+-}
+-
+-QDataStream &operator<<(QDataStream &stream, const Union::Properties::ImagePropertyGroup *type)
+-{
+-    stream << type->source();
+-    stream << type->width();
+-    stream << type->height();
+-    stream << type->xOffset();
+-    stream << type->yOffset();
+-    stream << type->flags();
+-    stream << type->maskColor();
+-    return stream;
+-}
+-
+-QDataStream &operator>>(QDataStream &stream, std::unique_ptr<Union::Properties::ImagePropertyGroup> &type)
+-{
+-    {
+-        std::optional<std::filesystem::path> data;
+-        stream >> data;
+-        type->setSource(data);
+-    }
+-    {
+-        std::optional<qreal> data;
+-        stream >> data;
+-        type->setWidth(data);
+-    }
+-    {
+-        std::optional<qreal> data;
+-        stream >> data;
+-        type->setHeight(data);
+-    }
+-    {
+-        std::optional<qreal> data;
+-        stream >> data;
+-        type->setXOffset(data);
+-    }
+-    {
+-        std::optional<qreal> data;
+-        stream >> data;
+-        type->setYOffset(data);
+-    }
+-    {
+-        std::optional<Union::Properties::ImageFlags> data;
+-        stream >> data;
+-        type->setFlags(data);
+-    }
+-    {
+-        std::optional<Union::Color> data;
+-        stream >> data;
+-        type->setMaskColor(data);
+-    }
+-
+-    return stream;
+-}
+\ No newline at end of file
+diff --git a/src/properties/ImagePropertyGroup.h b/src/properties/ImagePropertyGroup.h
+deleted file mode 100644
+index f2844ad3c57a8507f7d16cbcef4e737a59dff84c..0000000000000000000000000000000000000000
+--- a/src/properties/ImagePropertyGroup.h
++++ /dev/null
+@@ -1,242 +0,0 @@
+-// SPDX-License-Identifier: LGPL-2.1-only OR LGPL-3.0-only OR LicenseRef-KDE-Accepted-LGPL
+-// SPDX-FileCopyrightText: 2024 Arjen Hiemstra <ahiemstra@heimr.nl>
+-//
+-// This file is automatically generated from property.h.j2.
+-// To regenerate, run `tools/propertygenerator/generate_properties.py`.
+-
+-#pragma once
+-
+-// clang-format off
+-
+-#include <QDebug>
+-
+-#include <filesystem>
+-
+-#include "../Color.h"
+-
+-#include "PropertiesTypes.h"
+-
+-#include "union_export.h"
+-
+-// clang-format on
+-
+-namespace Union
+-{
+-namespace Properties
+-{
+-
+-class ImagePropertyGroupPrivate;
+-
+-/*!
+-\class Union::Properties::ImagePropertyGroup
+-\inmodule core
+-\ingroup core-properties
+-
+-\brief A property group describing properties of an image.
+-*/
+-class UNION_EXPORT ImagePropertyGroup
+-{
+-public:
+-    /*!
+-     * Default constructor. Constructs a null instance.
+-     *
+-     * A null instance in this case means an instance that does not have any
+-     * values for its properties. This includes property groups.
+-     */
+-    ImagePropertyGroup();
+-    /*!
+-     * Copy constructor.
+-     */
+-    ImagePropertyGroup(const ImagePropertyGroup &other);
+-    /*!
+-     * Move constructor.
+-     */
+-    ImagePropertyGroup(ImagePropertyGroup &&other);
+-    ~ImagePropertyGroup();
+-
+-    /*!
+-     * Copy assignment operator.
+-     */
+-    ImagePropertyGroup &operator=(const ImagePropertyGroup &other);
+-    /*!
+-     * Move assignment operator.
+-     */
+-    ImagePropertyGroup &operator=(ImagePropertyGroup &&other);
+-
+-    /*!
+-     * Perform safe property lookup of a property or the property of a subgroup.
+-     *
+-     * This should be called with a list of property getter pointer-to-member
+-     * functions in \a functions that indicate which properties to access. Each
+-     * subgroup access will be checked to make sure the subgroup exists. If any
+-     * of them does not exist, \a defaultValue will be returned. The final
+-     * property lookup can be any member function of the final group. If that
+-     * returns a pointer or std::optional<>, it is checked to see if it has a
+-     * value. If it does, that value is returned. If not, \a defaultValue is
+-     * returned. For functions returning anything else, the value returned by
+-     * the function is returned.
+-     *
+-     * Example usage:
+-     *
+-     * \code
+-     * // Lookup the value of the property "spacing" of the "layout" group.
+-     * auto spacing = StylePropertyGroup->safePropertyLookup(0.0, &StylePropertyGroup::layout, &LayoutPropertyGroup::spacing);
+-     * \endcode
+-     */
+-    template<typename T, typename... LookupFunctions>
+-        requires(std::is_member_function_pointer_v<LookupFunctions> && ...)
+-    inline T safePropertyLookup(const T &defaultValue, LookupFunctions... functions) const
+-    {
+-        return Union::Properties::safePropertyLookup(this, defaultValue, functions...);
+-    }
+-
+-    /*!
+-        The path to an image to use as source for this image.
+-     */
+-    std::optional<std::filesystem::path> source() const;
+-
+-    /*!
+-     * Set the value of source.
+-     *
+-     * \a newValue The new value or \c{std::nullopt} to unset the value.
+-     */
+-    void setSource(const std::optional<std::filesystem::path> &newValue);
+-
+-    /*!
+-        The width to use for the image. If unset, the source's image width is used.
+-     */
+-    std::optional<qreal> width() const;
+-
+-    /*!
+-     * Set the value of width.
+-     *
+-     * \a newValue The new value or \c{std::nullopt} to unset the value.
+-     */
+-    void setWidth(std::optional<qreal> newValue);
+-
+-    /*!
+-        The height to use for the image. If unset, the source's image height is used.
+-     */
+-    std::optional<qreal> height() const;
+-
+-    /*!
+-     * Set the value of height.
+-     *
+-     * \a newValue The new value or \c{std::nullopt} to unset the value.
+-     */
+-    void setHeight(std::optional<qreal> newValue);
+-
+-    /*!
+-        An offset on placement of the image horizontally.
+-     */
+-    std::optional<qreal> xOffset() const;
+-
+-    /*!
+-     * Set the value of xOffset.
+-     *
+-     * \a newValue The new value or \c{std::nullopt} to unset the value.
+-     */
+-    void setXOffset(std::optional<qreal> newValue);
+-
+-    /*!
+-        An offset on placement of the image vertically.
+-     */
+-    std::optional<qreal> yOffset() const;
+-
+-    /*!
+-     * Set the value of yOffset.
+-     *
+-     * \a newValue The new value or \c{std::nullopt} to unset the value.
+-     */
+-    void setYOffset(std::optional<qreal> newValue);
+-
+-    /*!
+-        A set of flags to use for this image.
+-     */
+-    std::optional<Union::Properties::ImageFlags> flags() const;
+-
+-    /*!
+-     * Set the value of flags.
+-     *
+-     * \a newValue The new value or \c{std::nullopt} to unset the value.
+-     */
+-    void setFlags(std::optional<Union::Properties::ImageFlags> newValue);
+-
+-    /*!
+-        The color to use for rendering the image when the image is used as a mask.
+-     */
+-    std::optional<Union::Color> maskColor() const;
+-
+-    /*!
+-     * Set the value of maskColor.
+-     *
+-     * \a newValue The new value or \c{std::nullopt} to unset the value.
+-     */
+-    void setMaskColor(const std::optional<Union::Color> &newValue);
+-
+-    /*!
+-     * Returns if this property group has any value set.
+-     *
+-     * Note that for any property that is also a property group, this will also
+-     * check if that group has any value.
+-     */
+-    bool hasAnyValue() const;
+-
+-    /*!
+-     * Returns if this property is considered empty.
+-     *
+-     * A property is considered empty if it has no values or if the values it
+-     * contains are all considered empty values.
+-     */
+-    bool isEmpty() const;
+-
+-    /*!
+-     * Returns a string representation of this property group.
+-     *
+-     * This is intended for debugging.
+-     *
+-     * \a indentation The amount of indentation to apply. Defaults to 0.
+-     * \a flags A set of flags that control conversion behavior.
+-     */
+-    QString toString(int indentation = 0, ToStringFlags flags = ToStringFlags{}) const;
+-
+-    /*!
+-     * Copy property values from source to destination if destination does not have a property value.
+-     *
+-     * This will recursively copy property values of grouped properties.
+-     *
+-     * \a source      The source property group to copy from.
+-     * \a destination The destination property group to copy to.
+-     */
+-    static void resolveProperties(const ImagePropertyGroup *source, ImagePropertyGroup *destination);
+-
+-    /*!
+-     * Create and return an empty ImagePropertyGroup instance.
+-     *
+-     * This will create an empty ImagePropertyGroup instance, which is defined as
+-     * an instance with all of its values default-constructed. Note that this is
+-     * different from a default-constructed instance which will have all its
+-     * values unset.
+-     */
+-    static std::unique_ptr<ImagePropertyGroup> empty();
+-
+-private:
+-    std::unique_ptr<ImagePropertyGroupPrivate> d;
+-};
+-
+-/*!
+- * \relates Union::Properties::ImagePropertyGroup
+- * Equality comparison for ImagePropertyGroup.
+- */
+-UNION_EXPORT bool operator==(const ImagePropertyGroup &left, const ImagePropertyGroup &right);
+-}
+-}
+-
+-/*!
+- * \relates Union::Properties::ImagePropertyGroup
+- * QDebug support for ImagePropertyGroup.
+- */
+-UNION_EXPORT QDebug operator<<(QDebug debug, Union::Properties::ImagePropertyGroup *type);
+-
+-UNION_EXPORT QDataStream &operator<<(QDataStream &stream, const Union::Properties::ImagePropertyGroup *type);
+-UNION_EXPORT QDataStream &operator>>(QDataStream &stream, std::unique_ptr<Union::Properties::ImagePropertyGroup> &type);
+\ No newline at end of file
+diff --git a/src/properties/StylePropertyGroup.cpp b/src/properties/StylePropertyGroup.cpp
+index 2f390632e454095dc3bc05235cac5506ec2ff4d3..efc1f2180994a576647ce817eae2ff251d34fe8b 100644
+--- a/src/properties/StylePropertyGroup.cpp
++++ b/src/properties/StylePropertyGroup.cpp
+@@ -426,7 +426,7 @@ std::unique_ptr<StylePropertyGroup> StylePropertyGroup::empty()
+ 
+ QString StylePropertyGroup::dataModelHash()
+ {
+-    return u"c488cc5ae59ad6002b1cac1049ecad690dc541f71c3fa8db19cc89570de6aeba"_s;
++    return u"fbe1af9e876db034134902fc5fcc081574a325c0bbf903cc7dc1e0cd9c52dc31"_s;
+ }
+ 
+ bool Union::Properties::operator==(const StylePropertyGroup &left, const StylePropertyGroup &right)
+diff --git a/tools/propertygenerator/generate_properties.py b/tools/propertygenerator/generate_properties.py
+index d9340cb98efcdab79b482df64940490e52969092..cdc98417ffce8c02ada8fb67ca202bd63da44321 100644
+--- a/tools/propertygenerator/generate_properties.py
++++ b/tools/propertygenerator/generate_properties.py
+@@ -36,6 +36,7 @@ include_patterns = [
+     {"pattern": "Union::Properties::", "use_include": None},
+     {"pattern": "Union::Color", "use_include": "../Color.h"},
+     {"pattern": "Union::BoxShadow", "use_include": "../BoxShadow.h"},
++    {"pattern": "Union::ImageLayer", "use_include": "../ImageLayer.h"},
+     {"pattern": "Union::Length", "use_include": "../Length.h"},
+ ]
+ 
+diff --git a/tools/propertygenerator/properties.yml b/tools/propertygenerator/properties.yml
+index 87f6a16565ed59ab886f10cb3648f39a71eda681..f604def79e6423fb6559f95a641c19b2fc6d58cb 100644
+--- a/tools/propertygenerator/properties.yml
++++ b/tools/propertygenerator/properties.yml
+@@ -64,46 +64,6 @@ children:
+                         return QMarginsF{d->left.value_or(0.0), d->top.value_or(0.0), d->right.value_or(0.0), d->bottom.value_or(0.0)};
+                     }
+ 
+-    image:
+-        type: type
+-
+-        doc: \brief A property group describing properties of an image.
+-
+-        children:
+-            source:
+-                type: std::filesystem::path
+-                doc: The path to an image to use as source for this image.
+-
+-            width:
+-                type: qreal
+-                doc: The width to use for the image. If unset, the source's image width is used.
+-
+-            height:
+-                type: qreal
+-                doc: The height to use for the image. If unset, the source's image height is used.
+-
+-            xOffset:
+-                type: qreal
+-                doc: An offset on placement of the image horizontally.
+-                css:
+-                    name: "{prefix}-offset-x"
+-
+-            yOffset:
+-                type: qreal
+-                doc: An offset on placement of the image vertically.
+-                css:
+-                    name: "{prefix}-offset-y"
+-
+-            flags:
+-                type: Union::Properties::ImageFlags
+-                doc: A set of flags to use for this image.
+-
+-            maskColor:
+-                type: Union::Color
+-                doc: The color to use for rendering the image when the image is used as a mask.
+-                css:
+-                    name: "{prefix}-mask-color"
+-
+     line:
+         type: type
+ 
+@@ -536,12 +496,12 @@ children:
+ 
+             extra_properties:
+             -   name: background
+-                syntax: "none | <color> | <url>"
++                syntax: "none | (((<image> | <url> (mask | inverted-mask) <color>?) ,)* (<color> || (<image> | <url> (mask | inverted-mask) <color>?)))"
+                 doc: |
+                     A shorthand to set a background for an element. Setting this to "none" will
+                     explicitly disable any background. Setting this to a color value will use that
+-                    color as background. Setting it to a url will use that as image source for the
+-                    background.
++                    color as background and remove any image. Setting it to a list of images will do
++                    the same as background-image, the last item of that list can also have a color.
+ 
+         children:
+             color:
+@@ -549,18 +509,48 @@ children:
+ 
+                 doc: The background color to use for an element.
+ 
+-            image:
+-                type: image
++            images:
++                type: Union::ImageLayerList
+ 
+-                doc: The image to use for an element.
++                doc: The images on top of the background color, with the topmost image first.
+ 
+                 css:
+-                    extra_properties:
+-                    -   name: background-image
+-                        syntax: "(<url> (mask | inverted-mask) <color>) | <url>"
+-                        doc: |
+-                            A shorthand to set a background image for an element, potentially as a masked
+-                            image with a specified color.
++                    name: background-image
++                    syntax: "none | (<image> | <url> (mask | inverted-mask) <color>?)#"
++                    doc: |
++                        A comma separated list of images to use as background for an element, on
++                        top of its background color. The first image is drawn on top of the
++                        others. Each image is one of these:
++
++                        \list
++                            \li A \c{linear-gradient()} or \c{radial-gradient()}, with the same
++                                parameters as on the web. The opacity of a color can be separate, as
++                                in \c{cross-fade(white 20%)}, so that a transition also changes it
++                                separately.
++                            \li A \c{url()}, potentially as a mask with a specified color.
++                        \endlist
++
++                        A radial gradient can also be \c{at pointer}, for example
++                        \c{radial-gradient(160px circle at pointer, white, transparent)}. That is
++                        like a light: from the first to the last color, it changes slowly at both
++                        ends. Without a pointer in the window, the last color is everywhere. If the
++                        pointer moves, only what looks different is painted again.
++
++            imageSource:
++                type: std::filesystem::path
++
++                doc: Replaces the source of the images that have one. If it is empty, it has no effect.
++
++                css:
++                    name: background-image-source
++
++            imageMaskColor:
++                type: Union::Color
++
++                doc: Replaces the color of the images that are masks. If it is not valid, it has no effect.
++
++                css:
++                    name: background-image-mask-color
+ 
+     border:
+         type: group
+@@ -609,6 +599,64 @@ children:
+             bottom:
+                 type: line
+ 
++            images:
++                type: Union::ImageLayerList
++
++                doc: The gradients on top of the border or the whole element, with the topmost one first.
++
++                css:
++                    name: border-image
++                    syntax: "(none | <image> fill?)#"
++                    doc: |
++                        A comma separated list of images that are drawn along the edge of an element,
++                        with the first one on top. These are the same as for background-image, except
++                        that there are no urls. An image with \c{fill} covers all of the element.
++
++                        Unlike on the web, this follows the corners of the element, and it is drawn on
++                        top of the background, the inset shadows and the border instead of replacing
++                        the latter.
++
++            imageWidth:
++                type: qreal
++
++                doc: How wide the images of the border are. The default is the width of the border.
++
++                css:
++                    name: border-image-width
++                    syntax: "<length [0,∞]>"
++
++            imageOpacity:
++                type: qreal
++
++                doc: How much of the images of the border is visible. If it is not set, that is all of it.
++
++                css:
++                    name: border-image-opacity
++                    syntax: "<percentage [0,100]>"
++                    doc: |
++                        How much of the images of the border is visible, for example only something
++                        while the element is hovered.
++
++                        Only the innermost of several elements that the pointer is on is lit: if the
++                        pointer is on another element inside of this one, and that has a visible
++                        gradient \c{at pointer}, then those of this one are only as visible as
++                        \c{border-image-proximity} says.
++
++            imageProximity:
++                type: Union::ImageProximityList
++
++                doc: How close the pointer needs to be for the images of the border to become more visible.
++
++                css:
++                    name: border-image-proximity
++                    syntax: "none | (<length [0,∞]> <percentage [0,100]>)#"
++                    doc: |
++                        How visible the images of the border are if the pointer is close, starting
++                        with the first image. If the pointer is on the element or right next to it,
++                        that is the percentage, unless they already are more visible than that. It is
++                        less with the distance to the element, and from the length on the pointer
++                        does nothing.
++
+         extra_system_includes:
+             "property.h.j2":
+             -   QMarginsF
+@@ -618,6 +666,8 @@ children:
+                 public: |4
+                         /*! Returns the size of all borders */
+                         QMarginsF sizes() const;
++                        /*! Returns the size of the area that is covered by the images. */
++                        QMarginsF imageSizes() const;
+ 
+             "property.cpp.j2":
+                 global: |4
+@@ -641,6 +691,11 @@ children:
+                         return result;
+                     }
+ 
++                    QMarginsF {{ type }}::imageSizes() const
++                    {
++                        return d->imageWidth ? QMarginsF{*d->imageWidth, *d->imageWidth, *d->imageWidth, *d->imageWidth} : sizes();
++                    }
++
+     outline:
+         type: group
+ 
+

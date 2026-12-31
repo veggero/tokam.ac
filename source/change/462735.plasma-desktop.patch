@@ -1,0 +1,202 @@
+From 400cce4f9328897c56ac3d55bbd3fccd07f01b9d Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Sun, 22 Nov 2026 01:54:26 +0000
+Subject: [PATCH] applets/taskmanager: read Unity launcher entries from libtaskmanager
+
+The applet registered com.canonical.Unity itself and missed any badge
+sent before it loaded, such as by apps autostarted at login. Use the
+entries libtaskmanager keeps from plasmashell startup instead.
+
+BUG: 462735
+---
+diff --git a/applets/taskmanager/smartlauncherbackend.cpp b/applets/taskmanager/smartlauncherbackend.cpp
+index 803b447edef26e38eb0f3f92c7a22cdfd3876c13..7943371a328b314b392b9941f89bb41625ab5d57 100644
+--- a/applets/taskmanager/smartlauncherbackend.cpp
++++ b/applets/taskmanager/smartlauncherbackend.cpp
+@@ -6,9 +6,6 @@
+ 
+ #include "smartlauncherbackend.h"
+ 
+-#include <QDBusConnection>
+-#include <QDBusMessage>
+-#include <QDBusServiceWatcher>
+ #include <QDebug>
+ 
+ #include <KConfigGroup>
+@@ -20,20 +17,17 @@
+ 
+ #include "log_settings.h"
+ #include <settings.h>
++#include <unitylauncherentries.h>
+ 
+ using namespace SmartLauncher;
+ using namespace NotificationManager;
+ 
+ Backend::Backend(QObject *parent)
+     : QObject(parent)
+-    , m_watcher(new QDBusServiceWatcher(this))
++    , m_unityLauncherEntries(TaskManager::UnityLauncherEntries::instance())
+     , m_jobsModel(nullptr)
+     , m_settings(new Settings(this))
+ {
+-    m_watcher->setConnection(QDBusConnection::sessionBus());
+-    m_watcher->setWatchMode(QDBusServiceWatcher::WatchForUnregistration);
+-    connect(m_watcher, &QDBusServiceWatcher::serviceUnregistered, this, &Backend::onServiceUnregistered);
+-
+     setupUnity();
+ 
+     reload();
+@@ -67,28 +61,6 @@ bool Backend::doNotDisturbMode() const
+ 
+ void Backend::setupUnity()
+ {
+-    auto sessionBus = QDBusConnection::sessionBus();
+-
+-    if (!sessionBus.connect({},
+-                            {},
+-                            QStringLiteral("com.canonical.Unity.LauncherEntry"),
+-                            QStringLiteral("Update"),
+-                            this,
+-                            SLOT(update(QString, QMap<QString, QVariant>)))) {
+-        qCWarning(TASKMANAGER_DEBUG) << "failed to register Update signal";
+-        return;
+-    }
+-
+-    if (!sessionBus.registerObject(QStringLiteral("/Unity"), this)) {
+-        qCWarning(TASKMANAGER_DEBUG) << "Failed to register unity object";
+-        return;
+-    }
+-
+-    if (!sessionBus.registerService(QStringLiteral("com.canonical.Unity"))) {
+-        qCWarning(TASKMANAGER_DEBUG) << "Failed to register unity service";
+-        // In case an external process uses this (e.g. Latte Dock), let it just listen.
+-    }
+-
+     KConfigGroup grp(KSharedConfig::openConfig(QStringLiteral("taskmanagerrulesrc")), QStringLiteral("Unity Launcher Mapping"));
+ 
+     const QStringList keys = grp.keyList();
+@@ -100,6 +72,14 @@ void Backend::setupUnity()
+ 
+         m_unityMappingRules.insert(key, value);
+     }
++
++    connect(m_unityLauncherEntries.get(), &TaskManager::UnityLauncherEntries::updated, this, &Backend::update);
++    connect(m_unityLauncherEntries.get(), &TaskManager::UnityLauncherEntries::removed, this, &Backend::onLauncherRemoved);
++
++    const auto entries = m_unityLauncherEntries->entries();
++    for (auto it = entries.constBegin(); it != entries.constEnd(); ++it) {
++        update(it.key(), it.value());
++    }
+ }
+ 
+ bool Backend::hasLauncher(const QString &storageId) const
+@@ -143,10 +123,8 @@ QHash<QString, QString> Backend::unityMappingRules() const
+     return m_unityMappingRules;
+ }
+ 
+-void Backend::update(const QString &uri, const QMap<QString, QVariant> &properties)
++void Backend::update(const QString &uri, const QVariantMap &properties)
+ {
+-    Q_ASSERT(calledFromDBus());
+-
+     QString storageId;
+ 
+     auto foundStorageId = m_launcherUrlToStorageId.constFind(uri);
+@@ -168,9 +146,6 @@ void Backend::update(const QString &uri, const QMap<QString, QVariant> &properti
+ 
+         storageId = service->storageId();
+         m_launcherUrlToStorageId.insert(uri, storageId);
+-
+-        m_dbusServiceToLauncherUrl.insert(message().service(), uri);
+-        m_watcher->addWatchedService(message().service());
+     } else {
+         storageId = *foundStorageId;
+     }
+@@ -232,14 +207,9 @@ void Backend::update(const QString &uri, const QMap<QString, QVariant> &properti
+     updateLauncherProperty(storageId, properties, QStringLiteral("urgent"), &foundEntry->urgent, &Backend::urgent, &Backend::urgentChanged);
+ }
+ 
+-void Backend::onServiceUnregistered(const QString &service)
++void Backend::onLauncherRemoved(const QString &uri)
+ {
+-    const QString &launcherUrl = m_dbusServiceToLauncherUrl.take(service);
+-    if (launcherUrl.isEmpty()) {
+-        return;
+-    }
+-
+-    const QString &storageId = m_launcherUrlToStorageId.take(launcherUrl);
++    const QString &storageId = m_launcherUrlToStorageId.take(uri);
+     if (storageId.isEmpty()) {
+         return;
+     }
+diff --git a/applets/taskmanager/smartlauncherbackend.h b/applets/taskmanager/smartlauncherbackend.h
+index 5354efb85f1bbcf78838bc39336c9373df8c84fe..b940e7142465ab63f7309176750cd967a54f585e 100644
+--- a/applets/taskmanager/smartlauncherbackend.h
++++ b/applets/taskmanager/smartlauncherbackend.h
+@@ -6,14 +6,14 @@
+ 
+ #pragma once
+ 
+-#include <QDBusContext>
+ #include <QHash>
+ #include <QObject>
+ #include <QVariantMap>
+ 
++#include <memory>
++
+ #include <jobsmodel.h>
+ 
+-class QDBusServiceWatcher;
+ class QString;
+ 
+ namespace NotificationManager
+@@ -21,6 +21,11 @@ namespace NotificationManager
+ class Settings;
+ }
+ 
++namespace TaskManager
++{
++class UnityLauncherEntries;
++}
++
+ namespace SmartLauncher
+ {
+ struct Entry {
+@@ -31,7 +36,7 @@ struct Entry {
+     bool urgent = false;
+ };
+ 
+-class Backend : public QObject, protected QDBusContext
++class Backend : public QObject
+ {
+     Q_OBJECT
+ 
+@@ -59,15 +64,13 @@ Q_SIGNALS:
+     void reloadRequested(const QString &uri);
+     void launcherRemoved(const QString &uri);
+ 
+-private Q_SLOTS:
+-    void update(const QString &uri, const QMap<QString, QVariant> &properties);
+-
+ private:
+     void reload();
+     void setupUnity();
+     void setupApplicationJobs();
+ 
+-    void onServiceUnregistered(const QString &service);
++    void update(const QString &uri, const QVariantMap &properties);
++    void onLauncherRemoved(const QString &uri);
+ 
+     template<typename T>
+     void updateLauncherProperty(const QString &storageId, // our KService storage id
+@@ -97,8 +100,7 @@ private:
+     bool doNotDisturbMode() const;
+ 
+     // Unity Launchers
+-    QDBusServiceWatcher *m_watcher;
+-    QHash<QString, QString> m_dbusServiceToLauncherUrl;
++    std::shared_ptr<TaskManager::UnityLauncherEntries> m_unityLauncherEntries;
+     QHash<QString, QString> m_launcherUrlToStorageId;
+     // these rules can be configured in the taskmanagerrulesrc in the "Unity Launcher Mapping" section
+     // key is the actual desktop file name of the application (some-broken-app-beta.desktop)
+

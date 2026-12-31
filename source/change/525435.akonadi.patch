@@ -1,0 +1,69 @@
+From dac17611d665fca7f943f51f6f38d22c2751b90d Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Sat, 26 Dec 2026 12:21:26 +0000
+Subject: [PATCH] akonadi_control: don't block on agents while reading their account id
+
+akonadi_control read each new agent's account id with two blocking D-Bus
+calls, so an agent busy at startup froze it for up to 50 s, and with it
+plasmashell and the apps waiting on Akonadi. Ask for it asynchronously.
+
+BUG: 525435
+---
+diff --git a/src/akonadicontrol/agentinstance.cpp b/src/akonadicontrol/agentinstance.cpp
+index 67d54f8eed259a27870b0530cb1c34aab2cb9d1f..949fbd4ca507101231644603b2c3ce43bca659b8 100644
+--- a/src/akonadicontrol/agentinstance.cpp
++++ b/src/akonadicontrol/agentinstance.cpp
+@@ -59,16 +59,14 @@ bool AgentInstance::obtainAgentInterface()
+     connect(mAgentStatusInterface.get(), &OrgFreedesktopAkonadiAgentStatusInterface::error, this, &AgentInstance::error);
+     connect(mAgentStatusInterface.get(), &OrgFreedesktopAkonadiAgentStatusInterface::onlineChanged, this, &AgentInstance::onlineChanged);
+ 
+-    QDBusReply<QString> accountIdReply = mAccountInterface->accountId();
++    connect(mAccountInterface.get(), &OrgFreedesktopAkonadiAgentAccountInterface::accountIdChanged, this, &AgentInstance::accountIdChanged);
+ 
+-    if (accountIdReply.error().type() == QDBusError::UnknownObject) {
+-        // doesn't actually exist
+-        mAccountInterface.reset();
+-    } else {
+-        connect(mAccountInterface.get(), &OrgFreedesktopAkonadiAgentAccountInterface::accountIdChanged, this, &AgentInstance::accountIdChanged);
+-
+-        mAccountId = mAccountInterface->accountId();
+-    }
++    // async call so we are not blocked by misbehaving agents
++    mAccountInterface->callWithCallback(QStringLiteral("accountId"),
++                                        QList<QVariant>(),
++                                        this,
++                                        SLOT(accountIdChanged(QString)),
++                                        SLOT(accountIdErrorHandler(QDBusError)));
+ 
+     mDBusServiceRegistered = true;
+     refreshAgentStatus();
+@@ -233,6 +231,16 @@ void AgentInstance::errorHandler(const QDBusError &error)
+     // TODO try again after some time, esp. on timeout errors
+ }
+ 
++void AgentInstance::accountIdErrorHandler(const QDBusError &error)
++{
++    if (error.type() == QDBusError::UnknownObject) {
++        // doesn't actually exist
++        mAccountInterface.reset();
++    } else {
++        errorHandler(error);
++    }
++}
++
+ template<typename T>
+ std::unique_ptr<T> AgentInstance::findInterface(Akonadi::DBus::AgentType agentType, const char *path)
+ {
+diff --git a/src/akonadicontrol/agentinstance.h b/src/akonadicontrol/agentinstance.h
+index 25830ea690ba22d185b89ddbb90f75fb07d4e7dd..a89626291ac76670ba9aa106c917fcbf3cba3273 100644
+--- a/src/akonadicontrol/agentinstance.h
++++ b/src/akonadicontrol/agentinstance.h
+@@ -180,6 +180,7 @@ protected Q_SLOTS:
+     void refreshResourceStatus();
+ 
+     void errorHandler(const QDBusError &error);
++    void accountIdErrorHandler(const QDBusError &error);
+ 
+ private:
+     template<typename T>
+

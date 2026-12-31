@@ -1,0 +1,276 @@
+From 02440946719d94362a22aa556741ea02f57c1787 Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Tue, 24 Nov 2026 16:10:14 +0000
+Subject: [PATCH] greeter: expose how long a PAM faillock lockout lasts
+
+pam_faillock says only once how many minutes are left until the account
+unlocks, so the lock screen showed a static note that soon disappeared.
+The greeter now recognizes that message and exposes a live countdown.
+
+BUG: 509286
+---
+diff --git a/greeter/CMakeLists.txt b/greeter/CMakeLists.txt
+index c6f7baef229eba2d419106a47a624f0815fdc2ce..bf9ea080ae326602d52bb452191e6568c0b70bc9 100644
+--- a/greeter/CMakeLists.txt
++++ b/greeter/CMakeLists.txt
+@@ -61,6 +61,11 @@ target_link_libraries(kscreenlocker_authenticator
+     KF6::ConfigCore
+     KF6::I18n
+ )
++find_package(Intl)
++if(Intl_FOUND)
++    target_link_libraries(kscreenlocker_authenticator Intl::Intl)
++    target_compile_definitions(kscreenlocker_authenticator PRIVATE HAVE_LIBINTL=1)
++endif()
+ 
+ qt_add_resources(kscreenlocker_greet_SRCS fallbacktheme.qrc)
+ 
+diff --git a/greeter/pamauthenticator.cpp b/greeter/pamauthenticator.cpp
+index d621508ec3a27fff87a3f33fd4b8a09266534cef..502696518948470a71ec76d4b1f86ec185b7fbfb 100644
+--- a/greeter/pamauthenticator.cpp
++++ b/greeter/pamauthenticator.cpp
+@@ -12,10 +12,15 @@
+ #include <QDBusServer>
+ #include <QMetaMethod>
+ #include <QProcess>
++#include <QRegularExpression>
+ #include <QTimer>
+ 
+ #include <KLibexec>
+ 
++#if HAVE_LIBINTL
++#include <libintl.h>
++#endif
++
+ #include "kscreenlocker_greet_logging.h"
+ #include "org.kde.plasma.screenlocker.worker.h"
+ #include "result.h"
+@@ -24,6 +29,27 @@
+ using namespace std::chrono_literals;
+ using namespace Qt::StringLiterals;
+ 
++// pam_faillock says how long the account stays locked with a message like "(10 minutes left to unlock)". Match it against
++// Linux-PAM's own translations so that it is found in any language.
++static int faillockMinutesLeft(const QString &msg)
++{
++#if HAVE_LIBINTL
++    static const QRegularExpression number(u"[0-9]+"_s);
++    for (const auto &match : number.globalMatch(msg)) {
++        const int minutes = match.captured().toInt();
++        const char *plural = dngettext("Linux-PAM", "(%d minute left to unlock)", "(%d minutes left to unlock)", minutes);
++        // older Linux-PAM versions have no plural form for it
++        const char *old = dgettext("Linux-PAM", "(%d minutes left to unlock)");
++        if (msg == QString::asprintf(plural, minutes) || msg == QString::asprintf(old, minutes)) {
++            return minutes;
++        }
++    }
++#else
++    Q_UNUSED(msg)
++#endif
++    return 0;
++}
++
+ PamAuthenticator::PamAuthenticator(const QString &service, const QString &user, NoninteractiveAuthenticatorTypes types, QObject *parent)
+     : QObject(parent)
+     , m_signalsToMembers({
+@@ -103,6 +129,7 @@ void PamAuthenticator::tryUnlock()
+     }
+ 
+     setBusy(true);
++    m_lockoutMessageSeen = false;
+     auto watcher = new QDBusPendingCallWatcher(m_dbusWorker->Authenticate(), this);
+     m_authenticateWatcher = watcher;
+     connect(watcher, &QDBusPendingCallWatcher::finished, this, [this, watcher]() {
+@@ -274,14 +301,64 @@ void PamAuthenticator::StartFailedDelay(uint useconds)
+     Q_EMIT loginFailedDelayStarted(useconds);
+ }
+ 
++int PamAuthenticator::lockoutMinutesLeft() const
++{
++    return m_lockoutMinutesLeft;
++}
++
++bool PamAuthenticator::handleLockoutMessage(const QString &msg)
++{
++    const int minutes = faillockMinutesLeft(msg);
++    if (minutes <= 0) {
++        return false;
++    }
++
++    m_lockoutMessageSeen = true;
++    // The message is rounded up to whole minutes, so every new one can only narrow down when the lockout ends
++    const QDateTime until = QDateTime::currentDateTimeUtc().addSecs(minutes * 60);
++    if (!m_lockedOutUntil.isValid() || until < m_lockedOutUntil) {
++        m_lockedOutUntil = until;
++    }
++    if (!m_lockoutTimer) {
++        m_lockoutTimer = new QTimer(this);
++        m_lockoutTimer->setInterval(1s);
++        connect(m_lockoutTimer, &QTimer::timeout, this, &PamAuthenticator::updateLockout);
++    }
++    m_lockoutTimer->start();
++    updateLockout();
++    return true;
++}
++
++void PamAuthenticator::updateLockout()
++{
++    const qint64 msecsLeft = m_lockedOutUntil.isValid() ? QDateTime::currentDateTimeUtc().msecsTo(m_lockedOutUntil) : 0;
++    const int minutes = msecsLeft > 0 ? int((msecsLeft + 59999) / 60000) : 0;
++    if (minutes == 0) {
++        m_lockedOutUntil = {};
++        if (m_lockoutTimer) {
++            m_lockoutTimer->stop();
++        }
++    }
++    if (m_lockoutMinutesLeft != minutes) {
++        m_lockoutMinutesLeft = minutes;
++        Q_EMIT lockoutMinutesLeftChanged();
++    }
++}
++
+ void PamAuthenticator::InfoMessage(const QString &msg)
+ {
++    if (handleLockoutMessage(msg)) {
++        return;
++    }
+     m_infoMessage = msg;
+     Q_EMIT infoMessage(msg);
+ }
+ 
+ void PamAuthenticator::ErrorMessage(const QString &msg)
+ {
++    if (handleLockoutMessage(msg)) {
++        return;
++    }
+     m_errorMessage = msg;
+     Q_EMIT errorMessage(msg);
+ }
+@@ -290,6 +367,12 @@ QString PamAuthenticator::promptInternal(const QString &msg, bool isSecret)
+ {
+     setBusy(false);
+ 
++    // PAM checks the lockout before asking for anything, so a prompt without a lockout message means it is over
++    if (!m_lockoutMessageSeen && m_lockedOutUntil.isValid()) {
++        m_lockedOutUntil = {};
++        updateLockout();
++    }
++
+     if (isSecret) {
+         m_promptForSecret = msg;
+         Q_EMIT promptForSecret(msg);
+diff --git a/greeter/pamauthenticator.h b/greeter/pamauthenticator.h
+index 6c422bb0187aad81a6d6bc17693a951bf37ddac2..a844437f9faf704d88ff129c00188692d7aaa424 100644
+--- a/greeter/pamauthenticator.h
++++ b/greeter/pamauthenticator.h
+@@ -19,6 +19,7 @@
+ class QDBusPendingCallWatcher;
+ class QDBusServer;
+ class QProcess;
++class QTimer;
+ class OrgKdePlasmaScreenlockerWorkerInterface;
+ 
+ class PamAuthenticator : public QObject, protected QDBusContext
+@@ -39,6 +40,8 @@ class PamAuthenticator : public QObject, protected QDBusContext
+     Q_PROPERTY(QString infoMessage READ getInfoMessage NOTIFY infoMessage)
+     Q_PROPERTY(QString errorMessage READ getErrorMessage NOTIFY errorMessage)
+ 
++    Q_PROPERTY(int lockoutMinutesLeft READ lockoutMinutesLeft NOTIFY lockoutMinutesLeftChanged)
++
+     Q_PROPERTY(bool unlocked READ isUnlocked NOTIFY succeeded)
+ 
+ public:
+@@ -94,6 +97,11 @@ public:
+ 
+     void setInPasswordDelay(bool timeout);
+ 
++    /*!
++        Minutes, rounded up, until PAM accepts attempts again after locking the account out (pam_faillock), or 0
++     */
++    int lockoutMinutesLeft() const;
++
+ Q_SIGNALS:
+     void readyChanged();
+     void busyChanged();
+@@ -106,6 +114,7 @@ Q_SIGNALS:
+     void availableChanged();
+     void loginFailedDelayStarted(const uint uSecDelay);
+     void inPasswordDelayChanged();
++    void lockoutMinutesLeftChanged();
+ 
+ public Q_SLOTS:
+     void tryUnlock();
+@@ -125,6 +134,8 @@ private:
+     void quitWorkerProcess();
+     void startWorker();
+     void connectWorker(const QDBusConnection &connection);
++    [[nodiscard]] bool handleLockoutMessage(const QString &msg);
++    void updateLockout();
+ 
+     const std::vector<std::pair<QMetaMethod, const QString &>> m_signalsToMembers;
+     // NOTE Don't forget to reset in cancel as necessary
+@@ -140,6 +151,10 @@ private:
+     bool m_inPasswordDelay = false;
+     uint m_failedCount = 0;
+     QDateTime m_lastFailed = QDateTime::currentDateTimeUtc();
++    QDateTime m_lockedOutUntil;
++    QTimer *m_lockoutTimer = nullptr;
++    int m_lockoutMinutesLeft = 0;
++    bool m_lockoutMessageSeen = false;
+     NoninteractiveAuthenticatorTypes m_authenticatorType;
+     QDBusMessage m_pendingPrompt;
+     std::optional<QByteArray> m_pendingResponse;
+diff --git a/greeter/pamauthenticators.cpp b/greeter/pamauthenticators.cpp
+index 400c3e983e7d0e496ec9c1c795a23c9eac08c3e8..f72da3af0765ef5d07a6a99e6e6ce00ec2c18e43 100644
+--- a/greeter/pamauthenticators.cpp
++++ b/greeter/pamauthenticators.cpp
+@@ -290,6 +290,7 @@ void PamAuthenticators::onAuthenticatorChanged()
+         qCDebug(KSCREENLOCKER_GREET) << "PamAuthenticators: Error message from interactive authenticator" << qUtf8Printable(authenticator->service());
+         Q_EMIT errorMessageChanged();
+     });
++    connect(authenticator, &PamAuthenticator::lockoutMinutesLeftChanged, this, &PamAuthenticators::lockoutMinutesLeftChanged);
+ 
+     d->graceLocked = false;
+     // graceLock has no signal
+@@ -303,6 +304,7 @@ void PamAuthenticators::onAuthenticatorChanged()
+     Q_EMIT promptForSecretChanged();
+     Q_EMIT infoMessageChanged();
+     Q_EMIT errorMessageChanged();
++    Q_EMIT lockoutMinutesLeftChanged();
+     Q_EMIT busyChanged();
+ 
+     startAuthenticating();
+@@ -340,6 +342,11 @@ QString PamAuthenticators::errorMessage() const
+     return d->m_activeAuthenticator ? d->m_activeAuthenticator->getErrorMessage() : QString();
+ }
+ 
++int PamAuthenticators::lockoutMinutesLeft() const
++{
++    return d->m_activeAuthenticator ? d->m_activeAuthenticator->lockoutMinutesLeft() : 0;
++}
++
+ void PamAuthenticators::respond(const QByteArray &response)
+ {
+     qCDebug(KSCREENLOCKER_GREET) << "PamAuthenticators: responding to interactive authenticator";
+diff --git a/greeter/pamauthenticators.h b/greeter/pamauthenticators.h
+index 67a5c1410da36e143384cfbabbb17a7080b9a5be..b90238c076b9fee70ddd69df1cb7e537f5eb8a7c 100644
+--- a/greeter/pamauthenticators.h
++++ b/greeter/pamauthenticators.h
+@@ -28,6 +28,7 @@ class PamAuthenticators : public QObject
+ 
+     Q_PROPERTY(QString infoMessage READ infoMessage NOTIFY infoMessageChanged)
+     Q_PROPERTY(QString errorMessage READ errorMessage NOTIFY errorMessageChanged)
++    Q_PROPERTY(int lockoutMinutesLeft READ lockoutMinutesLeft NOTIFY lockoutMinutesLeftChanged)
+ 
+     // this property true if any of the authenticators' unlocked properties are true
+     Q_PROPERTY(bool unlocked READ isUnlocked NOTIFY succeeded)
+@@ -86,6 +87,8 @@ public:
+     Q_SIGNAL void infoMessageChanged();
+     QString errorMessage() const;
+     Q_SIGNAL void errorMessageChanged();
++    int lockoutMinutesLeft() const;
++    Q_SIGNAL void lockoutMinutesLeftChanged();
+ 
+     // these delegate to interactive authenticator
+     Q_INVOKABLE void respond(const QByteArray &response);
+

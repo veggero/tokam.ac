@@ -1,0 +1,307 @@
+From 4379ab33396dcb176f80afcb9485ca38cfbc5898 Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Sat, 21 Nov 2026 14:18:13 +0000
+Subject: [PATCH] applets/appmenu: move menus that don't fit into an overflow menu
+
+The Global Menu needed the width of all its menus, pushing the tray and
+clock off the panel. It now needs one button and lists the menus that
+don't fit in a menu; spacers no longer claim the panel's margins too.
+
+BUG: 396404
+---
+diff --git a/applets/appmenu/appmenuapplet.cpp b/applets/appmenu/appmenuapplet.cpp
+index 79c29a7e329b644b9aebcf7caaf8a101e94a687f..889ad01050822da04632984b862b68e9ca770c1b 100644
+--- a/applets/appmenu/appmenuapplet.cpp
++++ b/applets/appmenu/appmenuapplet.cpp
+@@ -61,7 +61,10 @@ AppMenuApplet::AppMenuApplet(QObject *parent, const KPluginMetaData &data, const
+     });
+ }
+ 
+-AppMenuApplet::~AppMenuApplet() = default;
++AppMenuApplet::~AppMenuApplet()
++{
++    delete m_overflowMenu;
++}
+ 
+ void AppMenuApplet::init()
+ {
+@@ -119,7 +122,20 @@ void AppMenuApplet::setButtonGrid(QQuickItem *buttonGrid)
+     }
+ }
+ 
+-QMenu *AppMenuApplet::createMenu(int idx) const
++int AppMenuApplet::overflowIndex() const
++{
++    return m_overflowIndex;
++}
++
++void AppMenuApplet::setOverflowIndex(int overflowIndex)
++{
++    if (m_overflowIndex != overflowIndex) {
++        m_overflowIndex = overflowIndex;
++        Q_EMIT overflowIndexChanged();
++    }
++}
++
++QMenu *AppMenuApplet::createMenu(int idx)
+ {
+     QMenu *menu = nullptr;
+ 
+@@ -127,6 +143,23 @@ QMenu *AppMenuApplet::createMenu(int idx) const
+         if (auto *menuAction = m_model->data(QModelIndex(), AppMenuModel::ActionRole).value<QAction *>()) {
+             menu = menuAction->menu();
+         }
++    } else if (view() == FullView && idx == m_model->rowCount() && m_overflowIndex >= 0 && m_overflowIndex < idx) {
++        // The overflow button lists the menus that don't fit as submenus
++        if (!m_overflowMenu) {
++            m_overflowMenu = new QMenu;
++        }
++        QMenu *oldMenu = m_sourceMenu == m_overflowMenu ? m_currentMenu.data() : m_overflowMenu.data();
++        if (oldMenu) {
++            for (QAction *action : oldMenu->actions()) {
++                oldMenu->removeAction(action);
++            }
++        }
++        for (int i = m_overflowIndex; i < idx; ++i) {
++            if (auto *action = m_model->data(m_model->index(i, 0), AppMenuModel::ActionRole).value<QAction *>()) {
++                m_overflowMenu->addAction(action);
++            }
++        }
++        menu = m_overflowMenu;
+     } else if (view() == FullView) {
+         const QModelIndex index = m_model->index(idx, 0);
+         if (auto *action = m_model->data(index, AppMenuModel::ActionRole).value<QAction *>()) {
+@@ -191,7 +224,8 @@ void AppMenuApplet::trigger(QQuickItem *ctx, int idx)
+ 
+         if (view() == FullView) {
+             if (!m_currentMenu) {
+-                m_currentMenu = new QMenu(qobject_cast<QWidget *>(actionMenu->parent()));
++                // The overflow menu has no parent, so it owns the menu it is shown in
++                m_currentMenu = new QMenu(actionMenu == m_overflowMenu ? m_overflowMenu.data() : qobject_cast<QWidget *>(actionMenu->parent()));
+                 connect(m_currentMenu, &QMenu::aboutToHide, this, &AppMenuApplet::onMenuAboutToHide, Qt::UniqueConnection);
+             } else if (m_sourceMenu != actionMenu) {
+                 auto menuAction = m_currentMenu->menuAction();
+@@ -223,24 +257,28 @@ void AppMenuApplet::trigger(QQuickItem *ctx, int idx)
+         const Qt::Edges edges = edgeFromLocation(location());
+         m_currentMenu->setProperty("_breeze_menu_seamless_edges", QVariant::fromValue(edges));
+ 
++        // Menus taller than the room next to the panel scroll instead of covering it or leaving the screen
++        QRect area = geo;
+         if (location() == Plasma::Types::TopEdge) {
+             pos.setY(pos.y() + ctx->height());
++            area.setTop(pos.y());
++        } else if (location() == Plasma::Types::BottomEdge) {
++            area.setBottom(pos.y() - 1);
+         }
++        area &= geo;
++        m_currentMenu->setMaximumHeight(area.height());
++        const QSize size = m_currentMenu->sizeHint().boundedTo(area.size());
+ 
+-        m_currentMenu->adjustSize();
+-
+-        pos = QPoint(qBound(geo.x(), pos.x(), geo.x() + geo.width() - m_currentMenu->width()),
+-                     qBound(geo.y(), pos.y(), geo.y() + geo.height() - m_currentMenu->height()));
++        pos = QPoint(qBound(geo.x(), pos.x(), geo.x() + geo.width() - size.width()), qBound(geo.y(), pos.y(), geo.y() + geo.height() - size.height()));
+ 
+         if (view() == FullView) {
+-            if (m_currentMenu->isVisible()) {
+-                m_currentMenu->move(pos);
+-            } else {
++            if (!m_currentMenu->isVisible()) {
+                 m_currentMenu->installEventFilter(this);
+                 m_currentMenu->winId(); // create window handle
+                 m_currentMenu->windowHandle()->setTransientParent(ctx->window());
+-                m_currentMenu->popup(pos);
+             }
++            // Also when switching menus, so that the size and the scroll arrows fit the new menu
++            m_currentMenu->popup(pos);
+         } else if (view() == CompactView) {
+             if (m_currentMenu->isEmpty()) {
+                 // don't try to popup an empty menu in case the app gives us one
+diff --git a/applets/appmenu/appmenuapplet.h b/applets/appmenu/appmenuapplet.h
+index 7260514b34cb58476ca24675e4d45fc2dacbbd6b..d8cba31957eedd9fafdc4c7863b6eb29e30888c5 100644
+--- a/applets/appmenu/appmenuapplet.h
++++ b/applets/appmenu/appmenuapplet.h
+@@ -27,6 +27,8 @@ class AppMenuApplet : public Plasma::Applet
+ 
+     Q_PROPERTY(QQuickItem *buttonGrid READ buttonGrid WRITE setButtonGrid NOTIFY buttonGridChanged)
+ 
++    Q_PROPERTY(int overflowIndex READ overflowIndex WRITE setOverflowIndex NOTIFY overflowIndexChanged)
++
+ public:
+     enum ViewType {
+         FullView,
+@@ -43,6 +45,9 @@ public:
+     QQuickItem *buttonGrid() const;
+     void setButtonGrid(QQuickItem *buttonGrid);
+ 
++    int overflowIndex() const;
++    void setOverflowIndex(int overflowIndex);
++
+     QAbstractItemModel *model() const;
+     void setModel(QAbstractItemModel *model);
+ 
+@@ -54,6 +59,7 @@ Q_SIGNALS:
+     void viewChanged();
+     void currentIndexChanged();
+     void buttonGridChanged();
++    void overflowIndexChanged();
+     void requestActivateIndex(int index);
+ 
+ public Q_SLOTS:
+@@ -63,14 +69,16 @@ protected:
+     bool eventFilter(QObject *watched, QEvent *event) override;
+ 
+ private:
+-    QMenu *createMenu(int idx) const;
++    QMenu *createMenu(int idx);
+     void setCurrentIndex(int currentIndex);
+     void onMenuAboutToHide();
+ 
+     int m_currentIndex = -1;
+     int m_viewType = FullView;
++    int m_overflowIndex = -1;
+     QPointer<QMenu> m_currentMenu;
+     QPointer<QMenu> m_sourceMenu;
++    QPointer<QMenu> m_overflowMenu;
+     QPointer<QQuickItem> m_buttonGrid;
+     QPointer<QAbstractItemModel> m_model;
+     static int s_refs;
+diff --git a/applets/appmenu/qml/main.qml b/applets/appmenu/qml/main.qml
+index cfe3e99668eabdd287439753214e305dc41e0214..65ce92980813ecd25083bc4beb72fd5c9bd339f0 100644
+--- a/applets/appmenu/qml/main.qml
++++ b/applets/appmenu/qml/main.qml
+@@ -45,8 +45,39 @@ PlasmoidItem {
+             }
+         }
+ 
++        // Menus from this index on don't fit and go into the overflow button
++        readonly property int overflowIndex: {
++            if (root.vertical || menusWidth <= width) {
++                return buttonRepeater.count;
++            }
++            let usedWidth = overflowButton.implicitWidth;
++            for (let i = 0; i < buttonRepeater.count; ++i) {
++                const button = buttonRepeater.itemAt(i) as MenuDelegate;
++                if (button?.shown) {
++                    usedWidth += button.implicitWidth;
++                    if (usedWidth > width) {
++                        return i;
++                    }
++                }
++            }
++            return buttonRepeater.count;
++        }
++
++        readonly property real menusWidth: {
++            let menusWidth = 0;
++            for (let i = 0; i < buttonRepeater.count; ++i) {
++                const button = buttonRepeater.itemAt(i) as MenuDelegate;
++                if (button?.shown) {
++                    menusWidth += button.implicitWidth;
++                }
++            }
++            // The panel layout snaps sizes to whole pixels
++            return Math.ceil(menusWidth);
++        }
++
+         LayoutMirroring.enabled: Application.layoutDirection === Qt.RightToLeft
+-        Layout.minimumWidth: implicitWidth
++        Layout.minimumWidth: root.vertical || buttonRepeater.count === 0 ? implicitWidth : overflowButton.implicitWidth
++        Layout.preferredWidth: root.vertical || buttonRepeater.count === 0 ? -1 : menusWidth
+         Layout.minimumHeight: implicitHeight
+ 
+         flow: root.vertical ? GridLayout.TopToBottom : GridLayout.LeftToRight
+@@ -60,9 +91,24 @@ PlasmoidItem {
+             restoreMode: Binding.RestoreNone
+         }
+ 
++        Binding {
++            target: Plasmoid
++            property: "overflowIndex"
++            value: buttonGrid.overflowIndex
++            restoreMode: Binding.RestoreNone
++        }
++
+         Connections {
+             target: Plasmoid
+             function onRequestActivateIndex(index: int) {
++                if (index >= buttonGrid.overflowIndex && index <= buttonRepeater.count) {
++                    if (Plasmoid.currentIndex === buttonRepeater.count && index < buttonRepeater.count) {
++                        index = buttonGrid.overflowIndex - 1;
++                    } else {
++                        overflowButton.activated();
++                        return;
++                    }
++                }
+                 const button = buttonRepeater.itemAt(index) as MenuDelegate;
+                 if (button) {
+                     button.activated();
+@@ -77,6 +123,10 @@ PlasmoidItem {
+                     Plasmoid.trigger(compactButton, 0);
+                     return;
+                 }
++                if (buttonGrid.overflowIndex === 0) {
++                    overflowButton.activated();
++                    return;
++                }
+                 const button = buttonRepeater.itemAt(0) as MenuDelegate;
+                 if (button) {
+                     button.activated();
+@@ -128,6 +178,7 @@ PlasmoidItem {
+                 required property string activeMenu
+                 required property PlasmaCore.Action activeActions
+                 readonly property int buttonIndex: index
++                readonly property bool shown: text !== "" && (activeActions?.visible ?? false)
+ 
+                 Layout.fillWidth: root.vertical
+                 Layout.fillHeight: !root.vertical
+@@ -135,7 +186,7 @@ PlasmoidItem {
+                 Kirigami.MnemonicData.active: altState.pressed
+ 
+                 down: Plasmoid.currentIndex === index
+-                visible: text !== "" && (activeActions?.visible ?? false)
++                visible: shown && index < buttonGrid.overflowIndex
+ 
+                 menuIsOpen: Plasmoid.currentIndex !== -1
+                 onActivated: Plasmoid.trigger(this, index)
+@@ -147,6 +198,24 @@ PlasmoidItem {
+                 }
+             }
+         }
++        MenuDelegate {
++            id: overflowButton
++            readonly property int buttonIndex: buttonRepeater.count
++
++            Layout.fillHeight: true
++            visible: buttonGrid.overflowIndex < buttonRepeater.count
++            Accessible.name: i18nc("@action:button", "More Menus")
++            down: Plasmoid.currentIndex === buttonIndex
++            menuIsOpen: Plasmoid.currentIndex !== -1
++            onActivated: Plasmoid.trigger(this, buttonIndex)
++
++            contentItem: Kirigami.Icon {
++                implicitWidth: Kirigami.Units.iconSizes.small
++                implicitHeight: Kirigami.Units.iconSizes.small
++                source: "overflow-menu"
++                color: overflowButton.menuState === MenuDelegate.State.Rest ? Kirigami.Theme.textColor : Kirigami.Theme.highlightedTextColor
++            }
++        }
+         Item {
+             visible: !Plasmoid.configuration.compactView
+             Layout.preferredWidth: 0
+diff --git a/applets/panelspacer/main.qml b/applets/panelspacer/main.qml
+index 43f0d2c87a0bb63512e418292db68b6f1fb09855..0ae68677e8c3c356b327584ba3509920283f3fc9 100644
+--- a/applets/panelspacer/main.qml
++++ b/applets/panelspacer/main.qml
+@@ -69,8 +69,7 @@ PlasmoidItem {
+             }
+         }
+         sizeHints[0] *= 2; sizeHints[sizeHints.length - 1] *= 2
+-        let containment = Plasmoid.containmentItem
+-        let opt = (root.horizontal ? containment.width : containment.height) / expandingSpacers - sizeHints[thisSpacerIndex] / 2 - sizeHints[thisSpacerIndex + 1] / 2
++        let opt = (root.horizontal ? panelLayout.width : panelLayout.height) / expandingSpacers - sizeHints[thisSpacerIndex] / 2 - sizeHints[thisSpacerIndex + 1] / 2
+         return Math.max(opt, 0)
+     }
+ 
+

@@ -1,0 +1,170 @@
+From 2bfdddbe59567e8109d6d4a0402d97a8c4369b4e Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Tue, 24 Nov 2026 21:04:48 +0000
+Subject: [PATCH] applets/notifications: show critical notifications on all screens
+
+Popups only appeared on the screen of the notification applet, so with
+a projector or a second monitor a low battery warning was easy to miss.
+Critical popups now get a copy on each other screen sharing their data.
+
+BUG: 471114
+---
+diff --git a/applets/notifications/global/Globals.qml b/applets/notifications/global/Globals.qml
+index 4e9025f705cd7651308497636929c933c7fb04c2..83392e3aa6e537d423dfa9510c15678dfa23fa37 100644
+--- a/applets/notifications/global/Globals.qml
++++ b/applets/notifications/global/Globals.qml
+@@ -160,6 +160,18 @@ QtObject {
+     }
+     onScreenRectChanged: repositionTimer.start()
+ 
++    // Available geometry of every screen other than the one the popups are placed on,
++    // critical notifications are shown there too so they aren't missed
++    readonly property var otherScreenRects: {
++        if (!plasmoid || screenRect.width <= 0 || screenRect.height <= 0) {
++            return [];
++        }
++        const centerX = screenRect.x + screenRect.width / 2;
++        const centerY = screenRect.y + screenRect.height / 2;
++        return plasmoid.availableScreenRects.filter(rect => rect.width > 0 && rect.height > 0
++            && !(centerX >= rect.x && centerX < rect.x + rect.width && centerY >= rect.y && centerY < rect.y + rect.height));
++    }
++
+     readonly property Item visualParent: {
+         if (!plasmoidItem) {
+             return null;
+@@ -454,6 +466,22 @@ QtObject {
+             }
+         }
+ 
++        const popups = [];
++        for (let i = 0; i < popupInstantiator.count; ++i) {
++            const popup = popupInstantiator.objectAt(i);
++            if (popup) {
++                popups.push(popup);
++            }
++        }
++        stackPopups(screenRect, popups, effectivePopupLocation);
++
++        // Critical notifications have a copy on every other screen, stack those the same way
++        for (let s = 0; s < otherScreenRects.length; ++s) {
++            stackPopups(otherScreenRects[s], popups.map(popup => popup.mirrors.objectAt(s)).filter(mirror => mirror), effectivePopupLocation);
++        }
++    }
++
++    function stackPopups(screenRect, popups, effectivePopupLocation) {
+         let y = screenRect.y;
+         if (effectivePopupLocation & Qt.AlignBottom) {
+             y += screenRect.height - popupEdgeDistance;
+@@ -461,12 +489,8 @@ QtObject {
+             y += popupEdgeDistance;
+         }
+ 
+-        for (var i = 0; i < popupInstantiator.count; ++i) {
+-            let popup = popupInstantiator.objectAt(i);
+-            if (!popup) {
+-                continue;
+-            }
+-
++        for (var i = 0; i < popups.length; ++i) {
++            let popup = popups[i];
+ 
+             const leftMostX = screenRect.x + popupEdgeDistance;
+             const rightMostX = screenRect.x + screenRect.width - popupEdgeDistance - popup.width;
+@@ -800,6 +824,23 @@ QtObject {
+             // popup width is fixed
+             onHeightChanged: globals.positionPopups()
+ 
++            readonly property Instantiator mirrors: Instantiator {
++                model: popup.urgency === NotificationManager.Notifications.CriticalUrgency ? globals.otherScreenRects : []
++                delegate: NotificationPopup {
++                    popupWidth: popup.popupWidth
++                    showPopupTimeout: popup.showPopupTimeout
++                    shadowExtent: popup.shadowExtent
++                    isCritical: true
++
++                    modelInterface: popup.modelInterface
++
++                    onHoverEntered: popup.hoverEntered()
++                    onHeightChanged: globals.positionPopups()
++                }
++                onObjectAdded: globals.positionPopups()
++                onObjectRemoved: globals.repositionTimer.start()
++            }
++
+             Component.onCompleted: {
+                 if (globals.inhibited) {
+                     model.wasAddedDuringInhibition = false; // Don't count already shown notifications
+diff --git a/applets/notifications/notificationapplet.cpp b/applets/notifications/notificationapplet.cpp
+index d3bba0196f2bb9c3153040c04f7ff50dcdeb6264..034a194a227fb4ca52c70fb9a5ea9d08b5ca91fb 100644
+--- a/applets/notifications/notificationapplet.cpp
++++ b/applets/notifications/notificationapplet.cpp
+@@ -16,6 +16,7 @@
+ #include <KService>
+ 
+ #include <Plasma/Containment>
++#include <Plasma/Corona>
+ #include <PlasmaQuick/AppletQuickItem>
+ #include <PlasmaQuick/Dialog>
+ #include <PlasmaQuick/PlasmaWindow>
+@@ -43,6 +44,12 @@ NotificationApplet::~NotificationApplet() = default;
+ 
+ void NotificationApplet::init()
+ {
++    if (auto *c = containment(); c && c->corona()) {
++        Plasma::Corona *corona = c->corona();
++        connect(corona, &Plasma::Corona::availableScreenRectChanged, this, &NotificationApplet::availableScreenRectsChanged);
++        connect(corona, &Plasma::Corona::screenAdded, this, &NotificationApplet::availableScreenRectsChanged);
++        connect(corona, &Plasma::Corona::screenRemoved, this, &NotificationApplet::availableScreenRectsChanged);
++    }
+ }
+ 
+ void NotificationApplet::configChanged()
+@@ -86,6 +93,21 @@ QQuickItem *NotificationApplet::systemTrayRepresentation() const
+     return PlasmaQuick::AppletQuickItem::itemForApplet(c);
+ }
+ 
++QList<QRect> NotificationApplet::availableScreenRects() const
++{
++    QList<QRect> rects;
++    auto *c = containment();
++    if (!c || !c->corona()) {
++        return rects;
++    }
++
++    const Plasma::Corona *corona = c->corona();
++    for (uint i = 0; i < corona->numScreens(); ++i) {
++        rects.append(corona->availableScreenRect(i));
++    }
++    return rects;
++}
++
+ void NotificationApplet::openUrl(const QUrl &url, const QString &mimeType) const
+ {
+     if (!url.isValid()) {
+diff --git a/applets/notifications/notificationapplet.h b/applets/notifications/notificationapplet.h
+index ed7ee6e233281c1d4d3ee2cb3813cf98ff266bc5..149e5a4b28602f9996c9e9890a2dd99ba4f8d65c 100644
+--- a/applets/notifications/notificationapplet.h
++++ b/applets/notifications/notificationapplet.h
+@@ -29,6 +29,7 @@ class NotificationApplet : public Plasma::Applet
+ 
+     Q_PROPERTY(QWindow *focussedPlasmaDialog READ focussedPlasmaDialog NOTIFY focussedPlasmaDialogChanged)
+     Q_PROPERTY(QQuickItem *systemTrayRepresentation READ systemTrayRepresentation CONSTANT)
++    Q_PROPERTY(QList<QRect> availableScreenRects READ availableScreenRects NOTIFY availableScreenRectsChanged)
+ 
+ public:
+     explicit NotificationApplet(QObject *parent, const KPluginMetaData &data, const QVariantList &args);
+@@ -39,6 +40,7 @@ public:
+ 
+     QWindow *focussedPlasmaDialog() const;
+     QQuickItem *systemTrayRepresentation() const;
++    QList<QRect> availableScreenRects() const;
+ 
+     /*!
+      * Open the given URL using KIO::OpenUrlJob
+@@ -60,4 +62,5 @@ public:
+ 
+ Q_SIGNALS:
+     void focussedPlasmaDialogChanged();
++    void availableScreenRectsChanged();
+ };
+

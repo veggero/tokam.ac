@@ -1,0 +1,537 @@
+From f65c7153b4baa833ea24918acc30b5b3b4a9e3b5 Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Fri, 25 Dec 2026 02:23:05 +0000
+Subject: [PATCH] wallpapers/potd: add an option to show only the cached image
+
+On the lock screen the wallpaper downloaded a new image itself when its
+cache was old. With CacheOnly it shows the cached image of any age and
+reloads it when the session saves a new one, which is now atomic.
+
+CCBUG: 530223
+---
+diff --git a/wallpapers/potd/package/contents/config/main.xml b/wallpapers/potd/package/contents/config/main.xml
+index f573a0dbc822be46012081963df17699b41fee04..2d0a5df0fdc1ffc6e43133f871b0cb92bacb66ee 100644
+--- a/wallpapers/potd/package/contents/config/main.xml
++++ b/wallpapers/potd/package/contents/config/main.xml
+@@ -34,6 +34,10 @@
+       <label>Show the title and author over the picture</label>
+       <default>false</default>
+     </entry>
++    <entry name="CacheOnly" type="Bool">
++      <label>Only show the cached wallpaper and never download a new one. The lock screen sets it.</label>
++      <default>false</default>
++    </entry>
+   </group>
+ 
+ </kcfg>
+diff --git a/wallpapers/potd/package/contents/ui/main.qml b/wallpapers/potd/package/contents/ui/main.qml
+index c68dbd9e67fd03a31b296542c9137d20a46176b3..060a5c2fa8d4a165b55ec420d7eee57eb845c471 100644
+--- a/wallpapers/potd/package/contents/ui/main.qml
++++ b/wallpapers/potd/package/contents/ui/main.qml
+@@ -118,6 +118,7 @@ WallpaperItem {
+                 return [];
+             }
+             updateOverMeteredConnection: root.configuration.UpdateOverMeteredConnection
++            cacheOnly: root.configuration.CacheOnly
+ 
+             onImageChanged: Qt.callLater(imageView.loadImage)
+             onLocalUrlChanged: Qt.callLater(imageView.loadImage)
+diff --git a/wallpapers/potd/plugins/cachedprovider.cpp b/wallpapers/potd/plugins/cachedprovider.cpp
+index 407b45f5a3eaed18f0e4ce35d481b1464ecb4ddb..92e1e377e12335ff5549287d7213079b33dc16c9 100644
+--- a/wallpapers/potd/plugins/cachedprovider.cpp
++++ b/wallpapers/potd/plugins/cachedprovider.cpp
+@@ -13,6 +13,7 @@
+ #include <QJsonDocument>
+ #include <QJsonObject>
+ #include <QRegularExpression>
++#include <QSaveFile>
+ #include <QStandardPaths>
+ #include <QThreadPool>
+ 
+@@ -64,7 +65,11 @@ SaveImageThread::SaveImageThread(const QString &identifier, const QVariantList &
+ void SaveImageThread::run()
+ {
+     const QString localPath = CachedProvider::identifierToPath(m_identifier, m_args);
+-    m_data.image.save(localPath, "JPEG");
++    // Saved atomically, as the lock screen may read the image at any time
++    QSaveFile imageFile(localPath);
++    if (!imageFile.open(QIODevice::WriteOnly) || !m_data.image.save(&imageFile, "JPEG") || !imageFile.commit()) {
++        qCWarning(WALLPAPERPOTD) << "Failed to save the wallpaper!";
++    }
+ 
+     QFile infoFile(localPath + QStringLiteral(".json"));
+     if (infoFile.open(QIODevice::WriteOnly)) {
+diff --git a/wallpapers/potd/plugins/potdbackend.cpp b/wallpapers/potd/plugins/potdbackend.cpp
+index 8ac01f99cb2a1e68dc676dfa3f826d57af7ab3be..4a5c4b31e2a577f066e6ae1cb8d26a783df6cf6f 100644
+--- a/wallpapers/potd/plugins/potdbackend.cpp
++++ b/wallpapers/potd/plugins/potdbackend.cpp
+@@ -319,6 +319,10 @@ void PotdBackend::registerClient()
+     Q_EMIT titleChanged();
+     Q_EMIT authorChanged();
+ 
++    if (m_cacheOnly) {
++        m_client->setCacheOnly();
++    }
++
+     // For updateSource()
+     setUpdateOverMeteredConnection(m_doesUpdateOverMeteredConnection);
+ }
+diff --git a/wallpapers/potd/plugins/potdbackend.h b/wallpapers/potd/plugins/potdbackend.h
+index 3b76ce32621d10142e5bb8f537d1380239aa1f20..ae9ff47dcdac57e0db72b7afa5a247b53b963f5b 100644
+--- a/wallpapers/potd/plugins/potdbackend.h
++++ b/wallpapers/potd/plugins/potdbackend.h
+@@ -74,6 +74,11 @@ class PotdBackend : public QObject, public QQmlParserStatus
+     Q_PROPERTY(
+         int updateOverMeteredConnection READ doesUpdateOverMeteredConnection WRITE setUpdateOverMeteredConnection NOTIFY updateOverMeteredConnectionChanged)
+ 
++    /**
++     * Only show the cached image, however old, and never download a new one
++     */
++    Q_PROPERTY(bool cacheOnly MEMBER m_cacheOnly NOTIFY cacheOnlyChanged)
++
+ public:
+     enum class FileOperationStatus {
+         None,
+@@ -130,6 +135,7 @@ Q_SIGNALS:
+ 
+     void saveStatusChanged();
+     void updateOverMeteredConnectionChanged();
++    void cacheOnlyChanged();
+ 
+ private:
+     void registerClient();
+@@ -147,6 +153,7 @@ private:
+     QString m_saveStatusMessage;
+ 
+     int m_doesUpdateOverMeteredConnection = 0;
++    bool m_cacheOnly = false;
+ 
+     PotdClient *m_client = nullptr;
+ };
+diff --git a/wallpapers/potd/plugins/potdengine.cpp b/wallpapers/potd/plugins/potdengine.cpp
+index 3230c9c6984cf03c4cb4084d2a177b8b9932005a..57d887d3641dc569a8f7bb3a5cd3d0e701004ea0 100644
+--- a/wallpapers/potd/plugins/potdengine.cpp
++++ b/wallpapers/potd/plugins/potdengine.cpp
+@@ -12,6 +12,7 @@
+ #include <QFileInfo>
+ #include <QThreadPool>
+ 
++#include <KDirWatch>
+ #include <KPluginFactory>
+ 
+ #include "cachedprovider.h"
+@@ -72,7 +73,7 @@ void PotdClient::updateSource(bool refresh)
+ 
+     // Check whether it is cached already...
+     // Use cache even if it's outdated when using metered connection
+-    const bool ignoreAge = m_doesUpdateOverMeteredConnection == 0 && isUsingMeteredConnection();
++    const bool ignoreAge = m_cacheOnly || (m_doesUpdateOverMeteredConnection == 0 && isUsingMeteredConnection());
+     if ((!refresh || ignoreAge /* Allow force refresh only when no cached image is available */) && CachedProvider::isCached(m_identifier, m_args, ignoreAge)) {
+         qCDebug(WALLPAPERPOTD) << "A local cache is available for" << m_identifier << "with arguments" << m_args;
+ 
+@@ -82,6 +83,12 @@ void PotdClient::updateSource(bool refresh)
+         return;
+     }
+ 
++    if (m_cacheOnly) {
++        setLoading(false);
++        Q_EMIT done(this, false);
++        return;
++    }
++
+     if (auto url = CachedProvider::identifierToPath(m_identifier, m_args); QFileInfo::exists(url)) {
+         setLocalUrl(url);
+     }
+@@ -107,6 +114,25 @@ void PotdClient::setUpdateOverMeteredConnection(int value)
+     updateSource();
+ }
+ 
++void PotdClient::setCacheOnly()
++{
++    if (m_cacheOnly) {
++        return;
++    }
++
++    m_cacheOnly = true;
++
++    // Show the image as soon as another process saves a new one
++    auto watcher = new KDirWatch(this);
++    connect(watcher, &KDirWatch::created, this, [this] {
++        updateSource();
++    });
++    connect(watcher, &KDirWatch::dirty, this, [this] {
++        updateSource();
++    });
++    watcher->addFile(CachedProvider::identifierToPath(m_identifier, m_args));
++}
++
+ void PotdClient::slotFinished(PotdProvider *provider, const QImage &image)
+ {
+     if (image.isNull() && qobject_cast<CachedProvider *>(provider) == nullptr) {
+diff --git a/wallpapers/potd/plugins/potdengine.h b/wallpapers/potd/plugins/potdengine.h
+index e7559c70cc01e0e04845157025104196a139f98e..777d0707941d37325615e2ca05b14d1ecdf51245 100644
+--- a/wallpapers/potd/plugins/potdengine.h
++++ b/wallpapers/potd/plugins/potdengine.h
+@@ -29,6 +29,7 @@ public:
+ 
+     void updateSource(bool refresh = false);
+     void setUpdateOverMeteredConnection(int value);
++    void setCacheOnly();
+ 
+     KPluginMetaData m_metadata;
+     bool m_loading = false;
+@@ -68,6 +69,7 @@ private:
+     QString m_identifier;
+     QVariantList m_args;
+     int m_doesUpdateOverMeteredConnection = 0;
++    bool m_cacheOnly = false;
+ 
+     friend class PotdEngine;
+ };
+
+From 65b355925e7aa6d3c8b136248cb0bc80c7135f82 Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Fri, 25 Dec 2026 06:57:55 +0000
+Subject: [PATCH] wallpapers/potd: keep the lock screen's image up to date from kded
+
+The lock screen only shows the cached image, so it never changed when
+Picture of the Day wasn't also the desktop wallpaper. A kded module now
+updates that cache in the session, with the same sizes as the wallpaper.
+
+BUG: 530223
+---
+diff --git a/wallpapers/potd/CMakeLists.txt b/wallpapers/potd/CMakeLists.txt
+index 9d903c6739b5df79d634ae4f01251ffa4c3ec3c5..a11cdfbf6623a8c7787ff2e7dfed990973cadceb 100644
+--- a/wallpapers/potd/CMakeLists.txt
++++ b/wallpapers/potd/CMakeLists.txt
+@@ -1,2 +1,3 @@
+ plasma_install_package(package org.kde.potd wallpapers wallpaper)
+ add_subdirectory(plugins)
++add_subdirectory(kded)
+diff --git a/wallpapers/potd/kded/CMakeLists.txt b/wallpapers/potd/kded/CMakeLists.txt
+new file mode 100644
+index 0000000000000000000000000000000000000000..c7f1704355a260752fc20ec57f6b267094ecd699
+--- /dev/null
++++ b/wallpapers/potd/kded/CMakeLists.txt
+@@ -0,0 +1,11 @@
++# SPDX-FileCopyrightText: 2026 Niccolò Venerandi <niccolo@venerandi.com>
++# SPDX-License-Identifier: BSD-2-Clause
++
++kcoreaddons_add_plugin(potdlockscreen SOURCES potdlockscreen.cpp INSTALL_NAMESPACE "kf6/kded")
++target_link_libraries(potdlockscreen
++    plasma_wallpaper_potdengine
++    KF6::ConfigCore
++    KF6::CoreAddons
++    KF6::DBusAddons
++    Qt::Gui
++)
+diff --git a/wallpapers/potd/kded/potdlockscreen.cpp b/wallpapers/potd/kded/potdlockscreen.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..adeb658b092eccd809078c4dde1212d4cbec9544
+--- /dev/null
++++ b/wallpapers/potd/kded/potdlockscreen.cpp
+@@ -0,0 +1,113 @@
++/*
++    SPDX-FileCopyrightText: 2026 Niccolò Venerandi <niccolo@venerandi.com>
++
++    SPDX-License-Identifier: GPL-2.0-or-later
++*/
++
++#include <memory>
++
++#include <QGuiApplication>
++#include <QScreen>
++#include <QStandardPaths>
++
++#include <KConfigGroup>
++#include <KDEDModule>
++#include <KDirWatch>
++#include <KPluginFactory>
++#include <KSharedConfig>
++
++#include "potdengine.h"
++
++using namespace Qt::StringLiterals;
++
++/**
++ * The lock screen only shows the cached image, so download it from the session
++ */
++class PotdLockScreen : public KDEDModule
++{
++    Q_OBJECT
++
++public:
++    PotdLockScreen(QObject *parent, const QVariantList &)
++        : KDEDModule(parent)
++        , m_config(KSharedConfig::openConfig(u"kscreenlockerrc"_s))
++    {
++        // WallpaperPlugin is not written with KConfig::Notify
++        auto watcher = new KDirWatch(this);
++        watcher->addFile(QStandardPaths::writableLocation(QStandardPaths::GenericConfigLocation) + u"/kscreenlockerrc"_s);
++        connect(watcher, &KDirWatch::created, this, &PotdLockScreen::reload);
++        connect(watcher, &KDirWatch::dirty, this, &PotdLockScreen::reload);
++        connect(watcher, &KDirWatch::deleted, this, &PotdLockScreen::reload);
++
++        // The arguments depend on the screen size
++        const auto screens = QGuiApplication::screens();
++        for (QScreen *screen : screens) {
++            connect(screen, &QScreen::geometryChanged, this, &PotdLockScreen::reload);
++        }
++        connect(qGuiApp, &QGuiApplication::screenAdded, this, [this](QScreen *screen) {
++            connect(screen, &QScreen::geometryChanged, this, &PotdLockScreen::reload);
++            reload();
++        });
++        connect(qGuiApp, &QGuiApplication::screenRemoved, this, &PotdLockScreen::reload);
++
++        reload();
++    }
++
++private:
++    void reload()
++    {
++        m_config->reparseConfiguration();
++        const KConfigGroup greeter = m_config->group(u"Greeter"_s);
++        const KConfigGroup general = greeter.group(u"Wallpaper"_s).group(u"org.kde.potd"_s).group(u"General"_s);
++
++        QString identifier;
++        QList<QVariantList> argsList;
++        if (greeter.readEntry("WallpaperPlugin") == QLatin1String("org.kde.potd")) {
++            identifier = general.readEntry("Provider", u"apod"_s);
++            // The same size as the lock screen wallpaper of each screen
++            const auto screens = QGuiApplication::screens();
++            for (const QScreen *screen : screens) {
++                const QVariantList args = PotdEngine::argumentsForSize(identifier, screen->size() * screen->devicePixelRatio());
++                if (!argsList.contains(args)) {
++                    argsList.append(args);
++                }
++            }
++        }
++        const int updateOverMeteredConnection = general.readEntry("UpdateOverMeteredConnection", 0);
++
++        if (identifier == m_identifier && argsList == m_argsList && updateOverMeteredConnection == m_updateOverMeteredConnection) {
++            return;
++        }
++
++        for (const QVariantList &args : std::as_const(m_argsList)) {
++            m_engine->unregisterClient(m_identifier, args);
++        }
++        m_identifier = identifier;
++        m_argsList = argsList;
++        m_updateOverMeteredConnection = updateOverMeteredConnection;
++
++        if (m_argsList.isEmpty()) {
++            m_engine.reset();
++            return;
++        }
++
++        if (!m_engine) {
++            m_engine = std::make_unique<PotdEngine>();
++        }
++        for (const QVariantList &args : std::as_const(m_argsList)) {
++            if (PotdClient *client = m_engine->registerClient(m_identifier, args)) {
++                client->setUpdateOverMeteredConnection(m_updateOverMeteredConnection);
++            }
++        }
++    }
++
++    KSharedConfig::Ptr m_config;
++    std::unique_ptr<PotdEngine> m_engine;
++    QString m_identifier;
++    QList<QVariantList> m_argsList;
++    int m_updateOverMeteredConnection = 0;
++};
++
++K_PLUGIN_CLASS_WITH_JSON(PotdLockScreen, "potdlockscreen.json")
++
++#include "potdlockscreen.moc"
+diff --git a/wallpapers/potd/kded/potdlockscreen.json b/wallpapers/potd/kded/potdlockscreen.json
+new file mode 100644
+index 0000000000000000000000000000000000000000..be6dee00ceabb7421c75dcaa5a268977fbe921d2
+--- /dev/null
++++ b/wallpapers/potd/kded/potdlockscreen.json
+@@ -0,0 +1,7 @@
++{
++    "KPlugin": {
++        "Description": "Keeps the Picture of the Day of the lock screen up to date",
++        "Name": "Picture of the Day for the Lock Screen"
++    },
++    "X-KDE-Kded-autoload": true
++}
+diff --git a/wallpapers/potd/kded/potdlockscreen.json.license b/wallpapers/potd/kded/potdlockscreen.json.license
+new file mode 100644
+index 0000000000000000000000000000000000000000..ef4ad5add1ef3d5c1edbbd515bf9fad14182e9e7
+--- /dev/null
++++ b/wallpapers/potd/kded/potdlockscreen.json.license
+@@ -0,0 +1,2 @@
++# SPDX-FileCopyrightText: 2026 Niccolò Venerandi <niccolo@venerandi.com>
++# SPDX-License-Identifier: CC0-1.0
+diff --git a/wallpapers/potd/package/contents/ui/config.qml b/wallpapers/potd/package/contents/ui/config.qml
+index 8a0ce1f839304cd22bc4e8ffe8c3180b7cfb0e6b..b9ab5c5cdb935988455e82ba0e53b58dfbfa60e5 100644
+--- a/wallpapers/potd/package/contents/ui/config.qml
++++ b/wallpapers/potd/package/contents/ui/config.qml
+@@ -35,22 +35,7 @@ Kirigami.Form {
+     PotdBackend {
+         id: backend
+         identifier: root.cfg_Provider
+-        arguments: {
+-            if (identifier === "bing") {
+-                // Bing supports 1366/1920/UHD resolutions and portrait orientation
+-                const w = root.screenSize.width * Screen.devicePixelRatio;
+-                const h = root.screenSize.height * Screen.devicePixelRatio;
+-
+-                if (h > w) {
+-                    // Portrait orientation
+-                    return [1080, 1920];
+-                } else {
+-                    // Always use UHD: the smaller images are heavily compressed
+-                    return [3840, 2160];
+-                }
+-            }
+-            return [];
+-        }
++        arguments: backend.argumentsForSize(identifier, Qt.size(root.screenSize.width * Screen.devicePixelRatio, root.screenSize.height * Screen.devicePixelRatio))
+         updateOverMeteredConnection: root.cfg_UpdateOverMeteredConnection
+     }
+ 
+diff --git a/wallpapers/potd/package/contents/ui/main.qml b/wallpapers/potd/package/contents/ui/main.qml
+index 060a5c2fa8d4a165b55ec420d7eee57eb845c471..bd368d80e87a812aa3b249a3f2c530a2404a62b9 100644
+--- a/wallpapers/potd/package/contents/ui/main.qml
++++ b/wallpapers/potd/package/contents/ui/main.qml
+@@ -101,22 +101,7 @@ WallpaperItem {
+         PotdBackend {
+             id: backend
+             identifier: root.configuration.Provider
+-            arguments: {
+-                if (identifier === "bing") {
+-                    // Bing supports 1366/1920/UHD resolutions and portrait orientation
+-                    const w = imageView.sourceSize.width;
+-                    const h = imageView.sourceSize.height;
+-
+-                    if (h > w) {
+-                        // Portrait orientation
+-                        return [1080, 1920];
+-                    } else {
+-                        // Always use UHD: the smaller images are heavily compressed
+-                        return [3840, 2160];
+-                    }
+-                }
+-                return [];
+-            }
++            arguments: backend.argumentsForSize(identifier, imageView.sourceSize)
+             updateOverMeteredConnection: root.configuration.UpdateOverMeteredConnection
+             cacheOnly: root.configuration.CacheOnly
+ 
+diff --git a/wallpapers/potd/plugins/CMakeLists.txt b/wallpapers/potd/plugins/CMakeLists.txt
+index c2d57fe38a0f3319e464de6bd6197128fff7bdab..9c1d6dd37a90a227ca4d6f046fc967211561cec7 100644
+--- a/wallpapers/potd/plugins/CMakeLists.txt
++++ b/wallpapers/potd/plugins/CMakeLists.txt
+@@ -19,13 +19,23 @@ ecm_add_qml_module(plasma_wallpaper_potdplugin
+     GENERATE_PLUGIN_SOURCE
+ )
+ 
+-target_sources(plasma_wallpaper_potdplugin PRIVATE
++# Shared with the lock screen kded module
++add_library(plasma_wallpaper_potdengine STATIC
+     cachedprovider.cpp
+-    potdbackend.cpp
+     potdengine.cpp
++)
++set_property(TARGET plasma_wallpaper_potdengine PROPERTY POSITION_INDEPENDENT_CODE ON)
++target_include_directories(plasma_wallpaper_potdengine PUBLIC "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}>")
++target_link_libraries(plasma_wallpaper_potdengine
++    PUBLIC plasmapotdprovidercore Qt::Network
++    PRIVATE Qt::DBus plasma_wallpaper_potdplugin_debug
++)
++
++target_sources(plasma_wallpaper_potdplugin PRIVATE
++    potdbackend.cpp
+     potdprovidermodel.cpp
+ )
+-target_link_libraries(plasma_wallpaper_potdplugin PRIVATE plasmapotdprovidercore
++target_link_libraries(plasma_wallpaper_potdplugin PRIVATE plasma_wallpaper_potdengine
+     KF6::I18n
+     KF6::KIOCore
+     Qt::DBus
+diff --git a/wallpapers/potd/plugins/potdbackend.cpp b/wallpapers/potd/plugins/potdbackend.cpp
+index 4a5c4b31e2a577f066e6ae1cb8d26a783df6cf6f..1a292bd0686918c25b307e24ff9a6e54a1c95441 100644
+--- a/wallpapers/potd/plugins/potdbackend.cpp
++++ b/wallpapers/potd/plugins/potdbackend.cpp
+@@ -170,6 +170,11 @@ void PotdBackend::setUpdateOverMeteredConnection(int value)
+     }
+ }
+ 
++QVariantList PotdBackend::argumentsForSize(const QString &identifier, const QSizeF &size) const
++{
++    return PotdEngine::argumentsForSize(identifier, size);
++}
++
+ QString PotdBackend::defaultSavePath() const
+ {
+     auto sanitizeFileName = [](const QString &name) {
+diff --git a/wallpapers/potd/plugins/potdbackend.h b/wallpapers/potd/plugins/potdbackend.h
+index ae9ff47dcdac57e0db72b7afa5a247b53b963f5b..1f46f41c848fbaccfb15d0895b6416c6d49197f3 100644
+--- a/wallpapers/potd/plugins/potdbackend.h
++++ b/wallpapers/potd/plugins/potdbackend.h
+@@ -121,6 +121,11 @@ public:
+      */
+     Q_INVOKABLE void saveImageToPicturesFolder();
+ 
++    /**
++     * @return the arguments of @p identifier for a wallpaper of @p size in device pixels
++     */
++    Q_INVOKABLE QVariantList argumentsForSize(const QString &identifier, const QSizeF &size) const;
++
+ Q_SIGNALS:
+     void identifierChanged();
+     void argumentsChanged();
+diff --git a/wallpapers/potd/plugins/potdengine.cpp b/wallpapers/potd/plugins/potdengine.cpp
+index 57d887d3641dc569a8f7bb3a5cd3d0e701004ea0..fbab47e84faff9fc81201867295d78000d935656 100644
+--- a/wallpapers/potd/plugins/potdengine.cpp
++++ b/wallpapers/potd/plugins/potdengine.cpp
+@@ -326,6 +326,21 @@ void PotdEngine::unregisterClient(const QString &identifier, const QVariantList
+     }
+ }
+ 
++QVariantList PotdEngine::argumentsForSize(const QString &identifier, const QSizeF &size)
++{
++    if (identifier != QLatin1String("bing")) {
++        return {};
++    }
++
++    // Bing supports 1366/1920/UHD resolutions and portrait orientation
++    if (size.height() > size.width()) {
++        // Portrait orientation
++        return {1080, 1920};
++    }
++    // Always use UHD: the smaller images are heavily compressed
++    return {3840, 2160};
++}
++
+ void PotdEngine::updateSource(bool refresh)
+ {
+     if (!isNetworkConnected()) {
+diff --git a/wallpapers/potd/plugins/potdengine.h b/wallpapers/potd/plugins/potdengine.h
+index 777d0707941d37325615e2ca05b14d1ecdf51245..bf494037f0d85051c5aed59a493f00f5384b7153 100644
+--- a/wallpapers/potd/plugins/potdengine.h
++++ b/wallpapers/potd/plugins/potdengine.h
+@@ -11,6 +11,7 @@
+ #include <QDate>
+ #include <QNetworkInformation>
+ #include <QObject>
++#include <QSizeF>
+ #include <QTimer>
+ 
+ #include <KPluginMetaData>
+@@ -95,6 +96,11 @@ public:
+     PotdClient *registerClient(const QString &identifier, const QVariantList &args);
+     void unregisterClient(const QString &identifier, const QVariantList &args);
+ 
++    /**
++     * @return the arguments of @p identifier for a wallpaper of @p size in device pixels
++     */
++    static QVariantList argumentsForSize(const QString &identifier, const QSizeF &size);
++
+     void updateSource(bool refresh);
+ 
+ private Q_SLOTS:
+

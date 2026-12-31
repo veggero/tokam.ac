@@ -1,0 +1,291 @@
+From a2c8474a523f05ad71367c3116afefe692490467 Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Thu, 24 Dec 2026 15:56:59 +0000
+Subject: [PATCH] libkmpris: share the chosen player with all widgets and the shortcuts
+
+The player chosen in a Media Player widget stayed in that widget, so the
+media keys and other widgets kept following the automatic choice. kded
+now keeps the chosen player, and every widget follows and changes it.
+
+BUG: 460771
+---
+diff --git a/libkmpris/kded/mprisservice.cpp b/libkmpris/kded/mprisservice.cpp
+index 7ee808cb8ae656b622cf5f72c5f5f4df3c8ba303..5f07bc173efc9c3a8b3c29345de1a56b9bf1911f 100644
+--- a/libkmpris/kded/mprisservice.cpp
++++ b/libkmpris/kded/mprisservice.cpp
+@@ -13,6 +13,8 @@
+ #include <KLocalizedString>
+ #include <KPluginFactory>
+ 
++#include "mpris2filterproxymodel.h"
++#include "mpris2sourcemodel.h"
+ #include "multiplexer.h"
+ #include "playercontainer.h"
+ 
+@@ -20,19 +22,52 @@ K_PLUGIN_CLASS_WITH_JSON(MprisService, "mprisservice.json")
+ 
+ MprisService::MprisService(QObject *parent, const QList<QVariant> &)
+     : KDEDModule(parent)
++    , m_filterModel(Mpris2FilterProxyModel::self())
+     , m_multiplexer(Multiplexer::self())
+     , m_actionCollection(new KActionCollection(this, QStringLiteral("mediacontrol")))
+     , m_audioConfigWatcher(KConfigWatcher::create(KSharedConfig::openConfig(QStringLiteral("plasmaparc"))))
+ {
+     m_activePlayer.setBinding([this] {
+-        return m_multiplexer->activePlayer().value();
++        return m_pinnedPlayer ? m_pinnedPlayer.value() : m_multiplexer->activePlayer().value();
+     });
++    connect(m_filterModel.get(), &QAbstractItemModel::rowsAboutToBeRemoved, this, &MprisService::onRowsAboutToBeRemoved);
+ 
+     enableGlobalShortcuts();
+ }
+ 
+ MprisService::~MprisService() = default;
+ 
++QString MprisService::pinnedPlayer() const
++{
++    return m_pinnedPlayer ? m_pinnedPlayer->dbusAddress() : QString();
++}
++
++void MprisService::setPinnedPlayer(const QString &dbusAddress)
++{
++    PlayerContainer *player = nullptr;
++    for (int i = 0, size = m_filterModel->rowCount(); i < size && !dbusAddress.isEmpty(); ++i) {
++        auto *const container = m_filterModel->index(i, 0).data(Mpris2SourceModel::ContainerRole).value<PlayerContainer *>();
++        if (container->dbusAddress() == dbusAddress) {
++            player = container;
++            break;
++        }
++    }
++    if (m_pinnedPlayer != player) {
++        m_pinnedPlayer = player;
++        Q_EMIT pinnedPlayerChanged(pinnedPlayer());
++    }
++}
++
++void MprisService::onRowsAboutToBeRemoved(const QModelIndex &, int first, int last)
++{
++    for (int i = first; i <= last; ++i) {
++        if (m_filterModel->index(i, 0).data(Mpris2SourceModel::ContainerRole).value<PlayerContainer *>() == m_pinnedPlayer.value()) {
++            setPinnedPlayer(QString());
++            return;
++        }
++    }
++}
++
+ void MprisService::onPlayPause()
+ {
+     if (!m_activePlayer) {
+diff --git a/libkmpris/kded/mprisservice.h b/libkmpris/kded/mprisservice.h
+index a5faa4b6611b1d107f4a8644fba939baee5e45b5..c746fb5f9302208f9ef98627a17ae4405fa44ec7 100644
+--- a/libkmpris/kded/mprisservice.h
++++ b/libkmpris/kded/mprisservice.h
+@@ -11,6 +11,7 @@
+ #include <KConfigWatcher>
+ #include <KDEDModule>
+ 
++class Mpris2FilterProxyModel;
+ class PlayerContainer;
+ class Multiplexer;
+ class KActionCollection;
+@@ -21,12 +22,26 @@ class KActionCollection;
+ class MprisService : public KDEDModule
+ {
+     Q_OBJECT
++    Q_CLASSINFO("D-Bus Interface", "org.kde.plasma.mprisservice")
++
++    /**
++     * The D-Bus address of the player chosen in the Media Player widget, controlled by the global
++     * shortcuts until another one is chosen or it closes. Empty when the player is chosen automatically.
++     */
++    Q_PROPERTY(QString pinnedPlayer READ pinnedPlayer WRITE setPinnedPlayer NOTIFY pinnedPlayerChanged)
+ 
+ public:
+     explicit MprisService(QObject *parent, const QList<QVariant> &);
+     ~MprisService() override;
+ 
++    QString pinnedPlayer() const;
++    void setPinnedPlayer(const QString &dbusAddress);
++
++Q_SIGNALS:
++    Q_SCRIPTABLE void pinnedPlayerChanged(const QString &dbusAddress);
++
+ private Q_SLOTS:
++    void onRowsAboutToBeRemoved(const QModelIndex &parent, int first, int last);
+     void onPlayPause();
+     void onNext();
+     void onPrevious();
+@@ -44,7 +59,9 @@ private:
+     void enableGlobalShortcuts();
+     double volumeStep() const;
+ 
++    std::shared_ptr<Mpris2FilterProxyModel> m_filterModel;
+     std::shared_ptr<Multiplexer> m_multiplexer;
++    Q_OBJECT_BINDABLE_PROPERTY_WITH_ARGS(MprisService, PlayerContainer *, m_pinnedPlayer, nullptr)
+     Q_OBJECT_BINDABLE_PROPERTY_WITH_ARGS(MprisService, PlayerContainer *, m_activePlayer, nullptr)
+     KActionCollection *const m_actionCollection;
+     KConfigWatcher::Ptr m_audioConfigWatcher;
+diff --git a/libkmpris/mpris2filterproxymodel.h b/libkmpris/mpris2filterproxymodel.h
+index 3e721e96e429560cac65922c01d79d76a61ae2bc..7b4121a7313e2fe0165f498e30f7208bad9207d5 100644
+--- a/libkmpris/mpris2filterproxymodel.h
++++ b/libkmpris/mpris2filterproxymodel.h
+@@ -19,7 +19,7 @@ class Mpris2SourceModel;
+ /**
+  * A model that filters out duplicate players from Plasma Browser Integration
+  */
+-class KMPRIS_NO_EXPORT Mpris2FilterProxyModel : public QSortFilterProxyModel
++class KMPRIS_EXPORT Mpris2FilterProxyModel : public QSortFilterProxyModel
+ {
+     Q_OBJECT
+ 
+diff --git a/libkmpris/mpris2model.cpp b/libkmpris/mpris2model.cpp
+index 4e864dc9b0f89d7335f7935dd7eeddd66fa5b29c..d76c6727e8590fe7f397bca45f425d2025529966 100644
+--- a/libkmpris/mpris2model.cpp
++++ b/libkmpris/mpris2model.cpp
+@@ -6,6 +6,11 @@
+ 
+ #include "mpris2model.h"
+ 
++#include <QDBusConnection>
++#include <QDBusMessage>
++#include <QDBusPendingCallWatcher>
++#include <QDBusPendingReply>
++#include <QDBusVariant>
+ #include <QUrl>
+ 
+ #include "mpris2filterproxymodel.h"
+@@ -13,6 +18,15 @@
+ #include "multiplexermodel.h"
+ #include "playercontainer.h"
+ 
++namespace
++{
++// The player chosen by the user is kept in kded, where the global media shortcuts are
++const QString s_mprisService = QStringLiteral("org.kde.kded6");
++const QString s_mprisServicePath = QStringLiteral("/modules/mprisservice");
++const QString s_mprisServiceInterface = QStringLiteral("org.kde.plasma.mprisservice");
++const QString s_pinnedPlayerProperty = QStringLiteral("pinnedPlayer");
++}
++
+ Mpris2Model::Mpris2Model(QObject *parent)
+     : QConcatenateTablesProxyModel(parent)
+     , m_multiplexerModel(MultiplexerModel::self())
+@@ -30,6 +44,25 @@ Mpris2Model::Mpris2Model(QObject *parent)
+         m_currentPlayer = index(m_currentIndex, 0).data(Mpris2SourceModel::ContainerRole).value<PlayerContainer *>();
+         Q_EMIT currentPlayerChanged();
+     }
++
++    QDBusConnection::sessionBus().connect(s_mprisService,
++                                          s_mprisServicePath,
++                                          s_mprisServiceInterface,
++                                          QStringLiteral("pinnedPlayerChanged"),
++                                          this,
++                                          SLOT(onPinnedPlayerChanged(QString)));
++    QDBusMessage msg =
++        QDBusMessage::createMethodCall(s_mprisService, s_mprisServicePath, QStringLiteral("org.freedesktop.DBus.Properties"), QStringLiteral("Get"));
++    msg << s_mprisServiceInterface << s_pinnedPlayerProperty;
++    msg.setAutoStartService(false);
++    auto watcher = new QDBusPendingCallWatcher(QDBusConnection::sessionBus().asyncCall(msg), this);
++    connect(watcher, &QDBusPendingCallWatcher::finished, this, [this](QDBusPendingCallWatcher *watcher) {
++        watcher->deleteLater();
++        const QDBusPendingReply<QDBusVariant> reply = *watcher;
++        if (!reply.isError()) {
++            onPinnedPlayerChanged(reply.value().variant().toString());
++        }
++    });
+ }
+ 
+ Mpris2Model::~Mpris2Model() = default;
+@@ -50,6 +83,22 @@ void Mpris2Model::setCurrentIndex(unsigned _index)
+         return;
+     }
+ 
++    updateCurrentIndex(_index);
++
++    const bool isMultiplexer = index(m_currentIndex, 0).data(Mpris2SourceModel::IsMultiplexerRole).toBool();
++    m_pinnedPlayer = m_currentPlayer && !isMultiplexer ? m_currentPlayer->dbusAddress() : QString();
++    QDBusMessage msg =
++        QDBusMessage::createMethodCall(s_mprisService, s_mprisServicePath, QStringLiteral("org.freedesktop.DBus.Properties"), QStringLiteral("Set"));
++    msg << s_mprisServiceInterface << s_pinnedPlayerProperty << QVariant::fromValue(QDBusVariant(m_pinnedPlayer));
++    QDBusConnection::sessionBus().call(msg, QDBus::NoBlock);
++}
++
++void Mpris2Model::updateCurrentIndex(unsigned _index)
++{
++    if (m_currentIndex == _index) {
++        return;
++    }
++
+     if (rowCount() > 0) {
+         m_currentIndex = std::clamp<unsigned>(_index, 0, rowCount() - 1);
+         m_currentPlayer = index(m_currentIndex, 0).data(Mpris2SourceModel::ContainerRole).value<PlayerContainer *>();
+@@ -163,6 +212,9 @@ void Mpris2Model::onRowsInserted(const QModelIndex &, int first, int last)
+         Q_EMIT currentPlayerChanged();
+         Q_EMIT currentIndexChanged();
+     }
++    if (!m_pinnedPlayer.isEmpty()) {
++        selectPinnedPlayer();
++    }
+     // Also check when the multiplexer is inserted, as it shifts the other rows
+     for (int i = first; i <= last; ++i) {
+         const QModelIndex idx = index(i, 0);
+@@ -217,4 +269,25 @@ void Mpris2Model::onDataChanged(const QModelIndex &topLeft, const QModelIndex &,
+     Q_EMIT currentPlayerChanged();
+ }
+ 
++void Mpris2Model::onPinnedPlayerChanged(const QString &dbusAddress)
++{
++    m_pinnedPlayer = dbusAddress;
++    selectPinnedPlayer();
++}
++
++void Mpris2Model::selectPinnedPlayer()
++{
++    if (m_pinnedPlayer.isEmpty()) {
++        updateCurrentIndex(0); // Multiplexer
++        return;
++    }
++    for (int i = m_multiplexerModel->rowCount(), size = rowCount(); i < size; ++i) {
++        if (index(i, 0).data(Mpris2SourceModel::ContainerRole).value<PlayerContainer *>()->dbusAddress() == m_pinnedPlayer) {
++            updateCurrentIndex(i);
++            return;
++        }
++    }
++    // Otherwise the player is selected once it shows up in onRowsInserted()
++}
++
+ #include "moc_mpris2model.cpp"
+diff --git a/libkmpris/mpris2model.h b/libkmpris/mpris2model.h
+index b2a68abab90090f6bd48d539fcf7c95c6044c56f..c87f65e24222b4fe02292fd32f0abb9f5cd3ad15 100644
+--- a/libkmpris/mpris2model.h
++++ b/libkmpris/mpris2model.h
+@@ -27,7 +27,8 @@ class KMPRIS_EXPORT Mpris2Model : public QConcatenateTablesProxyModel
+     QML_ELEMENT
+ 
+     // The current index will always follow a player once set until the player is closed,
+-    // which means the current index is updated automatically.
++    // which means the current index is updated automatically. It is shared with every
++    // other model and the global shortcuts through the player pinned in kded.
+     Q_PROPERTY(unsigned currentIndex READ currentIndex WRITE setCurrentIndex NOTIFY currentIndexChanged)
+     Q_PROPERTY(PlayerContainer *currentPlayer READ currentPlayer NOTIFY currentPlayerChanged)
+     // The desktop entry or identity of a player that is selected whenever it is available
+@@ -57,14 +58,18 @@ private Q_SLOTS:
+     void onRowsAboutToBeRemoved(const QModelIndex &parent, int first, int last);
+     void onRowsRemoved(const QModelIndex &parent, int first, int last);
+     void onDataChanged(const QModelIndex &topLeft, const QModelIndex &bottomRight, const QList<int> &roles);
++    void onPinnedPlayerChanged(const QString &dbusAddress);
+ 
+ private:
+     bool isPreferredPlayer(const QModelIndex &idx) const;
+     void selectPreferredPlayer();
++    void updateCurrentIndex(unsigned index);
++    void selectPinnedPlayer();
+ 
+     std::shared_ptr<MultiplexerModel> m_multiplexerModel;
+     std::shared_ptr<Mpris2FilterProxyModel> m_mprisModel;
+     PlayerContainer *m_currentPlayer = nullptr;
+     unsigned m_currentIndex = 0;
+     QString m_preferredPlayer;
++    QString m_pinnedPlayer;
+ };
+

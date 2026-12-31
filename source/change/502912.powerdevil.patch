@@ -1,0 +1,181 @@
+From effed4779d052b6fb2ec2ba57bb4fdca9b1e2cf0 Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Thu, 24 Dec 2026 06:57:56 +0000
+Subject: [PATCH] applets/batterymonitor: hide the sleep blocking switch when it does nothing
+
+The manual block switch showed even when nothing happens on idle. The
+daemon now says whether it has idle actions loaded, and the switch and its
+tooltip hint only show then, when the screen autolocks or while blocked.
+
+BUG: 502912
+---
+diff --git a/applets/batterymonitor/InhibitionItem.qml b/applets/batterymonitor/InhibitionItem.qml
+index b17c98f7b2cbff0d9938a7b929341dd8470bb5ee..6bd8c28830c812cb4e7e37d2714f2262d092aa2c 100644
+--- a/applets/batterymonitor/InhibitionItem.qml
++++ b/applets/batterymonitor/InhibitionItem.qml
+@@ -44,6 +44,7 @@ PlasmaComponents3.ItemDelegate {
+     property var requestedInhibitions: []
+     property bool inhibitsLidAction
+     property bool screenLockingAllowed
++    property bool hasIdleActions: true
+ 
+     readonly property var activeInhibitions: root.requestedInhibitions.filter((inh) => inh.active)
+ 
+@@ -99,6 +100,8 @@ PlasmaComponents3.ItemDelegate {
+                 background: null
+                 focusPolicy: Qt.StrongFocus
+                 Accessible.role: Accessible.CheckBox
++                // Nothing to block, but still let the user undo a manual block
++                visible: root.hasIdleActions || root.isManuallyInhibited
+                 text: i18nc("@action:button Block sleep and screen locking after inactivity", "Manually Block Sleep and Screen Locking")
+                 checked: root.isManuallyInhibited
+ 
+diff --git a/applets/batterymonitor/PopupDialog.qml b/applets/batterymonitor/PopupDialog.qml
+index 80616bfbca9e06c455ace5c47769a5134e518b95..2c823cf5c0d265088457ac4de0f4f53fc4063ab1 100644
+--- a/applets/batterymonitor/PopupDialog.qml
++++ b/applets/batterymonitor/PopupDialog.qml
+@@ -47,6 +47,7 @@ PlasmaExtras.Representation {
+     property var requestedInhibitions: []
+     property bool inhibitsLidAction
+     property bool screenLockingAllowed
++    property bool hasIdleActions: true
+ 
+     property string inhibitionReason
+     property string degradationReason
+@@ -165,6 +166,8 @@ PlasmaExtras.Representation {
+ 
+             footer: InhibitionItem {
+                 width: scrollView.availableWidth
++                visible: dialog.hasIdleActions || dialog.isManuallyInhibited || dialog.inhibitsLidAction || dialog.requestedInhibitions.length > 0
++                height: visible ? implicitHeight : 0
+ 
+                 KeyNavigation.up: batteryRepeater.itemAtIndex(batteryRepeater.count - 1)
+                 KeyNavigation.down: null
+@@ -176,6 +179,7 @@ PlasmaExtras.Representation {
+                 manuallyInhibitedUntil: dialog.manuallyInhibitedUntil
+                 inhibitsLidAction: dialog.inhibitsLidAction
+                 screenLockingAllowed: dialog.screenLockingAllowed
++                hasIdleActions: dialog.hasIdleActions
+                 pluggedIn: dialog.pluggedIn
+ 
+                 onInhibitionChangeRequested: inhibit => dialog.inhibitionChangeRequested(inhibit)
+diff --git a/applets/batterymonitor/main.qml b/applets/batterymonitor/main.qml
+index ab30c54a6d0a0610721c0d70a24f215317406ae7..4a42855a9a50cb3fd1529eca4fc221c64ae0e246 100644
+--- a/applets/batterymonitor/main.qml
++++ b/applets/batterymonitor/main.qml
+@@ -256,7 +256,7 @@ PlasmoidItem {
+             }
+         } else if (inhibitionControl.isManuallyInhibited) {
+             parts.push(i18n("Automatic sleep and screen locking are disabled; middle-click to re-enable"));
+-        } else {
++        } else if (inhibitionControl.hasIdleActions) {
+             parts.push(i18n("Middle-click to disable automatic sleep and screen locking"));
+         }
+ 
+@@ -388,6 +388,7 @@ PlasmoidItem {
+         activeProfileError: powerProfilesControl.profileError
+         requestedInhibitions: inhibitionControl.requestedInhibitions
+         inhibitsLidAction: inhibitionControl.isLidPresent && !inhibitionControl.triggersLidAction
++        hasIdleActions: inhibitionControl.hasIdleActions
+         profilesInstalled: powerProfilesControl.isPowerProfileDaemonInstalled
+         profiles: powerProfilesControl.profiles
+         inhibitionReason: powerProfilesControl.inhibitionReason
+diff --git a/daemon/dbus/org.kde.Solid.PowerManagement.xml b/daemon/dbus/org.kde.Solid.PowerManagement.xml
+index 4ba928a6f41589cb6447432857f8c8dfdcb89adc..49b02d67f1de5ae92ce0bb8b3887971ca500e59f 100644
+--- a/daemon/dbus/org.kde.Solid.PowerManagement.xml
++++ b/daemon/dbus/org.kde.Solid.PowerManagement.xml
+@@ -28,6 +28,9 @@
+       <arg type="s" direction="in" />
+       <arg type="b" direction="out" />
+     </method>
++    <method name="hasIdleActions">
++      <arg type="b" direction="out" />
++    </method>
+     <method name="hasDualGpu">
+       <arg type="b" direction="out" />
+     </method>
+@@ -142,5 +145,8 @@
+     </signal>
+     <signal name="supportedActionsChanged">
+     </signal>
++    <signal name="hasIdleActionsChanged">
++      <arg type="b" direction="out" />
++    </signal>
+   </interface>
+ </node>
+diff --git a/daemon/powerdevilcore.cpp b/daemon/powerdevilcore.cpp
+index 504c4a2ec03a208d3a6bdfafdb4969b889a64ac7..f54cd809fad3d10166c3584ada66bb7256f1835b 100644
+--- a/daemon/powerdevilcore.cpp
++++ b/daemon/powerdevilcore.cpp
+@@ -341,6 +341,7 @@ void Core::refreshActions()
+         if (m_isProfileActive && actionsAdded) {
+             loadAllInactiveActions(m_currentProfile, m_currentProfile);
+         }
++        updateHasIdleActions();
+         Q_EMIT supportedActionsChanged();
+     }
+ }
+@@ -351,6 +352,21 @@ bool Core::isActionSupported(const QString &actionName)
+     return act ? act->isSupported() : false;
+ }
+ 
++bool Core::hasIdleActions() const
++{
++    return m_hasIdleActions;
++}
++
++void Core::updateHasIdleActions()
++{
++    const bool hasIdleActions =
++        m_activeActions.contains(u"SuspendSession"_s) || m_activeActions.contains(u"DimDisplay"_s) || m_activeActions.contains(u"DPMSControl"_s);
++    if (m_hasIdleActions != hasIdleActions) {
++        m_hasIdleActions = hasIdleActions;
++        Q_EMIT hasIdleActionsChanged(hasIdleActions);
++    }
++}
++
+ void Core::refreshStatus()
+ {
+     /* The configuration could have changed if this function was called, so
+@@ -1709,6 +1725,7 @@ void Core::loadAllInactiveActions(const QString &previousProfile, const QString
+             action->onProfileLoad(previousProfile, newProfile);
+         }
+     }
++    updateHasIdleActions();
+ }
+ 
+ void Core::unloadAllActiveActions()
+diff --git a/daemon/powerdevilcore.h b/daemon/powerdevilcore.h
+index 8466e035db4c69f6fcbce54425df4552519eea27..da41377235e09f361e1f1a2a35aa3b4937836bb6 100644
+--- a/daemon/powerdevilcore.h
++++ b/daemon/powerdevilcore.h
+@@ -114,6 +114,7 @@ public Q_SLOTS:
+     bool isLidClosed() const;
+     bool isLidPresent() const;
+     bool isActionSupported(const QString &actionName);
++    bool hasIdleActions() const;
+     bool hasDualGpu() const;
+     bool isBatteryConservationModeEnabled() const;
+     int chargeStartThreshold() const;
+@@ -148,10 +149,12 @@ Q_SIGNALS:
+     void batteryLowLevelChanged(int level);
+     void supportedActionsChanged();
+     void batteryCriticalChanged(bool critical);
++    void hasIdleActionsChanged(bool hasIdleActions);
+ 
+ private:
+     void loadAllInactiveActions(const QString &previousProfile, const QString &newProfile);
+     void unloadAllActiveActions();
++    void updateHasIdleActions();
+     void registerActionTimeout(Action *action, std::chrono::milliseconds timeout);
+     void unregisterActionTimeouts(Action *action);
+     void handleLowBattery(int percent);
+@@ -259,6 +262,7 @@ private:
+ 
+     std::unordered_map<QString, std::unique_ptr<Action>> m_actionPool;
+     QSet<QString> m_activeActions;
++    bool m_hasIdleActions = false;
+ 
+ private Q_SLOTS:
+     void onAcAdapterStateChanged(BatteryController::AcAdapterState);
+

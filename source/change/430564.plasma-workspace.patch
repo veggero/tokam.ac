@@ -1,0 +1,156 @@
+From c054cf214a0d6e72ddcbb7ad361b4c507df2cf8b Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Thu, 24 Dec 2026 13:09:40 +0000
+Subject: [PATCH] shell: allow one settings window per widget
+
+The desktop and each panel kept a single widget settings window, so asking
+to configure another widget replaced it and silently lost unapplied changes.
+Keep a window per widget instead, raising it if one is already open.
+
+BUG: 430564
+---
+diff --git a/shell/desktopview.cpp b/shell/desktopview.cpp
+index 62cebdc4385dccd772807ae3046b74b0122d9178..8de5d3d429459ac2b5b017dde7cb814b192df27c 100644
+--- a/shell/desktopview.cpp
++++ b/shell/desktopview.cpp
+@@ -467,17 +467,12 @@ void DesktopView::keyPressEvent(QKeyEvent *e)
+ 
+ void DesktopView::showConfigurationInterface(Plasma::Applet *applet)
+ {
+-    if (m_configView) {
+-        if (m_configView->applet() != applet) {
+-            m_configView->hide();
+-            m_configView->deleteLater();
+-        } else {
+-            m_configView->requestActivate();
+-            return;
+-        }
++    if (!applet || !applet->containment()) {
++        return;
+     }
+ 
+-    if (!applet || !applet->containment()) {
++    if (PlasmaQuick::ConfigView *configView = m_configViews.value(applet); configView && configView->isVisible()) {
++        configView->requestActivate();
+         return;
+     }
+ 
+@@ -485,19 +480,22 @@ void DesktopView::showConfigurationInterface(Plasma::Applet *applet)
+ 
+     auto *cont = qobject_cast<Plasma::Containment *>(applet);
+ 
++    PlasmaQuick::ConfigView *configView = nullptr;
+     if (cont && cont->isContainment() && cont->containmentType() == Plasma::Containment::Desktop) {
+         auto *containmentConfigView = new ContainmentConfigView(cont);
+         containmentConfigView->setCurrentPage(std::exchange(m_pendingConfigPage, QUrl()));
+-        m_configView = containmentConfigView;
++        configView = containmentConfigView;
+         // if we changed containment with the config open, relaunch the config dialog but for the new containment
+         // third arg is used to disconnect when the config closes
+-        connect(this, &ContainmentView::containmentChanged, m_configView.data(), [this, containmentConfigView]() {
+-            // If m_configView is not visible anymore, the user clicked OK instead of apply:
++        connect(this, &ContainmentView::containmentChanged, containmentConfigView, [this, containmentConfigView]() {
++            // If containmentConfigView is not visible anymore, the user clicked OK instead of apply:
+             // don't reopen it anymore
+-            if (!m_configView->isVisible()) {
++            if (!containmentConfigView->isVisible()) {
+                 return;
+             }
+             m_pendingConfigPage = containmentConfigView->currentPage();
++            containmentConfigView->hide();
++            containmentConfigView->deleteLater();
+             if (containment()->property("wallpaperGraphicsObject").value<QObject *>()) {
+                 showConfigurationInterface(containment());
+             } else {
+@@ -509,17 +507,23 @@ void DesktopView::showConfigurationInterface(Plasma::Applet *applet)
+             }
+         });
+     } else {
+-        m_configView = new PlasmaQuick::ConfigView(applet);
++        configView = new PlasmaQuick::ConfigView(applet);
+     }
+-    m_configView->init();
+-    m_configView->setTransientParent(this);
+-    m_configView->show();
+-    connect(this, &QObject::destroyed, m_configView, [this] {
+-        m_configView->hide();
+-        m_configView->deleteLater();
++    m_configViews.insert(applet, configView);
++    connect(configView, &QObject::destroyed, this, [this, applet] {
++        if (!m_configViews.value(applet)) {
++            m_configViews.remove(applet);
++        }
++    });
++    configView->init();
++    configView->setTransientParent(this);
++    configView->show();
++    connect(this, &QObject::destroyed, configView, [configView] {
++        configView->hide();
++        configView->deleteLater();
+     });
+ 
+-    m_configView->requestActivate();
++    configView->requestActivate();
+ }
+ 
+ void DesktopView::slotContainmentChanged()
+diff --git a/shell/desktopview.h b/shell/desktopview.h
+index ef8ebe031a907602f98c375aeff3c564e9ca7714..3776d54617bb9cf15105c49ca167115011277a85 100644
+--- a/shell/desktopview.h
++++ b/shell/desktopview.h
+@@ -126,7 +126,7 @@ private:
+     bool handleKRunnerTextInput(QKeyEvent *e);
+ 
+     std::optional<QColor> m_accentColor;
+-    QPointer<PlasmaQuick::ConfigView> m_configView;
++    QHash<Plasma::Applet *, QPointer<PlasmaQuick::ConfigView>> m_configViews;
+     QUrl m_pendingConfigPage;
+     QPointer<QScreen> m_screenToFollow;
+     QString m_virtualDesktop;
+diff --git a/shell/panelview.cpp b/shell/panelview.cpp
+index c182c406763cafd2eb3dad5155659bdec9f2f9ec..385dc6e98dcb56378da063900864f4b84159e4ff 100644
+--- a/shell/panelview.cpp
++++ b/shell/panelview.cpp
+@@ -925,16 +925,20 @@ void PanelView::showConfigurationInterface(Plasma::Applet *applet)
+         }
+     } else {
+         containment()->corona()->setEditMode(false);
+-        if (m_appletConfigView && m_appletConfigView->applet() == applet) {
+-            m_appletConfigView->requestActivate();
++        if (PlasmaQuick::ConfigView *configView = m_appletConfigViews.value(applet); configView && configView->isVisible()) {
++            configView->requestActivate();
+             return;
+-        } else if (m_appletConfigView) {
+-            m_appletConfigView->deleteLater(); // BUG 476968
+         }
+-        m_appletConfigView = new PlasmaQuick::ConfigView(applet);
+-        m_appletConfigView->init();
+-        m_appletConfigView->show();
+-        m_appletConfigView->requestActivate();
++        auto *configView = new PlasmaQuick::ConfigView(applet);
++        m_appletConfigViews.insert(applet, configView);
++        connect(configView, &QObject::destroyed, this, [this, applet] {
++            if (!m_appletConfigViews.value(applet)) {
++                m_appletConfigViews.remove(applet);
++            }
++        });
++        configView->init();
++        configView->show();
++        configView->requestActivate();
+     }
+ }
+ 
+diff --git a/shell/panelview.h b/shell/panelview.h
+index aba4835445d6ba0d12cc178ffeea80a245e9643a..290f36e05b5ce97d489bd271aaebe9a1b036c5e6 100644
+--- a/shell/panelview.h
++++ b/shell/panelview.h
+@@ -362,7 +362,7 @@ private:
+     bool m_fakeEventPending = false;
+     bool m_wantsToBeHidden = false;
+     Qt::Alignment m_alignment;
+-    QPointer<PlasmaQuick::ConfigView> m_appletConfigView;
++    QHash<Plasma::Applet *, QPointer<PlasmaQuick::ConfigView>> m_appletConfigViews;
+     QPointer<PlasmaQuick::PopupPlasmaWindow> m_panelConfigView;
+     ShellCorona *m_corona;
+     QTimer m_strutsTimer;
+

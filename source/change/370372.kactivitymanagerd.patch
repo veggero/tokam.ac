@@ -1,0 +1,335 @@
+From 26215803d08415a0ea49befc7b1c2ba67abc4644 Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Thu, 26 Nov 2026 21:46:56 +0000
+Subject: [PATCH] Add a manual sort order for activities
+
+Activities could only be listed by name, so users had no way to put them
+in the order they want. The manager now stores a position for every
+activity, keeps it when one is added or removed and lets clients move one.
+
+BUG: 370372
+---
+diff --git a/src/common/dbus/org.kde.ActivityManager.Activities.cpp b/src/common/dbus/org.kde.ActivityManager.Activities.cpp
+index 274a27868c1dcbed6c8249a82eeee6f84e4547be..0af2827168836b0460403ba6cbcc5f8d0a0ed0eb 100644
+--- a/src/common/dbus/org.kde.ActivityManager.Activities.cpp
++++ b/src/common/dbus/org.kde.ActivityManager.Activities.cpp
+@@ -34,6 +34,7 @@ QDBusArgument &operator<<(QDBusArgument &arg, const ActivityInfo &r)
+     arg << r.name;
+     arg << r.description;
+     arg << r.icon;
++    arg << r.sortOrder;
+     arg << 2; // unused
+ 
+     arg.endStructure();
+@@ -51,6 +52,7 @@ const QDBusArgument &operator>>(const QDBusArgument &arg, ActivityInfo &r)
+     arg >> r.name;
+     arg >> r.description;
+     arg >> r.icon;
++    arg >> r.sortOrder;
+     arg >> unused;
+ 
+     arg.endStructure();
+diff --git a/src/common/dbus/org.kde.ActivityManager.Activities.h b/src/common/dbus/org.kde.ActivityManager.Activities.h
+index 1e095ff6c05fe26f767611153568d41fb6f64d36..63d76816fcaa22ab36a738357402d17f430a9fd4 100644
+--- a/src/common/dbus/org.kde.ActivityManager.Activities.h
++++ b/src/common/dbus/org.kde.ActivityManager.Activities.h
+@@ -11,16 +11,24 @@
+ #include <QList>
+ 
+ struct ActivityInfo {
++    static constexpr int UNSET_SORT_ORDER = -1;
++
+     QString id;
+     QString name;
+     QString description;
+     QString icon;
++    int sortOrder;
+ 
+-    ActivityInfo(const QString &id = QString(), const QString &name = QString(), const QString &description = QString(), const QString &icon = QString())
++    ActivityInfo(const QString &id = QString(),
++                 const QString &name = QString(),
++                 const QString &description = QString(),
++                 const QString &icon = QString(),
++                 int sortOrder = ActivityInfo::UNSET_SORT_ORDER)
+         : id(id)
+         , name(name)
+         , description(description)
+         , icon(icon)
++        , sortOrder(sortOrder)
+     {
+     }
+ };
+diff --git a/src/common/dbus/org.kde.ActivityManager.Activities.xml b/src/common/dbus/org.kde.ActivityManager.Activities.xml
+index ceec282b501a1204b29913b7f7d2771ac4c242b4..d84697ade13739193fd83e9ca0e0f44acd6a2886 100644
+--- a/src/common/dbus/org.kde.ActivityManager.Activities.xml
++++ b/src/common/dbus/org.kde.ActivityManager.Activities.xml
+@@ -67,6 +67,13 @@
+       <arg name="icon" type="s" direction="in"/>
+     </method>
+ 
++    <method name="MoveActivityInSortOrder">
++      <arg name="activity" type="s" direction="in"/>
++      <arg name="newPosition" type="i" direction="in"/>
++    </method>
++    <method name="ReorderActivitiesByName">
++    </method>
++
+     <signal name="CurrentActivityChanged">
+       <arg name="activity" type="s" direction="out"/>
+     </signal>
+diff --git a/src/service/Activities.cpp b/src/service/Activities.cpp
+index 65fbbdcffab5953e4ff23ce09255a262bbbf06f1..529fc7ffd09bc9465c18af0a3d0318eac50712e2 100644
+--- a/src/service/Activities.cpp
++++ b/src/service/Activities.cpp
+@@ -10,6 +10,7 @@
+ #include <kactivities-features.h>
+ 
+ // Qt
++#include <QCollator>
+ #include <QDBusConnection>
+ #include <QFile>
+ #include <QMetaObject>
+@@ -34,9 +35,20 @@ namespace
+ {
+ inline bool nameBasedOrdering(const ActivityInfo &info, const ActivityInfo &other)
+ {
+-    const auto comp = QString::compare(info.name, other.name, Qt::CaseInsensitive);
++    QCollator collator;
++    collator.setCaseSensitivity(Qt::CaseInsensitive);
++    collator.setNumericMode(true);
++    const auto comp = collator.compare(info.name, other.name);
+     return comp < 0 || (comp == 0 && info.id < other.id);
+ }
++
++inline bool manualSortOrdering(const ActivityInfo *info, const ActivityInfo *other)
++{
++    if (info->sortOrder != other->sortOrder) {
++        return info->sortOrder < other->sortOrder;
++    }
++    return nameBasedOrdering(*info, *other);
++}
+ }
+ 
+ Activities::Private::Private(Activities *parent)
+@@ -195,6 +207,10 @@ QString Activities::Private::addActivity(const QString &name)
+ 
+     updateSortedActivityList();
+ 
++    if (activitiesCount > 0) {
++        moveActivityInSortOrder(activity, activitiesCount - 1);
++    }
++
+     Q_EMIT q->ActivityAdded(activity);
+ 
+     scheduleConfigSync();
+@@ -206,6 +222,62 @@ QString Activities::Private::addActivity(const QString &name)
+     return activity;
+ }
+ 
++QList<ActivityInfo *> Activities::Private::createSortedActivitiesByOrder()
++{
++    QList<ActivityInfo *> sortedActivitiesByOrder;
++    sortedActivitiesByOrder.reserve(sortedActivities.size());
++
++    for (auto &info : sortedActivities) {
++        sortedActivitiesByOrder.append(&info);
++    }
++
++    return sortedActivitiesByOrder;
++}
++
++void Activities::Private::writeActivitiesSortOrder(const QList<ActivityInfo *> sortedActivitiesByOrder)
++{
++    for (int i = 0; i < sortedActivitiesByOrder.size(); i++) {
++        sortedActivitiesByOrder[i]->sortOrder = i;
++        activitySortOrderConfig().writeEntry(sortedActivitiesByOrder[i]->id, i);
++    }
++}
++
++void Activities::Private::reorderActivitiesByName()
++{
++    {
++        QWriteLocker lock(&activitiesLock);
++        auto sortedActivitiesByOrder = createSortedActivitiesByOrder();
++        writeActivitiesSortOrder(sortedActivitiesByOrder);
++    }
++
++    Q_EMIT q->ActivitiesSortOrderChanged(sortedActivities);
++    scheduleConfigSync();
++}
++
++void Activities::Private::moveActivityInSortOrder(const QString &activity, int newPosition)
++{
++    {
++        QWriteLocker lock(&activitiesLock);
++
++        if (newPosition < 0 || newPosition >= activities.size()) {
++            return;
++        }
++
++        auto sortedActivitiesByOrder = createSortedActivitiesByOrder();
++        std::ranges::sort(sortedActivitiesByOrder, &manualSortOrdering);
++
++        auto index = std::ranges::find(sortedActivitiesByOrder, activity, &ActivityInfo::id);
++
++        if (index != std::ranges::end(sortedActivitiesByOrder)) {
++            sortedActivitiesByOrder.move(std::ranges::distance(sortedActivitiesByOrder.begin(), index), newPosition);
++            writeActivitiesSortOrder(sortedActivitiesByOrder);
++        }
++    }
++
++    Q_EMIT q->ActivitiesSortOrderChanged(sortedActivities);
++    scheduleConfigSync();
++}
++
+ void Activities::Private::removeActivity(const QString &activity)
+ {
+     Q_ASSERT(!activity.isEmpty());
+@@ -246,6 +318,15 @@ void Activities::Private::removeActivity(const QString &activity)
+     activityNameConfig().deleteEntry(activity);
+     activityDescriptionConfig().deleteEntry(activity);
+     activityIconConfig().deleteEntry(activity);
++    activitySortOrderConfig().deleteEntry(activity);
++
++    // Update sortOrder of activities
++    {
++        QWriteLocker lock(&activitiesLock);
++        auto sortedActivitiesByOrder = createSortedActivitiesByOrder();
++        std::ranges::sort(sortedActivitiesByOrder, &manualSortOrdering);
++        writeActivitiesSortOrder(sortedActivitiesByOrder);
++    }
+ 
+     QMetaObject::invokeMethod(q, "ActivityRemoved", Qt::QueuedConnection, Q_ARG(QString, activity));
+ 
+@@ -376,7 +457,7 @@ QList<ActivityInfo> Activities::ListActivitiesWithInformation() const
+ 
+ ActivityInfo Activities::ActivityInformation(const QString &activity) const
+ {
+-    return ActivityInfo{activity, ActivityName(activity), ActivityDescription(activity), ActivityIcon(activity)};
++    return ActivityInfo{activity, ActivityName(activity), ActivityDescription(activity), ActivityIcon(activity), ActivitySortOrder(activity)};
+ }
+ 
+ #define CREATE_GETTER_AND_SETTER(What)                                                                                                                         \
+@@ -408,6 +489,22 @@ CREATE_GETTER_AND_SETTER(Icon)
+ 
+ #undef CREATE_GETTER_AND_SETTER
+ 
++int Activities::ActivitySortOrder(const QString &activity) const
++{
++    QReadLocker lock(&d->activitiesLock);
++    return d->activities.contains(activity) ? d->activitySortOrder(activity) : ActivityInfo::UNSET_SORT_ORDER;
++}
++
++void Activities::ReorderActivitiesByName()
++{
++    d->reorderActivitiesByName();
++}
++
++void Activities::MoveActivityInSortOrder(const QString &activity, int sortOrder)
++{
++    d->moveActivityInSortOrder(activity, sortOrder);
++}
++
+ #include "moc_Activities.cpp"
+ 
+ #include "moc_Activities_p.cpp"
+diff --git a/src/service/Activities.h b/src/service/Activities.h
+index d07c5940e7f36fc8c80c49db62245f513eeffe7e..af8c7adf2fcd3d7cb48555c72f662e9aa7235e3b 100644
+--- a/src/service/Activities.h
++++ b/src/service/Activities.h
+@@ -67,6 +67,12 @@ public Q_SLOTS:
+      */
+     QString ActivityIcon(const QString &activity) const;
+ 
++    /**
++     * @returns sort order value of the specified activity
++     * @param activity id of the activity
++     */
++    int ActivitySortOrder(const QString &activity) const;
++
+     /**
+      * @returns a list of activities with basic info about them
+      */
+@@ -127,6 +133,18 @@ public Q_SLOTS:
+      */
+     void SetActivityIcon(const QString &activity, const QString &icon);
+ 
++    /**
++     * Move an activity in the sorted order to a new position
++     * @param activity id of the activity
++     * @param newPosition index position to move activity
++     */
++    void MoveActivityInSortOrder(const QString &activity, int newPosition);
++
++    /**
++     * Reorder activities alphabetical by name
++     */
++    void ReorderActivitiesByName();
++
+ Q_SIGNALS:
+     /**
+      * This signal is emitted when the global
+@@ -174,6 +192,11 @@ Q_SIGNALS:
+      */
+     void ActivityChanged(const QString &activity);
+ 
++    /**
++     * Emitted when the activities sorting order is changed
++     */
++    void ActivitiesSortOrderChanged(const ActivityInfoList &activities);
++
+ private:
+     D_PTR;
+ };
+diff --git a/src/service/Activities_p.h b/src/service/Activities_p.h
+index 7dcdd9a191843db30c3166f96a8b15675e9d1a0e..bf10ee9f1f9232b94deba9e56d8f552bc0986a52 100644
+--- a/src/service/Activities_p.h
++++ b/src/service/Activities_p.h
+@@ -38,6 +38,11 @@ public Q_SLOTS:
+     void updateSortedActivityList();
+ 
+ public:
++    QList<ActivityInfo *> createSortedActivitiesByOrder();
++    void writeActivitiesSortOrder(const QList<ActivityInfo *> sortedActivitiesByOrder);
++    void moveActivityInSortOrder(const QString &activity, int newPosition);
++    void reorderActivitiesByName();
++
+     QTimer configSyncTimer;
+     KConfig config;
+     KConfig stateConfig;
+@@ -66,6 +71,11 @@ public:
+         return KConfigGroup(&config, QStringLiteral("activities-icons"));
+     }
+ 
++    inline KConfigGroup activitySortOrderConfig()
++    {
++        return KConfigGroup(&config, QStringLiteral("activities-order"));
++    }
++
+     inline KConfigGroup mainConfig()
+     {
+         return KConfigGroup(&config, QStringLiteral("main"));
+@@ -86,6 +96,11 @@ public:
+         return activityIconConfig().readEntry(activity, QString());
+     }
+ 
++    inline int activitySortOrder(const QString &activity)
++    {
++        return activitySortOrderConfig().readEntry(activity, -1);
++    }
++
+ public Q_SLOTS:
+     // Schedules config syncing to be done after
+     // a predefined time interval
+diff --git a/src/service/Version.h b/src/service/Version.h
+index 9912a159f7ed19e1f2fbf7be122b77eea7c9ee02..438b8bcc342aae8e7a4ec985995a79bc226ce407 100644
+--- a/src/service/Version.h
++++ b/src/service/Version.h
+@@ -9,4 +9,5 @@
+ // Shallow version history:
+ //   6.2.0 - pre repository split
+ //   7.0.0 - post repository split
+-#define KACTIVITIES_VERSION_STRING QStringLiteral("7.0.0")
++//   8.0.0 - add sort order activity info
++#define KACTIVITIES_VERSION_STRING QStringLiteral("8.0.0")
+

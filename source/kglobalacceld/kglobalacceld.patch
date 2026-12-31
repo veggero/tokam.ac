@@ -1,0 +1,158 @@
+diff --git a/src/globalshortcutsregistry.cpp b/src/globalshortcutsregistry.cpp
+index 66ad516dd8c18ed40435577dfd3cb0568645d0c8..bc181c45a4689888a7d9808839d3dc043b0e3c45 100644
+--- a/src/globalshortcutsregistry.cpp
++++ b/src/globalshortcutsregistry.cpp
+@@ -452,9 +452,12 @@ static void correctKeyEvent(int &keyQt)
+     keyQt = keySym | keyMod;
+ }
+ 
+-bool GlobalShortcutsRegistry::keyEvent(int keyQt, ShortcutKeyState state)
++bool GlobalShortcutsRegistry::keyEvent(int keyQt, ShortcutKeyState state, int alternativeKeyQt)
+ {
+     correctKeyEvent(keyQt);
++    if (alternativeKeyQt) {
++        correctKeyEvent(alternativeKeyQt);
++    }
+     const int key = keyQt & ~Qt::KeyboardModifierMask;
+     const Qt::KeyboardModifiers modifiers = static_cast<Qt::KeyboardModifiers>(keyQt & Qt::KeyboardModifierMask);
+     bool handled = false;
+@@ -497,13 +500,16 @@ bool GlobalShortcutsRegistry::keyEvent(int keyQt, ShortcutKeyState state)
+         m_state = Normal;
+         if (state != ShortcutKeyState::Released) {
+             m_currentModifiers = modifiers;
+-            handled = processKey(keyQt, state);
++            handled = processKey(keyQt, state, alternativeKeyQt);
+         }
+         break;
+     }
+ 
+     if (state == ShortcutKeyState::Released) {
+         releaseHeldKey(key);
++        if (alternativeKeyQt) {
++            releaseHeldKey(alternativeKeyQt & ~Qt::KeyboardModifierMask);
++        }
+     }
+ 
+     return handled;
+@@ -520,43 +526,54 @@ bool GlobalShortcutsRegistry::isShortcutAllowed(const GlobalShortcut *shortcut)
+     });
+ }
+ 
+-bool GlobalShortcutsRegistry::processKey(int keyQt, ShortcutKeyState state)
++bool GlobalShortcutsRegistry::processKey(int keyQt, ShortcutKeyState state, int alternativeKeyQt)
+ {
+     int keys[maxSequenceLength] = {0, 0, 0, 0};
+     int count = _active_sequence.count();
++    const int last = count == maxSequenceLength ? maxSequenceLength - 1 : count;
+     if (count == maxSequenceLength) {
+         // buffer is full, rotate it
+         for (int i = 1; i < count; i++) {
+             keys[i - 1] = _active_sequence[i].toCombined();
+         }
+-        keys[maxSequenceLength - 1] = keyQt;
+     } else {
+         // just append the new key
+         for (int i = 0; i < count; i++) {
+             keys[i] = _active_sequence[i].toCombined();
+         }
+-        keys[count] = keyQt;
+     }
++    keys[last] = keyQt;
+ 
+     _active_sequence = QKeySequence(keys[0], keys[1], keys[2], keys[3]);
+ 
+-    // The active sequence comes from the user, so it should be normalized.
+-    const QKeySequence normalizedSequence = Utils::normalizeSequence(_active_sequence);
++    auto findShortcut = [this](const QKeySequence &normalizedSequence) -> GlobalShortcut * {
++        for (int length = 1; length <= normalizedSequence.count(); length++) {
++            // We have to check all possible matches from the end since we're rotating active sequence
++            // instead of cleaning it when it's full
++            int sequenceToCheck[maxSequenceLength] = {0, 0, 0, 0};
++            for (int i = 0; i < length; i++) {
++                sequenceToCheck[i] = normalizedSequence[normalizedSequence.count() - length + i].toCombined();
++            }
+ 
+-    GlobalShortcut *shortcut = nullptr;
+-    for (int length = 1; length <= normalizedSequence.count(); length++) {
+-        // We have to check all possible matches from the end since we're rotating active sequence
+-        // instead of cleaning it when it's full
+-        int sequenceToCheck[maxSequenceLength] = {0, 0, 0, 0};
+-        for (int i = 0; i < length; i++) {
+-            sequenceToCheck[i] = normalizedSequence[normalizedSequence.count() - length + i].toCombined();
++            const QKeySequence rotatedSequence(sequenceToCheck[0], sequenceToCheck[1], sequenceToCheck[2], sequenceToCheck[3]);
++            if (GlobalShortcut *shortcut = activeShortcutByKey(rotatedSequence)) {
++                return shortcut;
++            }
+         }
++        return nullptr;
++    };
+ 
+-        const QKeySequence rotatedSequence(sequenceToCheck[0], sequenceToCheck[1], sequenceToCheck[2], sequenceToCheck[3]);
+-        shortcut = activeShortcutByKey(rotatedSequence);
++    // The active sequence comes from the user, so it should be normalized.
++    QKeySequence normalizedSequence = Utils::normalizeSequence(_active_sequence);
++    GlobalShortcut *shortcut = findShortcut(normalizedSequence);
+ 
++    if (!shortcut && alternativeKeyQt) {
++        // Only the last key is replaced, the active sequence keeps the key that was pressed
++        keys[last] = alternativeKeyQt;
++        const QKeySequence alternativeSequence = Utils::normalizeSequence(QKeySequence(keys[0], keys[1], keys[2], keys[3]));
++        shortcut = findShortcut(alternativeSequence);
+         if (shortcut) {
+-            break;
++            normalizedSequence = alternativeSequence;
+         }
+     }
+ 
+diff --git a/src/globalshortcutsregistry.h b/src/globalshortcutsregistry.h
+index 7d6455630909bee7a5c4da003ac153be229c10bb..c2513083d68616a26020b5b63a5c730fb2726c19 100644
+--- a/src/globalshortcutsregistry.h
++++ b/src/globalshortcutsregistry.h
+@@ -178,12 +178,12 @@ private:
+ 
+     // called by the implementation to inform us about key presses
+     // returns true if the key was handled
+-    bool keyEvent(int keyQt, ShortcutKeyState state);
++    bool keyEvent(int keyQt, ShortcutKeyState state, int alternativeKeyQt = 0);
+     bool pointerPressed(Qt::MouseButtons pointerButtons);
+     bool axisTriggered(int axis);
+     bool triggerEvent(const KGlobalShortcutTrigger &, ShortcutTriggerEvent event);
+ 
+-    bool processKey(int keyQt, ShortcutKeyState state);
++    bool processKey(int keyQt, ShortcutKeyState state, int alternativeKeyQt = 0);
+ 
+     QMultiHash<QKeySequence, GlobalShortcut *> _active_keys;
+     QKeySequence _active_sequence;
+diff --git a/src/kglobalacceld.cpp b/src/kglobalacceld.cpp
+index db7125f4d19b0c739aa61df59a6dbab1971d2249..a41806391e5a79c4774aa3224f95d594fd0e5431 100644
+--- a/src/kglobalacceld.cpp
++++ b/src/kglobalacceld.cpp
+@@ -258,9 +258,9 @@ void KGlobalAccelD::setActivationTokenCreator(std::function<QString(const QStrin
+     d->m_registry->m_activationTokenCreator = std::move(creator);
+ }
+ 
+-bool KGlobalAccelD::keyEvent(int keyQt, ShortcutKeyState state)
++bool KGlobalAccelD::keyEvent(int keyQt, ShortcutKeyState state, int alternativeKeyQt)
+ {
+-    return d->m_registry->keyEvent(keyQt, state);
++    return d->m_registry->keyEvent(keyQt, state, alternativeKeyQt);
+ }
+ 
+ bool KGlobalAccelD::pointerPressed(Qt::MouseButtons pointerButtons)
+diff --git a/src/kglobalacceld.h b/src/kglobalacceld.h
+index db046371264083fd817cdbb5663d50cda62ad212..db29c1d1253fa1d9e3f8be81114084b5318c16ca 100644
+--- a/src/kglobalacceld.h
++++ b/src/kglobalacceld.h
+@@ -65,7 +65,11 @@ public:
+      */
+     void setActivationTokenCreator(std::function<QString(const QString &componentId, ActivationTokenUsage usage)> creator);
+ 
+-    bool keyEvent(int keyQt, ShortcutKeyState state);
++    /**
++     * Handle a key event. If @p alternativeKeyQt is set and @p keyQt matches no shortcut,
++     * @p alternativeKeyQt is tried in its place, e.g. Shift+1 for the "!" of Shift+1.
++     */
++    bool keyEvent(int keyQt, ShortcutKeyState state, int alternativeKeyQt = 0);
+     bool pointerPressed(Qt::MouseButtons pointerButtons);
+     bool axisTriggered(int axis);
+     void resetModifierOnlyState();

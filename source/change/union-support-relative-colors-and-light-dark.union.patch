@@ -1,0 +1,1557 @@
+From 5fde71b807cc35746a0043af7262a4ec05c3e32b Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Tue, 22 Dec 2026 11:15:27 +0000
+Subject: [PATCH] Support relative colors and light-dark()
+
+Most colors of a style depend on those of the color scheme. mix() and
+modify-color() bring them closer to another color, but can't say "the hue
+of the accent color with 80% saturation", nor use one value in light color
+schemes and another one in dark ones.
+
+CSS has the relative color syntax for rgb() and hsl(), and light-dark()
+for this. Resolve them together with the colors they are based on, so that
+they follow changes of the color scheme. The palette determines whether
+that is a dark one, because an application can have a color scheme of its
+own.
+
+Window decorations use the color scheme of their window, and parts of an
+application can have another color set or single colors of their own.
+Colors that are resolved while a ColorSchemeScope exists use those.
+
+Elements could ask for new colors before the provider had noticed that the
+color scheme is another one. A single event filter now tells the providers
+first and the styles after that.
+
+An operation on a color without a value crashed, and mixing cut off the
+result instead of rounding it. This also changes Breeze: some colors
+differ by one step.
+---
+diff --git a/autotests/CMakeLists.txt b/autotests/CMakeLists.txt
+index a4c84d8b55f6b7f045e4ad75918fc9a80fdb1ced..fbf7e0f1396595879e8d7a56e4fe3c59f9c1eace 100644
+--- a/autotests/CMakeLists.txt
++++ b/autotests/CMakeLists.txt
+@@ -30,6 +30,22 @@ if (BUILD_INPUT_CSS)
+     ecm_add_test(input/TestCssLoader.cpp LINK_LIBRARIES Qt6::Test union-input-css-loader)
+ endif()
+ 
++if (BUILD_WITH_KDEFRAMEWORKS)
++    set(_provider_directory ${CMAKE_SOURCE_DIR}/src/platform/kcolorschemeprovider)
++    ecm_add_test(
++        platform/TestKColorSchemeProvider.cpp
++        ${_provider_directory}/KColorSchemeProvider.cpp
++        TEST_NAME TestKColorSchemeProvider
++        LINK_LIBRARIES Qt6::Test Union::Union KF6::ColorScheme KF6::GuiAddons
++    )
++    target_include_directories(TestKColorSchemeProvider PRIVATE ${_provider_directory})
++    ecm_qt_declare_logging_category(TestKColorSchemeProvider
++        HEADER kcolorscheme_logging.h
++        IDENTIFIER UNION_KCOLORSCHEME
++        CATEGORY_NAME union.kcolorscheme
++    )
++endif()
++
+ if (BUILD_OUTPUT_QTQUICK)
+     add_subdirectory(output/quick)
+ endif()
+diff --git a/autotests/TestColor.cpp b/autotests/TestColor.cpp
+index 45fa233a1d994266df971084b0e9073b3abdc3ec..ab21bae4e4d61d375fde95ee0ead0368200475db 100644
+--- a/autotests/TestColor.cpp
++++ b/autotests/TestColor.cpp
+@@ -4,8 +4,12 @@
+ #include <QtTest>
+ 
+ #include <Color.h>
++#include <ColorSchemeScope.h>
+ #include <memory>
+ 
++#include <QGuiApplication>
++#include <QPalette>
++
+ using namespace Union;
+ using namespace Qt::StringLiterals;
+ 
+@@ -141,8 +145,8 @@ private Q_SLOTS:
+ 
+         auto rgba = mix.toRgba();
+         QVERIFY(rgba.isValid());
+-        QCOMPARE(rgba.red(), 127);
+-        QCOMPARE(rgba.green(), 127);
++        QCOMPARE(rgba.red(), 128);
++        QCOMPARE(rgba.green(), 128);
+         QCOMPARE(rgba.blue(), 0);
+         QCOMPARE(rgba.alpha(), 255);
+ 
+@@ -154,10 +158,103 @@ private Q_SLOTS:
+         QVERIFY(customRgba.isValid());
+         QCOMPARE(customRgba.red(), 0);
+         QCOMPARE(customRgba.green(), 191);
+-        QCOMPARE(customRgba.blue(), 63);
++        QCOMPARE(customRgba.blue(), 64);
+         QCOMPARE(customRgba.alpha(), 255);
+     }
+ 
++    void testInterpolate()
++    {
++        const auto red = Color::rgba(255, 0, 0, 255);
++        const auto blue = Color::rgba(0, 0, 255, 255);
++
++        QCOMPARE(Color::interpolate(red, blue, 0.0).toQColor(), QColor(255, 0, 0));
++        QCOMPARE(Color::interpolate(red, blue, 0.2).toQColor(), QColor(204, 0, 51));
++        QCOMPARE(Color::interpolate(red, blue, 1.0).toQColor(), QColor(0, 0, 255));
++
++        // The color of something transparent should not be visible.
++        QCOMPARE(Color::interpolate(Color::rgba(0, 0, 0, 0), red, 0.4).toQColor(), QColor(255, 0, 0, 102));
++        QCOMPARE(Color::interpolate(red, Color{}, 0.4).toQColor(), QColor(255, 0, 0, 153));
++        QCOMPARE(Color::interpolate(Color{}, Color{}, 0.4), Color{});
++        QCOMPARE(Color::interpolate(red, red, 0.4), red);
++
++        QVERIFY(Color::interpolate(red, blue, 0.2) == Color::interpolate(red, blue, 0.2));
++        QVERIFY(Color::interpolate(red, blue, 0.2) != Color::interpolate(red, blue, 0.3));
++    }
++
++    void testRelative_data()
++    {
++        QTest::addColumn<Union::Color>("color");
++        QTest::addColumn<QColor>("expected");
++
++        using Channels = Color::RelativeChannels;
++        constexpr auto Hsl = Color::RelativeColorSpace::Hsl;
++        constexpr auto Rgb = Color::RelativeColorSpace::Rgb;
++        constexpr uint8_t First = 0, Second = 1, Third = 2, Alpha = 3;
++
++        // The expected values are what Chromium computes
++        const auto blue = Color::rgba(60, 130, 231, 255);
++        QTest::addRow("hsl unchanged") << Color::relative(blue, Hsl, Channels{First, Second, Third, Alpha}) << QColor(60, 130, 231, 255);
++        QTest::addRow("hsl hue only") << Color::relative(blue, Hsl, Channels{First, 80.0f, 56.0f, 0.4f}) << QColor(53, 127, 233, 102);
++        QTest::addRow("hsl fixed hue") << Color::relative(blue, Hsl, Channels{120.0f, 100.0f, 50.0f, Alpha}) << QColor(0, 255, 0, 255);
++        QTest::addRow("hsl wraps hue") << Color::relative(blue, Hsl, Channels{-120.0f, 100.0f, 50.0f, Alpha}) << QColor(0, 0, 255, 255);
++        QTest::addRow("hsl of gray") << Color::relative(Color::rgba(128, 128, 128, 255), Hsl, Channels{First, 100.0f, 50.0f, Alpha}) << QColor(255, 0, 0, 255);
++        QTest::addRow("rgb alpha") << Color::relative(blue, Rgb, Channels{First, Second, Third, 0.2f}) << QColor(60, 130, 231, 51);
++        QTest::addRow("rgb swapped") << Color::relative(blue, Rgb, Channels{Third, First, 300.0f, Alpha}) << QColor(231, 60, 255, 255);
++        QTest::addRow("custom") << Color::relative(Color::custom(u"test"_s, {u"green"_s}), Hsl, Channels{First, Second, 25.0f, Alpha})
++                                << QColor(0, 128, 0, 255);
++    }
++
++    void testRelative()
++    {
++        QFETCH(Union::Color, color);
++        QFETCH(QColor, expected);
++
++        const auto rgba = color.toRgba();
++        QVERIFY(rgba.isValid());
++        QCOMPARE(rgba, Color::rgba(expected.red(), expected.green(), expected.blue(), expected.alpha()));
++    }
++
++    void testLightDark()
++    {
++        const auto color = Color::lightDark(Color::rgba(255, 0, 0), Color::custom(u"test"_s, {u"blue"_s}));
++        const auto previousPalette = QGuiApplication::palette();
++
++        QGuiApplication::setPalette(QPalette(Qt::white));
++        QCOMPARE(color.toRgba(), Color::rgba(255, 0, 0));
++
++        QGuiApplication::setPalette(QPalette(Qt::black));
++        QCOMPARE(color.toRgba(), Color::rgba(0, 0, 255));
++
++        {
++            const ColorSchemeScope scope{QString{}, QPalette(Qt::white)};
++            QCOMPARE(color.toRgba(), Color::rgba(255, 0, 0));
++        }
++        QCOMPARE(color.toRgba(), Color::rgba(0, 0, 255));
++
++        QGuiApplication::setPalette(previousPalette);
++    }
++
++    void testInvalidOperands()
++    {
++        const auto invalid = Color::custom(u"test"_s, {u"unknown"_s});
++        const auto red = Color::rgba(255, 0, 0);
++
++        QVERIFY(!Color::relative(invalid, Color::RelativeColorSpace::Rgb, {}).toRgba().isValid());
++        QVERIFY(!Color::lightDark(invalid, invalid).toRgba().isValid());
++        QVERIFY(!Color::mix(red, invalid, 0.5).toRgba().isValid());
++        QVERIFY(!Color::mix(invalid, red, 0.5).toRgba().isValid());
++        QVERIFY(!Color::add(red, invalid).toRgba().isValid());
++        QVERIFY(!Color::set(invalid, 0, 0, 0, 0).toRgba().isValid());
++    }
++
++    void testAssignInvalid()
++    {
++        auto color = Color::rgba(255, 0, 0);
++        const auto invalid = Color{};
++        color = invalid;
++        QVERIFY(!color.isValid());
++    }
++
+     void testCompare_data()
+     {
+         QTest::addColumn<Union::Color>("first");
+@@ -193,7 +290,12 @@ private Q_SLOTS:
+         QTest::addRow("subtract operation") << Color::subtract(Color::rgba(255, 0, 0, 255), Color::rgba(0, 255, 0, 255));
+         QTest::addRow("multiply operation") << Color::multiply(Color::rgba(255, 0, 0, 255), Color::rgba(0, 255, 0, 255));
+         QTest::addRow("set operation") << Color::set(Color::rgba(255, 0, 0, 255), std::nullopt, 255, std::nullopt, 0);
++        QTest::addRow("relative operation") << Color::relative(Color::rgba(255, 0, 0, 255),
++                                                               Color::RelativeColorSpace::Hsl,
++                                                               {uint8_t(0), 80.0f, 55.5f, uint8_t(3)});
++        QTest::addRow("light dark operation") << Color::lightDark(Color::rgba(255, 0, 0, 255), Color::rgba(0, 255, 0, 255));
+         QTest::addRow("mix operation") << Color::mix(Color::rgba(255, 0, 0, 255), Color::rgba(0, 255, 0, 255), 0.5);
++        QTest::addRow("interpolate operation") << Color::interpolate(Color::rgba(255, 0, 0, 255), Color::rgba(0, 255, 0, 255), 0.25);
+     }
+ 
+     void testDataStream()
+diff --git a/autotests/TestStyle.cpp b/autotests/TestStyle.cpp
+index a3afad2efa01228521bf55d99f86db4a9eadff33..cad9c626425dcff4f493bc26d9c62cfe6f4ce765 100644
+--- a/autotests/TestStyle.cpp
++++ b/autotests/TestStyle.cpp
+@@ -3,6 +3,7 @@
+ 
+ #include <QtTest>
+ 
++#include <Color.h>
+ #include <Style.h>
+ #include <StyleLoader.h>
+ 
+@@ -11,6 +12,47 @@
+ using namespace Union;
+ using namespace Qt::StringLiterals;
+ 
++class TestColorProvider : public ColorProvider
++{
++    Q_OBJECT
++public:
++    std::optional<Rgba> color(const QStringList &arguments) const override
++    {
++        Q_UNUSED(arguments)
++        return current;
++    }
++
++    void refresh() override
++    {
++        current.r = 255;
++        refreshCount++;
++    }
++
++    Rgba current{.a = 255};
++    int refreshCount = 0;
++};
++
++class ColorListener : public QObject
++{
++    Q_OBJECT
++public:
++    explicit ColorListener(const Color &color)
++        : color(color)
++    {
++    }
++
++    bool eventFilter(QObject *watched, QEvent *event) override
++    {
++        if (event->type() == StyleChangedEvent::s_type) {
++            colors.append(color.toQColor());
++        }
++        return QObject::eventFilter(watched, event);
++    }
++
++    Color color;
++    QList<QColor> colors;
++};
++
+ class TestStyle : public QObject
+ {
+     Q_OBJECT
+@@ -147,6 +189,28 @@ private Q_SLOTS:
+         QVERIFY(style->hasRulesForType(u"ToolButton"_s));
+         QVERIFY(!style->hasRulesForType(QString{}));
+     }
++
++    void testPaletteChange()
++    {
++        // The provider can be there before or after a style, and the elements of all
++        // styles need to get the new colors.
++        const auto before = Style::create({}, std::make_unique<TestStyleLoader>());
++        TestColorProvider provider;
++        ColorProvider::registerProvider(u"palettetest"_s, &provider);
++        const auto after = Style::create({}, std::make_unique<TestStyleLoader>());
++
++        const auto color = Color::custom(u"palettetest"_s, {});
++        QCOMPARE(color.toQColor(), QColor(Qt::black));
++
++        ColorListener listener{color};
++        before->installEventFilter(&listener);
++        after->installEventFilter(&listener);
++
++        QEvent event{QEvent::ApplicationPaletteChange};
++        QCoreApplication::sendEvent(qApp, &event);
++        QCOMPARE(provider.refreshCount, 1);
++        QCOMPARE(listener.colors, (QList<QColor>{Qt::red, Qt::red}));
++    }
+ };
+ 
+ QTEST_MAIN(TestStyle)
+diff --git a/autotests/input/TestCssLoader.cpp b/autotests/input/TestCssLoader.cpp
+index 89cd123f6ab1d1776282d26134a18533ff26e068..1487e3fc7f0036bbf3b158f9d1bd487828796942 100644
+--- a/autotests/input/TestCssLoader.cpp
++++ b/autotests/input/TestCssLoader.cpp
+@@ -121,6 +121,33 @@ private Q_SLOTS:
+         QVERIFY(m_style->hasErrors());
+     }
+ 
++    void testColors_data()
++    {
++        QTest::addColumn<QByteArray>("value");
++        QTest::addColumn<Color>("expected");
++
++        using Channels = Color::RelativeChannels;
++        const auto red = Color::rgba(255, 0, 0, 255);
++        const auto custom = Color::custom(u"test"_s, {u"one"_s, u"two"_s});
++
++        QTest::addRow("relative hsl") << "hsl(from #ff0000 h 80% 56% / 0.5)"_ba
++                                      << Color::relative(red, Color::RelativeColorSpace::Hsl, Channels{uint8_t(0), 80.0f, 56.0f, 0.5f});
++        QTest::addRow("relative rgb") << "rgb(from var(--custom) r g b / 12.5%)"_ba
++                                      << Color::relative(custom, Color::RelativeColorSpace::Rgb, Channels{uint8_t(0), uint8_t(1), uint8_t(2), 0.125f});
++        QTest::addRow("light dark") << "light-dark(#ff0000, var(--custom))"_ba << Color::lightDark(red, custom);
++    }
++
++    void testColors()
++    {
++        QFETCH(QByteArray, value);
++        QFETCH(Color, expected);
++
++        auto properties = load("background-color: " + value + ";", "--custom: custom-color(\"test\", \"one\", \"two\");");
++        QVERIFY(properties);
++        QVERIFY(!m_style->hasErrors());
++        QCOMPARE(properties->background()->color(), expected);
++    }
++
+     void testFontSize_data()
+     {
+         QTest::addColumn<QByteArray>("value");
+diff --git a/autotests/platform/TestKColorSchemeProvider.cpp b/autotests/platform/TestKColorSchemeProvider.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..fe775d2ea6a26b2703ad6620312c7ba60b30596c
+--- /dev/null
++++ b/autotests/platform/TestKColorSchemeProvider.cpp
+@@ -0,0 +1,114 @@
++// SPDX-License-Identifier: LGPL-2.1-only OR LGPL-3.0-only OR LicenseRef-KDE-Accepted-LGPL
++// SPDX-FileCopyrightText: 2026 Niccolò Venerandi <niccolo@venerandi.com>
++
++#include <QtTest>
++
++#include <Color.h>
++#include <ColorSchemeScope.h>
++
++#include "KColorSchemeProvider.h"
++
++using namespace Union;
++using namespace Qt::StringLiterals;
++
++class TestKColorSchemeProvider : public QObject
++{
++    Q_OBJECT
++
++    QTemporaryDir m_directory;
++    KColorSchemeProvider *m_provider = nullptr;
++
++    QString writeScheme(const QString &name, const QByteArray &background)
++    {
++        const auto path = m_directory.filePath(name);
++        QFile file{path};
++        if (!file.open(QFile::WriteOnly)) {
++            return QString{};
++        }
++        file.write("[Colors:Window]\nBackgroundNormal=" + background + "\n");
++        return path;
++    }
++
++private Q_SLOTS:
++    void initTestCase()
++    {
++        QStandardPaths::setTestModeEnabled(true);
++        m_provider = new KColorSchemeProvider(this);
++        ColorProvider::registerProvider(u"kcolorscheme"_s, m_provider);
++    }
++
++    void testScope()
++    {
++        const auto red = writeScheme(u"red.colors"_s, "255,0,0");
++        const auto blue = writeScheme(u"blue.colors"_s, "0,0,255");
++        const auto color = Color::custom(u"kcolorscheme"_s, {u"active"_s, u"window"_s, u"background"_s, u"normal"_s});
++
++        QCOMPARE(ColorSchemeScope::current(), nullptr);
++        const auto application = color.toQColor();
++        QVERIFY(application != QColor(Qt::red));
++
++        QPalette palette{Qt::red};
++        {
++            const ColorSchemeScope scope{red, palette};
++            QCOMPARE(ColorSchemeScope::current(), &scope);
++            QCOMPARE(color.toQColor(), QColor(Qt::red));
++            {
++                const ColorSchemeScope innerScope{blue, QPalette{Qt::blue}};
++                QCOMPARE(color.toQColor(), QColor(Qt::blue));
++            }
++            QCOMPARE(color.toQColor(), QColor(Qt::red));
++        }
++        QCOMPARE(color.toQColor(), application);
++
++        // The contents of the color scheme changed.
++        writeScheme(u"red.colors"_s, "0,255,0");
++        palette.setColor(QPalette::Window, Qt::green);
++        const ColorSchemeScope scope{red, palette};
++        QCOMPARE(color.toQColor(), QColor(Qt::green));
++    }
++
++    void testOverrides()
++    {
++        const auto color = [](const QString &group, const QString &set, const QString &type, const QString &role) {
++            return Color::custom(u"kcolorscheme"_s, {group, set, type, role}).toQColor();
++        };
++        const auto view = color(u"active"_s, u"view"_s, u"foreground"_s, u"text"_s);
++        const auto complementary = color(u"active"_s, u"complementary"_s, u"background"_s, u"normal"_s);
++        const auto disabled = color(u"disabled"_s, u"window"_s, u"foreground"_s, u"text"_s);
++
++        ColorSchemeOverrides overrides;
++        QVERIFY(overrides.isEmpty());
++        overrides.colorSet = u"Window"_s;
++        QVERIFY(overrides.isEmpty());
++        overrides.colorSet = u"Complementary"_s;
++        overrides.colors = {{u"foreground/text"_s, Qt::red}, {u"selection/background/normal"_s, Qt::green}};
++        QVERIFY(!overrides.isEmpty());
++        {
++            const ColorSchemeScope scope{std::make_shared<ColorSchemeOverrides>(overrides)};
++            QCOMPARE(color(u"active"_s, u"window"_s, u"foreground"_s, u"text"_s), QColor(Qt::red));
++            QCOMPARE(color(u"active"_s, u"view"_s, u"foreground"_s, u"text"_s), view);
++            QCOMPARE(color(u"active"_s, u"window"_s, u"background"_s, u"normal"_s), complementary);
++            QCOMPARE(color(u"active"_s, u"selection"_s, u"background"_s, u"normal"_s), QColor(Qt::green));
++        }
++
++        overrides.colorSet.clear();
++        overrides.ownColors = {{u"foreground/text"_s, Qt::red}};
++        {
++            const ColorSchemeScope scope{std::make_shared<ColorSchemeOverrides>(overrides)};
++            QCOMPARE(color(u"active"_s, u"view"_s, u"foreground"_s, u"text"_s), QColor(Qt::red));
++            QCOMPARE(color(u"disabled"_s, u"window"_s, u"foreground"_s, u"text"_s), disabled);
++        }
++
++        // On top of another color scheme
++        const auto blue = writeScheme(u"blue.colors"_s, "0,0,255");
++        const ColorSchemeScope outerScope{blue, QPalette{Qt::blue}};
++        const ColorSchemeScope scope{std::make_shared<ColorSchemeOverrides>(overrides)};
++        QCOMPARE(scope.colorScheme(), &outerScope);
++        QCOMPARE(color(u"active"_s, u"window"_s, u"background"_s, u"normal"_s), QColor(Qt::blue));
++        QCOMPARE(color(u"active"_s, u"window"_s, u"foreground"_s, u"text"_s), QColor(Qt::red));
++    }
++};
++
++QTEST_MAIN(TestKColorSchemeProvider)
++
++#include "TestKColorSchemeProvider.moc"
+diff --git a/doc/css/functions.qdoc b/doc/css/functions.qdoc
+index 6d42e887598c0788ff8570941c648803cb8f8370..8a3ac6db407b064c787f8dad3986f77db9945a7e 100644
+--- a/doc/css/functions.qdoc
++++ b/doc/css/functions.qdoc
+@@ -48,4 +48,20 @@ Modifies \p color in some way. Supported operations:
+     \li \b{set-alpha} Sets the alpha value of \p color. \p parameter is expected to be the alpha value.
+ \endlist
+ 
++\section2 hsl(from color h s l / alpha), rgb(from color r g b / alpha)
++
++CSS's relative color syntax: creates a new color that uses some of the channels of \p color. Each channel is either the name
++of a channel of \p color in the color space of the function, like \c{h} or \c{alpha}, a number or a percentage. If the alpha is
++omitted, that of \p color is used. \c{calc()} is not supported.
++
++For example, this creates a color with the hue of the accent color:
++
++\badcode
++hsl(from var(--accent) h 80% 56% / 0.5)
++\endcode
++
++\section2 light-dark(light_color, dark_color)
++
++Returns \p light_color if the application uses a light color scheme and \p dark_color if it uses a dark one.
++
+ */
+diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
+index 986fa25e2273bae84ffa3e8a0304158ecae6664b..15ba2fad802d21ed0e22ea5a4de55b3df2ab86bb 100644
+--- a/src/CMakeLists.txt
++++ b/src/CMakeLists.txt
+@@ -15,6 +15,7 @@ target_sources(Union PRIVATE
+     InputPlugin.cpp
+     Selector.cpp
+     Color.cpp
++    ColorSchemeScope.cpp
+     Length.cpp
+     PlatformPlugin.cpp
+     StyleCache.cpp
+@@ -40,6 +41,7 @@ target_sources(Union PUBLIC
+     Selector.h
+     PropertiesTypes.h
+     Color.h
++    ColorSchemeScope.h
+     Length.h
+     PluginRegistry.h
+     PlatformPlugin.h
+diff --git a/src/Color.cpp b/src/Color.cpp
+index 9bbf26c6b1e9383deaf2b233d6403be6df2b247a..17c2e355071e193295eb7285697e836b7c90d41d 100644
+--- a/src/Color.cpp
++++ b/src/Color.cpp
+@@ -3,8 +3,15 @@
+ 
+ #include "Color.h"
+ 
++#include <algorithm>
++#include <cmath>
++#include <iterator>
++
++#include <QGuiApplication>
++#include <QPalette>
+ #include <QSharedData>
+ 
++#include "ColorSchemeScope.h"
+ #include "QDataStreamExtras.h"
+ 
+ #include "union_logging.h"
+@@ -201,6 +208,9 @@ struct AddOperationData : ColorOperationData {
+     {
+         auto colorRgba = color.toRgba();
+         auto otherRgba = other.toRgba();
++        if (!colorRgba.isValid() || !otherRgba.isValid()) {
++            return nullptr;
++        }
+ 
+         return new RgbaData{
+             uint8_t(std::clamp(colorRgba.red() + otherRgba.red(), 0, 255)),
+@@ -226,6 +236,9 @@ struct SubtractOperationData : ColorOperationData {
+     {
+         auto colorRgba = color.toRgba();
+         auto otherRgba = other.toRgba();
++        if (!colorRgba.isValid() || !otherRgba.isValid()) {
++            return nullptr;
++        }
+ 
+         return new RgbaData{
+             uint8_t(std::clamp(colorRgba.red() - otherRgba.red(), 0, 255)),
+@@ -251,6 +264,9 @@ struct MultiplyOperationData : ColorOperationData {
+     {
+         auto colorRgba = color.toRgba();
+         auto otherRgba = other.toRgba();
++        if (!colorRgba.isValid() || !otherRgba.isValid()) {
++            return nullptr;
++        }
+ 
+         return new RgbaData{
+             uint8_t(std::clamp(int(((colorRgba.red() / 255.0) * (otherRgba.red() / 255.0)) * 255.0), 0, 255)),
+@@ -290,6 +306,9 @@ struct SetOperationData : ColorData {
+     ColorData *toRgba() const override
+     {
+         auto colorRgba = color.toRgba();
++        if (!colorRgba.isValid()) {
++            return nullptr;
++        }
+ 
+         return new RgbaData{
+             r.value_or(colorRgba.red()),
+@@ -366,14 +385,17 @@ struct MixOperationData : ColorData {
+     {
+         auto colorRgba = color.toRgba();
+         auto otherRgba = other.toRgba();
++        if (!colorRgba.isValid() || !otherRgba.isValid()) {
++            return nullptr;
++        }
+ 
+         auto invAmount = 1.0 - amount;
+ 
+         return new RgbaData{
+-            uint8_t(colorRgba.red() * invAmount + otherRgba.red() * amount),
+-            uint8_t(colorRgba.green() * invAmount + otherRgba.green() * amount),
+-            uint8_t(colorRgba.blue() * invAmount + otherRgba.blue() * amount),
+-            uint8_t(colorRgba.alpha() * invAmount + otherRgba.alpha() * amount),
++            uint8_t(qRound(colorRgba.red() * invAmount + otherRgba.red() * amount)),
++            uint8_t(qRound(colorRgba.green() * invAmount + otherRgba.green() * amount)),
++            uint8_t(qRound(colorRgba.blue() * invAmount + otherRgba.blue() * amount)),
++            uint8_t(qRound(colorRgba.alpha() * invAmount + otherRgba.alpha() * amount)),
+         };
+     }
+ 
+@@ -413,6 +435,193 @@ QDataStream &operator>>(QDataStream &stream, MixOperationData *&data)
+     return stream;
+ }
+ 
++struct InterpolateOperationData : ColorOperationData {
++    InterpolateOperationData(const Color &first, const Color &second, qreal _amount = 0.0)
++        : ColorOperationData(Type::InterpolateOperation, first, second)
++        , amount(_amount)
++    {
++    }
++
++    ColorData *toRgba() const override
++    {
++        const auto first = color.isValid() ? color.toQColor() : QColor{Qt::transparent};
++        const auto second = other.isValid() ? other.toQColor() : QColor{Qt::transparent};
++
++        const auto result = Color::interpolate(first, second, amount).toRgb();
++        return new RgbaData{uint8_t(result.red()), uint8_t(result.green()), uint8_t(result.blue()), uint8_t(result.alpha())};
++    }
++
++    QString toString() const override
++    {
++        return u"Interpolate, first: %1, second: %2, amount: %3"_s.arg(color.toString(), other.toString()).arg(amount);
++    }
++
++    bool equals(const ColorData *_other) const override
++    {
++        return ColorOperationData::equals(_other) && qFuzzyCompare(1.0 + amount, 1.0 + static_cast<const InterpolateOperationData *>(_other)->amount);
++    }
++
++    qreal amount;
++};
++
++QDataStream &operator<<(QDataStream &stream, const InterpolateOperationData *data)
++{
++    return stream << static_cast<const ColorOperationData *>(data) << data->amount;
++}
++
++QDataStream &operator>>(QDataStream &stream, InterpolateOperationData *&data)
++{
++    Color color;
++    Color other;
++    qreal amount = 0.0;
++    stream >> color >> other >> amount;
++    data = new InterpolateOperationData{color, other, amount};
++    return stream;
++}
++
++struct RelativeOperationData : ColorData {
++    RelativeOperationData(const Color &_color, Color::RelativeColorSpace _space, const Color::RelativeChannels &_channels)
++        : ColorData(Type::RelativeOperation)
++        , color(_color)
++        , space(_space)
++        , channels(_channels)
++    {
++    }
++
++    ColorData *toRgba() const override
++    {
++        const auto rgba = color.toRgba();
++        if (!rgba.isValid()) {
++            return nullptr;
++        }
++
++        const bool isHsl = space == Color::RelativeColorSpace::Hsl;
++
++        std::array<float, 4> original{float(rgba.red()), float(rgba.green()), float(rgba.blue()), rgba.alpha() / 255.0f};
++        if (isHsl) {
++            float h, s, l;
++            rgba.toQColor().getHslF(&h, &s, &l);
++            // The hue is -1 for colors without any saturation
++            original = {std::max(h, 0.0f) * 360.0f, s * 100.0f, l * 100.0f, original[3]};
++        }
++
++        std::array<float, 4> values;
++        std::ranges::transform(channels, values.begin(), [&original](const auto &channel) {
++            return std::holds_alternative<float>(channel) ? std::get<float>(channel) : original.at(std::get<uint8_t>(channel));
++        });
++
++        const auto alpha = std::clamp(values[3], 0.0f, 1.0f);
++        QColor result;
++        if (isHsl) {
++            const auto hue = values[0] / 360.0f;
++            result = QColor::fromHslF(hue - std::floor(hue), std::clamp(values[1] / 100.0f, 0.0f, 1.0f), std::clamp(values[2] / 100.0f, 0.0f, 1.0f), alpha);
++        } else {
++            result = QColor::fromRgbF(std::clamp(values[0] / 255.0f, 0.0f, 1.0f),
++                                      std::clamp(values[1] / 255.0f, 0.0f, 1.0f),
++                                      std::clamp(values[2] / 255.0f, 0.0f, 1.0f),
++                                      alpha);
++        }
++
++        const auto rgb = result.toRgb();
++        return new RgbaData{uint8_t(rgb.red()), uint8_t(rgb.green()), uint8_t(rgb.blue()), uint8_t(rgb.alpha())};
++    }
++
++    QString toString() const override
++    {
++        QStringList values;
++        std::ranges::transform(channels, std::back_inserter(values), [](const auto &channel) {
++            return std::holds_alternative<float>(channel) ? QString::number(std::get<float>(channel)) : u"channel %1"_s.arg(std::get<uint8_t>(channel));
++        });
++        return u"Relative, color: %1, space: %2, channels: %3"_s.arg(color.toString(),
++                                                                     space == Color::RelativeColorSpace::Hsl ? u"hsl"_s : u"rgb"_s,
++                                                                     values.join(u", "));
++    }
++
++    bool equals(const ColorData *other) const override
++    {
++        auto otherData = static_cast<const RelativeOperationData *>(other);
++        return color == otherData->color && space == otherData->space && channels == otherData->channels;
++    }
++
++    Color color;
++    Color::RelativeColorSpace space;
++    Color::RelativeChannels channels;
++};
++
++QDataStream &operator<<(QDataStream &stream, const RelativeOperationData *data)
++{
++    stream << data->color;
++    stream << data->space;
++    for (const auto &channel : data->channels) {
++        const bool isValue = std::holds_alternative<float>(channel);
++        stream << isValue;
++        if (isValue) {
++            stream << std::get<float>(channel);
++        } else {
++            stream << std::get<uint8_t>(channel);
++        }
++    }
++    return stream;
++}
++
++QDataStream &operator>>(QDataStream &stream, RelativeOperationData *&data)
++{
++    Color color;
++    stream >> color;
++    Color::RelativeColorSpace space;
++    stream >> space;
++    Color::RelativeChannels channels;
++    for (auto &channel : channels) {
++        bool isValue = false;
++        stream >> isValue;
++        if (isValue) {
++            float value = 0.0;
++            stream >> value;
++            channel = value;
++        } else {
++            uint8_t index = 0;
++            stream >> index;
++            channel = index;
++        }
++    }
++    data = new RelativeOperationData{color, space, channels};
++    return stream;
++}
++
++struct LightDarkOperationData : ColorOperationData {
++    LightDarkOperationData(const Color &light, const Color &dark)
++        : ColorOperationData(Type::LightDarkOperation, light, dark)
++    {
++    }
++
++    // The palette is what both KColorScheme and applications that use their own
++    // color scheme apply, unlike QStyleHints::colorScheme() which is that of the
++    // system. If there is a scope, it is what gets used by another application.
++    static bool isDark()
++    {
++        const auto scope = ColorSchemeScope::current();
++        if (!scope && !qGuiApp) {
++            return false;
++        }
++        const auto palette = scope ? scope->palette() : QGuiApplication::palette();
++        return palette.color(QPalette::Active, QPalette::WindowText).lightness() > palette.color(QPalette::Active, QPalette::Window).lightness();
++    }
++
++    ColorData *toRgba() const override
++    {
++        const auto rgba = (isDark() ? other : color).toRgba();
++        if (!rgba.isValid()) {
++            return nullptr;
++        }
++        return new RgbaData{rgba.red(), rgba.green(), rgba.blue(), rgba.alpha()};
++    }
++
++    QString toString() const override
++    {
++        return u"LightDark, light: %1, dark: %2"_s.arg(color.toString(), other.toString());
++    }
++};
++
+ Color::Color()
+ {
+ }
+@@ -434,9 +643,7 @@ Color::Color(Color &&other)
+ 
+ Color &Color::operator=(const Color &other)
+ {
+-    if (other.data) {
+-        data = other.data;
+-    }
++    data = other.data;
+     return *this;
+ }
+ 
+@@ -577,6 +784,51 @@ Color Color::mix(const Color &color, const Color &other, qreal amount)
+     return Color(new MixOperationData(color, other, amount));
+ }
+ 
++Color Color::interpolate(const Color &first, const Color &second, qreal amount)
++{
++    if (first == second) {
++        return first;
++    }
++
++    return Color(new InterpolateOperationData(first, second, amount));
++}
++
++QColor Color::interpolate(const QColor &first, const QColor &second, qreal amount)
++{
++    // Like on the web, colors are weighted by how opaque they are.
++    const auto factor = float(amount);
++    const auto alpha = std::clamp(std::lerp(first.alphaF(), second.alphaF(), factor), 0.0f, 1.0f);
++    if (alpha <= 0.0f) {
++        return Qt::transparent;
++    }
++
++    const auto channel = [&](float firstChannel, float secondChannel) {
++        return std::clamp(std::lerp(firstChannel * first.alphaF(), secondChannel * second.alphaF(), factor) / alpha, 0.0f, 1.0f);
++    };
++    return QColor::fromRgbF(channel(first.redF(), second.redF()), channel(first.greenF(), second.greenF()), channel(first.blueF(), second.blueF()), alpha);
++}
++
++Color Color::relative(const Color &color, RelativeColorSpace space, const RelativeChannels &channels)
++{
++    return Color(new RelativeOperationData(color, space, channels));
++}
++
++Color Color::lightDark(const Color &light, const Color &dark)
++{
++    return Color(new LightDarkOperationData(light, dark));
++}
++
++void ColorProvider::refresh()
++{
++}
++
++void ColorProvider::refreshProviders()
++{
++    for (const auto provider : std::as_const(CustomData::s_knownProviders)) {
++        provider->refresh();
++    }
++}
++
+ void ColorProvider::registerProvider(const QString &name, ColorProvider *provider)
+ {
+     CustomData::s_knownProviders.insert(name, provider);
+@@ -609,6 +861,7 @@ QDataStream &operator<<(QDataStream &stream, const Union::Color &color)
+     case ColorData::Type::AddOperation:
+     case ColorData::Type::SubtractOperation:
+     case ColorData::Type::MultiplyOperation:
++    case ColorData::Type::LightDarkOperation:
+         stream << static_cast<const ColorOperationData *>(color.data.get());
+         break;
+     case ColorData::Type::SetOperation:
+@@ -617,6 +870,12 @@ QDataStream &operator<<(QDataStream &stream, const Union::Color &color)
+     case ColorData::Type::MixOperation:
+         stream << static_cast<const MixOperationData *>(color.data.get());
+         break;
++    case ColorData::Type::RelativeOperation:
++        stream << static_cast<const RelativeOperationData *>(color.data.get());
++        break;
++    case ColorData::Type::InterpolateOperation:
++        stream << static_cast<const InterpolateOperationData *>(color.data.get());
++        break;
+     }
+ 
+     return stream;
+@@ -673,6 +932,24 @@ QDataStream &operator>>(QDataStream &stream, Union::Color &color)
+         color = Union::Color(data);
+         break;
+     }
++    case ColorData::Type::RelativeOperation: {
++        RelativeOperationData *data = nullptr;
++        stream >> data;
++        color = Union::Color(data);
++        break;
++    }
++    case ColorData::Type::LightDarkOperation: {
++        LightDarkOperationData *data = nullptr;
++        stream >> data;
++        color = Union::Color(data);
++        break;
++    }
++    case ColorData::Type::InterpolateOperation: {
++        InterpolateOperationData *data = nullptr;
++        stream >> data;
++        color = Union::Color(data);
++        break;
++    }
+     }
+ 
+     return stream;
+diff --git a/src/Color.h b/src/Color.h
+index eef96cc67556e15e0f22fd46ca88ed9eea92f8ac..cb42a4ce8f13940add77d46bf1c7eda99dabc902 100644
+--- a/src/Color.h
++++ b/src/Color.h
+@@ -3,7 +3,9 @@
+ 
+ #pragma once
+ 
++#include <array>
+ #include <memory>
++#include <variant>
+ 
+ #include <QColor>
+ #include <QSharedData>
+@@ -36,6 +38,9 @@ struct ColorData : public QSharedData {
+         MultiplyOperation,
+         SetOperation,
+         MixOperation,
++        RelativeOperation,
++        LightDarkOperation,
++        InterpolateOperation,
+     };
+ 
+     ColorData(Type _type)
+@@ -76,6 +81,30 @@ struct ColorData : public QSharedData {
+ class UNION_EXPORT Color
+ {
+ public:
++    /*!
++     * \enum Union::Color::RelativeColorSpace
++     *
++     * The color space the channels of a relative color are in.
++     *
++     * \value Rgb Red, green and blue.
++     * \value Hsl Hue, saturation and lightness.
++     */
++    enum class RelativeColorSpace : uint8_t {
++        Rgb,
++        Hsl,
++    };
++
++    /*!
++     * A channel of a relative color.
++     *
++     * This is either the index of the channel of the original color to use, with
++     * 3 being alpha, or a fixed value. Red, green and blue go from 0 to 255, hue
++     * is in degrees, saturation and lightness go from 0 to 100 and alpha goes
++     * from 0 to 1.
++     */
++    using RelativeChannel = std::variant<uint8_t, float>;
++    using RelativeChannels = std::array<RelativeChannel, 4>;
++
+     /*!
+      * Constructor.
+      *
+@@ -184,6 +213,36 @@ public:
+      * and \p second with the specified \p amount.
+      */
+     static Color mix(const Color &first, const Color &second, qreal amount);
++    /*!
++     * Return a new interpolated color.
++     *
++     * Interpolated colors represent something between the colors \p first and
++     * \p second, for example during an animation. Unlike mix(), colors that are
++     * transparent do not influence the result other than making it transparent.
++     * An invalid color is considered to be transparent.
++     */
++    static Color interpolate(const Color &first, const Color &second, qreal amount);
++    /*!
++     * Return the color between \p first and \p second.
++     *
++     * This is what interpolate() uses, but without rounding the result.
++     */
++    static QColor interpolate(const QColor &first, const QColor &second, qreal amount);
++    /*!
++     * Return a new relative color.
++     *
++     * Relative colors take some of the channels of \p color, in the color space
++     * \p space, and replace the others with fixed values, as described by
++     * \p channels.
++     */
++    static Color relative(const Color &color, RelativeColorSpace space, const RelativeChannels &channels);
++    /*!
++     * Return a new light-dark color.
++     *
++     * This is \p light if the color scheme of the application is a light one
++     * and \p dark if it is a dark one.
++     */
++    static Color lightDark(const Color &light, const Color &dark);
+ 
+ private:
+     friend QDataStream & ::operator<<(QDataStream &stream, const Union::Color &color);
+@@ -221,10 +280,23 @@ public:
+      */
+     virtual std::optional<Rgba> color(const QStringList &arguments) const = 0;
+ 
++    /*!
++     * Forget everything that is known about the colors of the application.
++     *
++     * This is called when these change, before anything is told to update. The
++     * default implementation does nothing.
++     */
++    virtual void refresh();
++
+     /*!
+      * Register a color provider.
+      */
+     static void registerProvider(const QString &name, ColorProvider *provider);
++
++    /*!
++     * Call refresh() on all providers that are in use.
++     */
++    static void refreshProviders();
+ };
+ 
+ }
+diff --git a/src/ColorSchemeScope.cpp b/src/ColorSchemeScope.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..eb319b8d287d9c95c55ea4a246b9ac88c6ea9eea
+--- /dev/null
++++ b/src/ColorSchemeScope.cpp
+@@ -0,0 +1,104 @@
++// SPDX-License-Identifier: LGPL-2.1-only OR LGPL-3.0-only OR LicenseRef-KDE-Accepted-LGPL
++// SPDX-FileCopyrightText: 2026 Niccolò Venerandi <niccolo@venerandi.com>
++
++#include "ColorSchemeScope.h"
++
++using namespace Qt::StringLiterals;
++using namespace Union;
++
++static bool isEqual(const QString &first, QStringView second)
++{
++    return first.compare(second, Qt::CaseInsensitive) == 0;
++}
++
++static thread_local const ColorSchemeScope *s_current = nullptr;
++
++ColorSchemeScope::ColorSchemeScope(const QString &path, const QPalette &palette)
++    : m_path(path)
++    , m_palette(palette)
++    , m_previous(s_current)
++{
++    s_current = this;
++}
++
++ColorSchemeScope::ColorSchemeScope(const std::shared_ptr<const ColorSchemeOverrides> &overrides)
++    : m_palette(overrides->palette)
++    , m_overrides(overrides)
++    , m_previous(s_current)
++{
++    s_current = this;
++}
++
++ColorSchemeScope::~ColorSchemeScope()
++{
++    s_current = m_previous;
++}
++
++QString ColorSchemeScope::path() const
++{
++    return m_path;
++}
++
++QPalette ColorSchemeScope::palette() const
++{
++    return m_palette;
++}
++
++const ColorSchemeOverrides *ColorSchemeScope::overrides() const
++{
++    return m_overrides.get();
++}
++
++const ColorSchemeScope *ColorSchemeScope::colorScheme() const
++{
++    auto scope = this;
++    while (scope && scope->m_overrides) {
++        scope = scope->m_previous;
++    }
++    return scope;
++}
++
++const ColorSchemeScope *ColorSchemeScope::current()
++{
++    return s_current;
++}
++
++bool ColorSchemeOverrides::isEmpty() const
++{
++    return (colorSet.isEmpty() || isEqual(colorSet, u"window")) && colors.isEmpty() && ownColors.isEmpty();
++}
++
++std::optional<QColor> ColorSchemeOverrides::color(const QStringList &arguments) const
++{
++    if (arguments.size() != 4) {
++        return std::nullopt;
++    }
++
++    const auto &group = arguments.at(0);
++    const auto &set = arguments.at(1);
++    const auto &type = arguments.at(2);
++    auto role = arguments.at(3);
++
++    // There is a color for disabled text, but not a second set of colors for everything that is disabled.
++    if (isEqual(group, u"disabled")) {
++        if (!isEqual(type, u"foreground") || !isEqual(role, u"text")) {
++            return std::nullopt;
++        }
++        role = u"inactive"_s;
++    }
++
++    const auto find = [](const auto &hash, const QString &key) -> std::optional<QColor> {
++        const auto itr = hash.constFind(key.toLower());
++        return itr != hash.constEnd() ? std::optional{itr.value()} : std::nullopt;
++    };
++
++    const auto key = QStringList{type, role}.join(u'/');
++    if (isEqual(set, u"selection")) {
++        return find(colors, u"selection/"_s + key);
++    } else if (const auto color = find(ownColors, key)) {
++        return color;
++    } else if (isEqual(set, u"window")) {
++        return find(colors, key);
++    }
++    return std::nullopt;
++}
+diff --git a/src/ColorSchemeScope.h b/src/ColorSchemeScope.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..a4a1a1476e447c9c00be7831a1b14055bae3b446
+--- /dev/null
++++ b/src/ColorSchemeScope.h
+@@ -0,0 +1,135 @@
++// SPDX-License-Identifier: LGPL-2.1-only OR LGPL-3.0-only OR LicenseRef-KDE-Accepted-LGPL
++// SPDX-FileCopyrightText: 2026 Niccolò Venerandi <niccolo@venerandi.com>
++
++#pragma once
++
++#include <memory>
++#include <optional>
++
++#include <QColor>
++#include <QHash>
++#include <QPalette>
++#include <QString>
++#include <QStringList>
++
++#include "union_export.h"
++
++namespace Union
++{
++
++/*!
++ * \class Union::ColorSchemeOverrides
++ * \inmodule core
++ * \ingroup core-classes
++ *
++ * \brief What a part of an application changes about the colors of its color scheme.
++ *
++ * Styles ask for the colors of a window. A part of an application can use
++ * another color set for these, or replace single colors. Colors are identified
++ * by type and role like `foreground/text`, or `selection/background/normal` if
++ * they are those of the selection, which is the same in all color sets.
++ */
++struct UNION_EXPORT ColorSchemeOverrides {
++    /*!
++     * The color set that is used where a style asks for that of windows.
++     */
++    QString colorSet;
++
++    /*!
++     * Colors that replace those of the color set.
++     */
++    QHash<QString, QColor> colors;
++
++    /*!
++     * Colors that replace those of all color sets, for something that is not a
++     * part of its surroundings but has these colors itself.
++     */
++    QHash<QString, QColor> ownColors;
++
++    /*!
++     * A palette with these colors, which tells whether they are light or dark.
++     */
++    QPalette palette;
++
++    /*!
++     * Returns whether nothing is different.
++     */
++    bool isEmpty() const;
++
++    /*!
++     * Returns the color that replaces the one with \a arguments, if there is one.
++     *
++     * \a arguments The arguments of a color of KColorScheme: group, set, type
++     *              and role.
++     */
++    std::optional<QColor> color(const QStringList &arguments) const;
++
++    bool operator==(const ColorSchemeOverrides &other) const = default;
++};
++
++/*!
++ * \class Union::ColorSchemeScope
++ * \inmodule core
++ * \ingroup core-classes
++ *
++ * \brief Resolves colors using a specific color scheme for as long as it exists.
++ *
++ * Usually, all colors use the color scheme of the application. Outputs that
++ * paint things for other applications, like window decorations, need to use the
++ * color scheme of each of those applications instead. To do that, create an
++ * instance of this class on the stack before converting any Union::Color.
++ */
++class UNION_EXPORT ColorSchemeScope
++{
++public:
++    /*!
++     * Constructor.
++     *
++     * \a path The path to the file of the color scheme, or an empty string for
++     *         the color scheme of the system.
++     * \a palette The palette that belongs to the color scheme. Whenever the
++     *            contents of the color scheme change, this should also be a
++     *            different palette.
++     */
++    ColorSchemeScope(const QString &path, const QPalette &palette);
++
++    /*!
++     * Constructor.
++     *
++     * \a overrides What is different from the color scheme that would be used
++     *              without this scope.
++     */
++    explicit ColorSchemeScope(const std::shared_ptr<const ColorSchemeOverrides> &overrides);
++
++    ~ColorSchemeScope();
++
++    Q_DISABLE_COPY_MOVE(ColorSchemeScope)
++
++    QString path() const;
++    QPalette palette() const;
++
++    /*!
++     * What is different from the color scheme, or null.
++     */
++    const ColorSchemeOverrides *overrides() const;
++
++    /*!
++     * Returns the innermost instance that has a color scheme of its own, or
++     * null if this only changes that of the application.
++     */
++    const ColorSchemeScope *colorScheme() const;
++
++    /*!
++     * Returns the innermost instance, or null if colors should use the color
++     * scheme of the application.
++     */
++    static const ColorSchemeScope *current();
++
++private:
++    QString m_path;
++    QPalette m_palette;
++    std::shared_ptr<const ColorSchemeOverrides> m_overrides;
++    const ColorSchemeScope *m_previous;
++};
++
++}
+diff --git a/src/Style.cpp b/src/Style.cpp
+index a2732acbb9da20f753f122e474e0d54881a12a1e..39edde49d84913ddfd72060762509c1ace8d9fe4 100644
+--- a/src/Style.cpp
++++ b/src/Style.cpp
+@@ -8,10 +8,12 @@
+ #include <QGlobalStatic>
+ #include <QMetaObject>
+ #include <QPluginLoader>
++#include <QPointer>
+ #include <QThread>
+ #include <QTimer>
+ #include <QUrl>
+ 
++#include "Color.h"
+ #include "InputPlugin.h"
+ #include "StyleLoader.h"
+ #include "Style_p.h"
+@@ -25,6 +27,54 @@ using namespace Qt::StringLiterals;
+ UNION_EXPORT QEvent::Type StyleChangedEvent::s_type = QEvent::None;
+ static EventTypeRegistration<StyleChangedEvent> styleChangedEventRegistration;
+ 
++// Tells color providers and styles that the colors of the application changed. This
++// is in one place because the elements of all styles get their colors from the same
++// providers, which need to have the new ones before the first element asks for them.
++class PaletteObserver : public QObject
++{
++public:
++    static PaletteObserver *instance()
++    {
++        static QPointer<PaletteObserver> observer;
++        if (!observer) {
++            observer = new PaletteObserver;
++        }
++        return observer;
++    }
++
++    void add(Style *style)
++    {
++        m_styles.append(style);
++    }
++
++    bool eventFilter(QObject *watched, QEvent *event) override
++    {
++        if (watched == qApp && event->type() == QEvent::ApplicationPaletteChange) {
++            ColorProvider::refreshProviders();
++
++            m_styles.removeAll(nullptr);
++            // An element may load another style.
++            const auto styles = m_styles;
++            for (const auto &style : styles) {
++                if (style) {
++                    StyleChangedEvent styleEvent;
++                    QCoreApplication::sendEvent(style, &styleEvent);
++                }
++            }
++        }
++        return QObject::eventFilter(watched, event);
++    }
++
++private:
++    PaletteObserver()
++    {
++        setParent(qApp);
++        qApp->installEventFilter(this);
++    }
++
++    QList<QPointer<Style>> m_styles;
++};
++
+ void StylePrivate::updateRuleIndex()
+ {
+     for (; ruleIndex.count < rules.size(); ++ruleIndex.count) {
+@@ -70,7 +120,7 @@ Style::Style(std::unique_ptr<StylePrivate> &&d)
+     : QObject(nullptr)
+     , d(std::move(d))
+ {
+-    qApp->installEventFilter(this);
++    PaletteObserver::instance()->add(this);
+ }
+ 
+ Style::~Style() = default;
+@@ -177,15 +227,6 @@ std::shared_ptr<Style> Style::create(const std::filesystem::path &path, std::uni
+     return std::make_shared<Style>(std::move(d));
+ }
+ 
+-bool Style::eventFilter(QObject *obj, QEvent *event)
+-{
+-    if (obj == qApp && event->type() == QEvent::ApplicationPaletteChange) {
+-        StyleChangedEvent event;
+-        QCoreApplication::sendEvent(this, &event);
+-    }
+-    return QObject::eventFilter(obj, event);
+-}
+-
+ StyleChangedEvent::StyleChangedEvent()
+     : QEvent(s_type)
+ {
+diff --git a/src/Style.h b/src/Style.h
+index bb6602244b5c9e0a50e5f3912de1c212a7fe4ffa..edbfc1882c7f57bc6e20607b48dd84f7969b7225 100644
+--- a/src/Style.h
++++ b/src/Style.h
+@@ -123,9 +123,6 @@ public:
+      */
+     static Ptr create(const std::filesystem::path &path, std::unique_ptr<StyleLoader> &&loader);
+ 
+-protected:
+-    bool eventFilter(QObject *obj, QEvent *event) override;
+-
+ private:
+     friend class StyleRegistry;
+     friend class StyleRegistryPrivate;
+diff --git a/src/input/css/CssTypes.h b/src/input/css/CssTypes.h
+index 25b97957fd0e91d25e0e8fe3308baf87efc88909..49146452537d7a23db07e4ef1289cb6375e18e48 100644
+--- a/src/input/css/CssTypes.h
++++ b/src/input/css/CssTypes.h
+@@ -138,6 +138,16 @@ inline Union::Color to_color(const cssparser::Color::Color &color)
+             auto data = modifiedColor.get<cssparser::Color::MixOperationData>();
+             return Union::Color::mix(to_color(*modifiedColor.color()), to_color(*data.other()), data.amount());
+         }
++        case cssparser::Color::ModifiedColorData::Operation::Relative: {
++            using ColorSpace = cssparser::Color::RelativeOperationData::ColorSpace;
++            auto data = modifiedColor.get<cssparser::Color::RelativeOperationData>();
++            auto space = data.colorSpace() == ColorSpace::Hsl ? Union::Color::RelativeColorSpace::Hsl : Union::Color::RelativeColorSpace::Rgb;
++            return Union::Color::relative(to_color(*modifiedColor.color()), space, data.channels());
++        }
++        case cssparser::Color::ModifiedColorData::Operation::LightDark: {
++            auto dark = modifiedColor.get<std::shared_ptr<cssparser::Color::Color>>();
++            return Union::Color::lightDark(to_color(*modifiedColor.color()), to_color(*dark));
++        }
+         }
+     }
+     }
+diff --git a/src/platform/kcolorschemeprovider/KColorSchemeProvider.cpp b/src/platform/kcolorschemeprovider/KColorSchemeProvider.cpp
+index 94fb93922735780aaee72dced0028460cd3945a8..d135c313e12caeaccf9650e921071d752a41436c 100644
+--- a/src/platform/kcolorschemeprovider/KColorSchemeProvider.cpp
++++ b/src/platform/kcolorschemeprovider/KColorSchemeProvider.cpp
+@@ -9,6 +9,7 @@
+ #include <KColorUtils>
+ #include <KConfigGroup>
+ 
++#include <ColorSchemeScope.h>
+ #include <LruCache.h>
+ 
+ #include "kcolorscheme_logging.h"
+@@ -16,8 +17,14 @@
+ class KColorSchemeProvider::Private
+ {
+ public:
++    struct ScopeConfig {
++        KSharedConfigPtr config;
++        qint64 paletteKey = 0;
++    };
++
+     Union::LruCache<qsizetype, Union::ColorProvider::Rgba> cache;
+     KSharedConfigPtr colorConfig;
++    QHash<QString, ScopeConfig> scopeConfigs;
+ };
+ 
+ std::optional<QPalette::ColorGroup> colorGroupFromString(const QString &group)
+@@ -115,22 +122,18 @@ KColorSchemeProvider::KColorSchemeProvider(QObject *parent)
+     : ColorProvider(parent)
+     , d(std::make_unique<Private>())
+ {
+-    qApp->installEventFilter(this);
+     d->colorConfig = colorConfig();
+ }
+ 
+ KColorSchemeProvider::~KColorSchemeProvider() noexcept = default;
+ 
+-bool KColorSchemeProvider::eventFilter(QObject *obj, QEvent *event)
++void KColorSchemeProvider::refresh()
+ {
+-    if (obj == qApp && event->type() == QEvent::ApplicationPaletteChange) {
+-        d->colorConfig = colorConfig();
+-        d->cache.clear();
+-        // Important: If we don't reparse the global configuration, we will not
+-        // get any new colors.
+-        d->colorConfig->reparseConfiguration();
+-    }
+-    return QObject::eventFilter(obj, event);
++    d->colorConfig = colorConfig();
++    d->cache.clear();
++    // Important: If we don't reparse the global configuration, we will not
++    // get any new colors.
++    d->colorConfig->reparseConfiguration();
+ }
+ 
+ KSharedConfig::Ptr KColorSchemeProvider::colorConfig() const
+@@ -144,14 +147,54 @@ KSharedConfig::Ptr KColorSchemeProvider::colorConfig() const
+     return d->colorConfig = KSharedConfig::openConfig();
+ }
+ 
+-std::optional<Union::ColorProvider::Rgba> KColorSchemeProvider::color(const QStringList &arguments) const
++KSharedConfig::Ptr KColorSchemeProvider::scopeConfig(const Union::ColorSchemeScope *scope) const
+ {
+-    if (arguments.size() != 4) {
+-        qCWarning(UNION_KCOLORSCHEME) << "Invalid arguments for KColorScheme color provider, expected 4 got" << arguments.size();
++    auto &entry = d->scopeConfigs[scope->path()];
++    if (!entry.config) {
++        entry.config = scope->path().isEmpty() ? KSharedConfig::openConfig() : KSharedConfig::openConfig(scope->path(), KConfig::SimpleConfig);
++    } else if (entry.paletteKey != scope->palette().cacheKey()) {
++        // These are color schemes of other applications (in window decorations) or of
++        // some widgets, so there is no event for when they change. But whoever
++        // creates the scope does so with a new palette.
++        entry.config->reparseConfiguration();
++    }
++    entry.paletteKey = scope->palette().cacheKey();
++    return entry.config;
++}
++
++static Union::ColorProvider::Rgba rgbaFromQColor(const QColor &qcolor)
++{
++    return Union::ColorProvider::Rgba{
++        .r = uint8_t(qcolor.red()),
++        .g = uint8_t(qcolor.green()),
++        .b = uint8_t(qcolor.blue()),
++        .a = uint8_t(qcolor.alpha()),
++    };
++}
++
++std::optional<Union::ColorProvider::Rgba> KColorSchemeProvider::color(const QStringList &originalArguments) const
++{
++    if (originalArguments.size() != 4) {
++        qCWarning(UNION_KCOLORSCHEME) << "Invalid arguments for KColorScheme color provider, expected 4 got" << originalArguments.size();
+         return std::nullopt;
+     }
+ 
++    auto arguments = originalArguments;
++    auto scope = Union::ColorSchemeScope::current();
++    if (const auto overrides = scope ? scope->overrides() : nullptr) {
++        if (const auto color = overrides->color(arguments)) {
++            return rgbaFromQColor(color.value());
++        }
++        if (!overrides->colorSet.isEmpty() && colorSetFromString(arguments.at(1)) == KColorScheme::Window) {
++            arguments[1] = overrides->colorSet;
++        }
++        scope = scope->colorScheme();
++    }
++
+     auto argumentsHash = qHash(arguments, QHashSeed::globalSeed());
++    if (scope) {
++        argumentsHash = qHashMulti(argumentsHash, scope->path(), scope->palette().cacheKey());
++    }
+     if (d->cache.contains(argumentsHash)) {
+         return d->cache.value(argumentsHash).value();
+     }
+@@ -168,16 +211,8 @@ std::optional<Union::ColorProvider::Rgba> KColorSchemeProvider::color(const QStr
+         return std::nullopt;
+     }
+ 
+-    KColorScheme colorScheme(group.value(), colorSet.value(), d->colorConfig);
+-
+-    auto rgbaFromQColor = [](const QColor &qcolor) {
+-        return Rgba{
+-            .r = uint8_t(qcolor.red()),
+-            .g = uint8_t(qcolor.green()),
+-            .b = uint8_t(qcolor.blue()),
+-            .a = uint8_t(qcolor.alpha()),
+-        };
+-    };
++    const auto config = scope ? scopeConfig(scope) : d->colorConfig;
++    KColorScheme colorScheme(group.value(), colorSet.value(), config);
+ 
+     std::optional<Rgba> value;
+     auto roleType = arguments.at(2);
+@@ -199,12 +234,12 @@ std::optional<Union::ColorProvider::Rgba> KColorSchemeProvider::color(const QStr
+         if (arguments.at(3) == u"frame") {
+             QColor framecolor = KColorUtils::mix(colorScheme.background(KColorScheme::BackgroundRole::NormalBackground).color(),
+                                                  colorScheme.foreground(KColorScheme::ForegroundRole::NormalText).color(),
+-                                                 KColorScheme::frameContrast(d->colorConfig));
++                                                 KColorScheme::frameContrast(config));
+             value = rgbaFromQColor(framecolor);
+         } else if (arguments.at(3) == u"framecontrast") {
+             // Set a black color and use the alpha value as the contrast
+             QColor framecolor(0, 0, 0, 0);
+-            framecolor.setAlphaF(KColorScheme::frameContrast(d->colorConfig));
++            framecolor.setAlphaF(KColorScheme::frameContrast(config));
+             value = rgbaFromQColor(framecolor);
+         } else {
+             auto role = decorationRoleFromString(arguments.at(3));
+diff --git a/src/platform/kcolorschemeprovider/KColorSchemeProvider.h b/src/platform/kcolorschemeprovider/KColorSchemeProvider.h
+index 60fe58e9787a5e0f30925946427ee36261df0b91..10e8503d029c62a097f165d1dbfa14a47fab300e 100644
+--- a/src/platform/kcolorschemeprovider/KColorSchemeProvider.h
++++ b/src/platform/kcolorschemeprovider/KColorSchemeProvider.h
+@@ -6,6 +6,11 @@
+ #include "Color.h"
+ #include <KColorScheme>
+ 
++namespace Union
++{
++class ColorSchemeScope;
++}
++
+ class KColorSchemeProvider : public Union::ColorProvider
+ {
+     Q_OBJECT
+@@ -17,12 +22,12 @@ public:
+ 
+     std::optional<Union::ColorProvider::Rgba> color(const QStringList &arguments) const override;
+ 
+-protected:
+-    bool eventFilter(QObject *obj, QEvent *event) override;
++    void refresh() override;
+ 
+ private:
+     class Private;
+     const std::unique_ptr<Private> d;
+ 
+     KSharedConfig::Ptr colorConfig() const;
++    KSharedConfig::Ptr scopeConfig(const Union::ColorSchemeScope *scope) const;
+ };
+

@@ -1,0 +1,120 @@
+From e78842b802da65bed49669bb7e4a52115be981c1 Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Wed, 23 Dec 2026 23:42:04 +0000
+Subject: [PATCH] VolumeFeedback: play one chime at a time when changing volume quickly
+
+Cancelling the chime on every volume step made it pop, and letting the
+chimes overlap instead piled them up. Now a step that comes while one is
+playing waits for libcanberra's finish callback; only the last plays.
+
+BUG: 505885
+---
+diff --git a/src/volumefeedback.cpp b/src/volumefeedback.cpp
+index 5f40fdba7767d949c139ff852f7160f1b44128fa..5a557523e07a22b5a931d60bed7f1ec1baa24154 100644
+--- a/src/volumefeedback.cpp
++++ b/src/volumefeedback.cpp
+@@ -9,6 +9,8 @@
+ #include "canberracontext.h"
+ #include "soundthemeconfig.h"
+ 
++constexpr int cindex = 2; // Note "2" is simply the index we've picked. It's somewhat irrelevant.
++
+ VolumeFeedback::VolumeFeedback(QObject *parent)
+     : QObject(parent)
+     , m_config(new SoundThemeConfig(this))
+@@ -24,6 +26,9 @@ VolumeFeedback::VolumeFeedback(QObject *parent)
+ 
+ VolumeFeedback::~VolumeFeedback()
+ {
++    if (m_playing) {
++        ca_context_cancel(PulseAudioQt::CanberraContext::instance()->canberra(), cindex);
++    }
+     PulseAudioQt::CanberraContext::instance()->unref();
+ }
+ 
+@@ -40,22 +45,51 @@ void VolumeFeedback::play(quint32 sinkIndex)
+         return;
+     }
+ 
+-    const int cindex = 2; // Note "2" is simply the index we've picked. It's somewhat irrelevant.
++    // Cancelling a chime that is still playing makes it pop, and letting chimes
++    // overlap piles them up, so play the latest one once the current one is done.
++    if (m_playing) {
++        m_pendingSinkIndex = sinkIndex;
++        return;
++    }
++
+     char dev[64];
+     snprintf(dev, sizeof(dev), "%lu", (unsigned long)sinkIndex);
+     ca_context_change_device(context, dev);
+ 
+-    /* clang-format off */
+-    ca_context_play(context, cindex,
+-                    CA_PROP_EVENT_ID, "audio-volume-change",
+-                    CA_PROP_CANBERRA_XDG_THEME_NAME, m_config->soundTheme().toLatin1().constData(),
+-                    CA_PROP_CANBERRA_CACHE_CONTROL, "permanent", // For better performance
+-                    nullptr);
+-    /* clang-format on */
++    ca_proplist *proplist;
++    ca_proplist_create(&proplist);
++    ca_proplist_sets(proplist, CA_PROP_EVENT_ID, "audio-volume-change");
++    ca_proplist_sets(proplist, CA_PROP_CANBERRA_XDG_THEME_NAME, m_config->soundTheme().toLatin1().constData());
++    ca_proplist_sets(proplist, CA_PROP_CANBERRA_CACHE_CONTROL, "permanent"); // For better performance
+ 
++    m_playing = ca_context_play_full(context, cindex, proplist, &VolumeFeedback::finishCallback, this) == CA_SUCCESS;
++
++    ca_proplist_destroy(proplist);
+     ca_context_change_device(context, nullptr);
+ }
+ 
++void VolumeFeedback::finishCallback(ca_context *context, uint32_t id, int errorCode, void *userdata)
++{
++    Q_UNUSED(context)
++    Q_UNUSED(id)
++    Q_UNUSED(errorCode)
++
++    // Called from libcanberra's thread
++    auto feedback = static_cast<VolumeFeedback *>(userdata);
++    QMetaObject::invokeMethod(feedback, &VolumeFeedback::playingFinished, Qt::QueuedConnection);
++}
++
++void VolumeFeedback::playingFinished()
++{
++    m_playing = false;
++
++    if (m_pendingSinkIndex) {
++        const quint32 sinkIndex = *m_pendingSinkIndex;
++        m_pendingSinkIndex.reset();
++        play(sinkIndex);
++    }
++}
++
+ void VolumeFeedback::updateCachedSound()
+ {
+     auto context = PulseAudioQt::CanberraContext::instance()->canberra();
+diff --git a/src/volumefeedback.h b/src/volumefeedback.h
+index 875e10e1724c77858a7f2d773edda659736706a2..ed3772fc58dfcc5ed89bd94b348e7030de9dc3a2 100644
+--- a/src/volumefeedback.h
++++ b/src/volumefeedback.h
+@@ -8,6 +8,7 @@
+ #define VOLUMEFEEDBACK_H
+ 
+ #include <QObject>
++#include <optional>
+ #include <qqmlregistration.h>
+ 
+ #include <canberra.h>
+@@ -33,7 +34,12 @@ private Q_SLOTS:
+     void updateCachedSound();
+ 
+ private:
++    static void finishCallback(ca_context *context, uint32_t id, int errorCode, void *userdata);
++    void playingFinished();
++
+     SoundThemeConfig *const m_config;
++    bool m_playing = false;
++    std::optional<quint32> m_pendingSinkIndex;
+ };
+ 
+ #endif // VOLUMEFEEDBACK_H
+

@@ -1,0 +1,171 @@
+From a1375e38501a87477d2ea98e29e7ad76339868d2 Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Thu, 10 Dec 2026 10:01:23 +0000
+Subject: [PATCH] components/inhibition: allow blocking sleep without blocking screen locking
+
+Manually blocking sleep always blocked screen locking too, so a long job
+left running kept the screen unlocked while away. Add a remembered
+"Allow screen locking" checkbox under the switch for that case.
+
+BUG: 529862
+---
+diff --git a/components/inhibition/inhibitioncontrol.cpp b/components/inhibition/inhibitioncontrol.cpp
+index 0a2d56e36e90262c7c9b66b59d5954a8861a9839..076719e8c7d2212425913723a1ef97a145d4d876 100644
+--- a/components/inhibition/inhibitioncontrol.cpp
++++ b/components/inhibition/inhibitioncontrol.cpp
+@@ -268,9 +268,9 @@ void InhibitionControl::readScreenLockerAutolock()
+     m_screenLockerAutolock = m_screenLockerConfig->group(u"Daemon"_s).readEntry("Autolock", true);
+ }
+ 
+-void InhibitionControl::inhibit(const QString &reason, const QDateTime &until)
++void InhibitionControl::inhibit(const QString &reason, bool allowScreenLocking, const QDateTime &until)
+ {
+-    InhibitMonitor::self().inhibit(reason, m_isSilent, until);
++    InhibitMonitor::self().inhibit(reason, m_isSilent, allowScreenLocking, until);
+ }
+ 
+ void InhibitionControl::uninhibit()
+@@ -278,6 +278,11 @@ void InhibitionControl::uninhibit()
+     InhibitMonitor::self().uninhibit(m_isSilent);
+ }
+ 
++void InhibitionControl::setScreenLockingAllowed(bool allowed, const QString &reason)
++{
++    InhibitMonitor::self().setScreenLockingAllowed(allowed, reason);
++}
++
+ void InhibitionControl::setInhibitionAllowed(const QString &appName, const QString &reason, bool allowed)
+ {
+     if (allowed) {
+diff --git a/components/inhibition/inhibitioncontrol.h b/components/inhibition/inhibitioncontrol.h
+index eb40ff5b666404873dd5f221115c264f10339947..4596a26be2ec9c460438d1a20bc05f80f79f739c 100644
+--- a/components/inhibition/inhibitioncontrol.h
++++ b/components/inhibition/inhibitioncontrol.h
+@@ -84,8 +84,9 @@ class InhibitionControl : public QObject
+     Q_PROPERTY(bool isSilent READ isSilent WRITE setIsSilent)
+ 
+ public:
+-    Q_INVOKABLE void inhibit(const QString &reason, const QDateTime &until = {});
++    Q_INVOKABLE void inhibit(const QString &reason, bool allowScreenLocking, const QDateTime &until = {});
+     Q_INVOKABLE void uninhibit();
++    Q_INVOKABLE void setScreenLockingAllowed(bool allowed, const QString &reason);
+     Q_INVOKABLE void setInhibitionAllowed(const QString &appName, const QString &reason, bool allowed);
+ 
+     explicit InhibitionControl(QObject *parent = nullptr);
+diff --git a/components/inhibition/inhibitmonitor_p.cpp b/components/inhibition/inhibitmonitor_p.cpp
+index fab2230cce5979bf2bb576733fbcb12788a9ff2b..9b57142e2a2ee7876c68636e62973a421ed91402 100644
+--- a/components/inhibition/inhibitmonitor_p.cpp
++++ b/components/inhibition/inhibitmonitor_p.cpp
+@@ -64,11 +64,14 @@ QDateTime InhibitMonitor::inhibitedUntil() const
+     return m_inhibitedUntil;
+ }
+ 
+-void InhibitMonitor::inhibit(const QString &reason, bool isSilent, const QDateTime &until)
++void InhibitMonitor::inhibit(const QString &reason, bool isSilent, bool allowScreenLocking, const QDateTime &until)
+ {
+     setInhibitedUntil(until);
++    m_screenLockingAllowed = allowScreenLocking;
+     beginSuppressingSleep(reason, isSilent);
+-    beginSuppressingScreenPowerManagement(reason);
++    if (!allowScreenLocking) {
++        beginSuppressingScreenPowerManagement(reason);
++    }
+ }
+ 
+ void InhibitMonitor::uninhibit(bool isSilent)
+@@ -78,6 +81,42 @@ void InhibitMonitor::uninhibit(bool isSilent)
+     stopSuppressingScreenPowerManagement();
+ }
+ 
++void InhibitMonitor::setScreenLockingAllowed(bool allowed, const QString &reason)
++{
++    m_screenLockingAllowed = allowed;
++    if (!m_sleepInhibitionCookie) {
++        return;
++    }
++    if (allowed) {
++        stopSuppressingScreenPowerManagement();
++    } else {
++        beginSuppressingScreenPowerManagement(reason);
++    }
++}
++
++void InhibitMonitor::showOsd(bool inhibited)
++{
++    QDBusMessage osdMsg;
++    if (m_screenLockingAllowed) {
++        osdMsg = QDBusMessage::createMethodCall(QStringLiteral("org.kde.plasmashell"),
++                                                QStringLiteral("/org/kde/osdService"),
++                                                QStringLiteral("org.kde.osdService"),
++                                                QStringLiteral("showText"));
++        if (inhibited) {
++            osdMsg << QStringLiteral("system-suspend-inhibited") << i18nc("sleep was blocked, keep short", "Sleep Blocked");
++        } else {
++            osdMsg << QStringLiteral("system-suspend-uninhibited") << i18nc("sleep was unblocked, keep short", "Sleep Unblocked");
++        }
++    } else {
++        osdMsg = QDBusMessage::createMethodCall(QStringLiteral("org.kde.plasmashell"),
++                                                QStringLiteral("/org/kde/osdService"),
++                                                QStringLiteral("org.kde.osdService"),
++                                                QStringLiteral("powerManagementInhibitedChanged"));
++        osdMsg << inhibited;
++    }
++    QDBusConnection::sessionBus().asyncCall(osdMsg);
++}
++
+ void InhibitMonitor::beginSuppressingSleep(const QString &reason, bool isSilent)
+ {
+     qDebug() << "Begin Suppressing sleep signal arrived";
+@@ -100,12 +139,7 @@ void InhibitMonitor::beginSuppressingSleep(const QString &reason, bool isSilent)
+             m_sleepInhibitionCookie = reply.value();
+             if (!isSilent) {
+                 qDebug() << "Begin Suppressing sleep signal is used";
+-                QDBusMessage osdMsg = QDBusMessage::createMethodCall(QStringLiteral("org.kde.plasmashell"),
+-                                                                     QStringLiteral("/org/kde/osdService"),
+-                                                                     QStringLiteral("org.kde.osdService"),
+-                                                                     QStringLiteral("powerManagementInhibitedChanged"));
+-                osdMsg << true;
+-                QDBusConnection::sessionBus().asyncCall(osdMsg);
++                showOsd(true);
+             }
+             Q_EMIT isManuallyInhibitedChanged(true);
+         } else {
+@@ -137,12 +171,7 @@ void InhibitMonitor::stopSuppressingSleep(bool isSilent)
+             m_sleepInhibitionCookie.reset();
+             if (!isSilent) {
+                 qDebug() << "Stop Suppressing sleep signal is used";
+-                QDBusMessage osdMsg = QDBusMessage::createMethodCall(QStringLiteral("org.kde.plasmashell"),
+-                                                                     QStringLiteral("/org/kde/osdService"),
+-                                                                     QStringLiteral("org.kde.osdService"),
+-                                                                     QStringLiteral("powerManagementInhibitedChanged"));
+-                osdMsg << false;
+-                QDBusConnection::sessionBus().asyncCall(osdMsg);
++                showOsd(false);
+             }
+             Q_EMIT isManuallyInhibitedChanged(false);
+         } else {
+diff --git a/components/inhibition/inhibitmonitor_p.h b/components/inhibition/inhibitmonitor_p.h
+index d979a3dca37360e31165d2ee0a79e0c1fd9733a9..59718be69d7386c5fdc65c1f53c8416be1def450 100644
+--- a/components/inhibition/inhibitmonitor_p.h
++++ b/components/inhibition/inhibitmonitor_p.h
+@@ -26,10 +26,12 @@ public:
+     bool getInhibit();
+     QDateTime inhibitedUntil() const;
+ 
+-    void inhibit(const QString &reason, bool isSilent, const QDateTime &until = {});
++    void inhibit(const QString &reason, bool isSilent, bool allowScreenLocking = false, const QDateTime &until = {});
+     void uninhibit(bool isSilent);
++    void setScreenLockingAllowed(bool allowed, const QString &reason);
+ 
+ private:
++    void showOsd(bool inhibited);
+     void beginSuppressingSleep(const QString &reason, bool isSilent);
+     void stopSuppressingSleep(bool isSilent);
+     void beginSuppressingScreenPowerManagement(const QString &reason);
+@@ -48,4 +50,5 @@ private:
+     QDateTime m_inhibitedUntil;
+     QTimer m_expiryTimer;
+     QAction *m_toggleAction;
++    bool m_screenLockingAllowed = false;
+ };
+

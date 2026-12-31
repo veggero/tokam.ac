@@ -1,0 +1,181 @@
+diff --git a/src/qmlcontrols/draganddrop/DeclarativeDragDropEvent.cpp b/src/qmlcontrols/draganddrop/DeclarativeDragDropEvent.cpp
+index 2295f463f0f1fd2ae121387a075f2d32a14a3bc8..fa953f57b3e14a585f38bfa94ba47e5ac497d1ba 100644
+--- a/src/qmlcontrols/draganddrop/DeclarativeDragDropEvent.cpp
++++ b/src/qmlcontrols/draganddrop/DeclarativeDragDropEvent.cpp
+@@ -49,7 +49,7 @@ DeclarativeMimeData *DeclarativeDragDropEvent::mimeData()
+     if (!m_data && m_event) {
+         //         TODO This should be using MimeDataWrapper eventually, although this is an API break,
+         //         so will need to be done carefully.
+-        m_data.reset(new DeclarativeMimeData(m_event->mimeData()));
++        m_data.reset(DeclarativeMimeData::wrap(m_event->mimeData()));
+     }
+     return m_data.data();
+ }
+diff --git a/src/qmlcontrols/draganddrop/DeclarativeMimeData.cpp b/src/qmlcontrols/draganddrop/DeclarativeMimeData.cpp
+index 0e7c9d74cf44fe519688af7e275f37e6dd0e05f6..bb004afd758bee9d46f0867e7889040ce4dd7b26 100644
+--- a/src/qmlcontrols/draganddrop/DeclarativeMimeData.cpp
++++ b/src/qmlcontrols/draganddrop/DeclarativeMimeData.cpp
+@@ -30,6 +30,40 @@ DeclarativeMimeData::DeclarativeMimeData(const QMimeData *copy)
+     }
+ }
+ 
++DeclarativeMimeData *DeclarativeMimeData::wrap(const QMimeData *source)
++{
++    auto mimeData = new DeclarativeMimeData();
++    mimeData->m_wrapped = source;
++
++    const DeclarativeMimeData *declarativeMimeData = qobject_cast<const DeclarativeMimeData *>(source);
++    if (declarativeMimeData) {
++        mimeData->setSource(declarativeMimeData->source());
++    }
++    return mimeData;
++}
++
++QStringList DeclarativeMimeData::formats() const
++{
++    QStringList formats = QMimeData::formats();
++    if (m_wrapped) {
++        const auto wrappedFormats = m_wrapped->formats();
++        for (const QString &format : wrappedFormats) {
++            if (!formats.contains(format)) {
++                formats.append(format);
++            }
++        }
++    }
++    return formats;
++}
++
++QVariant DeclarativeMimeData::retrieveData(const QString &mimeType, QMetaType type) const
++{
++    if (m_wrapped && !QMimeData::formats().contains(mimeType) && m_wrapped->hasFormat(mimeType)) {
++        const_cast<DeclarativeMimeData *>(this)->QMimeData::setData(mimeType, m_wrapped->data(mimeType));
++    }
++    return QMimeData::retrieveData(mimeType, type);
++}
++
+ QUrl DeclarativeMimeData::url() const
+ {
+     if (this->hasUrls() && !this->urls().isEmpty()) {
+diff --git a/src/qmlcontrols/draganddrop/DeclarativeMimeData.h b/src/qmlcontrols/draganddrop/DeclarativeMimeData.h
+index 39b620f66b82b8cdb15cc65e82b66b60ac8b3196..80244b63f55df48359c660799ef62401698f3572 100644
+--- a/src/qmlcontrols/draganddrop/DeclarativeMimeData.h
++++ b/src/qmlcontrols/draganddrop/DeclarativeMimeData.h
+@@ -11,6 +11,7 @@
+ #include <QColor>
+ #include <QJsonArray>
+ #include <QMimeData>
++#include <QPointer>
+ #include <QQuickItem>
+ #include <QUrl>
+ 
+@@ -106,6 +107,12 @@ public:
+      */
+     DeclarativeMimeData(const QMimeData *copy);
+ 
++    /*
++     * Creates a MimeData that reads the data of \a source only when it is asked for,
++     * so that hovering a drag doesn't transfer all of it from the source application.
++     */
++    static DeclarativeMimeData *wrap(const QMimeData *source);
++
+     QUrl url() const;
+     void setUrl(const QUrl &url);
+ 
+@@ -133,6 +140,8 @@ public:
+      */
+     Q_INVOKABLE QByteArray getDataAsByteArray(const QString &format);
+ 
++    QStringList formats() const override;
++
+     /*
+     QString text() const;                //TODO: Reimplement this to issue the onChanged signals
+     void setText(const QString &text);
+@@ -148,8 +157,12 @@ Q_SIGNALS:
+     void colorChanged();
+     void sourceChanged();
+ 
++protected:
++    QVariant retrieveData(const QString &mimeType, QMetaType type) const override;
++
+ private:
+     QQuickItem *m_source;
++    QPointer<const QMimeData> m_wrapped;
+ };
+ 
+ #endif // DECLARATIVEMIMEDATA_H
+diff --git a/src/qmlcontrols/kquickcontrolsaddons/mouseeventlistener.cpp b/src/qmlcontrols/kquickcontrolsaddons/mouseeventlistener.cpp
+index e90edce5c3e25185df772e73db6f6d4ec25855d1..8577d01ba09584c0015a9ab81e11415c9d87b1d8 100644
+--- a/src/qmlcontrols/kquickcontrolsaddons/mouseeventlistener.cpp
++++ b/src/qmlcontrols/kquickcontrolsaddons/mouseeventlistener.cpp
+@@ -317,6 +317,7 @@ bool MouseEventListener::childMouseEventFilter(QQuickItem *item, QEvent *event)
+         // qDebug() << "pressed in sceneEventFilter";
+         m_buttonDownPos = me->globalPosition();
+         m_pressed = true;
++        setWatchTouchCancel(me->device()->type() == QInputDevice::DeviceType::TouchScreen);
+         Q_EMIT pressed(&dme);
+         Q_EMIT pressedChanged();
+ 
+@@ -412,6 +413,7 @@ bool MouseEventListener::childMouseEventFilter(QQuickItem *item, QEvent *event)
+                                    screenForGlobalPos(me->globalPosition()),
+                                    me->source());
+         m_pressed = false;
++        setWatchTouchCancel(false);
+ 
+         Q_EMIT released(&dme);
+         Q_EMIT pressedChanged();
+@@ -502,6 +504,8 @@ void MouseEventListener::itemChange(QQuickItem::ItemChange change, const QQuickI
+ 
+ void MouseEventListener::handleUngrab()
+ {
++    setWatchTouchCancel(false);
++
+     if (m_pressed) {
+         m_pressAndHoldTimer->stop();
+ 
+@@ -512,4 +516,26 @@ void MouseEventListener::handleUngrab()
+     }
+ }
+ 
++// A touch cancelled by the compositor (e.g. for a touchscreen gesture) is only
++// sent to the item grabbing the touch point, never to us when we just filter it
++void MouseEventListener::setWatchTouchCancel(bool watch)
++{
++    if (!window()) {
++        return;
++    }
++    if (watch) {
++        window()->installEventFilter(this);
++    } else {
++        window()->removeEventFilter(this);
++    }
++}
++
++bool MouseEventListener::eventFilter(QObject *watched, QEvent *event)
++{
++    if (event->type() == QEvent::TouchCancel) {
++        handleUngrab();
++    }
++    return QQuickItem::eventFilter(watched, event);
++}
++
+ #include "moc_mouseeventlistener.cpp"
+diff --git a/src/qmlcontrols/kquickcontrolsaddons/mouseeventlistener.h b/src/qmlcontrols/kquickcontrolsaddons/mouseeventlistener.h
+index e2da58c00a97d30997374f19c9a81c03d31ff1c1..19eaa61b2c000f90cefa1da5af1bf64148f1d7d1 100644
+--- a/src/qmlcontrols/kquickcontrolsaddons/mouseeventlistener.h
++++ b/src/qmlcontrols/kquickcontrolsaddons/mouseeventlistener.h
+@@ -320,6 +320,7 @@ protected:
+     void mouseUngrabEvent() override;
+     void touchUngrabEvent() override;
+     void itemChange(QQuickItem::ItemChange change, const QQuickItem::ItemChangeData &value) override;
++    bool eventFilter(QObject *watched, QEvent *event) override;
+ 
+ Q_SIGNALS:
+     /*! \qmlsignal MouseEventListener::pressed(KDeclarativeMouseEventmouse) */
+@@ -353,6 +354,7 @@ private Q_SLOTS:
+ 
+ private:
+     static QScreen *screenForGlobalPos(const QPointF &globalPos);
++    void setWatchTouchCancel(bool watch);
+ 
+     bool m_pressed;
+     KDeclarativeMouseEvent *m_pressAndHoldEvent;

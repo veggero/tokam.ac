@@ -1,0 +1,815 @@
+From 5551c4d3132192189872fb4cf3222f2d925ff7da Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Wed, 25 Nov 2026 21:21:38 +0000
+Subject: [PATCH] libtaskmanager: Allow filtering tasks from other desktops and screens
+
+The filters could only keep tasks on the current virtual desktop, screen
+or activity. They now take a mode (all, current or other), so a second
+task manager can list only the windows that are somewhere else.
+
+BUG: 450545
+---
+diff --git a/libtaskmanager/CMakeLists.txt b/libtaskmanager/CMakeLists.txt
+index 02456f1439ee571446baafaa57d9c9ca43a2c8c4..e8e5cb01b626b86241adc8ab5bbbfb8d6d7149d7 100644
+--- a/libtaskmanager/CMakeLists.txt
++++ b/libtaskmanager/CMakeLists.txt
+@@ -19,6 +19,9 @@ set(taskmanager_LIB_SRCS
+     taskgroupingproxymodel.cpp
+     tasksmodel.cpp
+     tasktools.cpp
++    virtualdesktopfiltermode.h
++    screenfiltermode.h
++    activityfiltermode.h
+     virtualdesktopinfo.cpp
+     waylandstartuptasksmodel.cpp
+     waylandtasksmodel.cpp
+@@ -117,6 +120,9 @@ install(FILES
+     tasksmodel.h
+     tasktools.h
+     virtualdesktopinfo.h
++    virtualdesktopfiltermode.h
++    screenfiltermode.h
++    activityfiltermode.h
+     waylandstartuptasksmodel.h
+     waylandtasksmodel.h
+     windowtasksmodel.h
+diff --git a/libtaskmanager/activityfiltermode.h b/libtaskmanager/activityfiltermode.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..f517deba735b37d9b89bec2d8beaaab59e1501e9
+--- /dev/null
++++ b/libtaskmanager/activityfiltermode.h
+@@ -0,0 +1,23 @@
++/*
++SPDX-FileCopyrightText: 2026 Jakub Sirek <jakub.s.sirek@gmail.com>
++
++    SPDX-License-Identifier: LGPL-2.1-or-later
++*/
++
++#pragma once
++
++#include <qnamespace.h>
++#include <qqmlregistration.h>
++
++namespace ActivityFilterMode
++{
++Q_NAMESPACE
++QML_ELEMENT
++
++enum Mode {
++    All = 0,
++    Current = 1, /**< Window is in the current activity */
++    Other = 2, /**< Window is not in the current activity */
++};
++Q_ENUM_NS(Mode)
++}
+diff --git a/libtaskmanager/screenfiltermode.h b/libtaskmanager/screenfiltermode.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..850477afa7c118716a26adfbb07a349041d85ff5
+--- /dev/null
++++ b/libtaskmanager/screenfiltermode.h
+@@ -0,0 +1,23 @@
++/*
++SPDX-FileCopyrightText: 2026 Jakub Sirek <jakub.s.sirek@gmail.com>
++
++    SPDX-License-Identifier: LGPL-2.1-or-later
++*/
++
++#pragma once
++
++#include <qnamespace.h>
++#include <qqmlregistration.h>
++
++namespace ScreenFilterMode
++{
++Q_NAMESPACE
++QML_ELEMENT
++
++enum Mode {
++    All = 0,
++    Current = 1, /**< Window is in the current screen */
++    Other = 2, /**< Window is not in the current screen */
++};
++Q_ENUM_NS(Mode)
++}
+diff --git a/libtaskmanager/taskfilterproxymodel.cpp b/libtaskmanager/taskfilterproxymodel.cpp
+index 48fbc21f0188da64b26a51029490105b9882aaa4..b648550a40bd58f3d4c1d18046d94c1106eeebf8 100644
+--- a/libtaskmanager/taskfilterproxymodel.cpp
++++ b/libtaskmanager/taskfilterproxymodel.cpp
+@@ -33,9 +33,9 @@ public:
+     QString activity;
+ 
+     bool filterByVirtualDesktop = false;
+-    bool filterByCurrentVirtualDesktop = false;
+-    bool filterByScreen = false;
+-    bool filterByActivity = false;
++    VirtualDesktopFilterMode::Mode filterByOnScreenVirtualDesktops = VirtualDesktopFilterMode::Mode::All;
++    ScreenFilterMode::Mode filterByScreens = ScreenFilterMode::Mode::All;
++    ActivityFilterMode::Mode filterByActivities = ActivityFilterMode::Mode::All;
+     RegionFilterMode::Mode filterByRegion = RegionFilterMode::Mode::Disabled;
+     bool filterMinimized = false;
+     bool filterNotMinimized = false;
+@@ -87,10 +87,12 @@ void TaskFilterProxyModel::setSourceModel(QAbstractItemModel *sourceModel)
+     });
+     connect(sourceModel, &QAbstractItemModel::dataChanged, this, [this](const QModelIndex &, const QModelIndex &, const QList<int> &roles) {
+         if ((d->hideActivatedLaunchers
+-             && (roles.isEmpty() || roles.contains(AbstractTasksModel::AppId) || roles.contains(AbstractTasksModel::LauncherUrlWithoutIcon)
++             && (roles.isEmpty() || roles.contains(AbstractTasksModel::AppId)
++                 || roles.contains(AbstractTasksModel::LauncherUrlWithoutIcon)
+                  // Launchers are hidden based on windows passing the other filters, so re-check them when a window changes screen.
+-                 || (d->filterByScreen && roles.contains(AbstractTasksModel::ScreenGeometry))))
+-            || (d->filterByCurrentVirtualDesktop && (roles.isEmpty() || roles.contains(AbstractTasksModel::ScreenGeometry)))) {
++                 || (d->filterByScreens != ScreenFilterMode::Mode::All && roles.contains(AbstractTasksModel::ScreenGeometry))))
++            || (d->filterByOnScreenVirtualDesktops != VirtualDesktopFilterMode::Mode::All
++                && (roles.isEmpty() || roles.contains(AbstractTasksModel::ScreenGeometry)))) {
+             invalidateFilter();
+         }
+     });
+@@ -124,7 +126,7 @@ void TaskFilterProxyModel::setScreenGeometry(const QRect &geometry)
+     if (d->screenGeometry != geometry) {
+         d->screenGeometry = geometry;
+ 
+-        if (d->filterByScreen || d->filterByCurrentVirtualDesktop) {
++        if (d->filterByScreens != ScreenFilterMode::Mode::All || d->filterByOnScreenVirtualDesktops != VirtualDesktopFilterMode::Mode::All) {
+             invalidateFilter();
+         }
+ 
+@@ -161,7 +163,7 @@ void TaskFilterProxyModel::setActivity(const QString &activity)
+     if (d->activity != activity) {
+         d->activity = activity;
+ 
+-        if (d->filterByActivity) {
++        if (d->filterByActivities != ActivityFilterMode::Mode::All) {
+             invalidateFilter();
+         }
+ 
+@@ -187,60 +189,96 @@ void TaskFilterProxyModel::setFilterByVirtualDesktop(bool filter)
+ 
+ bool TaskFilterProxyModel::filterByCurrentVirtualDesktop() const
+ {
+-    return d->filterByCurrentVirtualDesktop;
++    return d->filterByOnScreenVirtualDesktops == VirtualDesktopFilterMode::Mode::Current;
+ }
+ 
+ void TaskFilterProxyModel::setFilterByCurrentVirtualDesktop(bool filter)
+ {
+-    if (d->filterByCurrentVirtualDesktop != filter) {
+-        d->filterByCurrentVirtualDesktop = filter;
++    auto mode = filter ? VirtualDesktopFilterMode::Mode::Current : VirtualDesktopFilterMode::Mode::All;
++    setFilterByOnScreenVirtualDesktops(mode);
++}
+ 
+-        if (filter) {
+-            d->virtualDesktopInfo = std::make_unique<VirtualDesktopInfo>();
+-            connect(d->virtualDesktopInfo.get(), &VirtualDesktopInfo::currentDesktopForScreenChanged, this, [this]() {
+-                if (d->filterByCurrentVirtualDesktop) {
+-                    invalidateFilter();
+-                }
+-            });
+-        } else {
+-            d->virtualDesktopInfo = nullptr;
+-        }
++VirtualDesktopFilterMode::Mode TaskFilterProxyModel::filterByOnScreenVirtualDesktops() const
++{
++    return d->filterByOnScreenVirtualDesktops;
++}
+ 
+-        invalidateFilter();
+-
+-        Q_EMIT filterByCurrentVirtualDesktopChanged();
++void TaskFilterProxyModel::setFilterByOnScreenVirtualDesktops(VirtualDesktopFilterMode::Mode mode)
++{
++    if (d->filterByOnScreenVirtualDesktops == mode) {
++        return;
+     }
++
++    d->filterByOnScreenVirtualDesktops = mode;
++
++    if (mode != VirtualDesktopFilterMode::Mode::All) {
++        d->virtualDesktopInfo = std::make_unique<VirtualDesktopInfo>();
++        connect(d->virtualDesktopInfo.get(), &VirtualDesktopInfo::currentDesktopForScreenChanged, this, [this]() {
++            if (d->filterByOnScreenVirtualDesktops != VirtualDesktopFilterMode::Mode::All) {
++                invalidateFilter();
++            }
++        });
++    } else {
++        d->virtualDesktopInfo = nullptr;
++    }
++
++    invalidateFilter();
++    Q_EMIT filterByOnScreenVirtualDesktopsChanged();
++    Q_EMIT filterByCurrentVirtualDesktopChanged();
+ }
+ 
+ bool TaskFilterProxyModel::filterByScreen() const
+ {
+-    return d->filterByScreen;
++    return d->filterByScreens == ScreenFilterMode::Mode::Current;
+ }
+ 
+ void TaskFilterProxyModel::setFilterByScreen(bool filter)
+ {
+-    if (d->filterByScreen != filter) {
+-        d->filterByScreen = filter;
++    auto mode = filter ? ScreenFilterMode::Mode::Current : ScreenFilterMode::Mode::All;
++    setFilterByScreens(mode);
++}
++
++ScreenFilterMode::Mode TaskFilterProxyModel::filterByScreens() const
++{
++    return d->filterByScreens;
++}
++
++void TaskFilterProxyModel::setFilterByScreens(ScreenFilterMode::Mode mode)
++{
++    if (d->filterByScreens != mode) {
++        d->filterByScreens = mode;
+ 
+         invalidateFilter();
+-
+         Q_EMIT filterByScreenChanged();
++        Q_EMIT filterByScreensChanged();
+     }
+ }
+ 
+ bool TaskFilterProxyModel::filterByActivity() const
+ {
+-    return d->filterByActivity;
++    return d->filterByActivities == ActivityFilterMode::Mode::Current;
+ }
+ 
+ void TaskFilterProxyModel::setFilterByActivity(bool filter)
+ {
+-    if (d->filterByActivity != filter) {
+-        d->filterByActivity = filter;
++    auto mode = filter ? ActivityFilterMode::Mode::Current : ActivityFilterMode::Mode::All;
++    setFilterByActivities(mode);
++}
++
++ActivityFilterMode::Mode TaskFilterProxyModel::filterByActivities() const
++{
++    return d->filterByActivities;
++}
++
++void TaskFilterProxyModel::setFilterByActivities(ActivityFilterMode::Mode mode)
++{
++    if (d->filterByActivities != mode) {
++        d->filterByActivities = mode;
+ 
+         invalidateFilter();
+ 
+         Q_EMIT filterByActivityChanged();
++        Q_EMIT filterByActivitiesChanged();
+     }
+ }
+ 
+@@ -443,7 +481,7 @@ bool TaskFilterProxyModel::acceptsRow(int sourceRow) const
+     }
+ 
+     // Filter by per-screen virtual desktop.
+-    if (d->filterByCurrentVirtualDesktop && d->virtualDesktopInfo != nullptr) {
++    if (d->filterByOnScreenVirtualDesktops != VirtualDesktopFilterMode::Mode::All && d->virtualDesktopInfo != nullptr) {
+         if (!sourceIdx.data(AbstractTasksModel::IsOnAllVirtualDesktops).toBool()
+             && (!d->demandingAttentionSkipsFilters || !sourceIdx.data(AbstractTasksModel::IsDemandingAttention).toBool())) {
+             const QVariantList &virtualDesktops = sourceIdx.data(AbstractTasksModel::VirtualDesktops).toList();
+@@ -454,21 +492,33 @@ bool TaskFilterProxyModel::acceptsRow(int sourceRow) const
+                     if (screen->geometry() != screenGeometry) {
+                         continue;
+                     }
+-                    if (!virtualDesktops.contains(d->virtualDesktopInfo->currentDesktopByScreenName(screen->name()))) {
+-                        return false;
++                    if (d->filterByOnScreenVirtualDesktops == VirtualDesktopFilterMode::Mode::Current) {
++                        if (!virtualDesktops.contains(d->virtualDesktopInfo->currentDesktopByScreenName(screen->name()))) {
++                            return false;
++                        }
++                        break;
++                    }
++                    if (d->filterByOnScreenVirtualDesktops == VirtualDesktopFilterMode::Mode::Other) {
++                        if (virtualDesktops.size() == 1 && virtualDesktops.contains(d->virtualDesktopInfo->currentDesktopByScreenName(screen->name()))) {
++                            return false;
++                        }
++                        break;
+                     }
+-                    break;
+                 }
+             }
+         }
+     }
+ 
+     // Filter by screen.
+-    if (d->filterByScreen && d->screenGeometry.isValid()) {
++    if (d->filterByScreens != ScreenFilterMode::Mode::All && d->screenGeometry.isValid()) {
+         const QRect &screenGeometry = sourceIdx.data(AbstractTasksModel::ScreenGeometry).toRect();
+-
+-        if (screenGeometry.isValid() && screenGeometry != d->screenGeometry) {
+-            return false;
++        if (screenGeometry.isValid()) {
++            if (d->filterByScreens == ScreenFilterMode::Mode::Current && screenGeometry != d->screenGeometry) {
++                return false;
++            }
++            if (d->filterByScreens == ScreenFilterMode::Mode::Other && screenGeometry == d->screenGeometry) {
++                return false;
++            }
+         }
+     }
+ 
+@@ -502,14 +552,17 @@ bool TaskFilterProxyModel::acceptsRow(int sourceRow) const
+     }
+ 
+     // Filter by activity.
+-    if (d->filterByActivity && !d->activity.isEmpty()) {
+-        if (!d->demandingAttentionSkipsFilters || !sourceIdx.data(AbstractTasksModel::IsDemandingAttention).toBool()) {
+-            const QVariant &activities = sourceIdx.data(AbstractTasksModel::Activities);
++    if (d->filterByActivities != ActivityFilterMode::Mode::All && !d->activity.isEmpty()
++        && (!d->demandingAttentionSkipsFilters || !sourceIdx.data(AbstractTasksModel::IsDemandingAttention).toBool())) {
++        const QVariant &activities = sourceIdx.data(AbstractTasksModel::Activities);
++        if (!activities.isNull()) {
++            const QStringList l = activities.toStringList();
+ 
+-            if (!activities.isNull()) {
+-                const QStringList l = activities.toStringList();
+-
+-                if (!l.isEmpty() && !l.contains(NULL_UUID) && !l.contains(d->activity)) {
++            if (!l.isEmpty() && !l.contains(NULL_UUID)) {
++                if (d->filterByActivities == ActivityFilterMode::Current && !l.contains(d->activity)) {
++                    return false;
++                }
++                if (d->filterByActivities == ActivityFilterMode::Other && l.contains(d->activity)) {
+                     return false;
+                 }
+             }
+diff --git a/libtaskmanager/taskfilterproxymodel.h b/libtaskmanager/taskfilterproxymodel.h
+index d2633f4e183c0bbe0da3e590b6c2b42365e1bc87..755dc83a006618cf0bc733bd9a018562d8a7109a 100644
+--- a/libtaskmanager/taskfilterproxymodel.h
++++ b/libtaskmanager/taskfilterproxymodel.h
+@@ -12,7 +12,10 @@
+ #include <memory>
+ 
+ #include "abstracttasksproxymodeliface.h"
++#include "activityfiltermode.h"
+ #include "regionfiltermode.h"
++#include "screenfiltermode.h"
++#include "virtualdesktopfiltermode.h"
+ 
+ #include "taskmanager_export.h"
+ 
+@@ -38,10 +41,23 @@ class TASKMANAGER_EXPORT TaskFilterProxyModel : public QSortFilterProxyModel, pu
+     Q_PROPERTY(QString activity READ activity WRITE setActivity NOTIFY activityChanged)
+ 
+     Q_PROPERTY(bool filterByVirtualDesktop READ filterByVirtualDesktop WRITE setFilterByVirtualDesktop NOTIFY filterByVirtualDesktopChanged)
++    /**
++     * @deprecated Use filterByOnScreenVirtualDesktops instead.
++     **/
+     Q_PROPERTY(bool filterByCurrentVirtualDesktop READ filterByCurrentVirtualDesktop WRITE setFilterByCurrentVirtualDesktop NOTIFY
+                    filterByCurrentVirtualDesktopChanged)
++    Q_PROPERTY(VirtualDesktopFilterMode::Mode filterByOnScreenVirtualDesktops READ filterByOnScreenVirtualDesktops WRITE setFilterByOnScreenVirtualDesktops
++                   NOTIFY filterByOnScreenVirtualDesktopsChanged)
++    /**
++     * @deprecated Use filterByScreens instead.
++     **/
+     Q_PROPERTY(bool filterByScreen READ filterByScreen WRITE setFilterByScreen NOTIFY filterByScreenChanged)
++    Q_PROPERTY(ScreenFilterMode::Mode filterByScreens READ filterByScreens WRITE setFilterByScreens NOTIFY filterByScreensChanged)
++    /**
++     * @deprecated Use filterByActivities instead.
++     **/
+     Q_PROPERTY(bool filterByActivity READ filterByActivity WRITE setFilterByActivity NOTIFY filterByActivityChanged)
++    Q_PROPERTY(ActivityFilterMode::Mode filterByActivities READ filterByActivities WRITE setFilterByActivities NOTIFY filterByActivitiesChanged)
+     Q_PROPERTY(RegionFilterMode::Mode filterByRegion READ filterByRegion WRITE setFilterByRegion NOTIFY filterByRegionChanged)
+     Q_PROPERTY(bool filterMinimized READ filterMinimized WRITE setFilterMinimized NOTIFY filterMinimizedChanged)
+     Q_PROPERTY(bool filterNotMinimized READ filterNotMinimized WRITE setFilterNotMinimized NOTIFY filterNotMinimizedChanged)
+@@ -165,6 +181,8 @@ public:
+     void setFilterByVirtualDesktop(bool filter);
+ 
+     /**
++     * @deprecated Use filterByOnScreenVirtualDesktops instead.
++     *
+      * Whether tasks should be filtered by its screen's virtual desktop.
+      * Defaults to @c false.
+      *
+@@ -175,6 +193,8 @@ public:
+     bool filterByCurrentVirtualDesktop() const;
+ 
+     /**
++     * @deprecated Use setFilterByOnScreenVirtualDesktops instead.
++     *
+      * Set whether tasks should be filtered by virtual desktop.
+      *
+      * @see filterByCurrentVirtualDesktop
+@@ -184,42 +204,100 @@ public:
+     void setFilterByCurrentVirtualDesktop(bool filter);
+ 
+     /**
++     * Whether tasks should be filtered by virtual desktops. Defaults to @c VirtualDesktopFilterMode::All.
++     *
++     * @see VirtualDesktopFilterMode
++     * @see setFilterByVirtualDesktops
++     * @since 6.0
++     * @returns Virtual desktop filter mode.
++     **/
++    VirtualDesktopFilterMode::Mode filterByOnScreenVirtualDesktops() const;
++
++    /**
++     * Set whether tasks should be filtered by virtual desktop. Defaults to
++     * @c VirtualDesktopFilterMode::All.
++     *
++     * @see VirtualDesktopFilterMode
++     * @see filterByVirtualDesktop
++     * @since 6.0
++     * @param mode Virtual desktop filter mode.
++     **/
++    void setFilterByOnScreenVirtualDesktops(VirtualDesktopFilterMode::Mode mode);
++
++    /**
++     * @deprecated Use filterByScreens instead.
++     *
+      * Whether tasks should be filtered by screen. Defaults to @c false.
+      *
+      * Filtering by screen only happens if a screen number is set, even
+      * if this returns @c true.
+      *
+      * @see setFilterByScreen
++     * @see setFilterByScreens
+      * @see setScreenGeometry
+      * @returns @c true if tasks should be filtered by screen.
+      **/
+     bool filterByScreen() const;
+ 
+     /**
++     * @deprecated Use setFilterByScreens instead.
++     *
+      * Set whether tasks should be filtered by screen.
+      *
+      * Filtering by screen only happens if a screen number is set, even
+      * if this is set to @c true.
+      *
+      * @see filterByScreen
++     * @see filterByScreens
+      * @see setScreenGeometry
+      * @param filter Whether tasks should be filtered by screen.
+      **/
+     void setFilterByScreen(bool filter);
+ 
+     /**
++     * Whether tasks should be filtered by screen. Defaults to @c ScreenFilterMode::Mode::All.
++     *
++     * Filtering by screen only happens if a screen number is set, even
++     * if this returns @c ScreenFilterMode::Mode::Current or ScreenFilterMode::Mode::Other.
++     *
++     * @see ScreenFilterMode
++     * @see setFilterByScreens
++     * @see setScreenGeometry
++     * @returns @c Screen filter mode
++     **/
++    ScreenFilterMode::Mode filterByScreens() const;
++
++    /**
++     * Set whether tasks should be filtered by screen.
++     *
++     * Filtering by screen only happens if a screen number is set, even
++     * if this is set to ScreenFilterMode::Mode::Current or ScreenFilterMode::Mode::Other.
++     *
++     * @see ScreenFilterMode
++     * @see filterByScreens
++     * @see setScreenGeometry
++     * @param mode Screen filter mode.
++     **/
++    void setFilterByScreens(ScreenFilterMode::Mode mode);
++
++    /**
++     * @deprecated Use filterByActivities instead.
++     *
+      * Whether tasks should be filtered by activity. Defaults to @c false.
+      *
+      * Filtering by activity only happens if an activity id is set, even
+      * if this returns @c true.
+      *
+      * @see setFilterByActivity
++     * @see filterByActivities
+      * @see setActivity
+      * @returns @ctrue if tasks should be filtered by activity.
+      **/
+     bool filterByActivity() const;
+ 
+     /**
++     * @deprecated Use setFilterByActivities instead.
++     *
+      * Set whether tasks should be filtered by activity. Defaults to
+      * @c false.
+      *
+@@ -227,11 +305,36 @@ public:
+      * even if this is set to @c true.
+      *
+      * @see filterByActivity
++     * @see setFilterByActivities
+      * @see setActivity
+      * @param filter Whether tasks should be filtered by activity.
+      **/
+     void setFilterByActivity(bool filter);
+ 
++    /**
++     * Whether tasks should be filtered by activity. Defaults to @c ActivityFilterMode::Mode::All.
++     *
++     * Filtering by activity only happens if an activity id is set, even
++     * if this returns @c ActivityFilterMode::Mode::Current or ActivityFilterMode::Mode::Other.
++     *
++     * @see setFilterByActivities
++     * @see setActivity
++     * @returns @c Activity filter mode.
++     **/
++    ActivityFilterMode::Mode filterByActivities() const;
++
++    /**
++     * Set whether tasks should be filtered by activity.
++     *
++     * Filtering by activity only happens if an activity id is set,
++     * even if this is set to ActivityFilterMode::Mode::Current or ActivityFilterMode::Mode::Other.
++     *
++     * @see filterByActivities
++     * @see setActivity
++     * @param mode Activity filter mode.
++     **/
++    void setFilterByActivities(ActivityFilterMode::Mode mode);
++
+     /**
+      * Whether tasks should be filtered by region. Defaults to @c RegionFilterMode::Disabled.
+      *
+@@ -436,8 +539,11 @@ Q_SIGNALS:
+     void activityChanged() const;
+     void filterByVirtualDesktopChanged() const;
+     void filterByCurrentVirtualDesktopChanged() const;
++    void filterByOnScreenVirtualDesktopsChanged();
+     void filterByScreenChanged() const;
++    void filterByScreensChanged() const;
+     void filterByActivityChanged() const;
++    void filterByActivitiesChanged() const;
+     void filterByRegionChanged();
+     void filterMinimizedChanged();
+     void filterNotMinimizedChanged() const;
+diff --git a/libtaskmanager/tasksmodel.cpp b/libtaskmanager/tasksmodel.cpp
+index 9cec415c7c10dd516d63927f6c68d61335c869d7..d495de5eaa574b44181065723f0a8976f46a6f52 100644
+--- a/libtaskmanager/tasksmodel.cpp
++++ b/libtaskmanager/tasksmodel.cpp
+@@ -274,8 +274,11 @@ void TasksModel::Private::initModels()
+     QObject::connect(filterProxyModel, &TaskFilterProxyModel::activityChanged, q, &TasksModel::activityChanged);
+     QObject::connect(filterProxyModel, &TaskFilterProxyModel::filterByVirtualDesktopChanged, q, &TasksModel::filterByVirtualDesktopChanged);
+     QObject::connect(filterProxyModel, &TaskFilterProxyModel::filterByCurrentVirtualDesktopChanged, q, &TasksModel::filterByCurrentVirtualDesktopChanged);
++    QObject::connect(filterProxyModel, &TaskFilterProxyModel::filterByOnScreenVirtualDesktopsChanged, q, &TasksModel::filterByOnScreenVirtualDesktopsChanged);
+     QObject::connect(filterProxyModel, &TaskFilterProxyModel::filterByScreenChanged, q, &TasksModel::filterByScreenChanged);
++    QObject::connect(filterProxyModel, &TaskFilterProxyModel::filterByScreensChanged, q, &TasksModel::filterByScreensChanged);
+     QObject::connect(filterProxyModel, &TaskFilterProxyModel::filterByActivityChanged, q, &TasksModel::filterByActivityChanged);
++    QObject::connect(filterProxyModel, &TaskFilterProxyModel::filterByActivitiesChanged, q, &TasksModel::filterByActivitiesChanged);
+     QObject::connect(filterProxyModel, &TaskFilterProxyModel::filterByRegionChanged, q, &TasksModel::filterByRegionChanged);
+     QObject::connect(filterProxyModel, &TaskFilterProxyModel::filterMinimizedChanged, q, &TasksModel::filterMinimizedChanged);
+     QObject::connect(filterProxyModel, &TaskFilterProxyModel::filterNotMinimizedChanged, q, &TasksModel::filterNotMinimizedChanged);
+@@ -1305,6 +1308,16 @@ void TasksModel::setFilterByCurrentVirtualDesktop(bool filter)
+     d->filterProxyModel->setFilterByCurrentVirtualDesktop(filter);
+ }
+ 
++VirtualDesktopFilterMode::Mode TasksModel::filterByOnScreenVirtualDesktops() const
++{
++    return d->filterProxyModel->filterByOnScreenVirtualDesktops();
++}
++
++void TasksModel::setFilterByOnScreenVirtualDesktops(VirtualDesktopFilterMode::Mode mode)
++{
++    d->filterProxyModel->setFilterByOnScreenVirtualDesktops(mode);
++}
++
+ bool TasksModel::filterByScreen() const
+ {
+     return d->filterProxyModel->filterByScreen();
+@@ -1315,6 +1328,16 @@ void TasksModel::setFilterByScreen(bool filter)
+     d->filterProxyModel->setFilterByScreen(filter);
+ }
+ 
++ScreenFilterMode::Mode TasksModel::filterByScreens() const
++{
++    return d->filterProxyModel->filterByScreens();
++}
++
++void TasksModel::setFilterByScreens(ScreenFilterMode::Mode mode)
++{
++    d->filterProxyModel->setFilterByScreens(mode);
++}
++
+ bool TasksModel::filterByActivity() const
+ {
+     return d->filterProxyModel->filterByActivity();
+@@ -1325,6 +1348,16 @@ void TasksModel::setFilterByActivity(bool filter)
+     d->filterProxyModel->setFilterByActivity(filter);
+ }
+ 
++ActivityFilterMode::Mode TasksModel::filterByActivities() const
++{
++    return d->filterProxyModel->filterByActivities();
++}
++
++void TasksModel::setFilterByActivities(ActivityFilterMode::Mode mode)
++{
++    d->filterProxyModel->setFilterByActivities(mode);
++}
++
+ RegionFilterMode::Mode TasksModel::filterByRegion() const
+ {
+     return d->filterProxyModel->filterByRegion();
+diff --git a/libtaskmanager/tasksmodel.h b/libtaskmanager/tasksmodel.h
+index d040852a68ff937652bdd3c09bb77ece8d0f46b3..2dbf7962372328c421dca7da5972fad240f16e69 100644
+--- a/libtaskmanager/tasksmodel.h
++++ b/libtaskmanager/tasksmodel.h
+@@ -13,9 +13,12 @@
+ #include <memory>
+ 
+ #include "abstracttasksmodeliface.h"
++#include "activityfiltermode.h"
+ #include "regionfiltermode.h"
++#include "screenfiltermode.h"
+ 
+ #include "taskmanager_export.h"
++#include "virtualdesktopfiltermode.h"
+ 
+ namespace TaskManager
+ {
+@@ -65,10 +68,23 @@ class TASKMANAGER_EXPORT TasksModel : public QSortFilterProxyModel, public Abstr
+     Q_PROPERTY(QString activity READ activity WRITE setActivity NOTIFY activityChanged)
+ 
+     Q_PROPERTY(bool filterByVirtualDesktop READ filterByVirtualDesktop WRITE setFilterByVirtualDesktop NOTIFY filterByVirtualDesktopChanged)
++    /**
++     * @deprecated Use filterByOnScreenVirtualDesktops instead.
++     **/
+     Q_PROPERTY(bool filterByCurrentVirtualDesktop READ filterByCurrentVirtualDesktop WRITE setFilterByCurrentVirtualDesktop NOTIFY
+                    filterByCurrentVirtualDesktopChanged)
++    Q_PROPERTY(VirtualDesktopFilterMode::Mode filterByOnScreenVirtualDesktops READ filterByOnScreenVirtualDesktops WRITE setFilterByOnScreenVirtualDesktops
++                   NOTIFY filterByOnScreenVirtualDesktopsChanged)
++    /**
++     * @deprecated Use filterByScreens instead.
++     **/
+     Q_PROPERTY(bool filterByScreen READ filterByScreen WRITE setFilterByScreen NOTIFY filterByScreenChanged)
++    Q_PROPERTY(ScreenFilterMode::Mode filterByScreens READ filterByScreens WRITE setFilterByScreens NOTIFY filterByScreensChanged)
++    /**
++     * @deprecated Use filterByActivities instead.
++     **/
+     Q_PROPERTY(bool filterByActivity READ filterByActivity WRITE setFilterByActivity NOTIFY filterByActivityChanged)
++    Q_PROPERTY(ActivityFilterMode::Mode filterByActivities READ filterByActivities WRITE setFilterByActivities NOTIFY filterByActivitiesChanged)
+     Q_PROPERTY(RegionFilterMode::Mode filterByRegion READ filterByRegion WRITE setFilterByRegion NOTIFY filterByRegionChanged)
+     Q_PROPERTY(bool filterMinimized READ filterMinimized WRITE setFilterMinimized NOTIFY filterMinimizedChanged)
+     Q_PROPERTY(bool filterNotMinimized READ filterNotMinimized WRITE setFilterNotMinimized NOTIFY filterNotMinimizedChanged)
+@@ -283,6 +299,8 @@ public:
+     void setFilterByVirtualDesktop(bool filter);
+ 
+     /**
++     * @deprecated Use filterByOnScreenVirtualDesktops instead.
++     *
+      * Whether tasks should be filtered by its screen's virtual desktop.
+      * Defaults to @c false.
+      *
+@@ -293,6 +311,8 @@ public:
+     bool filterByCurrentVirtualDesktop() const;
+ 
+     /**
++     * @deprecated Use setFilterByOnScreenVirtualDesktops instead.
++     *
+      * Set whether tasks should be filtered by virtual desktop.
+      *
+      * @see filterByCurrentVirtualDesktop
+@@ -302,6 +322,27 @@ public:
+     void setFilterByCurrentVirtualDesktop(bool filter);
+ 
+     /**
++     * Whether tasks should be filtered by its screen's virtual desktop.
++     * Defaults to @c false.
++     *
++     * @see VirtualDesktopFilterMode
++     * @see setFilterByOnScreenVirtualDesktops
++     * @returns @c Virtual desktop filter mode
++     **/
++    VirtualDesktopFilterMode::Mode filterByOnScreenVirtualDesktops() const;
++
++    /**
++     * Set whether tasks should be filtered by virtual desktop.
++     *
++     * @see VirtualDesktopFilterMode
++     * @see filterByOnScreenVirtualDesktops
++     * @param mode Virtual desktop filter mode.
++     **/
++    void setFilterByOnScreenVirtualDesktops(VirtualDesktopFilterMode::Mode mode);
++
++    /**
++     * @deprecated Use filterByScreens instead.
++     *
+      * Whether tasks should be filtered by screen. Defaults to @c false.
+      *
+      * Filtering by screen only happens if a screen number is set, even
+@@ -314,6 +355,8 @@ public:
+     bool filterByScreen() const;
+ 
+     /**
++     * @deprecated Use setFilterByScreens instead.
++     *
+      * Set whether tasks should be filtered by screen.
+      *
+      * Filtering by screen only happens if a screen number is set, even
+@@ -325,6 +368,32 @@ public:
+      **/
+     void setFilterByScreen(bool filter);
+ 
++    /**
++     * Whether tasks should be filtered by screen. Defaults to @c ScreenFilterMode::Mode::All.
++     *
++     * Filtering by screen only happens if a screen number is set, even
++     * if this returns @c ScreenFilterMode::Mode::Current or ScreenFilterMode::Mode::Other.
++     *
++     * @see ScreenFilterMode
++     * @see setFilterByScreens
++     * @see setScreenGeometry
++     * @returns @c Screen filter mode
++     **/
++    ScreenFilterMode::Mode filterByScreens() const;
++
++    /**
++     * Set whether tasks should be filtered by screen.
++     *
++     * Filtering by screen only happens if a screen number is set, even
++     * if this is set to ScreenFilterMode::Mode::Current or ScreenFilterMode::Mode::Other.
++     *
++     * @see ScreenFilterMode
++     * @see filterByScreens
++     * @see setScreenGeometry
++     * @param mode Screen filter mode.
++     **/
++    void setFilterByScreens(ScreenFilterMode::Mode mode);
++
+     /**
+      * Whether tasks should be filtered by activity. Defaults to @c false.
+      *
+@@ -350,6 +419,30 @@ public:
+      **/
+     void setFilterByActivity(bool filter);
+ 
++    /**
++     * Whether tasks should be filtered by activity. Defaults to @c ActivityFilterMode::Mode::All.
++     *
++     * Filtering by activity only happens if an activity id is set, even
++     * if this returns @c ActivityFilterMode::Mode::Current or ActivityFilterMode::Mode::Other.
++     *
++     * @see setFilterByActivities
++     * @see setActivity
++     * @returns @c Activity filter mode.
++     **/
++    ActivityFilterMode::Mode filterByActivities() const;
++
++    /**
++     * Set whether tasks should be filtered by activity.
++     *
++     * Filtering by activity only happens if an activity id is set,
++     * even if this is set to ActivityFilterMode::Mode::Current or ActivityFilterMode::Mode::Other.
++     *
++     * @see filterByActivities
++     * @see setActivity
++     * @param mode Activity filter mode.
++     **/
++    void setFilterByActivities(ActivityFilterMode::Mode mode);
++
+     /**
+      * Whether tasks should be filtered by region. Defaults to @c RegionFilterMode::Disabled.
+      *
+@@ -1161,8 +1254,11 @@ Q_SIGNALS:
+     void activityChanged() const;
+     void filterByVirtualDesktopChanged() const;
+     void filterByCurrentVirtualDesktopChanged() const;
++    void filterByOnScreenVirtualDesktopsChanged() const;
+     void filterByScreenChanged() const;
++    void filterByScreensChanged() const;
+     void filterByActivityChanged() const;
++    void filterByActivitiesChanged() const;
+     void filterByRegionChanged();
+     void filterMinimizedChanged();
+     void filterNotMinimizedChanged() const;
+diff --git a/libtaskmanager/virtualdesktopfiltermode.h b/libtaskmanager/virtualdesktopfiltermode.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..229c76189cb069fffd94c25b404db3dd386d2fb8
+--- /dev/null
++++ b/libtaskmanager/virtualdesktopfiltermode.h
+@@ -0,0 +1,23 @@
++/*
++SPDX-FileCopyrightText: 2026 Jakub Sirek <jakub.s.sirek@gmail.com>
++
++    SPDX-License-Identifier: LGPL-2.1-or-later
++*/
++
++#pragma once
++
++#include <qnamespace.h>
++#include <qqmlregistration.h>
++
++namespace VirtualDesktopFilterMode
++{
++Q_NAMESPACE
++QML_ELEMENT
++
++enum Mode {
++    All = 0,
++    Current = 1, /**< Window is in the current virtual desktop */
++    Other = 2, /**< Window is not in the current virtual desktop */
++};
++Q_ENUM_NS(Mode)
++}
+

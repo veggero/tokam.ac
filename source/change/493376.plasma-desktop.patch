@@ -1,0 +1,163 @@
+From 3d9f1abdf54c802b53829bf513514e9e9f0bb621 Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Sat, 21 Nov 2026 11:21:08 +0000
+Subject: [PATCH] containments/desktop: make selecting icons cheaper
+
+Every move of the selection band tested all icons, resent all roles and
+rebuilt the actions, and every highlight it showed rebatched the whole
+view. Only touch what changed, and clip highlights into their own batch.
+
+BUG: 493376
+---
+diff --git a/containments/desktop/package/contents/ui/FolderItemDelegate.qml b/containments/desktop/package/contents/ui/FolderItemDelegate.qml
+index f3cd395fde7f6510eff7cd1040cea680712e8d47..f5f1948eb31aaf8591e652861af706e1e2c8afe6 100644
+--- a/containments/desktop/package/contents/ui/FolderItemDelegate.qml
++++ b/containments/desktop/package/contents/ui/FolderItemDelegate.qml
+@@ -263,7 +263,7 @@ Item {
+                 ]
+             }
+ 
+-            Loader {
++            Item {
+                 id: frameLoader
+ 
+                 x: root.useListViewMode ? 0 : Kirigami.Units.smallSpacing
+@@ -271,9 +271,25 @@ Item {
+ 
+                 property Item iconShadow: null
+ 
+-                sourceComponent: frameComponent
+-                active: impl.hovered || main.selected
+-                asynchronous: true
++                // Clipping makes this a batch root of its own in the scene graph, so loading the highlight
++                // only rebatches it instead of every item of the view. The margins keep the clip from
++                // cutting the highlight's edges at fractional scale factors.
++                Item {
++                    anchors.fill: parent
++                    anchors.margins: -1
++                    clip: true
++
++                    Loader {
++                        id: highlightLoader
++
++                        anchors.fill: parent
++                        anchors.margins: 1
++
++                        sourceComponent: frameComponent
++                        active: impl.hovered || main.selected
++                        asynchronous: true
++                    }
++                }
+ 
+                 width: {
+                     if (root.useListViewMode) {
+@@ -432,7 +448,7 @@ Item {
+                         // Workaround for a bug where the frameComponent does not
+                         // get unloaded when items are dragged to a different
+                         // place on the desktop.
+-                        visible: this === frameLoader.item
++                        visible: this === highlightLoader.item
+                         hovered: impl.hovered
+                         pressed: main.selected
+                         active: Window.active
+diff --git a/containments/desktop/package/contents/ui/FolderView.qml b/containments/desktop/package/contents/ui/FolderView.qml
+index 1b0d0c199fa7493d36b1e1c4162e8347fbe409cb..2755087ac3825d9ad4864516878a46298e3ffd6e 100644
+--- a/containments/desktop/package/contents/ui/FolderView.qml
++++ b/containments/desktop/package/contents/ui/FolderView.qml
+@@ -997,43 +997,17 @@ FocusScope {
+                 }
+ 
+                 function rectangleIndices(rubberBand) {
+-                    const rows = (gridView.flow === GridView.FlowLeftToRight);
+-                    const stripes = Math.ceil(gridView.count / positioner.perStripe);
+-                    const cWidth = gridView.cellWidth - (2 * Kirigami.Units.smallSpacing);
+-                    const cHeight = gridView.cellHeight - (2 * Kirigami.Units.smallSpacing);
+-                    const midWidth = gridView.cellWidth / 2;
+-                    const midHeight = gridView.cellHeight / 2;
+                     let indices = [];
+ 
+-                    for (let s = 0; s < stripes; s++) {
+-                        for (let i = 0; i < positioner.perStripe; i++) {
+-                            let index = (s * positioner.perStripe) + i;
+-
+-                            if (index >= gridView.count) {
+-                                break;
+-                            }
+-
+-                            if (positioner.isBlank(index)) {
+-                                continue;
+-                            }
+-
+-                            let itemX = ((rows ? i : s) * gridView.cellWidth);
+-                            let itemY = ((rows ? s : i) * gridView.cellHeight);
+-
+-                            if (gridView.effectiveLayoutDirection === Qt.RightToLeft) {
+-                                itemX -= (rows ? gridView.contentX : gridView.originX);
+-                                itemX += cWidth;
+-                                itemX = (rows ? gridView.width : gridView.contentItem.width) - itemX;
+-                            }
+-
+-                            const item = gridView.freePlacement
+-                                ? gridView.itemAtIndex(index) as FolderItemDelegate
+-                                : gridView.contentItem.childAt(itemX + midWidth, itemY + midHeight);
+-                            const offset = item?.freeOffset ?? Qt.point(0, 0);
+-                            if (item && rubberBand.intersects(Qt.rect(item.x + offset.x, item.y + offset.y, item.width, item.height))) {
+-                                indices.push(index)
+-                            }
++                    for (let index = 0; index < gridView.count; index++) {
++                        if (positioner.isBlank(index)) {
++                            continue;
++                        }
+ 
++                        const item = gridView.itemAtIndex(index) as FolderItemDelegate;
++                        const offset = item?.freeOffset ?? Qt.point(0, 0);
++                        if (item && rubberBand.intersects(Qt.rect(item.x + offset.x, item.y + offset.y, item.width, item.height))) {
++                            indices.push(index)
+                         }
+                     }
+ 
+diff --git a/containments/desktop/plugins/folder/foldermodel.cpp b/containments/desktop/plugins/folder/foldermodel.cpp
+index e3f50cd9dc68f8b4d442e4ca8a0d1c4f3c091f18..e01dd8160f77646537d777b8864e3418ca1b199f 100644
+--- a/containments/desktop/plugins/folder/foldermodel.cpp
++++ b/containments/desktop/plugins/folder/foldermodel.cpp
+@@ -1571,11 +1571,14 @@ void FolderModel::clearSelection()
+ void FolderModel::pinSelection()
+ {
+     m_pinnedSelection = m_selectionModel->selection();
++    m_selectionPinned = true;
+ }
+ 
+ void FolderModel::unpinSelection()
+ {
+     m_pinnedSelection = QItemSelection();
++    m_selectionPinned = false;
++    updateActions();
+ }
+ 
+ void FolderModel::shareRubberBand(const QRectF &globalRect, bool toggle)
+@@ -2038,7 +2041,11 @@ void FolderModel::changeSelection(const QItemSelection &selected, const QItemSel
+         }
+     }
+ 
+-    updateActions();
++    // While a rubber band selection is in progress the selection changes on every pointer move,
++    // so the actions are only updated once it ends
++    if (!m_selectionPinned) {
++        updateActions();
++    }
+ }
+ 
+ bool FolderModel::isBlank(int row) const
+diff --git a/containments/desktop/plugins/folder/foldermodel.h b/containments/desktop/plugins/folder/foldermodel.h
+index fed6f27c84bcddf09afe8f28171800b8b76c986c..54877857a8d3d70f6cdbcc98a651f2effccc91fd 100644
+--- a/containments/desktop/plugins/folder/foldermodel.h
++++ b/containments/desktop/plugins/folder/foldermodel.h
+@@ -443,6 +443,7 @@ private:
+     mutable QHash<QUrl, KIO::StatJob *> m_isDirJobs;
+     QItemSelectionModel *m_selectionModel;
+     QItemSelection m_pinnedSelection;
++    bool m_selectionPinned = false;
+     QModelIndexList m_dragIndexes;
+     QHash<int, DragImage *> m_dragImages;
+     QPoint m_dragHotSpotScrollOffset;
+

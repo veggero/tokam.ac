@@ -1,0 +1,227 @@
+From 5d900434f493982e52a4bab8084750f87a054b82 Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Tue, 24 Nov 2026 22:37:00 +0000
+Subject: [PATCH] components/inhibition: let manual sleep blocking end after a while
+
+Manually blocking sleep and screen locking stayed on until it was turned
+off again, so it was easy to forget. Like Do Not Disturb, the switch now
+asks for how long to block: 1 hour, 4 hours or until manually unblocked.
+
+BUG: 458095
+---
+diff --git a/components/inhibition/inhibitioncontrol.cpp b/components/inhibition/inhibitioncontrol.cpp
+index 1ac0c72ff64d46ffe634d2a7544b2bd88b0610f5..4b040fe567b653564362a090a3a6727a0fae8d42 100644
+--- a/components/inhibition/inhibitioncontrol.cpp
++++ b/components/inhibition/inhibitioncontrol.cpp
+@@ -101,8 +101,12 @@ void InhibitionControl::onServiceRegistered(const QString &serviceName)
+         }
+     } else if (serviceName == SOLID_POWERMANAGEMENT_SERVICE) {
+         m_isManuallyInhibited = InhibitMonitor::self().getInhibit();
++        m_manuallyInhibitedUntil = InhibitMonitor::self().inhibitedUntil();
+         connect(&InhibitMonitor::self(), &InhibitMonitor::isManuallyInhibitedChanged, this, &InhibitionControl::onIsManuallyInhibitedChanged);
+         connect(&InhibitMonitor::self(), &InhibitMonitor::isManuallyInhibitedChangeError, this, &InhibitionControl::onisManuallyInhibitedErrorChanged);
++        connect(&InhibitMonitor::self(), &InhibitMonitor::inhibitedUntilChanged, this, [this](const QDateTime &until) {
++            m_manuallyInhibitedUntil = until;
++        });
+ 
+         QDBusMessage isLidPresentMessage = QDBusMessage::createMethodCall(SOLID_POWERMANAGEMENT_SERVICE,
+                                                                           QStringLiteral("/org/kde/Solid/PowerManagement"),
+@@ -187,6 +191,7 @@ void InhibitionControl::onServiceUnregistered(const QString &serviceName)
+     } else if (serviceName == SOLID_POWERMANAGEMENT_SERVICE) {
+         disconnect(&InhibitMonitor::self(), &InhibitMonitor::isManuallyInhibitedChanged, this, &InhibitionControl::onIsManuallyInhibitedChanged);
+         disconnect(&InhibitMonitor::self(), &InhibitMonitor::isManuallyInhibitedChangeError, this, &InhibitionControl::onisManuallyInhibitedErrorChanged);
++        disconnect(&InhibitMonitor::self(), &InhibitMonitor::inhibitedUntilChanged, this, nullptr);
+ 
+         QDBusConnection::sessionBus().disconnect(SOLID_POWERMANAGEMENT_SERVICE,
+                                                  QStringLiteral("/org/kde/Solid/PowerManagement/Actions/HandleButtonEvents"),
+@@ -205,14 +210,15 @@ void InhibitionControl::onServiceUnregistered(const QString &serviceName)
+         m_hasInhibition = false;
+         m_isManuallyInhibited = false;
+         m_isManuallyInhibitedError = false;
++        m_manuallyInhibitedUntil = QDateTime();
+         m_isLidPresent = false;
+         m_triggersLidAction = false;
+     }
+ }
+ 
+-void InhibitionControl::inhibit(const QString &reason)
++void InhibitionControl::inhibit(const QString &reason, const QDateTime &until)
+ {
+-    InhibitMonitor::self().inhibit(reason, m_isSilent);
++    InhibitMonitor::self().inhibit(reason, m_isSilent, until);
+ }
+ 
+ void InhibitionControl::uninhibit()
+@@ -272,6 +278,11 @@ QBindable<bool> InhibitionControl::bindableIsManuallyInhibitedError()
+     return &m_isManuallyInhibitedError;
+ }
+ 
++QBindable<QDateTime> InhibitionControl::bindableManuallyInhibitedUntil()
++{
++    return &m_manuallyInhibitedUntil;
++}
++
+ void InhibitionControl::onHasInhibitionChanged(bool status)
+ {
+     m_hasInhibition = status;
+diff --git a/components/inhibition/inhibitioncontrol.h b/components/inhibition/inhibitioncontrol.h
+index c97e48968b6f8b00f2aa2866b6f79b56c6e09a04..8afd2ea340e6dfb9524aeb69a928a72bad596ae3 100644
+--- a/components/inhibition/inhibitioncontrol.h
++++ b/components/inhibition/inhibitioncontrol.h
+@@ -10,6 +10,7 @@
+ 
+ #include "applicationdata_p.h"
+ 
++#include <QDateTime>
+ #include <QHash>
+ #include <QIcon>
+ #include <QObject>
+@@ -73,10 +74,11 @@ class InhibitionControl : public QObject
+     Q_PROPERTY(bool triggersLidAction READ default NOTIFY triggersLidActionChanged BINDABLE bindableTriggersLidAction)
+     Q_PROPERTY(bool isManuallyInhibited READ default NOTIFY isManuallyInhibitedChanged BINDABLE bindableIsManuallyInhibited)
+     Q_PROPERTY(bool isManuallyInhibitedError READ default WRITE default NOTIFY isManuallyInhibitedErrorChanged BINDABLE bindableIsManuallyInhibitedError)
++    Q_PROPERTY(QDateTime manuallyInhibitedUntil READ default NOTIFY manuallyInhibitedUntilChanged BINDABLE bindableManuallyInhibitedUntil)
+     Q_PROPERTY(bool isSilent READ isSilent WRITE setIsSilent)
+ 
+ public:
+-    Q_INVOKABLE void inhibit(const QString &reason);
++    Q_INVOKABLE void inhibit(const QString &reason, const QDateTime &until = {});
+     Q_INVOKABLE void uninhibit();
+     Q_INVOKABLE void setInhibitionAllowed(const QString &appName, const QString &reason, bool allowed);
+ 
+@@ -90,6 +92,7 @@ Q_SIGNALS:
+     void triggersLidActionChanged(bool status);
+     void isManuallyInhibitedChanged(bool status);
+     void isManuallyInhibitedErrorChanged(bool status);
++    void manuallyInhibitedUntilChanged(const QDateTime &until);
+ 
+ private Q_SLOTS:
+     void onServiceRegistered(const QString &serviceName);
+@@ -112,6 +115,7 @@ private:
+     QBindable<bool> bindableTriggersLidAction();
+     QBindable<bool> bindableIsManuallyInhibited();
+     QBindable<bool> bindableIsManuallyInhibitedError();
++    QBindable<QDateTime> bindableManuallyInhibitedUntil();
+ 
+     Q_OBJECT_BINDABLE_PROPERTY(InhibitionControl, QList<RequestedInhibition>, m_requestedInhibitions, &InhibitionControl::requestedInhibitionsChanged)
+     Q_OBJECT_BINDABLE_PROPERTY_WITH_ARGS(InhibitionControl, bool, m_hasInhibition, false, &InhibitionControl::hasInhibitionChanged)
+@@ -119,6 +123,7 @@ private:
+     Q_OBJECT_BINDABLE_PROPERTY_WITH_ARGS(InhibitionControl, bool, m_triggersLidAction, false, &InhibitionControl::triggersLidActionChanged)
+     Q_OBJECT_BINDABLE_PROPERTY_WITH_ARGS(InhibitionControl, bool, m_isManuallyInhibited, false, &InhibitionControl::isManuallyInhibitedChanged)
+     Q_OBJECT_BINDABLE_PROPERTY_WITH_ARGS(InhibitionControl, bool, m_isManuallyInhibitedError, false, &InhibitionControl::isManuallyInhibitedErrorChanged)
++    Q_OBJECT_BINDABLE_PROPERTY(InhibitionControl, QDateTime, m_manuallyInhibitedUntil, &InhibitionControl::manuallyInhibitedUntilChanged)
+ 
+     std::unique_ptr<QDBusServiceWatcher> m_solidWatcher;
+     std::unique_ptr<QDBusServiceWatcher> m_fdoWatcher;
+diff --git a/components/inhibition/inhibitmonitor_p.cpp b/components/inhibition/inhibitmonitor_p.cpp
+index d1247ebda39903c2d58e671c70a332a74bfed77c..018ba30a04b2afdf4bb26dce82564e7ea7f565fa 100644
+--- a/components/inhibition/inhibitmonitor_p.cpp
++++ b/components/inhibition/inhibitmonitor_p.cpp
+@@ -20,6 +20,8 @@ InhibitMonitor &InhibitMonitor::self()
+ 
+ InhibitMonitor::InhibitMonitor()
+ {
++    m_expiryTimer.setSingleShot(true);
++    connect(&m_expiryTimer, &QTimer::timeout, this, &InhibitMonitor::checkInhibitionExpiry);
+ }
+ 
+ InhibitMonitor::~InhibitMonitor()
+@@ -37,14 +39,21 @@ bool InhibitMonitor::getInhibit()
+     return m_lockInhibitionCookie || m_sleepInhibitionCookie;
+ }
+ 
+-void InhibitMonitor::inhibit(const QString &reason, bool isSilent)
++QDateTime InhibitMonitor::inhibitedUntil() const
+ {
++    return m_inhibitedUntil;
++}
++
++void InhibitMonitor::inhibit(const QString &reason, bool isSilent, const QDateTime &until)
++{
++    setInhibitedUntil(until);
+     beginSuppressingSleep(reason, isSilent);
+     beginSuppressingScreenPowerManagement(reason);
+ }
+ 
+ void InhibitMonitor::uninhibit(bool isSilent)
+ {
++    setInhibitedUntil({});
+     stopSuppressingSleep(isSilent);
+     stopSuppressingScreenPowerManagement();
+ }
+@@ -169,4 +178,30 @@ void InhibitMonitor::stopSuppressingScreenPowerManagement()
+     });
+ }
+ 
++void InhibitMonitor::setInhibitedUntil(const QDateTime &until)
++{
++    if (m_inhibitedUntil != until) {
++        m_inhibitedUntil = until;
++        Q_EMIT inhibitedUntilChanged(until);
++    }
++    checkInhibitionExpiry();
++}
++
++void InhibitMonitor::checkInhibitionExpiry()
++{
++    if (!m_inhibitedUntil.isValid()) {
++        m_expiryTimer.stop();
++        return;
++    }
++
++    const qint64 remaining = QDateTime::currentDateTime().msecsTo(m_inhibitedUntil);
++    if (remaining <= 0) {
++        uninhibit(false);
++        return;
++    }
++
++    // Check again at least every minute, as the timer doesn't advance while the system is asleep
++    m_expiryTimer.start(std::min<qint64>(remaining, 60 * 1000));
++}
++
+ #include "moc_inhibitmonitor_p.cpp"
+diff --git a/components/inhibition/inhibitmonitor_p.h b/components/inhibition/inhibitmonitor_p.h
+index cca48a9bfc4ff3d5779cb2d5f96af393f34907bb..6fa2879c35d4537f87ffef0428a361174d02ae91 100644
+--- a/components/inhibition/inhibitmonitor_p.h
++++ b/components/inhibition/inhibitmonitor_p.h
+@@ -6,8 +6,10 @@
+ 
+ #pragma once
+ 
++#include <QDateTime>
+ #include <QObject>
+ #include <QString>
++#include <QTimer>
+ #include <qtypes.h>
+ 
+ class InhibitMonitor : public QObject
+@@ -20,8 +22,9 @@ public:
+     static InhibitMonitor &self();
+ 
+     bool getInhibit();
++    QDateTime inhibitedUntil() const;
+ 
+-    void inhibit(const QString &reason, bool isSilent);
++    void inhibit(const QString &reason, bool isSilent, const QDateTime &until = {});
+     void uninhibit(bool isSilent);
+ 
+ private:
+@@ -29,12 +32,17 @@ private:
+     void stopSuppressingSleep(bool isSilent);
+     void beginSuppressingScreenPowerManagement(const QString &reason);
+     void stopSuppressingScreenPowerManagement();
++    void setInhibitedUntil(const QDateTime &until);
++    void checkInhibitionExpiry();
+ 
+ Q_SIGNALS:
+     void isManuallyInhibitedChanged(bool status);
+     void isManuallyInhibitedChangeError(bool status);
++    void inhibitedUntilChanged(const QDateTime &until);
+ 
+ private:
+     std::optional<uint> m_sleepInhibitionCookie;
+     std::optional<uint> m_lockInhibitionCookie;
++    QDateTime m_inhibitedUntil;
++    QTimer m_expiryTimer;
+ };
+

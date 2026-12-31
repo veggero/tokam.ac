@@ -1,0 +1,275 @@
+From 5e921045d83a69bbf935a72d198a75e6b1ebea5e Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Fri, 25 Dec 2026 22:25:31 +0000
+Subject: [PATCH] containmentlayoutmanager: Add a snapToGrid property to AppletsLayout
+
+Items in an AppletsLayout always snapped to the cells of its grid. When
+the new property is off, items keep their exact rectangle inside the
+layout, and the assigned rectangles are saved, not mid-animation ones.
+
+CCBUG: 358418
+---
+diff --git a/components/containmentlayoutmanager/abstractlayoutmanager.h b/components/containmentlayoutmanager/abstractlayoutmanager.h
+index bb153d63404073b37b60f5a71509f17c3556983c..c78b860220cc9aaf2c61fb45b17814b133713781 100644
+--- a/components/containmentlayoutmanager/abstractlayoutmanager.h
++++ b/components/containmentlayoutmanager/abstractlayoutmanager.h
+@@ -92,7 +92,7 @@ public:
+     /**
+      * @returns true if the given rectangle is all free space
+      */
+-    virtual bool isRectAvailable(const QRectF &rect) = 0;
++    virtual bool isRectAvailable(const QRectF &rect) const = 0;
+ 
+ Q_SIGNALS:
+     /**
+diff --git a/components/containmentlayoutmanager/appletslayout.cpp b/components/containmentlayoutmanager/appletslayout.cpp
+index 3eca68e8215667fb04e44369f02642b2e1e9a40e..8e7f8651e72524eac43c81c68b4d435e4c26cd4c 100644
+--- a/components/containmentlayoutmanager/appletslayout.cpp
++++ b/components/containmentlayoutmanager/appletslayout.cpp
+@@ -305,6 +305,27 @@ void AppletsLayout::setCellHeight(qreal height)
+     Q_EMIT cellHeightChanged();
+ }
+ 
++bool AppletsLayout::snapToGrid() const
++{
++    return m_snapToGrid;
++}
++
++void AppletsLayout::setSnapToGrid(bool snap)
++{
++    if (snap == m_snapToGrid) {
++        return;
++    }
++
++    m_snapToGrid = snap;
++
++    if (width() > 0 && height() > 0) {
++        m_layoutManager->resetLayout();
++        save();
++    }
++
++    Q_EMIT snapToGridChanged();
++}
++
+ void AppletsLayout::setAcceptsAppletCallback(const QJSValue &callback)
+ {
+     if (m_acceptsAppletCallback.strictlyEquals(callback)) {
+diff --git a/components/containmentlayoutmanager/appletslayout.h b/components/containmentlayoutmanager/appletslayout.h
+index 86c926e6629316aa22d3bd46ce1c6e2849cf3902..3907371e0a9b3a61969609ac232740754d2c65de 100644
+--- a/components/containmentlayoutmanager/appletslayout.h
++++ b/components/containmentlayoutmanager/appletslayout.h
+@@ -61,6 +61,11 @@ class AppletsLayout : public QQuickItem
+ 
+     Q_PROPERTY(qreal cellHeight READ cellHeight WRITE setCellHeight NOTIFY cellHeightChanged)
+ 
++    /**
++     * When false, items are placed and sized freely instead of on the cells of the grid
++     */
++    Q_PROPERTY(bool snapToGrid READ snapToGrid WRITE setSnapToGrid NOTIFY snapToGridChanged)
++
+     Q_PROPERTY(QQmlComponent *appletContainerComponent READ appletContainerComponent WRITE setAppletContainerComponent NOTIFY appletContainerComponentChanged)
+ 
+     Q_PROPERTY(ItemContainer *placeHolder READ placeHolder WRITE setPlaceHolder NOTIFY placeHolderChanged)
+@@ -150,6 +155,9 @@ public:
+     qreal cellHeight() const;
+     void setCellHeight(qreal height);
+ 
++    bool snapToGrid() const;
++    void setSnapToGrid(bool snap);
++
+     QQmlComponent *appletContainerComponent() const;
+     void setAppletContainerComponent(QQmlComponent *component);
+ 
+@@ -193,6 +201,7 @@ Q_SIGNALS:
+     void defaultItemHeightChanged();
+     void cellWidthChanged();
+     void cellHeightChanged();
++    void snapToGridChanged();
+     void acceptsAppletCallbackChanged();
+     void appletContainerComponentChanged();
+     void placeHolderChanged();
+@@ -256,6 +265,7 @@ private:
+     bool m_touchDownWasEditMode = false;
+     bool m_editMode = false;
+     bool m_relayoutLock = false;
++    bool m_snapToGrid = true;
+ };
+ 
+ Q_DECLARE_OPERATORS_FOR_FLAGS(AppletsLayout::LayoutChanges)
+diff --git a/components/containmentlayoutmanager/gridlayoutmanager.cpp b/components/containmentlayoutmanager/gridlayoutmanager.cpp
+index f0718e944d37d8ab29fcc67bb9fa7d3a8fab1ba5..43f35492a1199e9b89803b9f9ff4d82d6ac5eaa8 100644
+--- a/components/containmentlayoutmanager/gridlayoutmanager.cpp
++++ b/components/containmentlayoutmanager/gridlayoutmanager.cpp
+@@ -8,6 +8,7 @@
+ #include "appletslayout.h"
+ #include "containmentlayoutmanager_debug.h"
+ 
++#include <algorithm>
+ #include <cmath>
+ 
+ GridLayoutManager::GridLayoutManager(AppletsLayout *layout)
+@@ -24,11 +25,12 @@ QString GridLayoutManager::serializeLayout() const
+     for (auto *item : layout()->childItems()) {
+         auto *itemCont = qobject_cast<ItemContainer *>(item);
+         if (itemCont && itemCont != layout()->placeHolder()) {
+-            if (!ItemContainer::hasValidGeometry(itemCont->x(), itemCont->y(), itemCont->width(), itemCont->height(), itemCont->rotation())) {
++            const QRectF geometry = m_geometryForItem.value(itemCont, itemGeometry(itemCont));
++            if (!ItemContainer::hasValidGeometry(geometry.x(), geometry.y(), geometry.width(), geometry.height(), itemCont->rotation())) {
+                 continue;
+             }
+-            result += itemCont->key() + QLatin1Char(':') + QString::number(itemCont->x()) + QLatin1Char(',') + QString::number(itemCont->y()) + QLatin1Char(',')
+-                + QString::number(itemCont->width()) + QLatin1Char(',') + QString::number(itemCont->height()) + QLatin1Char(',')
++            result += itemCont->key() + QLatin1Char(':') + QString::number(geometry.x()) + QLatin1Char(',') + QString::number(geometry.y()) + QLatin1Char(',')
++                + QString::number(geometry.width()) + QLatin1Char(',') + QString::number(geometry.height()) + QLatin1Char(',')
+                 + QString::number(itemCont->rotation()) + QLatin1Char(';');
+         }
+     }
+@@ -106,6 +108,7 @@ void GridLayoutManager::layoutGeometryChanged(const QRectF &newGeometry, const Q
+     Q_UNUSED(oldGeometry);
+     m_grid.clear();
+     m_pointsForItem.clear();
++    m_geometryForItem.clear();
+     for (auto *item : layout()->childItems()) {
+         // Stash the old config
+         // m_parsedConfig[item->key()] = {item->x(), item->y(), item->width(), item->height(), item->rotation()};
+@@ -122,6 +125,7 @@ void GridLayoutManager::resetLayout()
+ {
+     m_grid.clear();
+     m_pointsForItem.clear();
++    m_geometryForItem.clear();
+     for (auto *item : layout()->childItems()) {
+         auto *itemCont = qobject_cast<ItemContainer *>(item);
+         if (itemCont && itemCont != layout()->placeHolder()) {
+@@ -135,6 +139,7 @@ void GridLayoutManager::resetLayoutFromConfig(const QRectF &newGeom, const QRect
+ {
+     m_grid.clear();
+     m_pointsForItem.clear();
++    m_geometryForItem.clear();
+     QList<ItemContainer *> missingItems;
+ 
+     for (auto *item : layout()->childItems()) {
+@@ -181,13 +186,19 @@ bool GridLayoutManager::restoreItem(ItemContainer *item)
+     return false;
+ }
+ 
+-bool GridLayoutManager::isRectAvailable(const QRectF &rect)
++bool GridLayoutManager::isRectAvailable(const QRectF &rect) const
+ {
+     // TODO: define directions in which it can grow
+     if (rect.x() < 0 || rect.y() < 0 || rect.x() + rect.width() > layout()->width() || rect.y() + rect.height() > layout()->height()) {
+         return false;
+     }
+ 
++    if (!layout()->snapToGrid()) {
++        return std::none_of(m_geometryForItem.cbegin(), m_geometryForItem.cend(), [&rect](const QRectF &geometry) {
++            return geometry.intersects(rect);
++        });
++    }
++
+     const QRect cellItemGeom = cellBasedGeometry(rect);
+ 
+     for (int row = cellItemGeom.top(); row <= cellItemGeom.bottom(); ++row) {
+@@ -209,7 +220,7 @@ bool GridLayoutManager::assignSpaceImpl(ItemContainer *item, QRectF geometry)
+         return false;
+     }
+ 
+-    const QRect cellItemGeom = cellBasedGeometry(geometry);
++    const QRect cellItemGeom = layout()->snapToGrid() ? cellBasedGeometry(geometry) : cellBasedBoundingGeometry(geometry);
+ 
+     for (int row = cellItemGeom.top(); row <= cellItemGeom.bottom(); ++row) {
+         for (int column = cellItemGeom.left(); column <= cellItemGeom.right(); ++column) {
+@@ -218,6 +229,7 @@ bool GridLayoutManager::assignSpaceImpl(ItemContainer *item, QRectF geometry)
+             m_pointsForItem[item].insert(cell);
+         }
+     }
++    m_geometryForItem[item] = geometry;
+ 
+     // Reorder items tab order
+     for (auto *i2 : layout()->childItems()) {
+@@ -247,10 +259,11 @@ void GridLayoutManager::releaseSpaceImpl(ItemContainer *item)
+     }
+ 
+     for (const auto &point : it.value()) {
+-        m_grid.remove(point);
++        m_grid.remove(point, item);
+     }
+ 
+     m_pointsForItem.erase(it);
++    m_geometryForItem.remove(item);
+ 
+     disconnect(item, &ItemContainer::sizeHintsChanged, this, nullptr);
+ }
+@@ -332,10 +345,9 @@ QRect GridLayoutManager::cellBasedGeometry(const QRectF &geom) const
+ 
+ QRect GridLayoutManager::cellBasedBoundingGeometry(const QRectF &geom) const
+ {
+-    return QRect(floor(qBound(0.0, geom.x(), layout()->width() - geom.width()) / cellSize().width()),
+-                 floor(qBound(0.0, geom.y(), layout()->height() - geom.height()) / cellSize().height()),
+-                 ceil((qreal)geom.width() / cellSize().width()),
+-                 ceil((qreal)geom.height() / cellSize().height()));
++    const int left = floor(geom.left() / cellSize().width());
++    const int top = floor(geom.top() / cellSize().height());
++    return QRect(left, top, ceil(geom.right() / cellSize().width()) - left, ceil(geom.bottom() / cellSize().height()) - top);
+ }
+ 
+ bool GridLayoutManager::isOutOfBounds(const QPair<int, int> &cell) const
+@@ -481,6 +493,16 @@ QRectF GridLayoutManager::nextAvailableSpace(ItemContainer *item,
+                                              AppletsLayout::PreferredLayoutDirection direction,
+                                              AppletsLayout::WrapDirection wrap) const
+ {
++    if (!layout()->snapToGrid()) {
++        QRectF geometry = itemGeometry(item);
++        geometry.setSize(geometry.size().expandedTo(minimumSize));
++        geometry.moveTo(qBound(0.0, geometry.x(), qMax(0.0, layout()->width() - geometry.width())),
++                        qBound(0.0, geometry.y(), qMax(0.0, layout()->height() - geometry.height())));
++        if (isRectAvailable(geometry)) {
++            return geometry;
++        }
++    }
++
+     // The mionimum size in grid units
+     const QSize minimumGridSize(ceil((qreal)minimumSize.width() / cellSize().width()), ceil((qreal)minimumSize.height() / cellSize().height()));
+ 
+diff --git a/components/containmentlayoutmanager/gridlayoutmanager.h b/components/containmentlayoutmanager/gridlayoutmanager.h
+index ba82baaf34951061d92debfa55d62238ddcbbf28..6635b1b73461bec6695bd1edc0cb430a2c2ac094 100644
+--- a/components/containmentlayoutmanager/gridlayoutmanager.h
++++ b/components/containmentlayoutmanager/gridlayoutmanager.h
+@@ -40,7 +40,7 @@ public:
+ 
+     bool restoreItem(ItemContainer *item) override;
+ 
+-    bool isRectAvailable(const QRectF &rect) override;
++    bool isRectAvailable(const QRectF &rect) const override;
+ 
+ protected:
+     // The rectangle as near as possible to the current item geometry which can fit it
+@@ -95,10 +95,11 @@ private:
+      */
+     void adjustToItemSizeHints(ItemContainer *item);
+ 
+-    // What is the item that occupies the point. The point is expressed in cells rather than pixels. a qpair rather a QPointF as QHash doesn't support
+-    // identification by QPointF
+-    QHash<QPair<int, int>, ItemContainer *> m_grid;
++    // What are the items that occupy the point. The point is expressed in cells rather than pixels. a qpair rather a QPointF as QHash doesn't support
++    // identification by QPointF. Without snapping to the grid, items can share the cells they partially cover
++    QMultiHash<QPair<int, int>, ItemContainer *> m_grid;
+     QHash<ItemContainer *, QSet<QPair<int, int>>> m_pointsForItem;
++    QHash<ItemContainer *, QRectF> m_geometryForItem;
+ 
+     QHash<QString, Geom> m_parsedConfig;
+     QSet<QString> m_restoredItemKeys;
+diff --git a/components/containmentlayoutmanager/itemcontainer.cpp b/components/containmentlayoutmanager/itemcontainer.cpp
+index 0d73fcad2fd5979c149dd3366bfc69f6f1ed7465..5398bd71c967b395d275caf36081516a62992f47 100644
+--- a/components/containmentlayoutmanager/itemcontainer.cpp
++++ b/components/containmentlayoutmanager/itemcontainer.cpp
+@@ -656,7 +656,8 @@ void ItemContainer::mouseMoveEvent(QMouseEvent *event)
+         setPosition(QPointF(x() + parentPos.x() - m_lastMousePosition.x(), y() + parentPos.y() - m_lastMousePosition.y()));
+ 
+         if (m_layout
+-            && (std::floor(parentPos.x() / m_layout->cellWidth()) != std::floor(m_lastMousePositionOnGrid.x() / m_layout->cellWidth())
++            && (!m_layout->snapToGrid()
++                || std::floor(parentPos.x() / m_layout->cellWidth()) != std::floor(m_lastMousePositionOnGrid.x() / m_layout->cellWidth())
+                 || std::floor(parentPos.y() / m_layout->cellHeight()) != std::floor(m_lastMousePositionOnGrid.y() / m_layout->cellHeight()))) {
+             m_layout->showPlaceHolderForItem(this);
+             m_lastMousePositionOnGrid = parentPos;
+

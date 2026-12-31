@@ -1,0 +1,192 @@
+diff --git a/src/device.h b/src/device.h
+index f4b69d4ce9fe544368949ef73ef17381b171ba9b..f7d680e39a73bf6c292f49320c0e54f718764e64 100644
+--- a/src/device.h
++++ b/src/device.h
+@@ -617,6 +617,17 @@ Q_SIGNALS:
+      */
+     void mediaTransportChanged(MediaTransportPtr mediaTransport);
+ 
++    /*!
++     * Indicates that the device was disconnected.
++     *
++     * \a reason is the reason given by BlueZ, for example
++     * "org.bluez.Reason.Timeout" when the device went out of range, and
++     * \a message is a human readable description of it.
++     *
++     * \since 6.34
++     */
++    void disconnected(const QString &reason, const QString &message);
++
+ private:
+     BLUEZQT_NO_EXPORT explicit Device(const QString &path, const QVariantMap &properties, AdapterPtr adapter);
+ 
+diff --git a/src/device_p.cpp b/src/device_p.cpp
+index 63c51ea20bbf4f6891e983fb03b97bb543138fa3..dc4b4eaf0015f62c3107f45959dc195464cdab39 100644
+--- a/src/device_p.cpp
++++ b/src/device_p.cpp
+@@ -42,6 +42,9 @@ DevicePrivate::DevicePrivate(const QString &path, const QVariantMap &properties,
+     , m_adapter(adapter)
+ {
+     m_bluezDevice = new BluezDevice(Strings::orgBluez(), path, DBusConnection::orgBluez(), this);
++    connect(m_bluezDevice, &BluezDevice::Disconnected, this, [this](const QString &reason, const QString &message) {
++        Q_EMIT q.lock()->disconnected(reason, message);
++    });
+ 
+     init(properties);
+ }
+diff --git a/src/interfaces/org.bluez.Device1.xml b/src/interfaces/org.bluez.Device1.xml
+index ead0722e742d7ceb02e60cd2b5608c5405e9c4d8..b5d5688a551c2436d1994565fa7914cb2f7a6cd7 100644
+--- a/src/interfaces/org.bluez.Device1.xml
++++ b/src/interfaces/org.bluez.Device1.xml
+@@ -12,6 +12,10 @@
+     </method>
+     <method name="Pair"/>
+     <method name="CancelPairing"/>
++    <signal name="Disconnected">
++      <arg name="reason" type="s"/>
++      <arg name="message" type="s"/>
++    </signal>
+ <!--
+     <property name="Address" type="s" access="read"/>
+     <property name="Name" type="s" access="read"/>
+diff --git a/src/obexmanager_p.cpp b/src/obexmanager_p.cpp
+index e2994058578fb24858c300a7601ce640ef7c0242..1a68d82a24d8e3b93c4df2c54585836bf7d65d34 100644
+--- a/src/obexmanager_p.cpp
++++ b/src/obexmanager_p.cpp
+@@ -107,7 +107,7 @@ void ObexManagerPrivate::getManagedObjectsFinished(QDBusPendingCallWatcher *watc
+     watcher->deleteLater();
+ 
+     if (reply.isError()) {
+-        Q_EMIT initError(reply.error().message());
++        loadFailed(reply.error().message());
+         return;
+     }
+ 
+@@ -127,12 +127,12 @@ void ObexManagerPrivate::getManagedObjectsFinished(QDBusPendingCallWatcher *watc
+     }
+ 
+     if (!m_obexClient) {
+-        Q_EMIT initError(QStringLiteral("Cannot find org.bluez.obex.Client1 object!"));
++        loadFailed(QStringLiteral("Cannot find org.bluez.obex.Client1 object!"));
+         return;
+     }
+ 
+     if (!m_obexAgentManager) {
+-        Q_EMIT initError(QStringLiteral("Cannot find org.bluez.obex.AgentManager1 object!"));
++        loadFailed(QStringLiteral("Cannot find org.bluez.obex.AgentManager1 object!"));
+         return;
+     }
+ 
+@@ -143,6 +143,23 @@ void ObexManagerPrivate::getManagedObjectsFinished(QDBusPendingCallWatcher *watc
+     Q_EMIT initFinished();
+ }
+ 
++void ObexManagerPrivate::loadFailed(const QString &errorText)
++{
++    if (!m_initialized) {
++        Q_EMIT initError(errorText);
++        return;
++    }
++
++    // obexd registers org.bluez.obex long before it is ready to answer (it may block
++    // for a while waiting on evolution-data-server), so try again until it is loaded
++    qCDebug(BLUEZQT) << "Error loading obex service:" << errorText;
++    clear();
++
++    if (m_obexRunning) {
++        m_timer.start(500);
++    }
++}
++
+ void ObexManagerPrivate::clear()
+ {
+     m_loaded = false;
+diff --git a/src/obexmanager_p.h b/src/obexmanager_p.h
+index 0fb9cb05bd3b6d7648c8fee8fa7fc862f98d3e3e..212f8cac70f76ab07e22212dd5bccf17838c4d63 100644
+--- a/src/obexmanager_p.h
++++ b/src/obexmanager_p.h
+@@ -36,6 +36,7 @@ public:
+     void nameHasOwnerFinished(QDBusPendingCallWatcher *watcher);
+     void load();
+     void getManagedObjectsFinished(QDBusPendingCallWatcher *watcher);
++    void loadFailed(const QString &errorText);
+     void clear();
+ 
+     void serviceRegistered();
+diff --git a/src/obextransfer.cpp b/src/obextransfer.cpp
+index 61516cd0813fec34db206b19bdd42b4d0de5fc22..6605f50623c9888a6e9505b96c8b1a48cb80d59c 100644
+--- a/src/obextransfer.cpp
++++ b/src/obextransfer.cpp
+@@ -74,6 +74,15 @@ void ObexTransferPrivate::propertiesChanged(const QString &interface, const QVar
+         return;
+     }
+ 
++    // A slot connected to one of the signals below may drop the last reference
++    // to the transfer (e.g. when it moves on to the next file once the status
++    // becomes Complete). Keep the transfer, and with it this object, alive
++    // until all changed properties have been processed.
++    const ObexTransferPtr guard = q.toStrongRef();
++    if (!guard) {
++        return;
++    }
++
+     QVariantMap::const_iterator i;
+     for (i = changed.constBegin(); i != changed.constEnd(); ++i) {
+         const QVariant &value = i.value();
+diff --git a/src/rfkill.cpp b/src/rfkill.cpp
+index 2a050fe1ff3840e3085e0b83d6321671c1ad9155..8958cc0d2bb33eae1e35ca58518013c0c11a4a7c 100644
+--- a/src/rfkill.cpp
++++ b/src/rfkill.cpp
+@@ -18,6 +18,8 @@
+ #include <unistd.h>
+ #endif
+ 
++#include <algorithm>
++
+ #include <QMutex>
+ #include <QMutexLocker>
+ #include <QSocketNotifier>
+@@ -140,7 +142,7 @@ Rfkill::State Rfkill::state() const
+ 
+ void Rfkill::block()
+ {
+-    if (d->m_state == SoftBlocked || d->m_state == HardBlocked) {
++    if ((d->m_state == SoftBlocked || d->m_state == HardBlocked) && std::find(d->m_devices.cbegin(), d->m_devices.cend(), Unblocked) == d->m_devices.cend()) {
+         return;
+     }
+ 
+diff --git a/src/services.h b/src/services.h
+index 91a6086d23b843aeaf6ba8e77ecef2baa8ea8f64..77fecf779685483de8606099296143bded669e88 100644
+--- a/src/services.h
++++ b/src/services.h
+@@ -60,7 +60,7 @@ const QString HeartRate = QLatin1String("0000180d-0000-1000-8000-00805f9b34fb");
+ const QString CoordinatedSetIdentification = QLatin1String("00001846-0000-1000-8000-00805f9b34fb");
+ const QString MicrophoneControl = QLatin1String("0000184D-0000-1000-8000-00805f9b34fb");
+ const QString BroadcastAudioScan = QLatin1String("0000184F-0000-1000-8000-00805f9b34fb");
+-const QString PublishedAudioCapabilities = QLatin1String("00001851-0000-1000-8000-00805f9b34fb");
++const QString PublishedAudioCapabilities = QLatin1String("00001850-0000-1000-8000-00805f9b34fb");
+ const QString CommonAudio = QLatin1String("00001853-0000-1000-8000-00805f9b34fb");
+ }
+ 
+diff --git a/src/utils.cpp b/src/utils.cpp
+index d8682708ec13c761db5323c6af083a90b811905c..ffa7f0f041f7619f3976f4c04ffbf71d07f608e5 100644
+--- a/src/utils.cpp
++++ b/src/utils.cpp
+@@ -338,6 +338,17 @@ Device::Type appearanceToType(quint16 appearance)
+         return Device::AudioVideo;
+     case 0x0b: // Generic Barcode Scanner
+         return Device::Peripheral;
++    case 0x21: // Generic Audio Sink
++    case 0x22: // Generic Audio Source
++    case 0x29: // Generic Hearing aid
++        return Device::AudioVideo;
++    case 0x25: // Generic Wearable Audio Device
++        switch (appearance & 0x3f) {
++        case 0x02: // Headset
++            return Device::Headset;
++        default: // Earbud, Headphones, Neck Band
++            return Device::Headphones;
++        }
+     case 0x0f: // Generic HID
+         switch (appearance & 0x3f) {
+         case 0x01: // Keyboard

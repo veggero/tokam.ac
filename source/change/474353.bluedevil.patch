@@ -1,0 +1,157 @@
+From 6d3d082d8578b575dd377ad61a8d7d9c1285daff Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Thu, 24 Dec 2026 17:28:17 +0000
+Subject: [PATCH] kded: Restore the Bluetooth state when switching back to a session
+
+Bluetooth stayed off after another user's session turned it off and we
+switched back. Now the state is saved and restored when our session goes
+inactive and active again, and left alone while another one is active.
+
+BUG: 474353
+---
+diff --git a/src/kded/devicemonitor.cpp b/src/kded/devicemonitor.cpp
+index 7ba5f1239939208d5b70b3268809f76564e0f009..61c460892143b486c53bf1440c7edf99995acba8 100644
+--- a/src/kded/devicemonitor.cpp
++++ b/src/kded/devicemonitor.cpp
+@@ -12,6 +12,8 @@
+ 
+ #include <QDBusConnection>
+ #include <QDBusMessage>
++#include <QDBusPendingCallWatcher>
++#include <QDBusPendingReply>
+ #include <QTimer>
+ 
+ #include <KConfigGroup>
+@@ -72,6 +74,29 @@ DeviceMonitor::DeviceMonitor(BlueDevilDaemon *daemon)
+                                          this,
+                                          SLOT(login1PrepareForShutdown(bool)));
+ 
++    // Watch our session, so we can save our state when another user's session takes over
++    // the seat and restore it when we are back
++    QDBusMessage message = QDBusMessage::createMethodCall(QStringLiteral("org.freedesktop.login1"),
++                                                          QStringLiteral("/org/freedesktop/login1"),
++                                                          QStringLiteral("org.freedesktop.login1.Manager"),
++                                                          QStringLiteral("GetSession"));
++    message << QStringLiteral("auto");
++    auto watcher = new QDBusPendingCallWatcher(QDBusConnection::systemBus().asyncCall(message), this);
++    connect(watcher, &QDBusPendingCallWatcher::finished, this, [this](QDBusPendingCallWatcher *watcher) {
++        watcher->deleteLater();
++        const QDBusPendingReply<QDBusObjectPath> reply = *watcher;
++        if (reply.isError()) {
++            qCDebug(BLUEDEVIL_KDED_LOG) << "Cannot get the login session:" << reply.error().message();
++            return;
++        }
++        QDBusConnection::systemBus().connect(QStringLiteral("org.freedesktop.login1"),
++                                             reply.value().path(),
++                                             QStringLiteral("org.freedesktop.DBus.Properties"),
++                                             QStringLiteral("PropertiesChanged"),
++                                             this,
++                                             SLOT(login1SessionPropertiesChanged(QString, QVariantMap, QStringList)));
++    });
++
+     // Before setting the initial state, we need to wait for the manager to be operational
+     if (m_manager->isOperational()) {
+         setInitialState();
+@@ -210,9 +235,32 @@ void DeviceMonitor::login1PrepareForShutdown(bool active)
+     m_isShuttingDown = active;
+ }
+ 
++void DeviceMonitor::login1SessionPropertiesChanged(const QString &interface, const QVariantMap &changedProperties, const QStringList &)
++{
++    if (!m_isParentValid || interface != QLatin1String("org.freedesktop.login1.Session")) {
++        return;
++    }
++
++    const auto active = changedProperties.constFind(QStringLiteral("Active"));
++    if (active == changedProperties.constEnd() || active->toBool() == m_isSessionActive) {
++        return;
++    }
++
++    if (active->toBool()) {
++        qCDebug(BLUEDEVIL_KDED_LOG) << "Session became active";
++        m_isSessionActive = true;
++        restoreState();
++    } else {
++        qCDebug(BLUEDEVIL_KDED_LOG) << "Session became inactive";
++        saveState();
++        m_isSessionActive = false;
++    }
++}
++
+ void DeviceMonitor::saveState()
+ {
+-    if (m_isShuttingDown) {
++    // While another user's session is active, the adapter state is theirs, not ours
++    if (m_isShuttingDown || !m_isSessionActive) {
+         return;
+     }
+ 
+@@ -246,20 +294,35 @@ void DeviceMonitor::saveState()
+ 
+ void DeviceMonitor::restoreState()
+ {
++    if (!m_isSessionActive) {
++        return;
++    }
++
+     KConfigGroup adaptersGroup = GlobalSettings::self()->config()->group("Adapters");
+ 
+     // Restore blocked/unblocked state
+     m_manager->setBluetoothBlocked(GlobalSettings::bluetoothBlocked());
+ 
++    bool poweringOn = false;
++
+     Q_FOREACH (BluezQt::AdapterPtr adapter, m_manager->adapters()) {
+         const QString key = QStringLiteral("%1_powered").arg(adapter->address());
+ 
+         if (adaptersGroup.hasKey(key)) {
+-            adapter->setPowered(adaptersGroup.readEntry<bool>(key, true));
++            const bool powered = adaptersGroup.readEntry<bool>(key, true);
++            BluezQt::PendingCall *call = adapter->setPowered(powered);
++
++            // Devices can't be connected before the adapter is on, e.g. after another user turned it off
++            if (powered && !adapter->isPowered()) {
++                connect(call, &BluezQt::PendingCall::finished, this, &DeviceMonitor::restoreConnectedDevices);
++                poweringOn = true;
++            }
+         }
+     }
+ 
+-    restoreConnectedDevices();
++    if (!poweringOn) {
++        restoreConnectedDevices();
++    }
+ }
+ 
+ void DeviceMonitor::restoreConnectedDevices()
+@@ -276,6 +339,10 @@ void DeviceMonitor::restoreConnectedDevices()
+ 
+ void DeviceMonitor::restoreAdapter(BluezQt::AdapterPtr adapter)
+ {
++    if (!m_isSessionActive) {
++        return;
++    }
++
+     KConfigGroup adaptersGroup = GlobalSettings::self()->config()->group("Adapters");
+ 
+     const QString &key = QStringLiteral("%1_powered").arg(adapter->address());
+diff --git a/src/kded/devicemonitor.h b/src/kded/devicemonitor.h
+index 2c7415d1d5ca752b6dd3c2587718ffe1c2df1748..d41553093f1a7fd259ade610b8e351215f7f17d1 100644
+--- a/src/kded/devicemonitor.h
++++ b/src/kded/devicemonitor.h
+@@ -36,6 +36,7 @@ private Q_SLOTS:
+     void deviceDisconnected(const QString &reason);
+     void login1PrepareForSleep(bool active);
+     void login1PrepareForShutdown(bool active);
++    void login1SessionPropertiesChanged(const QString &interface, const QVariantMap &changedProperties, const QStringList &);
+ 
+ private:
+     void setInitialState();
+@@ -53,5 +54,6 @@ private:
+     bool m_isParentValid;
+     bool m_isShuttingDown = false;
+     QDeadlineTimer m_resumeDeadline;
++    bool m_isSessionActive = true;
+     KFilePlacesModel *m_places = nullptr;
+ };
+

@@ -1,0 +1,1864 @@
+From c38a9d71bd29017bab9e3ba7f90abcbeaa563eb4 Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Wed, 30 Dec 2026 23:53:13 +0000
+Subject: [PATCH] systemtray: Show an overview with the controls of the applets
+
+The popup starts with an overview of the whole tray instead of a list of
+icons: a tile for each applet that has a quickStatus, which switches its
+quickAction and opens its page, the quickRepresentation of the applets that
+have one, and all other items that are not in the panel in a grid.
+
+The tiles and rows are sorted by the X-KDE-Weight of the applets, like the
+pages of System Settings, unless the user has chosen an order.
+---
+diff --git a/applets/systemtray/CMakeLists.txt b/applets/systemtray/CMakeLists.txt
+index cf727111101e02992a4d25c1ff3f2d505c2d994a..ccebe739fd9c72a4f12a568acb152bb8f84005d4 100644
+--- a/applets/systemtray/CMakeLists.txt
++++ b/applets/systemtray/CMakeLists.txt
+@@ -72,7 +72,7 @@ plasma_add_applet(org.kde.plasma.systemtray
+         qml/CompactApplet.qml
+         qml/config.qml
+         qml/ExpandedRepresentation.qml
+-        qml/HiddenItemsView.qml
++        qml/Overview.qml
+         qml/main.qml
+         qml/PlasmoidPopupsContainer.qml
+         qml/StatusNotifierItem.qml
+diff --git a/applets/systemtray/autotests/mocktraymodel.h b/applets/systemtray/autotests/mocktraymodel.h
+index 07c951e4134b5a8b965c01c4d250fce68d12b5a6..2e1d41777e5d3c04a21aebd1380608946bdc78d6 100644
+--- a/applets/systemtray/autotests/mocktraymodel.h
++++ b/applets/systemtray/autotests/mocktraymodel.h
+@@ -17,6 +17,7 @@ public:
+         QString itemId;
+         QString category;
+         QString name;
++        int weight = 100;
+     };
+ 
+     explicit MockTrayModel(const QList<Item> &items = {})
+@@ -69,6 +70,8 @@ public:
+             return item.itemId;
+         case static_cast<int>(BaseModel::BaseRole::Category):
+             return item.category;
++        case static_cast<int>(BaseModel::BaseRole::Weight):
++            return item.weight;
+         default:
+             return {};
+         }
+diff --git a/applets/systemtray/autotests/sortedsystemtraymodeltest.cpp b/applets/systemtray/autotests/sortedsystemtraymodeltest.cpp
+index 76dbd32ff8a0b0736de2ba6ea1b3a48146ad073d..c83271411044ede6466ef8f5bb7f2af9fbfc7de3 100644
+--- a/applets/systemtray/autotests/sortedsystemtraymodeltest.cpp
++++ b/applets/systemtray/autotests/sortedsystemtraymodeltest.cpp
+@@ -33,6 +33,7 @@ private Q_SLOTS:
+ 
+     void testDefaultOrder();
+     void testDefaultOrderNotificationsFirst();
++    void testOverviewOrder();
+     void testCustomOrderMovesNotifications();
+     void testCustomOrderNoDuplicates();
+     void testCustomOrderWithDuplicateItemIds();
+@@ -108,6 +109,27 @@ void SortedSystemTrayModelTest::testDefaultOrderNotificationsFirst()
+     QCOMPARE(itemIds(proxy), (QStringList{u"org.kde.plasma.notifications"_s, u"unknown"_s, u"alpha"_s}));
+ }
+ 
++void SortedSystemTrayModelTest::testOverviewOrder()
++{
++    SystemTraySettings settings(m_config);
++
++    MockTrayModel source({
++        {u"alpha"_s, u"ApplicationStatus"_s},
++        {u"battery"_s, u"Hardware"_s, {}, 40},
++        {u"mixer"_s, u"Hardware"_s},
++        {u"network"_s, u"Hardware"_s, {}, 10},
++    });
++
++    SortedSystemTrayModel proxy(&settings, nullptr, SortedSystemTrayModel::Order::Overview);
++    proxy.setSourceModel(&source);
++
++    QCOMPARE(itemIds(proxy), (QStringList{u"network"_s, u"battery"_s, u"alpha"_s, u"mixer"_s}));
++    QVERIFY(saveManualOrder({u"alpha"_s, u"battery"_s}));
++
++    // The user's own order is the same everywhere
++    QCOMPARE(itemIds(proxy), (QStringList{u"alpha"_s, u"battery"_s, u"mixer"_s, u"network"_s}));
++}
++
+ void SortedSystemTrayModelTest::testCustomOrderMovesNotifications()
+ {
+     SystemTraySettings settings(m_config);
+diff --git a/applets/systemtray/qml/AbstractItem.qml b/applets/systemtray/qml/AbstractItem.qml
+index e478c17520de4c82658261045044e6072ccb79fd..b3531beff56af94be31eb759a7040e913a42148d 100644
+--- a/applets/systemtray/qml/AbstractItem.qml
++++ b/applets/systemtray/qml/AbstractItem.qml
+@@ -24,6 +24,7 @@ PlasmaCore.ToolTipArea {
+     required property var model
+     required property int status
+     required property int effectiveStatus
++    required property int shape
+ 
+     required property string itemId
+     /*required*/ property alias text: label.text
+@@ -37,14 +38,22 @@ PlasmaCore.ToolTipArea {
+     readonly property bool inHiddenLayout: effectiveStatus === PlasmaCore.Types.PassiveStatus
+     readonly property bool inVisibleLayout: effectiveStatus === PlasmaCore.Types.ActiveStatus
+ 
+-    // The view it is in, if that is the popup
++    // In the overview, it is a tile, a row that the applet fills, or one of the entries in the grid
++    readonly property bool isTile: shape === ItemLoader.Tile
++    readonly property bool isRow: shape === ItemLoader.Row
+     readonly property var hiddenGrid: inHiddenLayout ? parent?.GridView.view : null
+-    readonly property bool showsDetails: inHiddenLayout && hiddenGrid?.columns === 1
++    // The tooltip has the whole name then
++    readonly property bool isElided: contents.truncated || label.truncated
++    readonly property real tilePadding: Kirigami.Units.largeSpacing + Kirigami.Units.smallSpacing
+ 
+     property bool effectivePressed: false
+ 
+-    // checkable action shown as a switch next to the item in the hidden layout
+-    property PlasmaCore.Action quickToggleAction: null
++    // What a tile says below its name
++    property string tileText: subText
++    // What pressing a tile switches, instead of activating the item
++    property PlasmaCore.Action switchAction: null
++    // Whether a tile leads to another page
++    property bool hasPage: false
+ 
+     // input agnostic way to trigger the main action
+     signal activated(var pos)
+@@ -55,6 +64,16 @@ PlasmaCore.ToolTipArea {
+     signal wheel(var wheel)
+     signal contextMenu(var mouse)
+ 
++    function trigger(pos: point): void {
++        if (switchAction) {
++            switchAction.trigger();
++        } else {
++            activated(pos);
++        }
++    }
++
++    implicitHeight: isTile ? Kirigami.Units.gridUnit * 3 : 0
++
+     // not mouseArea's containsMouse: in the panel, the applet's own mouse areas above it take the hover
+     HoverHandler {
+         id: hoverHandler
+@@ -69,15 +88,20 @@ PlasmaCore.ToolTipArea {
+     PlasmaCore.StyledFrame {
+         id: frame
+ 
+-        anchors.fill: parent
+-        visible: abstractItem.inVisibleLayout
++        readonly property bool isRaised: abstractItem.isTile || abstractItem.isRow
+ 
+-        element: "panelitem"
+-        hints: ["tray", Plasmoid.formFactor === PlasmaCore.Types.Vertical ? "vertical" : "horizontal"]
+-        hovered: abstractItem.containsMouse || hoverHandler.hovered
++        anchors.fill: parent
++        visible: abstractItem.inVisibleLayout || isRaised
++
++        element: isRaised ? "toolbutton" : "panelitem"
++        hints: isRaised ? ["raised"] : ["tray", Plasmoid.formFactor === PlasmaCore.Types.Vertical ? "vertical" : "horizontal"]
++        windowOpening: isRaised
++        hovered: isRaised ? mouseArea.containsMouse : abstractItem.containsMouse || hoverHandler.hovered
+         pressed: iconContainer.pressed
+-        checked: systemTrayState.expanded && systemTrayState.activeApplet?.parent === iconContainer
+-        focused: iconContainer.activeFocus
++        checked: isRaised ? abstractItem.switchAction?.checked ?? false
++                          : systemTrayState.expanded && systemTrayState.activeApplet?.parent === iconContainer
++        // Not if only something in it has the focus
++        focused: isRaised ? Window.activeFocusItem === iconContainer : iconContainer.activeFocus
+     }
+ 
+     PulseAnimation {
+@@ -93,7 +117,7 @@ PlasmaCore.ToolTipArea {
+         // This needs to be above applets when it's in the grid hidden area
+         // so that it can receive hover events while the mouse is over an applet,
+         // but below them on regular systray, so collapsing works
+-        z: abstractItem.inHiddenLayout ? 1 : 0
++        z: abstractItem.hiddenGrid ? 1 : 0
+         anchors.fill: abstractItem
+         hoverEnabled: true
+         drag.filterChildren: true
+@@ -106,7 +130,13 @@ PlasmaCore.ToolTipArea {
+         onPositionChanged: if (abstractItem.inHiddenLayout) {
+             abstractItem.hiddenGrid?.setCurrentItem(abstractItem.index)
+         }
+-        onClicked: mouse => { abstractItem.clicked(mouse) }
++        onClicked: mouse => {
++            if (mouse.button === Qt.LeftButton && abstractItem.switchAction) {
++                abstractItem.switchAction.trigger()
++            } else {
++                abstractItem.clicked(mouse)
++            }
++        }
+         onPressed: mouse => {
+             if (abstractItem.inHiddenLayout) {
+                 abstractItem.hiddenGrid?.setCurrentItem(abstractItem.index)
+@@ -129,21 +159,21 @@ PlasmaCore.ToolTipArea {
+ 
+     GridLayout {
+         anchors.fill: abstractItem
+-        anchors.leftMargin: abstractItem.inHiddenLayout ? abstractItem.hiddenGrid?.style.padding.left ?? 0 : 0
+-        anchors.rightMargin: anchors.leftMargin + (quickToggle.visible ? quickToggle.width + columnSpacing : 0)
+-        anchors.topMargin: abstractItem.inHiddenLayout ? abstractItem.hiddenGrid?.style.padding.top ?? 0 : 0
++        anchors.leftMargin: abstractItem.isTile ? abstractItem.tilePadding : abstractItem.hiddenGrid ? Kirigami.Units.smallSpacing / 2 : 0
++        anchors.rightMargin: abstractItem.isTile && abstractItem.hasPage ? Kirigami.Units.smallSpacing : anchors.leftMargin
++        anchors.topMargin: abstractItem.hiddenGrid?.style.padding.top ?? 0
+         anchors.bottomMargin: anchors.topMargin
+ 
+-        columnSpacing: abstractItem.hiddenGrid?.style.spacing ?? 0
++        columnSpacing: abstractItem.tilePadding
+         rowSpacing: Kirigami.Units.smallSpacing
+-        columns: abstractItem.showsDetails ? 2 : 1
++        columns: abstractItem.isTile ? 2 : 1
+ 
+         FocusScope {
+             id: iconContainer
+ 
+             Kirigami.Theme.textColor: frame.visible ? frame.color : undefined
+ 
+-            readonly property bool pressed: abstractItem.effectivePressed || mouseArea.containsPress
++            readonly property bool pressed: !abstractItem.isRow && (abstractItem.effectivePressed || mouseArea.containsPress)
+ 
+             onPressedChanged: {
+                 if (pressed) {
+@@ -154,12 +184,14 @@ PlasmaCore.ToolTipArea {
+                 }
+             }
+ 
+-            activeFocusOnTab: !abstractItem.inHiddenLayout
+-            focus: true // Required in HiddenItemsView so keyboard events can be forwarded to this item
++            activeFocusOnTab: !abstractItem.inHiddenLayout || frame.isRaised
++            focus: true // Required in the grid so keyboard events can be forwarded to this item
+             Accessible.name: abstractItem.text
+-            Accessible.description: abstractItem.subText
+-            Accessible.role: Accessible.Button
+-            Accessible.onPressAction: abstractItem.activated(Plasmoid.popupPosition(iconContainer, iconContainer.width/2, iconContainer.height/2));
++            Accessible.description: abstractItem.isTile ? abstractItem.tileText : abstractItem.subText
++            Accessible.role: abstractItem.switchAction ? Accessible.CheckBox : Accessible.Button
++            Accessible.checkable: abstractItem.switchAction !== null
++            Accessible.checked: frame.checked
++            Accessible.onPressAction: abstractItem.trigger(Plasmoid.popupPosition(iconContainer, iconContainer.width/2, iconContainer.height/2));
+ 
+             NumberAnimation {
+                 id: shrinkAnimation
+@@ -190,7 +222,7 @@ PlasmaCore.ToolTipArea {
+                     case Qt.Key_Enter:
+                     case Qt.Key_Return:
+                     case Qt.Key_Select:
+-                        abstractItem.activated(Qt.point(width/2, height/2));
++                        abstractItem.trigger(Qt.point(width/2, height/2));
+                         break;
+                     case Qt.Key_Menu:
+                         abstractItem.contextMenu(null);
+@@ -201,19 +233,45 @@ PlasmaCore.ToolTipArea {
+ 
+             property alias container: abstractItem
+             property alias inVisibleLayout: abstractItem.inVisibleLayout
+-            readonly property int size: abstractItem.inVisibleLayout ? root.itemSize : abstractItem.hiddenGrid?.iconSize ?? 0
++            readonly property int size: abstractItem.inVisibleLayout ? root.itemSize : Kirigami.Units.iconSizes.smallMedium
+ 
+             Layout.alignment: Qt.AlignHCenter | Qt.AlignVCenter
++            Layout.fillWidth: abstractItem.isRow
++            Layout.fillHeight: abstractItem.isRow
+             implicitWidth: root.vertical && abstractItem.inVisibleLayout ? abstractItem.width : size
+             implicitHeight: !root.vertical && abstractItem.inVisibleLayout ? abstractItem.height : size
+         }
+         PlasmaExtras.ItemContents {
++            id: contents
++
++            Kirigami.Theme.textColor: frame.color
++
+             Layout.fillWidth: true
+-            visible: abstractItem.showsDetails
++            spacing: Kirigami.Units.smallSpacing
++            visible: abstractItem.isTile
+             title: abstractItem.text
+             prominent: true
+-            subtitle: abstractItem.subText
++            highlighted: frame.checked
++            subtitle: abstractItem.tileText
++            subtitleColor: root.needsAttention(abstractItem.status) ? Kirigami.Theme.negativeTextColor : Kirigami.Theme.textColor
+             textFormat: abstractItem.textFormat
++
++            PlasmaComponents3.ToolButton {
++                Layout.preferredWidth: icon.width + Kirigami.Units.mediumSpacing * 2
++                visible: abstractItem.hasPage
++                // Without a switch this is only a part of the tile, which does the same
++                focusPolicy: abstractItem.switchAction ? Qt.StrongFocus : Qt.NoFocus
++                icon {
++                    name: mirrored ? "go-next-symbolic-rtl" : "go-next-symbolic"
++                    width: Kirigami.Units.iconSizes.small
++                    height: Kirigami.Units.iconSizes.small
++                    color: Kirigami.Theme.textColor
++                }
++                display: PlasmaComponents3.AbstractButton.IconOnly
++                text: i18nc("@action:button accessible, opens the page of an applet", "Show %1", abstractItem.text)
++                onPressed: abstractItem.hideImmediately()
++                onClicked: abstractItem.activated(Qt.point(0, 0))
++            }
+         }
+         PlasmaComponents3.Label {
+             id: label
+@@ -222,7 +280,7 @@ PlasmaCore.ToolTipArea {
+             Layout.fillHeight: true
+             maximumLineCount: abstractItem.hiddenGrid?.delegateMaxTextLines ?? 1
+ 
+-            visible: abstractItem.inHiddenLayout && !abstractItem.showsDetails
++            visible: abstractItem.hiddenGrid !== null
+ 
+             font: Kirigami.Theme.smallFont
+             horizontalAlignment: Text.AlignHCenter
+@@ -230,43 +288,6 @@ PlasmaCore.ToolTipArea {
+             elide: Text.ElideRight
+             textFormat: Text.PlainText
+             wrapMode: Text.Wrap
+-
+-            opacity: visible ? 1 : 0
+-            Behavior on opacity {
+-                NumberAnimation {
+-                    duration: Kirigami.Units.longDuration
+-                    easing.type: Easing.InOutQuad
+-                }
+-            }
+-        }
+-    }
+-
+-    PlasmaComponents3.Switch {
+-        id: quickToggle
+-
+-        // Needs to be above the MouseArea, which covers the applet in the hidden layout
+-        z: 2
+-        anchors {
+-            right: abstractItem.right
+-            rightMargin: abstractItem.hiddenGrid?.style.padding.right ?? 0
+-            verticalCenter: abstractItem.verticalCenter
+-        }
+-        visible: abstractItem.inHiddenLayout && (abstractItem.quickToggleAction?.visible ?? false)
+-        enabled: abstractItem.quickToggleAction?.enabled ?? false
+-        checked: abstractItem.quickToggleAction?.checked ?? false
+-
+-        // Give the focus back to the item, so the hidden layout opens it again next time
+-        onActiveFocusChanged: if (!activeFocus) iconContainer.focus = true
+-
+-        Accessible.name: abstractItem.quickToggleAction?.text ?? ""
+-
+-        // The MouseArea below doesn't see the pointer here, so highlight the item from the switch
+-        onHoveredChanged: if (hovered) abstractItem.hiddenGrid?.setCurrentItem(abstractItem.index)
+-        onPressed: abstractItem.hiddenGrid?.setCurrentItem(abstractItem.index)
+-
+-        onToggled: {
+-            abstractItem.quickToggleAction.trigger();
+-            checked = Qt.binding(() => abstractItem.quickToggleAction?.checked ?? false);
+         }
+     }
+ }
+diff --git a/applets/systemtray/qml/AppletHeading.qml b/applets/systemtray/qml/AppletHeading.qml
+index 4a4cf3f7688f6bbc64998c3329e2d8d3ed68e39e..57872dd3fd3920d1ba85c72b7c7a722029753a4e 100644
+--- a/applets/systemtray/qml/AppletHeading.qml
++++ b/applets/systemtray/qml/AppletHeading.qml
+@@ -15,7 +15,7 @@ import org.kde.plasma.core as PlasmaCore
+ import org.kde.plasma.extras as PlasmaExtras
+ import org.kde.plasma.plasmoid
+ 
+-// What the header of the popup has for the applet, or for the hidden items without one
++// What the header of the popup has for the applet
+ RowLayout {
+     id: heading
+ 
+@@ -59,7 +59,7 @@ RowLayout {
+         leftPadding: heading.leftMargin > 0 ? 0 : Kirigami.Units.largeSpacing
+ 
+         level: 1
+-        text: heading.applet ? heading.applet.plasmoid.title : i18n("Status and Notifications")
++        text: heading.applet?.plasmoid.title ?? ""
+         maximumLineCount: 1
+         textFormat: Text.PlainText
+         elide: Text.ElideRight
+diff --git a/applets/systemtray/qml/ExpandedRepresentation.qml b/applets/systemtray/qml/ExpandedRepresentation.qml
+index 207278a3583fc14c8405d3613d62a6e829ceb51e..76849cb597ca8ee88afba21b1f7700c808887682 100644
+--- a/applets/systemtray/qml/ExpandedRepresentation.qml
++++ b/applets/systemtray/qml/ExpandedRepresentation.qml
+@@ -18,14 +18,15 @@ import org.kde.plasma.plasmoid
+ Item {
+     id: popup
+ 
+-    Layout.minimumWidth: Kirigami.Units.gridUnit * 24
+-    Layout.minimumHeight: Kirigami.Units.gridUnit * 24
++    // The size only depends on the overview, so it is the same on all pages, but they need a bit of space
++    Layout.minimumWidth: Kirigami.Units.gridUnit * 22
++    Layout.minimumHeight: Kirigami.Units.gridUnit * 16
++    implicitHeight: Math.min(overview.implicitHeight, Math.floor(root.availableScreenRect.height) - dialog.topPadding - dialog.bottomPadding - Kirigami.Units.gridUnit)
+ 
+-    property alias hiddenLayout: hiddenItemsView.layout
++    property alias overview: overview
++    property alias hiddenLayout: overview.layout
+     property alias plasmoidContainer: container
+ 
+-    readonly property Item content: hiddenItemsView.visible ? hiddenLayout : container
+-
+     // Header
+     PlasmaExtras.PlasmoidHeading {
+         id: plasmoidHeading
+@@ -34,172 +35,169 @@ Item {
+             left: parent.left
+             right: parent.right
+         }
++        // It comes and goes together with the page that it is for
++        visible: appletPage.visible
++        opacity: appletPage.opacity
+         height: trayHeading.height + bottomPadding + container.headingHeight
+         Behavior on height {
++            enabled: appletPage.visible && !pages.busy
+             NumberAnimation { duration: Kirigami.Units.shortDuration / 2; easing.type: Easing.InOutQuad }
+         }
+     }
+ 
+-    // Main content layout
+-    ColumnLayout {
+-        id: expandedRepresentation
++    PlasmaComponents.StackView {
++        id: pages
+         anchors.fill: parent
+-        // TODO: remove this so the scrollview fully touches the header;
+-        // add top padding internally
+-        spacing: plasmoidHeading.bottomPadding
+ 
+-        // Header content layout
+-        RowLayout {
+-            id: trayHeading
+-            Layout.fillWidth: true
+-            Layout.fillHeight: false // Layouts do that by default if one of their items does
++        initialItem: Overview {
++            id: overview
+ 
+-            Keys.onUpPressed: event => {
+-                if (Plasmoid.location === PlasmaCore.Types.TopEdge) {
+-                    root.focusVisibleItems();
+-                } else {
+-                    event.accepted = false;
+-                }
+-            }
++            footer: overviewFooter
+ 
+-            Item {
+-                Layout.fillWidth: true
+-                Layout.fillHeight: true
+-                implicitHeight: Math.max(backButton.implicitHeight, headings.currentItem?.implicitHeight ?? 0)
+-
+-                PlasmaComponents.ToolButton {
+-                    id: backButton
+-                    anchors {
+-                        left: parent.left
+-                        verticalCenter: parent.verticalCenter
+-                    }
+-                    visible: appletPage.visible && root.hiddenModel.count > 0
+-                    // It comes and goes together with the page that it is for
+-                    opacity: appletPage.opacity
+-                    icon.name: mirrored ? "go-previous-symbolic-rtl" : "go-previous-symbolic"
+-
+-                    display: PlasmaComponents.AbstractButton.IconOnly
+-                    text: i18nc("@action:button", "Go Back")
+-
+-                    KeyNavigation.down: popup.content
+-
+-                    onClicked: if (typeof systemTrayState.activeApplet?.backAction !== "undefined" && systemTrayState.activeApplet.backAction.enabled) {
+-                        systemTrayState.activeApplet?.backAction.trigger()
+-                    } else {
+-                        systemTrayState.setActiveApplet(null)
+-                    }
+-                }
+-
+-                // The title and the actions of an applet only fade, the page below them moves
+-                PlasmaComponents.StackView {
+-                    id: headings
+-                    anchors.fill: parent
+-                    initialItem: headingComponent
+-
+-                    Component {
+-                        id: headingComponent
+-
+-                        AppletHeading {
+-                            id: appletHeading
+-                            leftMargin: appletHeading.applet && root.hiddenModel.count > 0 ? backButton.width + trayHeading.spacing : 0
+-                            topInset: plasmoidHeading.topInset
+-                            bottomPadding: plasmoidHeading.bottomPadding
+-                            previousButton: backButton
+-                            nextButton: pinButton
+-                            content: popup.content
+-                        }
+-                    }
+-                }
+-            }
+-
+-            PlasmaComponents.ToolButton {
+-                id: pinButton
+-                checkable: true
+-                checked: Plasmoid.configuration.pin
+-                onToggled: Plasmoid.configuration.pin = checked
+-                icon.name: "window-pin"
+-
+-                display: PlasmaComponents.AbstractButton.IconOnly
+-                text: i18n("Keep Open")
+-
+-                KeyNavigation.down: popup.content
+-                KeyNavigation.left: (headings.currentItem as AppletHeading)?.lastButton ?? null
+-
+-                PlasmaComponents.ToolTip {
+-                    text: parent.text
++            onVisibleChanged: {
++                if (visible) {
++                    forceActiveFocus();
++                    systemTrayState.oldVisualIndex = systemTrayState.newVisualIndex = -1;
+                 }
+             }
+         }
+ 
+-        PlasmaComponents.StackView {
+-            id: pages
++        // Container for currently visible item
++        readonly property Item appletPage: FocusScope {
++            id: appletPage
++
++            visible: false
++            PlasmaComponents.StackView.onRemoved: {
++                if (systemTrayState.activeApplet === null) {
++                    container.clear();
++                    headings.clear();
++                }
++            }
++
++            PlasmoidPopupsContainer {
++                id: container
++                anchors {
++                    fill: parent
++                    // We need to add margin on the top so it matches the dialog's own margin
++                    topMargin: trayHeading.height + plasmoidHeading.bottomPadding + (mergeHeadings ? 0 : dialog.topPadding)
++                }
++
++                KeyNavigation.up: pinButton
++
++                onVisibleChanged: {
++                    if (visible) {
++                        forceActiveFocus();
++                    }
++                }
++            }
++        }
++
++        Connections {
++            target: systemTrayState
++
++            function onActiveAppletChanged() {
++                const applet = systemTrayState.activeApplet;
++                const isAnimated = systemTrayState.expanded && pages.isStyled;
++                const operation = animated => isAnimated ? animated : PlasmaComponents.StackView.Immediate;
++
++                if (!isAnimated) {
++                    // Where an earlier animation has left it
++                    const page = applet ? appletPage : overview;
++                    page.x = 0;
++                    page.opacity = 1;
++                }
++                if (applet && pages.depth === 1) {
++                    headings.replace(null, headingComponent, {applet}, PlasmaComponents.StackView.Immediate);
++                    pages.push(appletPage, {}, operation(PlasmaComponents.StackView.PushTransition));
++                } else if (applet) {
++                    headings.replace(null, headingComponent, {applet}, operation(PlasmaComponents.StackView.ReplaceTransition));
++                } else if (pages.depth > 1) {
++                    pages.pop(null, operation(PlasmaComponents.StackView.PopTransition));
++                }
++            }
++        }
++    }
++
++    // Header content layout
++    RowLayout {
++        id: trayHeading
++        anchors {
++            top: parent.top
++            left: parent.left
++            right: parent.right
++        }
++        visible: appletPage.visible
++        opacity: appletPage.opacity
++
++        Keys.onUpPressed: event => {
++            if (Plasmoid.location === PlasmaCore.Types.TopEdge) {
++                root.focusVisibleItems();
++            } else {
++                event.accepted = false;
++            }
++        }
++
++        Item {
+             Layout.fillWidth: true
+             Layout.fillHeight: true
++            implicitHeight: Math.max(backButton.implicitHeight, headings.currentItem?.implicitHeight ?? 0)
+ 
+-            // Grid view of all available items
+-            initialItem: FocusScope {
+-                id: hiddenItemsPage
++            PlasmaComponents.ToolButton {
++                id: backButton
++                anchors {
++                    left: parent.left
++                    verticalCenter: parent.verticalCenter
++                }
++                visible: root.hasOverview
++                icon.name: mirrored ? "go-previous-symbolic-rtl" : "go-previous-symbolic"
+ 
+-                HiddenItemsView {
+-                    id: hiddenItemsView
+-                    anchors.fill: parent
+-                    anchors.topMargin: Kirigami.Units.smallSpacing
++                display: PlasmaComponents.AbstractButton.IconOnly
++                text: i18nc("@action:button", "Go Back")
+ 
+-                    KeyNavigation.up: pinButton
++                KeyNavigation.down: container
+ 
+-                    onVisibleChanged: {
+-                        if (visible) {
+-                            layout.forceActiveFocus();
+-                            systemTrayState.oldVisualIndex = systemTrayState.newVisualIndex = -1;
+-                        }
+-                    }
++                onClicked: if (typeof systemTrayState.activeApplet?.backAction !== "undefined" && systemTrayState.activeApplet.backAction.enabled) {
++                    systemTrayState.activeApplet?.backAction.trigger()
++                } else {
++                    systemTrayState.setActiveApplet(null)
+                 }
+             }
+ 
+-            // Container for currently visible item
+-            readonly property Item appletPage: FocusScope {
+-                id: appletPage
++            // The title and the actions of an applet only fade, the page below them moves
++            PlasmaComponents.StackView {
++                id: headings
++                anchors.fill: parent
+ 
+-                visible: false
+-                PlasmaComponents.StackView.onRemoved: container.reset()
++                Component {
++                    id: headingComponent
+ 
+-                PlasmoidPopupsContainer {
+-                    id: container
+-                    anchors.fill: parent
+-                    // We need to add margin on the top so it matches the dialog's own margin
+-                    anchors.topMargin: mergeHeadings ? 0 : dialog.topPadding
+-
+-                    KeyNavigation.up: pinButton
+-
+-                    onVisibleChanged: {
+-                        if (visible) {
+-                            forceActiveFocus();
+-                        }
++                    AppletHeading {
++                        leftMargin: backButton.visible ? backButton.width + trayHeading.spacing : 0
++                        topInset: plasmoidHeading.topInset
++                        bottomPadding: plasmoidHeading.bottomPadding
++                        previousButton: backButton
++                        nextButton: pinButton
++                        content: container
+                     }
+                 }
+             }
++        }
+ 
+-            Connections {
+-                target: systemTrayState
++        PlasmaComponents.ToolButton {
++            id: pinButton
++            checkable: true
++            checked: Plasmoid.configuration.pin
++            onToggled: Plasmoid.configuration.pin = checked
++            icon.name: "window-pin"
+ 
+-                function onActiveAppletChanged() {
+-                    const applet = systemTrayState.activeApplet;
+-                    const isAnimated = systemTrayState.expanded && pages.isStyled;
+-                    const operation = animated => isAnimated ? animated : PlasmaComponents.StackView.Immediate;
++            display: PlasmaComponents.AbstractButton.IconOnly
++            text: i18n("Keep Open")
+ 
+-                    if (!isAnimated) {
+-                        // Where an earlier animation has left it
+-                        const page = applet ? appletPage : hiddenItemsPage;
+-                        page.x = 0;
+-                        page.opacity = 1;
+-                    }
+-                    headings.replace(null, headingComponent, {applet}, operation(PlasmaComponents.StackView.ReplaceTransition));
+-                    if (applet && pages.depth === 1) {
+-                        pages.push(appletPage, {}, operation(PlasmaComponents.StackView.PushTransition));
+-                    } else if (!applet && pages.depth > 1) {
+-                        pages.pop(null, operation(PlasmaComponents.StackView.PopTransition));
+-                    }
+-                }
++            KeyNavigation.down: container
++            KeyNavigation.left: (headings.currentItem as AppletHeading)?.lastButton ?? null
++
++            PlasmaComponents.ToolTip {
++                text: parent.text
+             }
+         }
+     }
+@@ -213,10 +211,24 @@ Item {
+             left: parent.left
+             right: parent.right
+         }
+-        visible: container.mergeFooters
++        visible: appletPage.visible && container.mergeFooters
++        opacity: appletPage.opacity
+         height: container.footerHeight
+         // So that it doesn't appear over the content view, which results in
+         // the footer controls being inaccessible
+         z: -9999
+     }
++    PlasmaExtras.PlasmoidHeading {
++        id: overviewFooter
++        position: PlasmaComponents.ToolBar.Footer
++        anchors {
++            bottom: parent.bottom
++            left: parent.left
++            right: parent.right
++        }
++        visible: overview.visible && height > 0
++        opacity: overview.opacity
++        height: overview.footerHeight
++        z: -9999
++    }
+ }
+diff --git a/applets/systemtray/qml/HiddenItemsView.qml b/applets/systemtray/qml/HiddenItemsView.qml
+deleted file mode 100644
+index f922888db6a79f282d95a3e8caa6c8d1cfbbe88c..0000000000000000000000000000000000000000
+--- a/applets/systemtray/qml/HiddenItemsView.qml
++++ /dev/null
+@@ -1,224 +0,0 @@
+-/*
+-    SPDX-FileCopyrightText: 2016 Marco Martin <mart@kde.org>
+-    SPDX-FileCopyrightText: 2020 Konrad Materka <materka@gmail.com>
+-    SPDX-FileCopyrightText: 2020 Nate Graham <nate@kde.org>
+-
+-    SPDX-License-Identifier: LGPL-2.0-or-later
+-*/
+-pragma ComponentBehavior: Bound
+-
+-import QtQuick
+-import QtQuick.Layouts
+-
+-import org.kde.kirigami as Kirigami
+-import org.kde.kitemmodels as KItemModels
+-import org.kde.plasma.components as PlasmaComponents3
+-import org.kde.plasma.core as PlasmaCore
+-import org.kde.plasma.extras as PlasmaExtras
+-import org.kde.plasma.plasmoid
+-
+-/*
+- * The active items that have something to say are in a list, together with what they say.
+- * The others are in a grid below it.
+- */
+-PlasmaComponents3.ScrollView {
+-    id: hiddenTasksView
+-
+-    // The first one with items, which gets the focus
+-    readonly property GridView layout: detailedItems.count > 0 ? detailedItems : otherItems
+-
+-    hoverEnabled: true
+-    background: null
+-    contentWidth: availableWidth
+-
+-    function ensureVisible(item: Item): void {
+-        const flickable = contentItem as Flickable;
+-        const y = item.mapToItem(flickable.contentItem, 0, 0).y;
+-        flickable.contentY = Math.min(y, Math.max(flickable.contentY, y + item.height - flickable.height));
+-    }
+-
+-    ColumnLayout {
+-        width: hiddenTasksView.availableWidth
+-        spacing: Kirigami.Units.smallSpacing
+-
+-        ItemGrid {
+-            id: detailedItems
+-
+-            other: otherItems
+-            columns: 1
+-            cellHeight: Math.max(iconSize, titleMetrics.height + smallMetrics.height) + style.padding.vertical
+-            model: DetailsFilter {
+-                detailed: true
+-            }
+-
+-            KeyNavigation.up: hiddenTasksView.KeyNavigation.up
+-        }
+-
+-        PlasmaCore.StyledFrame {
+-            Layout.fillWidth: true
+-            implicitHeight: otherItems.implicitHeight + padding.vertical
+-
+-            visible: otherItems.count > 0
+-            element: "frame"
+-
+-            ItemGrid {
+-                id: otherItems
+-
+-                anchors {
+-                    fill: parent
+-                    leftMargin: parent.padding.left
+-                    topMargin: parent.padding.top
+-                    rightMargin: parent.padding.right
+-                    bottomMargin: parent.padding.bottom
+-                }
+-
+-                other: detailedItems
+-                columns: 3
+-                cellHeight: iconSize + Kirigami.Units.smallSpacing + smallMetrics.height * delegateMaxTextLines + style.padding.vertical
+-                model: DetailsFilter {
+-                    detailed: false
+-                }
+-
+-                KeyNavigation.up: detailedItems.count > 0 ? detailedItems : hiddenTasksView.KeyNavigation.up
+-            }
+-        }
+-    }
+-
+-    FontMetrics {
+-        id: titleMetrics
+-        font: Kirigami.Theme.defaultFont
+-    }
+-    FontMetrics {
+-        id: smallMetrics
+-        font: Kirigami.Theme.smallFont
+-    }
+-
+-    // Like the other models of the tray, these don't change while they are looked at
+-    component DetailsFilter: KItemModels.KSortFilterProxyModel {
+-        id: filter
+-
+-        required property bool detailed
+-
+-        dynamicSortFilter: !root.filtersFrozen
+-        filterRowCallback: (sourceRow, sourceParent) => {
+-            const index = sourceModel.index(sourceRow, 0, sourceParent);
+-            const value = role => sourceModel.data(index, sourceModel.KItemModels.KRoleNames.role(role));
+-            const applet = value("applet");
+-            // The tooltips of the others are about what they could do
+-            const isActive = value("status") !== PlasmaCore.Types.PassiveStatus;
+-            const text = applet ? root.itemFor(applet)?.toolTipSubText : value("ToolTipSubTitle") || value("message");
+-            const hasToggle = applet?.internalAction("quick toggle")?.visible;
+-            return !!(isActive && text || hasToggle) === detailed;
+-        }
+-        Component.onCompleted: sourceModel = root.hiddenModel
+-
+-        readonly property Connections __connections: Connections {
+-            target: root
+-            function onFiltersFrozenChanged() {
+-                filter.invalidateFilter();
+-            }
+-        }
+-    }
+-
+-    component ItemGrid: GridView {
+-        id: grid
+-
+-        required property int columns
+-        required property ItemGrid other
+-
+-        // For AbstractItem.qml
+-        readonly property int delegateMaxTextLines: 2
+-        readonly property int iconSize: Kirigami.Units.iconSizes.smallMedium
+-        readonly property alias style: delegateStyle
+-
+-        function setCurrentItem(index: int): void {
+-            other.currentIndex = -1;
+-            currentIndex = index;
+-            if (other.activeFocus) {
+-                forceActiveFocus(Qt.OtherFocusReason);
+-            }
+-        }
+-
+-        // Accessible.List as role is not optimal here as it's not clear it's a grid, and there is no grid role
+-        Accessible.description: i18nc("@info:whatsthis accessible description for popup grid", "Grid with %1 items in %2 columns", count, columns)
+-
+-        PlasmaCore.StyledFrame {
+-            id: delegateStyle
+-            element: "highlight"
+-            hints: ["tray"]
+-            visible: false
+-        }
+-
+-        Layout.fillWidth: true
+-        implicitHeight: contentHeight
+-        visible: count > 0
+-        interactive: false // The view around it scrolls
+-
+-        cellWidth: Math.floor(width / columns)
+-
+-        currentIndex: -1
+-        highlight: PlasmaExtras.Highlight {}
+-        highlightMoveDuration: 0
+-
+-        pixelAligned: true
+-
+-        delegate: ItemLoader {
+-            id: itemLoader
+-            effectiveStatus: PlasmaCore.Types.PassiveStatus
+-            width: grid.cellWidth
+-            height: grid.cellHeight
+-            Accessible.role: Accessible.ListItem // needed to get the GridView description or role announced
+-
+-            // The highlight of the view is only below the current item
+-            PlasmaCore.StyledFrame {
+-                anchors.fill: parent
+-                z: -1
+-                visible: !itemLoader.GridView.isCurrentItem
+-                element: "highlight"
+-                hints: ["item", "grid"]
+-            }
+-        }
+-
+-        keyNavigationEnabled: true
+-        activeFocusOnTab: true
+-
+-        // Moving past the edge next to the panel focuses the icons shown there
+-        Keys.onPressed: event => {
+-            const column = currentIndex % columns;
+-            const visualColumn = effectiveLayoutDirection === Qt.RightToLeft ? columns - 1 - column : column;
+-            const pastEnd = event.key === Qt.Key_Down && currentIndex + columns >= count;
+-            let pastEdge = false;
+-            if (pastEnd && grid === detailedItems && other.count > 0) {
+-                other.forceActiveFocus(Qt.TabFocusReason);
+-                event.accepted = true;
+-                return;
+-            }
+-            switch (Plasmoid.location) {
+-            case PlasmaCore.Types.BottomEdge:
+-                pastEdge = pastEnd;
+-                break;
+-            case PlasmaCore.Types.LeftEdge:
+-                pastEdge = event.key === Qt.Key_Left && visualColumn === 0;
+-                break;
+-            case PlasmaCore.Types.RightEdge:
+-                pastEdge = event.key === Qt.Key_Right && (visualColumn === columns - 1 || currentIndex === count - 1);
+-                break;
+-            }
+-            if (pastEdge) {
+-                root.focusVisibleItems();
+-                event.accepted = true;
+-            }
+-        }
+-
+-        onActiveFocusChanged: {
+-            if (activeFocus && currentIndex === -1) {
+-                setCurrentItem(0);
+-            } else if (!activeFocus && currentIndex >= 0 && (Window.activeFocusItem !== null || !Window.active)) {
+-                currentIndex = -1;
+-            }
+-        }
+-        onCurrentItemChanged: if (activeFocus && currentItem) {
+-            hiddenTasksView.ensureVisible(currentItem);
+-        }
+-    }
+-}
+diff --git a/applets/systemtray/qml/ItemLoader.qml b/applets/systemtray/qml/ItemLoader.qml
+index 6a2d27ede3bb67c79147eed67133ea86d4093bee..41dae89f0ba409d9e1a30bb8762894e3af231037 100644
+--- a/applets/systemtray/qml/ItemLoader.qml
++++ b/applets/systemtray/qml/ItemLoader.qml
+@@ -11,10 +11,18 @@ import QtQuick
+ import org.kde.plasma.core as PlasmaCore
+ 
+ Loader {
++    // How the overview shows it: an entry of the grid, a tile, or a row that the applet fills
++    enum Shape {
++        Entry,
++        Tile,
++        Row
++    }
++
+     required property int index
+     // The status of the layout this item is in, rather than the model's: the
+     // models aren't refiltered while the popup is open, so the two can differ
+     property int effectiveStatus: PlasmaCore.Types.ActiveStatus
++    property int shape: ItemLoader.Entry
+     required property var model
+ 
+     z: x + 1 // always be above what it's on top of, even for x==0
+@@ -39,6 +47,7 @@ Loader {
+             index: Qt.binding(() => index),
+             status: Qt.binding(() => model.status),
+             effectiveStatus: Qt.binding(() => effectiveStatus),
++            shape: Qt.binding(() => shape),
+             model: Qt.binding(() => model),
+         });
+     }
+diff --git a/applets/systemtray/qml/Overview.qml b/applets/systemtray/qml/Overview.qml
+new file mode 100644
+index 0000000000000000000000000000000000000000..775128c824804d3a618987905a909e2d006e77e4
+--- /dev/null
++++ b/applets/systemtray/qml/Overview.qml
+@@ -0,0 +1,267 @@
++/*
++    SPDX-FileCopyrightText: 2016 Marco Martin <mart@kde.org>
++    SPDX-FileCopyrightText: 2020 Konrad Materka <materka@gmail.com>
++    SPDX-FileCopyrightText: 2020 Nate Graham <nate@kde.org>
++
++    SPDX-License-Identifier: LGPL-2.0-or-later
++*/
++pragma ComponentBehavior: Bound
++
++import QtQuick
++import QtQuick.Layouts
++
++import org.kde.kirigami as Kirigami
++import org.kde.plasma.components as PlasmaComponents
++import org.kde.plasma.core as PlasmaCore
++import org.kde.plasma.extras as PlasmaExtras
++import org.kde.plasma.plasmoid
++
++/*
++ * What the popup shows first: a tile or a row for each of the applets that offer something for
++ * that, and all other items that are not in the panel in a grid below them.
++ */
++FocusScope {
++    id: overview
++
++    // What the grid is on top of. It stays where it is while the pages move.
++    required property PlasmaExtras.PlasmoidHeading footer
++    readonly property alias layout: grid
++    readonly property real footerHeight: grid.count > 0 ? height - footerY : 0
++    readonly property real footerY: margin + controls.implicitHeight + margin + dialog.topPadding
++
++    // More than what the popup already has around it
++    readonly property real margin: Kirigami.Units.mediumSpacing
++
++    implicitHeight: grid.count > 0 ? footerY + footer.topPadding + scrollView.implicitHeight + footer.bottomPadding : margin + controls.implicitHeight + margin
++
++    // There is nothing to see of the focus before the keyboard is used
++    function unfocus(): void {
++        start.focus = true;
++    }
++
++    // To the tile or row above or below the one that has the focus, which can be in the grid
++    function focusVertically(down: bool): bool {
++        const cells = controls.children.filter(cell => cell.visible && cell instanceof Loader);
++        const current = grid.activeFocus ? grid.currentItem : cells.find(cell => cell.activeFocus) ?? start;
++        const {x, y} = current.mapToItem(controls, 0, 0);
++        const distance = cell => Math.abs(cell.y - y) * controls.width + Math.abs(cell.x - x);
++        const next = cells.filter(cell => down ? cell.y > y : cell.y < y).sort((a, b) => distance(a) - distance(b))[0];
++        if (next) {
++            next.item.iconContainer.forceActiveFocus(Qt.TabFocusReason);
++        } else if (down && !grid.activeFocus && grid.count > 0) {
++            grid.currentIndex = Math.min(grid.count - 1, Math.floor(grid.columns * (x + current.width / 2) / controls.width));
++            grid.forceActiveFocus(Qt.TabFocusReason);
++        } else {
++            return false;
++        }
++        return true;
++    }
++
++    // Moving past the edge next to the panel focuses the icons shown there
++    function isTowardsPanel(key: int): bool {
++        switch (Plasmoid.location) {
++        case PlasmaCore.Types.TopEdge:
++            return key === Qt.Key_Up;
++        case PlasmaCore.Types.BottomEdge:
++            return key === Qt.Key_Down;
++        case PlasmaCore.Types.LeftEdge:
++            return key === Qt.Key_Left;
++        case PlasmaCore.Types.RightEdge:
++            return key === Qt.Key_Right;
++        }
++        return false;
++    }
++
++    function moveVertically(key: int): void {
++        if (!focusVertically(key === Qt.Key_Down) && isTowardsPanel(key)) {
++            root.focusVisibleItems();
++        }
++    }
++
++    function isForward(key: int): bool {
++        return (key === Qt.Key_Right) === (Application.layoutDirection === Qt.LeftToRight);
++    }
++
++    Keys.onPressed: event => {
++        switch (event.key) {
++        case Qt.Key_Up:
++        case Qt.Key_Down:
++            moveVertically(event.key);
++            break;
++        case Qt.Key_Left:
++        case Qt.Key_Right: {
++            const forward = isForward(event.key);
++            const next = Window.activeFocusItem.nextItemInFocusChain(forward);
++            const center = item => item.mapToItem(overview, 0, item.height / 2).y;
++            if (isTowardsPanel(event.key) && Math.abs(center(next) - center(Window.activeFocusItem)) > 1) {
++                root.focusVisibleItems();
++            } else {
++                next.forceActiveFocus(forward ? Qt.TabFocusReason : Qt.BacktabFocusReason);
++            }
++            break;
++        }
++        default:
++            return;
++        }
++        event.accepted = true;
++    }
++
++    Item {
++        id: start
++        focus: true
++    }
++
++    GridLayout {
++        id: controls
++
++        anchors {
++            top: parent.top
++            left: parent.left
++            right: parent.right
++            margins: overview.margin
++        }
++        columns: 2
++        uniformCellWidths: true
++        rowSpacing: Kirigami.Units.mediumSpacing
++        columnSpacing: rowSpacing
++
++        component Tile: ItemLoader {
++            property int position: index
++            readonly property int count: tiles.count + attentionTiles.count
++
++            effectiveStatus: PlasmaCore.Types.PassiveStatus
++            shape: ItemLoader.Tile
++            Layout.fillWidth: true
++            Layout.columnSpan: position === count - 1 && count % 2 === 1 ? 2 : 1
++        }
++
++        Repeater {
++            id: tiles
++            model: root.tilesModel
++            delegate: Tile {}
++        }
++        Repeater {
++            id: attentionTiles
++            model: root.attentionModel
++            delegate: Tile {
++                position: tiles.count + index
++            }
++        }
++        Repeater {
++            model: root.rowsModel
++            delegate: ItemLoader {
++                effectiveStatus: PlasmaCore.Types.PassiveStatus
++                shape: ItemLoader.Row
++                Layout.fillWidth: true
++                Layout.columnSpan: 2
++            }
++        }
++    }
++
++    PlasmaComponents.ScrollView {
++        id: scrollView
++        anchors {
++            fill: parent
++            topMargin: overview.footerY + footer.topPadding
++            bottomMargin: footer.bottomPadding
++            leftMargin: footer.rightPadding
++            rightMargin: footer.rightPadding
++        }
++        contentHeight: Math.ceil(grid.count / grid.columns) * grid.cellHeight
++        background: null
++
++        GridView {
++            id: grid
++
++            // For AbstractItem.qml
++            readonly property int columns: 5
++            readonly property int delegateMaxTextLines: 2
++            readonly property alias style: delegateStyle
++
++            function setCurrentItem(index: int): void {
++                currentIndex = index;
++            }
++
++            // Accessible.List as role is not optimal here as it's not clear it's a grid, and there is no grid role
++            Accessible.description: i18nc("@info:whatsthis accessible description for popup grid", "Grid with %1 items in %2 columns", count, columns)
++
++            PlasmaCore.StyledFrame {
++                id: delegateStyle
++                element: "highlight"
++                hints: ["tray"]
++                visible: false
++            }
++
++            FontMetrics {
++                id: labelMetrics
++                font: Kirigami.Theme.smallFont
++            }
++
++            model: root.hiddenModel
++            cellWidth: Math.floor(width / columns)
++            cellHeight: Math.ceil(Kirigami.Units.iconSizes.smallMedium + Kirigami.Units.smallSpacing + labelMetrics.height * delegateMaxTextLines + delegateStyle.padding.vertical)
++
++            currentIndex: -1
++            highlight: PlasmaExtras.Highlight {}
++            highlightMoveDuration: 0
++
++            pixelAligned: true
++
++            delegate: ItemLoader {
++                id: itemLoader
++                effectiveStatus: PlasmaCore.Types.PassiveStatus
++                width: grid.cellWidth
++                height: grid.cellHeight
++                Accessible.role: Accessible.ListItem // needed to get the GridView description or role announced
++
++                // The highlight of the view is only below the current item
++                PlasmaCore.StyledFrame {
++                    anchors.fill: parent
++                    z: -1
++                    visible: !itemLoader.GridView.isCurrentItem
++                    element: "highlight"
++                    hints: ["item", "grid"]
++                }
++            }
++
++            HoverHandler {
++                onHoveredChanged: {
++                    if (!hovered && !grid.activeFocus) {
++                        grid.currentIndex = -1;
++                    }
++                }
++            }
++
++            keyNavigationEnabled: true
++            activeFocusOnTab: true
++            // Past its edges, where the view around it takes the keys otherwise
++            Keys.onPressed: event => {
++                const last = overview.isForward(event.key) ? columns - 1 : 0;
++                switch (event.key) {
++                case Qt.Key_Up:
++                case Qt.Key_Down:
++                    if (event.key === Qt.Key_Up ? currentIndex < columns : currentIndex + columns >= count) {
++                        overview.moveVertically(event.key);
++                        event.accepted = true;
++                    }
++                    break;
++                case Qt.Key_Left:
++                case Qt.Key_Right:
++                    if (overview.isTowardsPanel(event.key) && (currentIndex % columns === last || (last > 0 && currentIndex === count - 1))) {
++                        root.focusVisibleItems();
++                        event.accepted = true;
++                    }
++                    break;
++                }
++            }
++
++            onActiveFocusChanged: {
++                if (activeFocus && currentIndex === -1) {
++                    currentIndex = 0;
++                } else if (!activeFocus && currentIndex >= 0 && (Window.activeFocusItem !== null || !Window.active)) {
++                    currentIndex = -1;
++                }
++            }
++        }
++    }
++}
+diff --git a/applets/systemtray/qml/PlasmoidItem.qml b/applets/systemtray/qml/PlasmoidItem.qml
+index 7e1f1815ea5d6adec300ed3d1be13aba4a14295a..b260288afd34be85cc916a26e668fe9a9bce55cb 100644
+--- a/applets/systemtray/qml/PlasmoidItem.qml
++++ b/applets/systemtray/qml/PlasmoidItem.qml
+@@ -19,14 +19,19 @@ AbstractItem {
+ 
+     // The item of the applet in this view: the tray can be shown on more than one screen
+     property Item applet: model?.applet ? root.itemFor(model.applet) : null
+-    text: applet?.Plasmoid.title ?? ""
++    // The title can be about the state of the applet, and the grid only has space for its name
++    text: (hiddenGrid ? model?.displayText : applet?.Plasmoid.title) ?? ""
+ 
+     itemId: applet?.Plasmoid.pluginName ?? ""
+-    mainText: applet && (inVisibleLayout || (applet.toolTipMainText && applet.toolTipMainText != text)) ? applet.toolTipMainText : ""
++    mainText: applet && (inVisibleLayout || isElided || (applet.toolTipMainText && applet.toolTipMainText != text)) ? applet.toolTipMainText : ""
+     subText: applet?.toolTipSubText ?? ""
+     mainItem: applet?.toolTipItem ?? null
+     textFormat: applet?.toolTipTextFormat ?? 0 /* Text.AutoText, the default value */
+-    active: inVisibleLayout || (systemTrayState.activeApplet !== applet && (text != mainText || subText.length > 0))
++    tileText: applet?.quickStatus || subText
++    switchAction: isTile && applet?.quickAction?.visible && applet.quickAction.enabled ? applet.quickAction : null
++    hasPage: true
++    // A row says it all, and what is below it is to be used too
++    active: inVisibleLayout || (!isRow && systemTrayState.activeApplet !== applet && (text != mainText || subText.length > 0))
+ 
+     // FIXME: Use an input type agnostic way to activate whatever the primary
+     // action of a plasmoid is supposed to be, even if it's just expanding the
+@@ -68,7 +73,7 @@ AbstractItem {
+     onContextMenu: mouse => {
+         if (applet) {
+             effectivePressed = false;
+-            Plasmoid.showPlasmoidMenu(applet, 0, inHiddenLayout ? applet.height : 0, root.hiddenModel.count === 0);
++            Plasmoid.showPlasmoidMenu(applet, iconContainer, !root.hasOverview);
+         }
+     }
+     onWheel: wheel => {
+@@ -117,17 +122,19 @@ AbstractItem {
+         }
+     }
+ 
+-    function updateQuickToggleAction() {
+-        quickToggleAction = applet?.Plasmoid.internalAction("quick toggle") ?? null
++    // Tiles and rows don't show the applet itself. If it isn't in the panel, it is kept in them without being seen.
++    function takeApplet() {
++        const isShown = !isTile && !isRow;
++        if (isShown || !applet.parent) {
++            applet.parent = isShown ? iconContainer : hiddenApplet
++            applet.anchors.fill = applet.parent
++            applet.visible = true
++        }
+     }
+ 
+     onAppletChanged: {
+-        updateQuickToggleAction()
+         if (applet) {
+-            applet.parent = iconContainer
+-            applet.anchors.fill = applet.parent
+-            applet.visible = true
+-
++            takeApplet()
+             preloadFullRepresentationItem(applet.fullRepresentationItem)
+         }
+     }
+@@ -155,10 +162,6 @@ AbstractItem {
+     Connections {
+         target: plasmoidContainer.applet?.Plasmoid ?? null
+ 
+-        function onInternalActionsChanged() {
+-            plasmoidContainer.updateQuickToggleAction()
+-        }
+-
+         //activation using global keyboard shortcut
+         function onActivated() {
+             plasmoidContainer.effectivePressed = true;
+@@ -171,6 +174,12 @@ AbstractItem {
+     Connections {
+         target: plasmoidContainer.applet
+ 
++        function onParentChanged() {
++            if (!plasmoidContainer.applet.parent) {
++                plasmoidContainer.takeApplet()
++            }
++        }
++
+         function onFullRepresentationItemChanged(fullRepresentationItem) {
+             plasmoidContainer.preloadFullRepresentationItem(fullRepresentationItem)
+         }
+@@ -182,14 +191,38 @@ AbstractItem {
+         }
+     }
+ 
++    Item {
++        id: hiddenApplet
++        parent: plasmoidContainer.iconContainer
++        anchors.fill: parent
++        enabled: false
++        opacity: 0
++    }
++
++    Kirigami.Icon {
++        parent: plasmoidContainer.iconContainer
++        anchors.fill: parent
++        visible: plasmoidContainer.isTile
++        source: visible ? plasmoidContainer.applet?.Plasmoid.icon : ""
++    }
++
++    Binding on implicitHeight {
++        when: plasmoidContainer.isRow
++        value: rowLoader.implicitHeight
++    }
++
++    Loader {
++        id: rowLoader
++        parent: plasmoidContainer.iconContainer
++        anchors.fill: parent
++        active: plasmoidContainer.isRow && systemTrayState.wasExpanded
++        sourceComponent: plasmoidContainer.applet?.quickRepresentation ?? null
++    }
++
+     PlasmaComponents3.BusyIndicator {
+-        anchors {
+-            top: parent.top
+-            bottom: parent.bottom
+-            left: parent.left
+-            leftMargin: plasmoidContainer.inHiddenLayout ? Math.round(Kirigami.Units.smallSpacing / 2) : 0
+-            right: plasmoidContainer.inHiddenLayout ? undefined : parent.right
+-        }
++        parent: plasmoidContainer.inHiddenLayout ? plasmoidContainer.iconContainer : plasmoidContainer
++        anchors.fill: parent
++        visible: !plasmoidContainer.isRow
+         z: 999
+         running: plasmoidContainer.applet?.Plasmoid.busy ?? false
+     }
+@@ -205,14 +238,14 @@ AbstractItem {
+         property: "activeFocusOnTab"
+         value: false
+         target: plasmoidContainer.applet?.compactRepresentationItem ?? null
+-        when: plasmoidContainer?.applet && plasmoidContainer.inHiddenLayout
++        when: plasmoidContainer?.applet && plasmoidContainer.hiddenGrid
+         restoreMode: Binding.RestoreBinding
+     }
+     Binding {
+         property: "activeFocusOnTab"
+         value: false
+         target: plasmoidContainer.applet?.fullRepresentationItem ?? null
+-        when: plasmoidContainer?.applet && plasmoidContainer.inHiddenLayout && !plasmoidContainer.applet.compactRepresentationItem
++        when: plasmoidContainer?.applet && plasmoidContainer.hiddenGrid && !plasmoidContainer.applet.compactRepresentationItem
+         restoreMode: Binding.RestoreBinding
+     }
+ }
+diff --git a/applets/systemtray/qml/PlasmoidPopupsContainer.qml b/applets/systemtray/qml/PlasmoidPopupsContainer.qml
+index ed0c952151d183ec24937891b5e61832d48c7242..77250d968528b44bae1e33774296fe29ed7b144e 100644
+--- a/applets/systemtray/qml/PlasmoidPopupsContainer.qml
++++ b/applets/systemtray/qml/PlasmoidPopupsContainer.qml
+@@ -22,27 +22,26 @@ PlasmaComponents3.StackView {
+     readonly property Item activeApplet: systemTrayState.activeApplet
+     property Item previousApplet: null
+ 
+-    // While this goes away it still shows the last applet
+-    function reset(): void {
+-        if (activeApplet === null) {
+-            clear();
+-        }
+-    }
+-
+     /* Heading */
+     property bool appletHasHeading: false
+-    property bool mergeHeadings: appletHasHeading && activeApplet.fullRepresentationItem.header.visible
+-    property int headingHeight: mergeHeadings ? activeApplet.fullRepresentationItem.header.height : 0
++    property bool mergeHeadings: appletHasHeading && (currentItem?.header?.visible ?? false)
++    property int headingHeight: mergeHeadings ? currentItem.header.height : 0
+     /* Footer */
+     property bool appletHasFooter: false
+-    property bool mergeFooters: appletHasFooter && activeApplet.fullRepresentationItem.footer.visible
+-    property int footerHeight: mergeFooters ? activeApplet.fullRepresentationItem.footer.height : 0
++    property bool mergeFooters: appletHasFooter && (currentItem?.footer?.visible ?? false)
++    property int footerHeight: mergeFooters ? currentItem.footer.height : 0
+ 
+     onActiveAppletChanged: {
++        if (activeApplet === null) {
++            // While this goes away it still shows the last applet
++            previousApplet = null;
++            return;
++        }
++
+         mainStack.appletHasHeading = false
+         mainStack.appletHasFooter = false
+ 
+-        if (activeApplet != null && activeApplet.fullRepresentationItem && !activeApplet.preferredRepresentation) {
++        if (activeApplet.fullRepresentationItem && !activeApplet.preferredRepresentation) {
+             //reset any potential anchor
+             activeApplet.fullRepresentationItem.anchors.left = undefined;
+             activeApplet.fullRepresentationItem.anchors.top = undefined;
+@@ -80,7 +79,7 @@ PlasmaComponents3.StackView {
+                 "opacity": 1,
+                 "KeyNavigation.up": mainStack.KeyNavigation.up,
+             }, isTransitionEnabled ? (unFlipped ? PlasmaComponents3.StackView.PushTransition : PlasmaComponents3.StackView.PopTransition) : PlasmaComponents3.StackView.Immediate);
+-        } else if (activeApplet !== null) {
++        } else {
+             mainStack.clear();
+         }
+         previousApplet = activeApplet;
+diff --git a/applets/systemtray/qml/SystemTrayState.qml b/applets/systemtray/qml/SystemTrayState.qml
+index 72dc69594fad6b8a633e1de4e6613bf9f3793536..f8ee91ee8ce216f689f2dbf9d6f5d6e82fd085c4 100644
+--- a/applets/systemtray/qml/SystemTrayState.qml
++++ b/applets/systemtray/qml/SystemTrayState.qml
+@@ -16,6 +16,8 @@ QtObject {
+     // - there is an active applet or
+     // - 'Status and Notification' with hidden items is shown
+     property bool expanded: false
++    // Whether it has been since it is there: what only the popup shows is not created before that
++    property bool wasExpanded: false
+     //set when there is an applet selected
+     property Item activeApplet
+     property bool changingActiveApplet: false
+@@ -73,6 +75,7 @@ QtObject {
+ 
+     onExpandedChanged: {
+         if (expanded) {
++            wasExpanded = true
+             Plasmoid.status = PlasmaCore.Types.RequiresAttentionStatus
+         } else {
+             Plasmoid.status = PlasmaCore.Types.PassiveStatus;
+diff --git a/applets/systemtray/qml/main.qml b/applets/systemtray/qml/main.qml
+index 43ac9f5c55311c966e60653356a319195ba38245..3f909dfcded2a5f5344ca7197c2407823a8dd27b 100644
+--- a/applets/systemtray/qml/main.qml
++++ b/applets/systemtray/qml/main.qml
+@@ -42,8 +42,6 @@ ContainmentItem {
+     readonly property alias hiddenLayout: expandedRepresentation.hiddenLayout
+     readonly property bool oneRowOrColumn: tasksGrid.rowsOrColumns === 1
+ 
+-    readonly property alias hiddenModel: hiddenModel
+-
+     function isSystemCategory(category: string): bool {
+         return category === "SystemServices" || category === "Hardware";
+     }
+@@ -64,8 +62,10 @@ ContainmentItem {
+         // Instantiators create the plasmoiditems: ensure this is done after
+         // this containmentitem actually  exists so they can be immediately parented properly
+         // set active and not the model, as this will cause an assert deep in Qt
+-        activeInstantiator.active = true;
+-        hiddenInstantiator.active = true;
++        appletInstantiator.active = true;
++        for (const model of overviewModels) {
++            model.sourceModel = Plasmoid.overviewModel;
++        }
+ 
+         // The popup is always closed at startup, so don't show it as kept open
+         if (Plasmoid.configuration.pin) {
+@@ -131,17 +131,41 @@ ContainmentItem {
+         Component.onCompleted: sourceModel = Plasmoid.systemTrayModel // avoid unnecessary binding, it causes loops
+     }
+ 
+-    KItemModels.KSortFilterProxyModel {
+-        id: hiddenModel
+-        filterRoleName: "effectiveStatus"
++    // The items in one part of the overview
++    component OverviewModel: KItemModels.KSortFilterProxyModel {
++        // Of the PlasmoidItem of an applet, the status that the item has itself, and the one in the tray
++        required property var accepts
++
+         dynamicSortFilter: !root.filtersFrozen
+         filterRowCallback: (sourceRow, sourceParent) => {
+-            let value = sourceModel.data(sourceModel.index(sourceRow, 0, sourceParent), filterRole);
+-            return value === PlasmaCore.Types.PassiveStatus
++            const index = sourceModel.index(sourceRow, 0, sourceParent);
++            const value = role => sourceModel.data(index, sourceModel.KItemModels.KRoleNames.role(role));
++            const effectiveStatus = value("effectiveStatus");
++            return effectiveStatus !== PlasmaCore.Types.HiddenStatus && accepts(root.itemFor(value("applet") ?? null), value("status"), effectiveStatus);
+         }
+-        Component.onCompleted: sourceModel = Plasmoid.systemTrayModel // avoid unnecessary binding, it causes loops
+     }
+ 
++    function isQuick(applet: Item): bool {
++        return !!applet?.quickStatus || !!applet?.quickRepresentation;
++    }
++    function needsAttention(status: int): bool {
++        return status === PlasmaCore.Types.NeedsAttentionStatus || status === PlasmaCore.Types.RequiresAttentionStatus;
++    }
++
++    readonly property OverviewModel tilesModel: OverviewModel {
++        accepts: applet => !!applet?.quickStatus
++    }
++    readonly property OverviewModel attentionModel: OverviewModel {
++        accepts: (applet, status) => root.needsAttention(status) && !root.isQuick(applet)
++    }
++    readonly property OverviewModel rowsModel: OverviewModel {
++        accepts: applet => !!applet?.quickRepresentation
++    }
++    readonly property OverviewModel hiddenModel: OverviewModel {
++        accepts: (applet, status, effectiveStatus) => effectiveStatus === PlasmaCore.Types.PassiveStatus && !root.isQuick(applet) && !root.needsAttention(status)
++    }
++    readonly property list<OverviewModel> overviewModels: [tilesModel, attentionModel, rowsModel, hiddenModel]
++    readonly property bool hasOverview: tilesModel.count + attentionModel.count + rowsModel.count + hiddenModel.count > 0
+ 
+     // Re-evaluate filters to apply any status changes that accumulated
+     // when filters were frozen because the user was likely interacting with the SystemTray.
+@@ -153,7 +177,15 @@ ContainmentItem {
+     onFiltersFrozenChanged: {
+         if (!filtersFrozen) {
+             activeModel.invalidateFilter();
+-            hiddenModel.invalidateFilter();
++            updateOverview();
++        }
++    }
++
++    function updateOverview(): void {
++        if (!filtersFrozen) {
++            for (const model of overviewModels) {
++                model.invalidateFilter();
++            }
+         }
+     }
+ 
+@@ -162,35 +194,25 @@ ContainmentItem {
+     }
+ 
+     Instantiator {
+-        id: hiddenInstantiator
+-        // It's important that those are inactive at creation time
++        id: appletInstantiator
++        // It's important that this is inactive at creation time
+         // to not create plasmoiditems too soon
+         active: false
+-        model: hiddenModel
++        model: Plasmoid.systemTrayModel
+         delegate: Connections {
+             required property QtObject applet
+-            required property int row
++            required property int index
+             target: root.itemFor(applet)
+             function onExpandedChanged(expanded: bool) {
+                 if (expanded) {
+-                    systemTrayState.setActiveApplet(target, row)
++                    systemTrayState.setActiveApplet(target, index)
+                 }
+             }
+-        }
+-    }
+-
+-    Instantiator {
+-        id: activeInstantiator
+-        active: false
+-        model:activeModel
+-        delegate: Connections {
+-            required property QtObject applet
+-            required property int row
+-            target: root.itemFor(applet)
+-            function onExpandedChanged(expanded: bool) {
+-                if (expanded) {
+-                    systemTrayState.setActiveApplet(target, row)
+-                }
++            function onQuickStatusChanged() {
++                root.updateOverview()
++            }
++            function onQuickRepresentationChanged() {
++                root.updateOverview()
+             }
+         }
+     }
+@@ -385,7 +407,7 @@ ContainmentItem {
+             height: !root.vertical || tasksGrid.expanderInGrid ? tasksGrid.cellHeight : implicitHeight
+ 
+             iconSize: tasksGrid.itemSize
+-            visible: hiddenModel.count > 0
++            visible: root.hasOverview
+         }
+ 
+         Timer {
+@@ -446,7 +468,8 @@ ContainmentItem {
+                     if (systemTrayState.activeApplet) {
+                         expandedRepresentation.plasmoidContainer.forceActiveFocus();
+                     } else {
+-                        expandedRepresentation.hiddenLayout.forceActiveFocus();
++                        expandedRepresentation.overview.unfocus();
++                        expandedRepresentation.overview.forceActiveFocus();
+                     }
+                 }
+             }
+diff --git a/applets/systemtray/sortedsystemtraymodel.cpp b/applets/systemtray/sortedsystemtraymodel.cpp
+index 9532ffde7059be3ecb22aee5a49b7b5da99cb79d..798da42143c2479ef68fdf24be0ec51adf5013cd 100644
+--- a/applets/systemtray/sortedsystemtraymodel.cpp
++++ b/applets/systemtray/sortedsystemtraymodel.cpp
+@@ -19,9 +19,10 @@ static const QList<QString> s_categoryOrder = {
+     QStringLiteral("Hardware"),
+ };
+ 
+-SortedSystemTrayModel::SortedSystemTrayModel(QPointer<SystemTraySettings> settings, QObject *parent)
++SortedSystemTrayModel::SortedSystemTrayModel(QPointer<SystemTraySettings> settings, QObject *parent, Order defaultOrder)
+     : QSortFilterProxyModel(parent)
+     , m_settings(settings)
++    , m_defaultOrder(defaultOrder)
+ {
+     setSortLocaleAware(true);
+     sort(0);
+@@ -33,7 +34,15 @@ SortedSystemTrayModel::SortedSystemTrayModel(QPointer<SystemTraySettings> settin
+ 
+ bool SortedSystemTrayModel::lessThan(const QModelIndex &left, const QModelIndex &right) const
+ {
+-    return compare(left, right, m_settings && m_settings->isManualItemOrder() ? m_settings->itemOrder() : QStringList()) < 0;
++    const QStringList order = m_settings && m_settings->isManualItemOrder() ? m_settings->itemOrder() : QStringList();
++    if (order.isEmpty() && m_defaultOrder == Order::Overview) {
++        const int leftWeight = left.data(static_cast<int>(BaseModel::BaseRole::Weight)).toInt();
++        const int rightWeight = right.data(static_cast<int>(BaseModel::BaseRole::Weight)).toInt();
++        if (leftWeight != rightWeight) {
++            return leftWeight < rightWeight;
++        }
++    }
++    return compare(left, right, order) < 0;
+ }
+ 
+ int SortedSystemTrayModel::compare(const QModelIndex &left, const QModelIndex &right, const QStringList &order)
+diff --git a/applets/systemtray/sortedsystemtraymodel.h b/applets/systemtray/sortedsystemtraymodel.h
+index e1c1a8657131164cf21e13b411272489e8b3ce7f..3db45a05cdd7458c5041c25b768b030aba39e020 100644
+--- a/applets/systemtray/sortedsystemtraymodel.h
++++ b/applets/systemtray/sortedsystemtraymodel.h
+@@ -15,7 +15,12 @@ class SortedSystemTrayModel : public QSortFilterProxyModel
+ {
+     Q_OBJECT
+ public:
+-    explicit SortedSystemTrayModel(QPointer<SystemTraySettings> settings, QObject *parent = nullptr);
++    enum class Order {
++        Panel,
++        Overview,
++    };
++
++    explicit SortedSystemTrayModel(QPointer<SystemTraySettings> settings, QObject *parent = nullptr, Order defaultOrder = Order::Panel);
+ 
+     static int compare(const QModelIndex &left, const QModelIndex &right, const QStringList &order);
+     static int compareByCategory(const QModelIndex &left, const QModelIndex &right);
+@@ -29,4 +34,5 @@ private:
+     static int orderIndex(const QModelIndex &index, const QStringList &order);
+ 
+     QPointer<SystemTraySettings> m_settings;
++    Order m_defaultOrder;
+ };
+diff --git a/applets/systemtray/systemtray.cpp b/applets/systemtray/systemtray.cpp
+index ffdd04c2e1986df6f6de81e43b840a76e87d73b5..79af03d376dcdce044946bfb30edeea7a405155a 100644
+--- a/applets/systemtray/systemtray.cpp
++++ b/applets/systemtray/systemtray.cpp
+@@ -263,22 +263,14 @@ void SystemTray::restoreContents(KConfigGroup &group)
+     initRegistry();
+ }
+ 
+-void SystemTray::showPlasmoidMenu(QQuickItem *appletInterface, int x, int y, bool showTrayConfigure)
++void SystemTray::showPlasmoidMenu(QQuickItem *appletInterface, QQuickItem *visualParent, bool showTrayConfigure)
+ {
+-    if (!appletInterface) {
++    if (!appletInterface || !visualParent) {
+         return;
+     }
+ 
+     auto *applet = appletInterface->property("_plasma_applet").value<Plasma::Applet *>();
+ 
+-    QPointF pos = appletInterface->mapToScene(QPointF(x, y));
+-
+-    if (appletInterface->window() && appletInterface->window()->screen()) {
+-        pos = appletInterface->window()->mapToGlobal(pos.toPoint());
+-    } else {
+-        pos = QPoint();
+-    }
+-
+     auto *desktopMenu = new QMenu;
+     // Breeze and Oxygen have rounded corners on menus. They set this attribute
+     // in polish() but at that time the underlying surface has already been
+@@ -295,13 +287,13 @@ void SystemTray::showPlasmoidMenu(QQuickItem *appletInterface, int x, int y, boo
+     // this causes the next click to go missing
+ 
+     // by releasing manually we avoid that situation
+-    auto ungrabMouseHack = [appletInterface]() {
+-        if (appletInterface->window() && appletInterface->window()->mouseGrabberItem()) {
+-            appletInterface->window()->mouseGrabberItem()->ungrabMouse();
++    auto ungrabMouseHack = [visualParent]() {
++        if (visualParent->window() && visualParent->window()->mouseGrabberItem()) {
++            visualParent->window()->mouseGrabberItem()->ungrabMouse();
+         }
+     };
+ 
+-    QTimer::singleShot(0, appletInterface, ungrabMouseHack);
++    QTimer::singleShot(0, visualParent, ungrabMouseHack);
+     // end workaround
+ 
+     Q_EMIT applet->contextualActionsAboutToShow();
+@@ -333,7 +325,7 @@ void SystemTray::showPlasmoidMenu(QQuickItem *appletInterface, int x, int y, boo
+ 
+     KAcceleratorManager::manage(desktopMenu);
+ 
+-    showSystemTrayMenuWayland(desktopMenu, appletInterface, location(), corona()->availableScreenRect(screen()).height());
++    showSystemTrayMenuWayland(desktopMenu, visualParent, location(), corona()->availableScreenRect(screen()).height());
+ }
+ 
+ QPointF SystemTray::popupPosition(QQuickItem *visualParent, int x, int y)
+@@ -424,6 +416,15 @@ QAbstractItemModel *SystemTray::sortedSystemTrayModel()
+     return m_sortedSystemTrayModel;
+ }
+ 
++QAbstractItemModel *SystemTray::overviewModel()
++{
++    if (!m_overviewModel) {
++        m_overviewModel = new SortedSystemTrayModel(m_settings, this, SortedSystemTrayModel::Order::Overview);
++        m_overviewModel->setSourceModel(systemTrayModel());
++    }
++    return m_overviewModel;
++}
++
+ void SystemTray::onEnabledAppletsChanged()
+ {
+     // remove all that are not allowed anymore
+diff --git a/applets/systemtray/systemtray.h b/applets/systemtray/systemtray.h
+index 5e2c2e68f1570459463e17f7b4225c3ea84f8b73..b78746b98ed2416fb359f291efdeaf1f352193ee 100644
+--- a/applets/systemtray/systemtray.h
++++ b/applets/systemtray/systemtray.h
+@@ -29,6 +29,8 @@ class SystemTray : public Plasma::Containment
+ {
+     Q_OBJECT
+     Q_PROPERTY(QAbstractItemModel *systemTrayModel READ sortedSystemTrayModel CONSTANT)
++    // The same, but the lightest applets are first (X-KDE-Weight), as long as the user has not chosen an order
++    Q_PROPERTY(QAbstractItemModel *overviewModel READ overviewModel CONSTANT)
+     Q_PROPERTY(QAbstractItemModel *systemTraySourceModel READ systemTrayModel CONSTANT)
+ 
+ public:
+@@ -40,12 +42,13 @@ public:
+     void restoreContents(KConfigGroup &group) override;
+ 
+     QAbstractItemModel *sortedSystemTrayModel();
++    QAbstractItemModel *overviewModel();
+ 
+     // Invocable utilities
+     /**
+      * Given an AppletInterface pointer, shows a proper context menu for it
+      */
+-    Q_INVOKABLE void showPlasmoidMenu(QQuickItem *appletInterface, int x, int y, bool showTrayConfigure = false);
++    Q_INVOKABLE void showPlasmoidMenu(QQuickItem *appletInterface, QQuickItem *visualParent, bool showTrayConfigure = false);
+ 
+     /**
+      * Find out global coordinates for a popup given local MouseArea
+@@ -106,6 +109,7 @@ private:
+     StatusNotifierModel *m_statusNotifierModel = nullptr;
+     SystemTrayModel *m_systemTrayModel = nullptr;
+     SortedSystemTrayModel *m_sortedSystemTrayModel = nullptr;
++    SortedSystemTrayModel *m_overviewModel = nullptr;
+ 
+     QHash<QString /*plugin id*/, int /*config group*/> m_configGroupIds;
+ };
+diff --git a/applets/systemtray/systemtraymodel.cpp b/applets/systemtray/systemtraymodel.cpp
+index 11f11b574f9da0a6eb38527744a48294736b55ad..359013abe1291a960e5bbad0f533b6662d3729b7 100644
+--- a/applets/systemtray/systemtraymodel.cpp
++++ b/applets/systemtray/systemtraymodel.cpp
+@@ -36,6 +36,9 @@
+ using namespace Qt::StringLiterals;
+ using namespace std::chrono_literals;
+ 
++// The one that System Settings has too
++static constexpr int s_defaultWeight = 100;
++
+ BaseModel::BaseModel(SystemTraySettings *settings, QObject *parent)
+     : QAbstractListModel(parent)
+     , m_settings(settings)
+@@ -163,6 +166,8 @@ QVariant PlasmoidModel::data(const QModelIndex &index, int role) const
+             return status;
+         case BaseRole::EffectiveStatus:
+             return calculateEffectiveStatus(applet != nullptr, status, pluginMetaData.pluginId());
++        case BaseRole::Weight:
++            return pluginMetaData.value(u"X-KDE-Weight", s_defaultWeight);
+         default:
+             return {};
+         }
+@@ -355,6 +360,8 @@ QVariant StatusNotifierModel::data(const QModelIndex &index, int role) const
+             return extractStatus(sniData);
+         case BaseRole::EffectiveStatus:
+             return calculateEffectiveStatus(true, extractStatus(sniData), itemId);
++        case BaseRole::Weight:
++            return s_defaultWeight;
+         default:
+             return {};
+         }
+@@ -711,6 +718,8 @@ QVariant BackgroundAppsModel::data(const QModelIndex &index, int role) const
+             return Plasma::Types::ItemStatus::ActiveStatus;
+         case BaseRole::EffectiveStatus:
+             return calculateEffectiveStatus(true, Plasma::Types::ItemStatus::ActiveStatus, app.appId);
++        case BaseRole::Weight:
++            return s_defaultWeight;
+         default:
+             return QVariant();
+         }
+diff --git a/applets/systemtray/systemtraymodel.h b/applets/systemtray/systemtraymodel.h
+index 8e773838f14ab2e670a67d7d812f3dc8c44433d4..5179709143845d2ee06dfa6b59205c2204b2d6ac 100644
+--- a/applets/systemtray/systemtraymodel.h
++++ b/applets/systemtray/systemtraymodel.h
+@@ -40,6 +40,7 @@ public:
+         Category,
+         Status,
+         EffectiveStatus,
++        Weight, // Lighter ones are first in the overview, like the pages of System Settings
+         LastBaseRole,
+     };
+ 
+

@@ -1,0 +1,131 @@
+From 2fdc7153c9f7b0354bd11a467a9167ebcae38a30 Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Wed, 23 Dec 2026 01:03:09 +0000
+Subject: [PATCH] libklookandfeel: Let global themes take the accent color from the wallpaper
+
+A global theme whose color scheme is made from the accent color looks as
+intended only with an accent color. [kdeglobals][General]
+accentColorFromWallpaper=true in its defaults now turns on "from
+wallpaper", like choosing it in System Settings.
+---
+diff --git a/libklookandfeel/autotests/lookandfeelmanagertest.cpp b/libklookandfeel/autotests/lookandfeelmanagertest.cpp
+index 6099ba3d2a1d8c9e152fb8a73d5f86c3e3bf3eef..629ef740682e837703ee5c48a15b8cae80e73c13 100644
+--- a/libklookandfeel/autotests/lookandfeelmanagertest.cpp
++++ b/libklookandfeel/autotests/lookandfeelmanagertest.cpp
+@@ -12,6 +12,7 @@
+ #include <KPackage/Package>
+ #include <KPackage/PackageJob>
+ #include <KPackage/PackageLoader>
++#include <KSharedConfig>
+ #include <KSycoca>
+ #include <QSignalSpy>
+ #include <QTemporaryDir>
+@@ -33,6 +34,7 @@ private Q_SLOTS:
+     void initTestCase();
+     void cleanupTestCase();
+     void testWidgetStyle();
++    void testAccentColorFromWallpaper();
+     void testColors();
+     void testIcons();
+     void testPlasmaTheme();
+@@ -135,6 +137,48 @@ void LookAndFeelManagerTest::testUnionStyle()
+     QCOMPARE(cgd.readEntry("unionStyle", QString()), QStringLiteral("breeze"));
+ }
+ 
++void LookAndFeelManagerTest::testAccentColorFromWallpaper()
++{
++    KConfig config(QStringLiteral("kdeglobals"));
++    KConfigGroup cg(&config, u"General"_s);
++    KConfig configDefault(QStandardPaths::writableLocation(QStandardPaths::GenericConfigLocation) + u"/kdedefaults/kdeglobals", KConfig::SimpleConfig);
++    KConfigGroup cgd(&configDefault, u"General"_s);
++    const auto writeAccentColor = [&config, &cg](bool fromWallpaper) {
++        cg.writeEntry("AccentColor", QColor(Qt::red));
++        cg.writeEntry("accentColorFromWallpaper", fromWallpaper);
++        QVERIFY(config.sync());
++        KSharedConfig::openConfig(QStringLiteral("kdeglobals"))->reparseConfiguration();
++    };
++    const auto apply = [this, &config, &configDefault](bool fromWallpaper) {
++        m_lookAndFeel->setAccentColorFromWallpaper(fromWallpaper);
++        config.reparseConfiguration();
++        configDefault.reparseConfiguration();
++    };
++
++    // The choice of the user stays with a theme that says nothing
++    writeAccentColor(true);
++    apply(false);
++    QVERIFY(cg.readEntry("accentColorFromWallpaper", false));
++    QVERIFY(!cgd.hasKey("accentColorFromWallpaper"));
++
++    writeAccentColor(false);
++    apply(true);
++    QVERIFY(!cg.hasKey("accentColorFromWallpaper"));
++    QVERIFY(cgd.readEntry("accentColorFromWallpaper", false));
++
++    // The color of the wallpaper goes with the theme, one of the user doesn't
++    writeAccentColor(true);
++    apply(false);
++    QVERIFY(!cg.hasKey("AccentColor"));
++    QVERIFY(!cgd.readEntry("accentColorFromWallpaper", true));
++
++    apply(true);
++    writeAccentColor(false);
++    apply(false);
++    QCOMPARE(cg.readEntry("AccentColor", QColor()), QColor(Qt::red));
++    cg.deleteEntry("AccentColor");
++}
++
+ void LookAndFeelManagerTest::testColors()
+ {
+     // TODO: test colorFile as well
+diff --git a/libklookandfeel/klookandfeelmanager.cpp b/libklookandfeel/klookandfeelmanager.cpp
+index 737b49be68fa6d078a8fb0be3dc859be3a36ebdd..8063143388360a4e7462abc6e48798338830d18a 100644
+--- a/libklookandfeel/klookandfeelmanager.cpp
++++ b/libklookandfeel/klookandfeelmanager.cpp
+@@ -216,6 +216,26 @@ void KLookAndFeelManager::setUnionStyle(const QString &style)
+     writeNewDefaults(QStringLiteral("kdeglobals"), QStringLiteral("KDE"), QStringLiteral("unionStyle"), style, KConfig::Notify);
+ }
+ 
++void KLookAndFeelManager::setAccentColorFromWallpaper(bool fromWallpaper)
++{
++    if (configDefaults(u"kdeglobals"_s).group(u"General"_s).readEntry("accentColorFromWallpaper", false) == fromWallpaper) {
++        return; // What the user chose stays
++    }
++
++    KConfigGroup group(KSharedConfig::openConfig(u"kdeglobals"_s), u"General"_s);
++    if (m_mode == Mode::Apply) {
++        if (group.readEntry("accentColorFromWallpaper", false)) {
++            // The user didn't choose the one that is there
++            group.deleteEntry("AccentColor", KConfig::Notify);
++        }
++        // Going back to the new default changes nothing in kdeglobals if the user has no value there, and then the shell
++        // wouldn't be told. A value of the user that goes away again tells it.
++        group.writeEntry("accentColorFromWallpaper", fromWallpaper, KConfig::Notify);
++        group.sync();
++    }
++    writeNewDefaults(u"kdeglobals"_s, u"General"_s, u"accentColorFromWallpaper"_s, fromWallpaper ? u"true"_s : u"false"_s, KConfig::Notify);
++}
++
+ void KLookAndFeelManager::setColors(const QString &scheme, const QString &colorFile)
+ {
+     if (scheme.isEmpty() && colorFile.isEmpty()) {
+@@ -462,6 +482,7 @@ void KLookAndFeelManager::save(const KPackage::Package &package, Contents applyM
+             KConfigGroup group(conf, u"kdeglobals"_s);
+             group = KConfigGroup(&group, u"General"_s);
+             QString colorScheme = group.readEntry("ColorScheme", QString());
++            setAccentColorFromWallpaper(group.readEntry("accentColorFromWallpaper", false));
+ 
+             // TODO: Port to KLookAndFeel::colorSchemeFilePath().
+             if (!colorsFile.isEmpty()) {
+diff --git a/libklookandfeel/klookandfeelmanager.h b/libklookandfeel/klookandfeelmanager.h
+index 4c1ecf70903cfeb80282917fb918a37f86713e17..8cfdab629203cff989e2c5af586ef28a1b6c5e9c 100644
+--- a/libklookandfeel/klookandfeelmanager.h
++++ b/libklookandfeel/klookandfeelmanager.h
+@@ -75,6 +75,7 @@ public:
+     // Setters of the various theme pieces
+     void setWidgetStyle(const QString &style);
+     void setUnionStyle(const QString &style);
++    void setAccentColorFromWallpaper(bool fromWallpaper);
+     void setColors(const QString &scheme, const QString &colorFile);
+     void setIcons(const QString &theme);
+     void setPlasmaTheme(const QString &theme);
+

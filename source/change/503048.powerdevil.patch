@@ -1,0 +1,149 @@
+From 4eb18e8d7b53f3f893b0b0e4e40f29dcc8a9dffd Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Mon, 30 Nov 2026 19:26:29 +0000
+Subject: [PATCH] daemon: warn when the NVIDIA driver is not set up for sleep
+
+Many distributions ship the NVIDIA driver without preserving video
+memory across sleep, so the screen and apps are broken after waking up.
+Check the driver parameters and services at startup and warn if needed.
+
+BUG: 503048
+---
+diff --git a/daemon/powerdevilcore.cpp b/daemon/powerdevilcore.cpp
+index 674b05558bfff6a23aa9b02f0fbb406bf5e0b109..715b6e1e3db7b679cb763c232d9c0282e091596a 100644
+--- a/daemon/powerdevilcore.cpp
++++ b/daemon/powerdevilcore.cpp
+@@ -41,7 +41,10 @@
+ #include <QDBusConnection>
+ #include <QDBusConnectionInterface>
+ #include <QDBusMessage>
++#include <QDBusPendingCallWatcher>
++#include <QDBusPendingReply>
+ #include <QDBusServiceWatcher>
++#include <QFile>
+ #include <QTimer>
+ 
+ #include <QDebug>
+@@ -49,6 +52,7 @@
+ #include <Kirigami/Platform/TabletModeWatcher>
+ #include <algorithm>
+ #include <knotification.h>
++#include <memory>
+ 
+ #ifdef Q_OS_LINUX
+ #include <sys/timerfd.h>
+@@ -1251,12 +1255,86 @@ void Core::onServiceRegistered(const QString &service)
+ 
+     m_notificationsReady = true;
+ 
++    checkNvidiaSuspendSetup();
++
+     if (m_notificationsWatcher) {
+         delete m_notificationsWatcher;
+         m_notificationsWatcher = nullptr;
+     }
+ }
+ 
++void Core::checkNvidiaSuspendSetup()
++{
++    if (!m_suspendController->canSuspend() && !m_suspendController->canHibernate()) {
++        return;
++    }
++
++    // The open kernel modules preserve video memory by themselves
++    QFile versionFile(u"/proc/driver/nvidia/version"_s);
++    if (!versionFile.open(QIODevice::ReadOnly | QIODevice::Text) || versionFile.readLine().contains("Open Kernel Module")) {
++        return;
++    }
++
++    QFile paramsFile(u"/proc/driver/nvidia/params"_s);
++    if (!paramsFile.open(QIODevice::ReadOnly | QIODevice::Text)) {
++        return;
++    }
++
++    QHash<QString, QString> params;
++    const QList<QByteArray> lines = paramsFile.readAll().split('\n');
++    for (const QByteArray &line : lines) {
++        const int colon = line.indexOf(':');
++        if (colon > 0) {
++            params.insert(QString::fromLatin1(line.left(colon).trimmed()), QString::fromLatin1(line.mid(colon + 1).trimmed()));
++        }
++    }
++
++    const auto notify = [this](const QString &reason) {
++        qCWarning(POWERDEVIL) << "NVIDIA driver is not set up for sleep:" << reason;
++        emitNotification(QStringLiteral("nvidiasuspend"),
++                         i18n("Sleep Might Not Work Correctly"),
++                         i18n("The NVIDIA graphics driver is not set up for sleep and hibernation, so the screen and apps might be broken after waking "
++                              "up. Please contact your distribution for help."),
++                         QStringLiteral("dialog-warning"));
++    };
++
++    // Drivers 595 and newer save video memory through kernel suspend notifiers
++    if (params.contains(u"UseKernelSuspendNotifiers"_s)) {
++        if (params.value(u"UseKernelSuspendNotifiers"_s) != "1"_L1) {
++            notify(u"UseKernelSuspendNotifiers is not 1"_s);
++        }
++        return;
++    }
++
++    if (params.value(u"PreserveVideoMemoryAllocations"_s) != "1"_L1) {
++        notify(u"PreserveVideoMemoryAllocations is not 1"_s);
++        return;
++    }
++
++    // Older drivers need their systemd services to save video memory before sleeping
++    const QStringList services = {u"nvidia-suspend.service"_s, u"nvidia-hibernate.service"_s, u"nvidia-resume.service"_s};
++    auto pending = std::make_shared<qsizetype>(services.size());
++    auto disabled = std::make_shared<QStringList>();
++    for (const QString &service : services) {
++        QDBusMessage message = QDBusMessage::createMethodCall(u"org.freedesktop.systemd1"_s,
++                                                              u"/org/freedesktop/systemd1"_s,
++                                                              u"org.freedesktop.systemd1.Manager"_s,
++                                                              u"GetUnitFileState"_s);
++        message << service;
++        auto watcher = new QDBusPendingCallWatcher(QDBusConnection::systemBus().asyncCall(message), this);
++        connect(watcher, &QDBusPendingCallWatcher::finished, this, [notify, service, pending, disabled](QDBusPendingCallWatcher *watcher) {
++            watcher->deleteLater();
++            const QDBusPendingReply<QString> reply = *watcher;
++            if (reply.isError() || !reply.value().startsWith("enabled"_L1)) {
++                disabled->append(service);
++            }
++            if (--*pending == 0 && !disabled->isEmpty()) {
++                notify(disabled->join(", "_L1) + u" not enabled"_s);
++            }
++        });
++    }
++}
++
+ void Core::onScreenLockerActiveChanged(bool active)
+ {
+     if (active) {
+diff --git a/daemon/powerdevilcore.h b/daemon/powerdevilcore.h
+index 993d68c44a6884f63a40ce5f7458e90269f86942..a804e040981f7da0172922fb27be5df81c1456a6 100644
+--- a/daemon/powerdevilcore.h
++++ b/daemon/powerdevilcore.h
+@@ -154,6 +154,7 @@ private:
+     void triggerCriticalBatteryAction();
+     void cancelCriticalBatteryNotification();
+     void updateCriticalBatteryCountdown();
++    void checkNvidiaSuspendSetup();
+ 
+     void restoreChargeThreshold();
+     void readChargeThreshold();
+diff --git a/powerdevil.notifyrc b/powerdevil.notifyrc
+index 595617f898e624946e34f760c67e2ee355224c3e..575014985fa7c6f787ad7f82c7037d7e3930d9b1 100644
+--- a/powerdevil.notifyrc
++++ b/powerdevil.notifyrc
+@@ -1197,3 +1197,10 @@ Comment=The system could not go to sleep or hibernate
+ Contexts=warningnot
+ Action=Popup
+ IconName=system-suspend
++
++[Event/nvidiasuspend]
++Name=Sleep Setup Problem
++Comment=The graphics driver is not set up for sleep and hibernation
++Contexts=warningnot
++Action=Popup
++IconName=dialog-warning
+

@@ -1,0 +1,163 @@
+From d74117f8073614559a8f43279ae640dc6954c33f Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Thu, 26 Nov 2026 21:09:22 +0000
+Subject: [PATCH] dpms: don't wake the screens up when the mouse is barely moved
+
+Any pointer motion woke the screens and counted as user activity, so a
+bump of the desk also brought back the keyboard backlight and restarted
+idle timers. Now the pointer has to travel 50 pixels without pausing.
+
+BUG: 384768
+---
+diff --git a/autotests/integration/outputchanges_test.cpp b/autotests/integration/outputchanges_test.cpp
+index 3666a6e5cb02189af4f64900e2081b9f4dde19c3..fb707e9c42ba30917aeff0aa8efe8c181397ecf8 100644
+--- a/autotests/integration/outputchanges_test.cpp
++++ b/autotests/integration/outputchanges_test.cpp
+@@ -13,6 +13,7 @@
+ #include "core/outputconfiguration.h"
+ #include "core/session.h"
+ #include "effect/effecthandler.h"
++#include "idledetector.h"
+ #include "outputconfigurationstore.h"
+ #include "pointer_input.h"
+ #include "tiles/tile.h"
+@@ -161,6 +162,7 @@ private Q_SLOTS:
+     void testTemporaryDpmsHotplug();
+     void testDpmsWakeDuringSleep();
+     void testTemporaryDpmsHotplugEnableChange();
++    void testDpmsPointerMotionThreshold();
+ };
+ 
+ void OutputChangesTest::initTestCase()
+@@ -2634,6 +2636,51 @@ void OutputChangesTest::testTemporaryDpmsHotplugEnableChange()
+     QCOMPARE(workspace()->dpmsState(), Workspace::DpmsState::Off);
+ }
+ 
++void OutputChangesTest::testDpmsPointerMotionThreshold()
++{
++    Test::setOutputConfig({
++        Test::OutputInfo{
++            .geometry = Rect(0, 0, 1280, 1024),
++            .connectorName = QStringLiteral("TEST"),
++        },
++    });
++    workspace()->requestDpmsState(Workspace::DpmsState::On);
++    QCOMPARE(workspace()->dpmsState(), Workspace::DpmsState::On);
++
++    IdleDetector idleDetector(0ms, IdleDetector::OperatingMode::IgnoresInhibitors);
++    QSignalSpy idleSpy(&idleDetector, &IdleDetector::idle);
++    QSignalSpy resumedSpy(&idleDetector, &IdleDetector::resumed);
++    QVERIFY(idleSpy.wait());
++
++    workspace()->requestDpmsState(Workspace::DpmsState::Off);
++    QSignalSpy dpmsChanged(workspace(), &Workspace::dpmsStateChanged);
++    QVERIFY(dpmsChanged.wait());
++    QCOMPARE(workspace()->dpmsState(), Workspace::DpmsState::Off);
++
++    // bumping the mouse neither wakes the outputs nor counts as user activity
++    quint32 timestamp = 10000;
++    Test::pointerMotionRelative(QPointF(5, 0), timestamp += 10);
++    Test::pointerMotionRelative(QPointF(0, 5), timestamp += 10);
++    Test::pointerMotion(input()->pointer()->pos() + QPointF(3, 3), timestamp += 10);
++    QCOMPARE(workspace()->dpmsState(), Workspace::DpmsState::Off);
++    QVERIFY(resumedSpy.isEmpty());
++
++    // bumps separated by a pause don't add up
++    Test::pointerMotionRelative(QPointF(30, 0), timestamp += 1000);
++    Test::pointerMotionRelative(QPointF(30, 0), timestamp += 1000);
++    QCOMPARE(workspace()->dpmsState(), Workspace::DpmsState::Off);
++    QVERIFY(resumedSpy.isEmpty());
++
++    // moving the mouse on purpose wakes the outputs and ends the idle state
++    timestamp += 1000;
++    for (int i = 0; i < 5; ++i) {
++        QCOMPARE(workspace()->dpmsState(), Workspace::DpmsState::Off);
++        Test::pointerMotionRelative(QPointF(10, 0), timestamp += 10);
++    }
++    QCOMPARE(workspace()->dpmsState(), Workspace::DpmsState::On);
++    QCOMPARE(resumedSpy.count(), 1);
++}
++
+ } // namespace KWin
+ 
+ WAYLANDTEST_MAIN(KWin::OutputChangesTest)
+diff --git a/src/dpmsinputeventfilter.cpp b/src/dpmsinputeventfilter.cpp
+index e6c3c5849a3fa59bb919ebf7ab37e669a5743f72..d02f7b10c7145da5000abbe9b8c0bfebaaee0114 100644
+--- a/src/dpmsinputeventfilter.cpp
++++ b/src/dpmsinputeventfilter.cpp
+@@ -10,6 +10,7 @@
+ #include "core/backendoutput.h"
+ #include "input_event.h"
+ #include "main.h"
++#include "pointer_input.h"
+ #include "touch_input.h"
+ #include "utils/keys.h"
+ #include "utils/proximitysensor.h"
+@@ -19,11 +20,14 @@
+ #include <QGuiApplication>
+ #include <QKeyEvent>
+ 
++#include <cmath>
++
+ namespace KWin
+ {
+ 
+ DpmsInputEventFilter::DpmsInputEventFilter()
+     : InputEventFilter(InputFilterOrder::Dpms)
++    , m_lastPointerPosition(input()->pointer()->pos())
+ {
+     // Touch up events are swallowed while this filter is installed, so a touch sequence
+     // that started before the screens turned off would never end and block pointer focus
+@@ -55,9 +59,22 @@ void DpmsInputEventFilter::updateProximitySensor()
+ 
+ bool DpmsInputEventFilter::pointerMotion(PointerMotionEvent *event)
+ {
+-    if (!event->warp) {
++    if (event->warp) {
+         // The intention is to wake the screen on user interactions
+         // warp events aren't user interactions, so ignore them.
++        return true;
++    }
++
++    // Only wake up when the pointer was moved on purpose, not when the mouse got bumped
++    const QPointF delta = event->delta.isNull() ? event->position - m_lastPointerPosition : event->delta;
++    m_lastPointerPosition = event->position;
++    if (event->timestamp - m_lastPointerMotion > std::chrono::milliseconds(500)) {
++        m_pointerTravel = 0;
++    }
++    m_lastPointerMotion = event->timestamp;
++    m_pointerTravel += std::hypot(delta.x(), delta.y());
++    if (m_pointerTravel >= 50) {
++        input()->simulateUserActivity();
+         notify();
+     }
+     return true;
+diff --git a/src/dpmsinputeventfilter.h b/src/dpmsinputeventfilter.h
+index bbbed799b1b4620ab74b31a6dd9f434f3c495883..62e90c2f18096ac60d1e08e9ace3488a3df3c9e5 100644
+--- a/src/dpmsinputeventfilter.h
++++ b/src/dpmsinputeventfilter.h
+@@ -53,6 +53,9 @@ private:
+     QElapsedTimer m_doubleTapTimer;
+     QList<qint32> m_touchPoints;
+     std::unique_ptr<ProximitySensor> m_sensor;
++    QPointF m_lastPointerPosition;
++    std::chrono::microseconds m_lastPointerMotion = std::chrono::microseconds::zero();
++    qreal m_pointerTravel = 0;
+ 
+     bool m_secondTap = false;
+     bool m_enableDoubleTap = false;
+diff --git a/src/input.cpp b/src/input.cpp
+index e0f7d9c7f112c91bea39a78c0c470686420bbf3f..739cbedba4e5c5169a1c66c35269efe8d60a2376 100644
+--- a/src/input.cpp
++++ b/src/input.cpp
+@@ -3033,7 +3033,8 @@ class UserActivitySpy : public InputEventSpy
+ public:
+     void pointerMotion(PointerMotionEvent *event) override
+     {
+-        if (!event->warp) {
++        // While the outputs are off, DpmsInputEventFilter decides whether the motion is user activity
++        if (!event->warp && workspace()->dpmsState() == Workspace::DpmsState::On) {
+             notifyActivity();
+         }
+     }
+

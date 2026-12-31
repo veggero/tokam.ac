@@ -1,0 +1,146 @@
+From 635d8c62fa4f2a1aad6e4b0d849a3c64da12deea Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Sat, 26 Dec 2026 14:51:30 +0000
+Subject: [PATCH] shell: handle graphics context failures in every window
+
+Only desktop and panel views handled sceneGraphError, so Qt aborted when
+another window failed to create its graphics context, e.g. after resume.
+Handle it for all Qt Quick windows and restart with GL if it had worked.
+
+BUG: 529987
+---
+diff --git a/shell/main.cpp b/shell/main.cpp
+index df84ec76843015ee9e94b6b1cc27ea4b3ccf67de..ba1947750c436658ec1fdb5d766b917228a9ce0b 100644
+--- a/shell/main.cpp
++++ b/shell/main.cpp
+@@ -203,7 +203,7 @@ int main(int argc, char *argv[])
+         // Tells libnotificationmanager that we're the only true application that may own notification and job progress services
+         qApp->setProperty("_plasma_dbus_master", true);
+ 
+-        QObject::connect(&corona, &ShellCorona::glInitializationFailed, &app, [&app]() {
++        QObject::connect(&corona, &ShellCorona::glInitializationFailed, &app, [&app](bool contextWorkedBefore) {
+             // scene graphs errors come from a thread
+             // even though we process them in the main thread, app.exit could still process these events
+             static bool s_multipleInvokations = false;
+@@ -214,7 +214,10 @@ int main(int argc, char *argv[])
+ 
+             qCritical("Open GL context could not be created");
+             auto configGroup = KSharedConfig::openConfig()->group(QStringLiteral("QtQuickRendererSettings"));
+-            if (configGroup.readEntry("SceneGraphBackend") != QLatin1String("software")) {
++            if (contextWorkedBefore) {
++                // e.g. the driver lost the context on resume from suspend: try again with it
++                QProcess::startDetached(QStringLiteral("plasmashell"), app.arguments());
++            } else if (configGroup.readEntry("SceneGraphBackend") != QLatin1String("software")) {
+                 configGroup.writeEntry("SceneGraphBackend", "software", KConfigBase::Global | KConfigBase::Persistent);
+                 configGroup.sync();
+                 QProcess::startDetached(QStringLiteral("plasmashell"), app.arguments());
+diff --git a/shell/shellcorona.cpp b/shell/shellcorona.cpp
+index 0cf5ab25ade900b11850122f1ac110312ab1271a..2301425441cf72e09308cf0a2313e41dac1fc072 100644
+--- a/shell/shellcorona.cpp
++++ b/shell/shellcorona.cpp
+@@ -26,6 +26,7 @@
+ #include <QJsonDocument>
+ #include <QJsonObject>
+ #include <QMenu>
++#include <QPlatformSurfaceEvent>
+ #include <QProcess>
+ #include <QQmlContext>
+ #include <QQuickItemGrabResult>
+@@ -140,6 +141,7 @@ ShellCorona::ShellCorona(QObject *parent)
+ {
+     connect(this, &Plasma::Corona::containmentUiReadyChanged, this, &ShellCorona::checkAllDesktopsUiReady);
+     setupWaylandIntegration();
++    qApp->installEventFilter(this);
+ 
+     QDBusConnection::sessionBus().interface()->registerService(QStringLiteral("org.kde.PlasmaLoading"),
+                                                                QDBusConnectionInterface::ServiceQueueOptions::ReplaceExistingService);
+@@ -1990,9 +1992,6 @@ bool ShellCorona::addDesktopViews(QScreen *screen, uint screenId)
+         auto *view = new DesktopView(this, screen);
+         view->setVirtualDesktop(virtualDesktop);
+ 
+-        if (view->rendererInterface()->graphicsApi() != QSGRendererInterface::Software) {
+-            connect(view, &QQuickWindow::sceneGraphError, this, &ShellCorona::glInitializationFailed);
+-        }
+         connect(view, &DesktopView::geometryChanged, this, [this, view]() {
+             const auto idOpt = m_screenPool->idForScreen(view->screen());
+             if (!idOpt.has_value()) {
+@@ -2163,9 +2162,6 @@ void ShellCorona::createWaitingPanels()
+ PanelView *ShellCorona::createPanelView(Plasma::Containment *containment, QScreen *screen, bool additional)
+ {
+     auto *panel = new PanelView(this, screen);
+-    if (panel->rendererInterface()->graphicsApi() != QSGRendererInterface::Software) {
+-        connect(panel, &QQuickWindow::sceneGraphError, this, &ShellCorona::glInitializationFailed);
+-    }
+     auto rectNotify = [this, panel]() {
+         Q_ASSERT(qobject_cast<PanelView *>(panel)); // https://bugreports.qt.io/browse/QTBUG-118841
+         if (!m_screenReorderInProgress && panel->containment()) {
+@@ -3459,6 +3455,28 @@ bool DismissPopupEventFilter::eventFilter(QObject *watched, QEvent *event)
+     return false;
+ }
+ 
++bool ShellCorona::eventFilter(QObject *watched, QEvent *event)
++{
++    // Qt aborts if a window fails to create its graphics context and nobody handles sceneGraphError
++    if (event->type() == QEvent::PlatformSurface && static_cast<QPlatformSurfaceEvent *>(event)->surfaceEventType() == QPlatformSurfaceEvent::SurfaceCreated) {
++        if (auto window = qobject_cast<QQuickWindow *>(watched)) {
++            connect(window, &QQuickWindow::sceneGraphInitialized, this, &ShellCorona::handleSceneGraphInitialized, Qt::UniqueConnection);
++            connect(window, &QQuickWindow::sceneGraphError, this, &ShellCorona::handleSceneGraphError, Qt::UniqueConnection);
++        }
++    }
++    return Plasma::Corona::eventFilter(watched, event);
++}
++
++void ShellCorona::handleSceneGraphInitialized()
++{
++    m_sceneGraphInitialized = true;
++}
++
++void ShellCorona::handleSceneGraphError()
++{
++    Q_EMIT glInitializationFailed(m_sceneGraphInitialized);
++}
++
+ void ShellCorona::setupWaylandIntegration()
+ {
+     using namespace KWayland::Client;
+diff --git a/shell/shellcorona.h b/shell/shellcorona.h
+index 2dac17b0dff2bfaf73e2834c785ec0ee0be775f4..43ec78e58b8ced2f65382901899cc084fc4e3f8e 100644
+--- a/shell/shellcorona.h
++++ b/shell/shellcorona.h
+@@ -215,7 +215,7 @@ public:
+     QList<int> floatingPanelMargins(const QString &name) const;
+ 
+ Q_SIGNALS:
+-    void glInitializationFailed();
++    void glInitializationFailed(bool contextWorkedBefore);
+     // A preview for this containment has been rendered and saved to disk
+     void containmentPreviewReady(Plasma::Containment *containment, const QString &path);
+     void accentColorFromWallpaperEnabledChanged();
+@@ -290,6 +290,9 @@ public Q_SLOTS:
+         return m_panelViews.count();
+     }
+ 
++protected:
++    bool eventFilter(QObject *watched, QEvent *event) override;
++
+ protected Q_SLOTS:
+     /**
+      * Loads the layout and performs the needed checks
+@@ -332,6 +335,8 @@ private Q_SLOTS:
+     void panelContainmentDestroyed(QObject *cont);
+     void handleScreenRemoved(QScreen *screen);
+     void handleScreenOrderChanged(QList<QScreen *> screens);
++    void handleSceneGraphInitialized();
++    void handleSceneGraphError();
+ 
+ private:
+     PanelView *createPanelView(Plasma::Containment *containment, QScreen *screen, bool additional);
+@@ -414,6 +419,7 @@ private:
+     QPointer<KWayland::Client::PlasmaWindow> m_previousPlasmaWindow;
+     bool m_closingDown : 1;
+     bool m_screenReorderInProgress = false;
++    bool m_sceneGraphInitialized = false;
+     QString m_testModeLayout;
+     Plasma::Applet *m_showingAlternatives = nullptr;
+ 
+

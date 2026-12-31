@@ -1,0 +1,170 @@
+From 9d75b36c657e73a57eb0f3a24cbbbf7071eb273d Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Tue, 24 Nov 2026 18:57:41 +0000
+Subject: [PATCH] applet: sort devices by when they were last used
+
+Paired devices were always listed by name, so daily headphones could sit
+below devices unused for months. The daemon now records when each device
+was last connected, and the applet and KCM list recent ones first.
+
+BUG: 489245
+---
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index aeb9910f03284d18275534d2e4b5062692bcfa83..57c8b6ab00a820cdeb08c94461e4f0becdcad7ae 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -26,6 +26,7 @@ find_package(Qt6 ${QT_MIN_VERSION} CONFIG REQUIRED COMPONENTS
+ find_package(KF6 ${KF6_MIN_VERSION} REQUIRED COMPONENTS
+     Archive
+     BluezQt
++    Config
+     CoreAddons
+     DBusAddons
+     GlobalAccel
+diff --git a/src/applet/devicesproxymodel.cpp b/src/applet/devicesproxymodel.cpp
+index e8cb34f238cc4d41647d2545316429d85c87d8f1..cc68aa9332dba1c483f8b71e13d14ff6428ca120 100644
+--- a/src/applet/devicesproxymodel.cpp
++++ b/src/applet/devicesproxymodel.cpp
+@@ -8,7 +8,9 @@
+ #include "deviceicons.h"
+ #include "utils.h"
+ 
++#include <KConfigGroup>
+ #include <KLocalizedString>
++#include <KSharedConfig>
+ 
+ #include <BluezQt/Adapter>
+ #include <BluezQt/Device>
+@@ -17,6 +19,16 @@ DevicesProxyModel::DevicesProxyModel(QObject *parent)
+     : QSortFilterProxyModel(parent)
+ {
+     setDynamicSortFilter(true);
++
++    m_configWatcher = KConfigWatcher::create(KSharedConfig::openConfig(QStringLiteral("bluedevilglobalrc")));
++    connect(m_configWatcher.data(), &KConfigWatcher::configChanged, this, [this](const KConfigGroup &group) {
++        if (group.name() == QLatin1String("LastConnected")) {
++            loadLastConnected();
++            invalidate();
++        }
++    });
++    loadLastConnected();
++
+     sort(0, Qt::DescendingOrder);
+ 
+     connect(DeviceIcons::instance(), &DeviceIcons::iconsChanged, this, [this] {
+@@ -26,6 +38,17 @@ DevicesProxyModel::DevicesProxyModel(QObject *parent)
+     });
+ }
+ 
++void DevicesProxyModel::loadLastConnected()
++{
++    const KConfigGroup group = m_configWatcher->config()->group(QStringLiteral("LastConnected"));
++
++    m_lastConnected.clear();
++    const QStringList addresses = group.keyList();
++    for (const QString &address : addresses) {
++        m_lastConnected.insert(address, group.readEntry(address, QDateTime()));
++    }
++}
++
+ bool DevicesProxyModel::hideBlockedDevices() const
+ {
+     return m_hideBlockedDevices;
+@@ -122,6 +145,17 @@ bool DevicesProxyModel::lessThan(const QModelIndex &left, const QModelIndex &rig
+         return false;
+     }
+ 
++    // Most recently used go above the ones used longer ago or never
++    const QDateTime leftLastConnected = m_lastConnected.value(left.data(BluezQt::DevicesModel::AddressRole).toString());
++    const QDateTime rightLastConnected = m_lastConnected.value(right.data(BluezQt::DevicesModel::AddressRole).toString());
++
++    if (leftLastConnected != rightLastConnected) {
++        if (!leftLastConnected.isValid() || !rightLastConnected.isValid()) {
++            return !leftLastConnected.isValid();
++        }
++        return leftLastConnected < rightLastConnected;
++    }
++
+     const QString &leftName = left.data(BluezQt::DevicesModel::NameRole).toString();
+     const QString &rightName = right.data(BluezQt::DevicesModel::NameRole).toString();
+ 
+diff --git a/src/applet/devicesproxymodel.h b/src/applet/devicesproxymodel.h
+index 7810e748ecc31324b8f622bca376febe6958c96b..79e8e90e22e6866af7d04b6169aab56b21100e52 100644
+--- a/src/applet/devicesproxymodel.h
++++ b/src/applet/devicesproxymodel.h
+@@ -7,6 +7,8 @@
+ #pragma once
+ 
+ #include <BluezQt/DevicesModel>
++#include <KConfigWatcher>
++#include <QDateTime>
+ #include <QSortFilterProxyModel>
+ 
+ #include <qqmlregistration.h>
+@@ -45,7 +47,10 @@ Q_SIGNALS:
+ 
+ private:
+     bool duplicateIndexAddress(const QModelIndex &idx) const;
++    void loadLastConnected();
+ 
+     bool m_hideBlockedDevices = false;
+     bool m_unpairedOnly = false;
++    KConfigWatcher::Ptr m_configWatcher;
++    QHash<QString, QDateTime> m_lastConnected;
+ };
+diff --git a/src/kded/devicemonitor.cpp b/src/kded/devicemonitor.cpp
+index 61c460892143b486c53bf1440c7edf99995acba8..65c1bba66b22bef883eeb3ac1d000164aa220652 100644
+--- a/src/kded/devicemonitor.cpp
++++ b/src/kded/devicemonitor.cpp
+@@ -14,6 +14,7 @@
+ #include <QDBusMessage>
+ #include <QDBusPendingCallWatcher>
+ #include <QDBusPendingReply>
++#include <QDateTime>
+ #include <QTimer>
+ 
+ #include <KConfigGroup>
+@@ -169,6 +170,10 @@ void DeviceMonitor::deviceAdded(BluezQt::DevicePtr device)
+     updateDevicePlace(device);
+     org::kde::KDirNotify::emitFilesAdded(QUrl(QStringLiteral("bluetooth:/")));
+ 
++    if (device->isConnected()) {
++        saveLastConnected(device);
++    }
++
+     connect(device.data(), &BluezQt::Device::connectedChanged, this, &DeviceMonitor::deviceConnectedChanged);
+     connect(device.data(), &BluezQt::Device::disconnected, this, &DeviceMonitor::deviceDisconnected);
+ }
+@@ -180,6 +185,19 @@ void DeviceMonitor::deviceConnectedChanged(bool connected)
+ 
+     BluezQt::DevicePtr device = static_cast<BluezQt::Device *>(sender())->toSharedPtr();
+     updateDevicePlace(device);
++    saveLastConnected(device);
++}
++
++void DeviceMonitor::saveLastConnected(BluezQt::DevicePtr device)
++{
++    if (!device->isPaired()) {
++        return;
++    }
++
++    // Written on connect and on disconnect, so it is the last time the device was in use
++    KConfigGroup group = GlobalSettings::self()->config()->group(QStringLiteral("LastConnected"));
++    group.writeEntry(device->address(), QDateTime::currentDateTimeUtc(), KConfig::Notify);
++    group.sync();
+ }
+ 
+ void DeviceMonitor::deviceDisconnected(const QString &reason)
+diff --git a/src/kded/devicemonitor.h b/src/kded/devicemonitor.h
+index d41553093f1a7fd259ade610b8e351215f7f17d1..396a48e87f37700f64394bd5f1d7eff4ac9462c1 100644
+--- a/src/kded/devicemonitor.h
++++ b/src/kded/devicemonitor.h
+@@ -47,6 +47,7 @@ private:
+ 
+     void clearPlaces();
+     void updateDevicePlace(BluezQt::DevicePtr device);
++    void saveLastConnected(BluezQt::DevicePtr device);
+ 
+     KFilePlacesModel *places();
+ 
+

@@ -1,0 +1,366 @@
+From 6b10774b556bf8da605f3d0c64603c5355b2f27a Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Tue, 22 Dec 2026 11:16:27 +0000
+Subject: [PATCH] Give styles, plugins and the registry to the application's thread
+
+QML registers types in a thread of its own. If Union is first used there,
+like by Kirigami's plugin in Plasma, the style, the registry and the
+platform plugin belonged to that thread. They then could not filter the
+events of the application, so the colors stayed as they were after the
+color scheme changed.
+
+Whatever thread makes them now hands them to the application's thread.
+---
+diff --git a/autotests/CMakeLists.txt b/autotests/CMakeLists.txt
+index fbf7e0f1396595879e8d7a56e4fe3c59f9c1eace..80a520d2700773dc6e6dad3a524e56c97b69671a 100644
+--- a/autotests/CMakeLists.txt
++++ b/autotests/CMakeLists.txt
+@@ -7,6 +7,7 @@ ecm_add_tests(
+     TestStyleRule.cpp
+     TestSelector.cpp
+     TestStyle.cpp
++    TestStyleThread.cpp
+     TestElementQuery.cpp
+     TestStyleRegistry.cpp
+     TestColor.cpp
+diff --git a/autotests/TestStyleThread.cpp b/autotests/TestStyleThread.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..c5f3b0b38f043ebefd4bd256a1a89fe86bb75817
+--- /dev/null
++++ b/autotests/TestStyleThread.cpp
+@@ -0,0 +1,100 @@
++// SPDX-License-Identifier: LGPL-2.1-only OR LGPL-3.0-only OR LicenseRef-KDE-Accepted-LGPL
++// SPDX-FileCopyrightText: 2026 Niccolò Venerandi <niccolo@venerandi.com>
++
++#include <QThread>
++#include <QtTest>
++
++#include <Color.h>
++#include <Style.h>
++#include <StyleRegistry.h>
++
++#include "TestInputPlugin.h"
++
++using namespace Union;
++using namespace Qt::StringLiterals;
++
++class TestColorProvider : public ColorProvider
++{
++    Q_OBJECT
++public:
++    std::optional<Rgba> color(const QStringList &arguments) const override
++    {
++        Q_UNUSED(arguments)
++        return current;
++    }
++
++    void refresh() override
++    {
++        current.r = 255;
++    }
++
++    Rgba current{.a = 255};
++};
++
++class ColorListener : public QObject
++{
++    Q_OBJECT
++public:
++    explicit ColorListener(const Color &color)
++        : color(color)
++    {
++    }
++
++    bool eventFilter(QObject *watched, QEvent *event) override
++    {
++        if (event->type() == StyleChangedEvent::s_type) {
++            colors.append(color.toQColor());
++        }
++        return QObject::eventFilter(watched, event);
++    }
++
++    Color color;
++    QList<QColor> colors;
++};
++
++// The first style of a process can be made by another thread, like QML's type
++// loader when Plasma asks for Union's Kirigami plugin while it registers types.
++// This is a test of its own so that nothing made a style before.
++class TestStyleThread : public QObject
++{
++    Q_OBJECT
++private Q_SLOTS:
++    void initTestCase()
++    {
++        qputenv("UNION_STYLE_NAME", "plain");
++        qputenv("UNION_DISABLE_INPUT_PLUGINS", "1");
++    }
++
++    void testPaletteChange()
++    {
++        Style::Ptr style;
++        std::shared_ptr<StyleRegistry> registry;
++        std::unique_ptr<QThread> thread{QThread::create([&] {
++            registry = StyleRegistry::instance();
++            style = Style::create({}, std::make_unique<TestStyleLoader>());
++        })};
++        thread->start();
++        QVERIFY(thread->wait());
++
++        QCOMPARE(registry->thread(), qApp->thread());
++        QCOMPARE(style->thread(), qApp->thread());
++
++        TestColorProvider provider;
++        ColorProvider::registerProvider(u"threadtest"_s, &provider);
++        const auto color = Color::custom(u"threadtest"_s, {});
++        QCOMPARE(color.toQColor(), QColor(Qt::black));
++
++        ColorListener listener{color};
++        style->installEventFilter(&listener);
++
++        // What the other thread could not do itself waits for the application's event loop.
++        QCoreApplication::processEvents();
++        QEvent event{QEvent::ApplicationPaletteChange};
++        QCoreApplication::sendEvent(qApp, &event);
++        QCOMPARE(listener.colors, (QList<QColor>{Qt::red}));
++    }
++};
++
++QTEST_MAIN(TestStyleThread)
++
++#include "TestStyleThread.moc"
+diff --git a/src/ApplicationThread.h b/src/ApplicationThread.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..223c99de3c6f0075fc7ca5b7ba81ccd4ed1ffbaf
+--- /dev/null
++++ b/src/ApplicationThread.h
+@@ -0,0 +1,27 @@
++// SPDX-License-Identifier: LGPL-2.1-only OR LGPL-3.0-only OR LicenseRef-KDE-Accepted-LGPL
++// SPDX-FileCopyrightText: 2026 Niccolò Venerandi <niccolo@venerandi.com>
++
++#pragma once
++
++#include <QCoreApplication>
++#include <QObject>
++#include <QThread>
++
++namespace Union
++{
++// Styles, plugins and the registry are made by whatever thread first needs them,
++// which can be QML's type loader while a plugin registers its types. They take
++// part in the events of the application (palette, style and configuration
++// changes) and elements filter their events, so they belong to its thread.
++inline bool isApplicationThread()
++{
++    return !QCoreApplication::instance() || QThread::currentThread() == QCoreApplication::instance()->thread();
++}
++
++inline void moveToApplicationThread(QObject *object)
++{
++    if (!isApplicationThread()) {
++        object->moveToThread(QCoreApplication::instance()->thread());
++    }
++}
++}
+diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
+index 15ba2fad802d21ed0e22ea5a4de55b3df2ab86bb..806fd6efa22b7a91982b18733ed403c325efe575 100644
+--- a/src/CMakeLists.txt
++++ b/src/CMakeLists.txt
+@@ -43,6 +43,7 @@ target_sources(Union PUBLIC
+     Color.h
+     ColorSchemeScope.h
+     Length.h
++    ApplicationThread.h
+     PluginRegistry.h
+     PlatformPlugin.h
+     StylePackage.h
+diff --git a/src/PluginRegistry.h b/src/PluginRegistry.h
+index fa7b64ae8f80d0e40d5cc6f88073f54bdd31c92a..d93eac70ba16894e30a7923147562ed1c76b8916 100644
+--- a/src/PluginRegistry.h
++++ b/src/PluginRegistry.h
+@@ -10,6 +10,7 @@
+ #include <QJsonObject>
+ #include <QPluginLoader>
+ 
++#include "ApplicationThread.h"
+ #include "union_export.h"
+ #include "union_logging.h"
+ 
+@@ -167,6 +168,7 @@ private:
+         }
+ 
+         auto plugin = static_cast<T *>(loader.instance());
++        moveToApplicationThread(plugin);
+         plugin->m_path = path;
+         plugin->m_name = name;
+         plugin->m_type = metaData.value(u"union-plugintype").toString();
+diff --git a/src/Style.cpp b/src/Style.cpp
+index 39edde49d84913ddfd72060762509c1ace8d9fe4..270d69d19a67489b77e4f868caa54dc23c2a7f12 100644
+--- a/src/Style.cpp
++++ b/src/Style.cpp
+@@ -7,12 +7,14 @@
+ #include <QCoreApplication>
+ #include <QGlobalStatic>
+ #include <QMetaObject>
++#include <QMutex>
+ #include <QPluginLoader>
+ #include <QPointer>
+ #include <QThread>
+ #include <QTimer>
+ #include <QUrl>
+ 
++#include "ApplicationThread.h"
+ #include "Color.h"
+ #include "InputPlugin.h"
+ #include "StyleLoader.h"
+@@ -44,6 +46,7 @@ public:
+ 
+     void add(Style *style)
+     {
++        QMutexLocker locker(&m_mutex);
+         m_styles.append(style);
+     }
+ 
+@@ -52,9 +55,13 @@ public:
+         if (watched == qApp && event->type() == QEvent::ApplicationPaletteChange) {
+             ColorProvider::refreshProviders();
+ 
+-            m_styles.removeAll(nullptr);
+-            // An element may load another style.
+-            const auto styles = m_styles;
++            QList<QPointer<Style>> styles;
++            {
++                QMutexLocker locker(&m_mutex);
++                m_styles.removeAll(nullptr);
++                // An element may load another style.
++                styles = m_styles;
++            }
+             for (const auto &style : styles) {
+                 if (style) {
+                     StyleChangedEvent styleEvent;
+@@ -68,10 +75,18 @@ public:
+ private:
+     PaletteObserver()
+     {
+-        setParent(qApp);
+-        qApp->installEventFilter(this);
++        // The application's events can only be filtered from its thread.
++        moveToApplicationThread(this);
++        QMetaObject::invokeMethod(
++            this,
++            [this] {
++                setParent(qApp);
++                qApp->installEventFilter(this);
++            },
++            isApplicationThread() ? Qt::DirectConnection : Qt::QueuedConnection);
+     }
+ 
++    QMutex m_mutex;
+     QList<QPointer<Style>> m_styles;
+ };
+ 
+@@ -120,6 +135,7 @@ Style::Style(std::unique_ptr<StylePrivate> &&d)
+     : QObject(nullptr)
+     , d(std::move(d))
+ {
++    moveToApplicationThread(this);
+     PaletteObserver::instance()->add(this);
+ }
+ 
+diff --git a/src/StyleRegistry.cpp b/src/StyleRegistry.cpp
+index 1567e38456e12556071116803e01c40b65774fd5..60fe4ea58a556fb0edc5e1cb3d4efe6d303e8184 100644
+--- a/src/StyleRegistry.cpp
++++ b/src/StyleRegistry.cpp
+@@ -8,8 +8,8 @@
+ #include <QGuiApplication>
+ #include <QJsonArray>
+ #include <QPluginLoader>
+-#include <QThread>
+ 
++#include "ApplicationThread.h"
+ #include "PackageHandler.h"
+ #include "PluginRegistry.h"
+ #include "Style.h"
+@@ -243,10 +243,8 @@ std::shared_ptr<StyleRegistry> StyleRegistry::instance()
+ {
+     static std::shared_ptr<StyleRegistry> inst;
+     if (!inst) {
+-        Q_ASSERT_X(QThread::currentThread() == QCoreApplication::instance()->thread(),
+-                   "Union::StyleRegistry",
+-                   "StyleRegistry cannot be instantiated on a different thread than the main thread");
+         inst = std::make_shared<StyleRegistry>(std::make_unique<StyleRegistryPrivate>());
++        moveToApplicationThread(inst.get());
+     }
+     return inst;
+ }
+diff --git a/src/platform/plasma/PlasmaPlatformPlugin.cpp b/src/platform/plasma/PlasmaPlatformPlugin.cpp
+index 45e4febb205d0f3f6115f77350aacd3ba7d2eccd..9cede1cac6a7a2e2b86d73e54b7ff33b946ad499 100644
+--- a/src/platform/plasma/PlasmaPlatformPlugin.cpp
++++ b/src/platform/plasma/PlasmaPlatformPlugin.cpp
+@@ -14,13 +14,14 @@
+ #include <KRuntimePlatform>
+ #include <QWidget>
+ 
++#include <ApplicationThread.h>
++
+ using namespace Qt::StringLiterals;
+ 
+ static const QString DefaultStyleId = u"breeze"_s;
+ 
+ PlasmaPlatformPlugin::PlasmaPlatformPlugin(QObject *parent)
+     : Union::PlatformPlugin(parent)
+-    , m_kdeGlobalsWatcher(KConfigWatcher::create(KSharedConfig::openConfig()))
+     , m_shadows(QMap<QWindow *, KWindowShadow *>())
+     , m_shadowTiles(Union::ShadowTileMap())
+     , m_tiles(QVector<KWindowShadowTile::Ptr>())
+@@ -30,6 +31,22 @@ PlasmaPlatformPlugin::PlasmaPlatformPlugin(QObject *parent)
+     m_animationSpeedMultiplier = std::max<double>(0.0, generalCfg.readEntry(u"AnimationDurationFactor"_s, 1.0));
+     m_defaultStyle = generalCfg.readEntry(u"unionStyle"_s, DefaultStyleId);
+ 
++    // KSharedConfig is per thread, so the watcher is made in the application's,
++    // where this plugin is moved to when another thread loads it.
++    QMetaObject::invokeMethod(this, &PlasmaPlatformPlugin::watchConfig, Union::isApplicationThread() ? Qt::DirectConnection : Qt::QueuedConnection);
++
++    // Listen to smooth scroll changed events
++    QDBusConnection::sessionBus().connect(QString(),
++                                          QStringLiteral("/SmoothScroll"),
++                                          QStringLiteral("org.kde.SmoothScroll"),
++                                          QStringLiteral("notifyChange"),
++                                          this,
++                                          SLOT(setSmoothScroll(bool)));
++}
++
++void PlasmaPlatformPlugin::watchConfig()
++{
++    m_kdeGlobalsWatcher = KConfigWatcher::create(KSharedConfig::openConfig());
+     connect(m_kdeGlobalsWatcher.data(), &KConfigWatcher::configChanged, this, [this](const KConfigGroup &group, const QByteArrayList &names) {
+         if (group.name() == "KDE"_L1) {
+             if (names.contains("AnimationDurationFactor"_ba)) {
+@@ -45,14 +62,6 @@ PlasmaPlatformPlugin::PlasmaPlatformPlugin(QObject *parent)
+             }
+         }
+     });
+-
+-    // Listen to smooth scroll changed events
+-    QDBusConnection::sessionBus().connect(QString(),
+-                                          QStringLiteral("/SmoothScroll"),
+-                                          QStringLiteral("org.kde.SmoothScroll"),
+-                                          QStringLiteral("notifyChange"),
+-                                          this,
+-                                          SLOT(setSmoothScroll(bool)));
+ }
+ 
+ QString PlasmaPlatformPlugin::defaultStyleName()
+diff --git a/src/platform/plasma/PlasmaPlatformPlugin.h b/src/platform/plasma/PlasmaPlatformPlugin.h
+index 5cb6010a1b9b42ea94bfdec8c96dd048aa979153..3bc5f537f23984df822ccbc14c358d5de616e559 100644
+--- a/src/platform/plasma/PlasmaPlatformPlugin.h
++++ b/src/platform/plasma/PlasmaPlatformPlugin.h
+@@ -34,6 +34,7 @@ private:
+     Q_SLOT void setSmoothScroll(bool enabled);
+     void setAnimationSpeedMultiplier(qreal multiplier);
+     void setDefaultStyle(const QString &style);
++    void watchConfig();
+ 
+     bool m_smoothScroll = true;
+     qreal m_animationSpeedMultiplier = 1.0;
+

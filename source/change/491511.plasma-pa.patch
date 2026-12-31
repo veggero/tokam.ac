@@ -1,0 +1,195 @@
+From f0a86521d623fc5d45974286601937fe7d0fb7a5 Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Mon, 30 Nov 2026 19:42:36 +0000
+Subject: [PATCH] kcm: add option to stop switching Bluetooth headsets to headset mode
+
+WirePlumber moves Bluetooth headsets to the low-quality headset profile
+whenever an application opens the microphone, and turning that off meant
+running wpctl by hand. The Configure menu now offers it on PipeWire.
+
+BUG: 491511
+---
+diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
+index 9e37bbacc348bddf1d93d79f625e66bfa583dd18..a2ec56e6c130b6a7821b2c6d8a521f431a285984 100644
+--- a/src/CMakeLists.txt
++++ b/src/CMakeLists.txt
+@@ -20,6 +20,7 @@ target_sources(plasma-volume PRIVATE
+     devicerenamesaver.cpp devicerenamesaver.h
+     percentvalidator.cpp percentvalidator.h
+     microphonetest.cpp microphonetest.h
++    bluetoothautoswitch.cpp bluetoothautoswitch.h
+     globalconfigskeleton.cpp globalconfigskeleton.h
+     qml/applicationstreammodel.cpp qml/applicationstreammodel.h
+     qml/listitemmenu.cpp qml/listitemmenu.h
+diff --git a/src/bluetoothautoswitch.cpp b/src/bluetoothautoswitch.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..69c21a22c4a203fa88ecfeb0bf56027767051221
+--- /dev/null
++++ b/src/bluetoothautoswitch.cpp
+@@ -0,0 +1,73 @@
++// SPDX-License-Identifier: LGPL-2.1-only OR LGPL-3.0-only OR LicenseRef-KDE-Accepted-LGPL
++// SPDX-FileCopyrightText: 2026 Niccolò Venerandi <niccolo@venerandi.com>
++
++#include "bluetoothautoswitch.h"
++
++#include <QProcess>
++
++#include "debug.h"
++
++using namespace Qt::StringLiterals;
++
++namespace
++{
++constexpr auto SETTING = "bluetooth.autoswitch-to-headset-profile"_L1;
++} // namespace
++
++BluetoothAutoSwitch::BluetoothAutoSwitch(QObject *parent)
++    : QObject(parent)
++{
++    load();
++}
++
++bool BluetoothAutoSwitch::isAvailable() const
++{
++    return m_available;
++}
++
++bool BluetoothAutoSwitch::isEnabled() const
++{
++    return m_enabled;
++}
++
++void BluetoothAutoSwitch::load()
++{
++    // Settings are only supported by WirePlumber 0.5 and later; older versions make wpctl fail here.
++    auto wpctl = new QProcess(this);
++    connect(wpctl, &QProcess::finished, this, [this, wpctl](int exitCode, QProcess::ExitStatus exitStatus) {
++        wpctl->deleteLater();
++        const QString output = QString::fromUtf8(wpctl->readAllStandardOutput()).trimmed();
++        if (exitStatus != QProcess::NormalExit || exitCode != 0 || !output.startsWith("Value:"_L1)) {
++            return;
++        }
++
++        // The output is "Value: <value>", followed by " (Saved: <value>)" when the value has been saved.
++        const bool enabled = output.section(u' ', 1, 1) != "false"_L1;
++        if (m_enabled != enabled) {
++            m_enabled = enabled;
++            Q_EMIT enabledChanged();
++        }
++        m_available = true;
++        Q_EMIT availableChanged();
++    });
++    wpctl->start(u"wpctl"_s, {u"settings"_s, SETTING});
++}
++
++void BluetoothAutoSwitch::setEnabled(bool enabled)
++{
++    if (m_enabled == enabled) {
++        return;
++    }
++    m_enabled = enabled;
++    Q_EMIT enabledChanged();
++
++    auto wpctl = new QProcess(this);
++    connect(wpctl, &QProcess::finished, this, [this, wpctl](int exitCode, QProcess::ExitStatus exitStatus) {
++        wpctl->deleteLater();
++        if (exitStatus != QProcess::NormalExit || exitCode != 0) {
++            qCWarning(PLASMAPA) << "Failed to change" << SETTING << wpctl->readAllStandardError();
++            load();
++        }
++    });
++    wpctl->start(u"wpctl"_s, {u"settings"_s, u"--save"_s, SETTING, enabled ? u"true"_s : u"false"_s});
++}
+diff --git a/src/bluetoothautoswitch.h b/src/bluetoothautoswitch.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..f8a57a56f60427caf3740d889ef7020828b85c10
+--- /dev/null
++++ b/src/bluetoothautoswitch.h
+@@ -0,0 +1,31 @@
++// SPDX-License-Identifier: LGPL-2.1-only OR LGPL-3.0-only OR LicenseRef-KDE-Accepted-LGPL
++// SPDX-FileCopyrightText: 2026 Niccolò Venerandi <niccolo@venerandi.com>
++
++#pragma once
++
++#include <QObject>
++#include <qqmlregistration.h>
++
++class BluetoothAutoSwitch : public QObject
++{
++    Q_OBJECT
++    QML_ELEMENT
++    Q_PROPERTY(bool available READ isAvailable NOTIFY availableChanged)
++    Q_PROPERTY(bool enabled READ isEnabled WRITE setEnabled NOTIFY enabledChanged)
++public:
++    explicit BluetoothAutoSwitch(QObject *parent = nullptr);
++
++    [[nodiscard]] bool isAvailable() const;
++    [[nodiscard]] bool isEnabled() const;
++    void setEnabled(bool enabled);
++
++Q_SIGNALS:
++    void availableChanged();
++    void enabledChanged();
++
++private:
++    void load();
++
++    bool m_available = false;
++    bool m_enabled = true;
++};
+diff --git a/src/kcm/ui/main.qml b/src/kcm/ui/main.qml
+index 7fcdee1677b5e32dec873fc2cf53e5c79a5baa20..04c049011129e719bab098a257830ec9232a2d20 100644
+--- a/src/kcm/ui/main.qml
++++ b/src/kcm/ui/main.qml
+@@ -68,6 +68,10 @@ KCM.ScrollViewKCM {
+         id: combinedOutputs
+     }
+ 
++    BluetoothAutoSwitch {
++        id: bluetoothAutoSwitch
++    }
++
+     actions: [
+         Kirigami.Action {
+             id: inactiveDevicesSwitch
+@@ -100,25 +104,36 @@ KCM.ScrollViewKCM {
+         },
+         Kirigami.Action {
+             id: configureButton
+-            visible: moduleManager.settingsSupported
+-            enabled: moduleManager.configModuleLoaded
++            visible: moduleManager.settingsSupported || bluetoothAutoSwitch.available
++            enabled: moduleManager.configModuleLoaded || bluetoothAutoSwitch.available
+             text: i18nd("kcm_pulseaudio", "Configure…")
+             icon.name: "configure"
+ 
+-            tooltip: i18nd("kcm_pulseaudio", "Requires %1 PulseAudio module", moduleManager.configModuleName)
++            tooltip: moduleManager.settingsSupported ? i18nd("kcm_pulseaudio", "Requires %1 PulseAudio module", moduleManager.configModuleName) : ""
+ 
+             Kirigami.Action {
++                visible: moduleManager.settingsSupported
++                enabled: moduleManager.configModuleLoaded
+                 text: i18nd("kcm_pulseaudio", "Add virtual output device for simultaneous output on all local sound cards")
+                 checkable: true
+                 checked: moduleManager.combineSinks
+                 onToggled: moduleManager.combineSinks = checked
+             }
+             Kirigami.Action {
++                visible: moduleManager.settingsSupported
++                enabled: moduleManager.configModuleLoaded
+                 text: i18nd("kcm_pulseaudio", "Automatically switch all running streams when a new output becomes available")
+                 checkable: true
+                 checked: moduleManager.switchOnConnect
+                 onToggled: moduleManager.switchOnConnect = checked
+             }
++            Kirigami.Action {
++                visible: bluetoothAutoSwitch.available
++                text: i18nd("kcm_pulseaudio", "Offer the microphone of Bluetooth headsets, switching them to lower-quality audio while it is in use")
++                checkable: true
++                checked: bluetoothAutoSwitch.enabled
++                onToggled: bluetoothAutoSwitch.enabled = checked
++            }
+         }
+     ]
+ 
+

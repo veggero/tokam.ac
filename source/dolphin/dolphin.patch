@@ -1,0 +1,2479 @@
+diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
+index 2c4141a218b95799ed982599b55fad5fd745bfd2..e88b92cc4a1d29de90078f278338dc39099ebbd1 100644
+--- a/src/CMakeLists.txt
++++ b/src/CMakeLists.txt
+@@ -102,6 +102,7 @@ target_sources(dolphinprivate PRIVATE
+     kitemviews/private/kitemlistsmoothscroller.cpp
+     kitemviews/private/kitemlistviewanimation.cpp
+     kitemviews/private/kitemlistviewlayouter.cpp
++    kitemviews/private/kitemviewsstyle.cpp
+     kitemviews/private/kitemviewsutils.cpp
+     kitemviews/private/kpixmapmodifier.cpp
+     settings/applyviewpropsjob.cpp
+@@ -118,6 +119,7 @@ target_sources(dolphinprivate PRIVATE
+     views/dolphinview.cpp
+     views/dolphinviewactionhandler.cpp
+     views/draganddrophelper.cpp
++    views/foldertransition.cpp
+     views/versioncontrol/updateitemstatesthread.cpp
+     views/versioncontrol/versioncontrolobserver.cpp
+     views/viewmodecontroller.cpp
+@@ -174,6 +176,7 @@ target_sources(dolphinprivate PRIVATE
+     views/dolphinview.h
+     views/dolphinviewactionhandler.h
+     views/draganddrophelper.h
++    views/foldertransition.h
+     views/versioncontrol/updateitemstatesthread.h
+     views/versioncontrol/versioncontrolobserver.h
+     views/viewmodecontroller.h
+diff --git a/src/animatedheightwidget.cpp b/src/animatedheightwidget.cpp
+index d9783f6cdf5d78546231f9a49608a57b1461d9a5..a799de1468ebb666f250dda05527d477bddc8d29 100644
+--- a/src/animatedheightwidget.cpp
++++ b/src/animatedheightwidget.cpp
+@@ -59,8 +59,7 @@ void AnimatedHeightWidget::setVisible(bool visible, Animated animated)
+         m_heightAnimation->stop(); // deletes because of QAbstractAnimation::DeleteWhenStopped.
+     }
+ 
+-    if (animated == WithAnimation
+-        && (style()->styleHint(QStyle::SH_Widget_Animation_Duration, nullptr, this) < 1 || GlobalConfig::animationDurationFactor() <= 0.0)) {
++    if (animated == WithAnimation && style()->styleHint(QStyle::SH_Widget_Animation_Duration, nullptr, this) < 1) {
+         animated = WithoutAnimation;
+     }
+ 
+@@ -71,7 +70,7 @@ void AnimatedHeightWidget::setVisible(bool visible, Animated animated)
+     }
+ 
+     m_heightAnimation = new QPropertyAnimation(this, "maximumHeight", this);
+-    m_heightAnimation->setDuration(2 * style()->styleHint(QStyle::SH_Widget_Animation_Duration, nullptr, this) * GlobalConfig::animationDurationFactor());
++    m_heightAnimation->setDuration(2 * style()->styleHint(QStyle::SH_Widget_Animation_Duration, nullptr, this));
+ 
+     m_heightAnimation->setStartValue(height());
+     m_heightAnimation->setEasingCurve(QEasingCurve::OutCubic);
+diff --git a/src/dolphinmainwindow.cpp b/src/dolphinmainwindow.cpp
+index 00c282a94c1bc1286237fe4d7d6dec5fe337eba8..cfaf1f0da49d8f9e1c1db96d7c0f46de226836c0 100644
+--- a/src/dolphinmainwindow.cpp
++++ b/src/dolphinmainwindow.cpp
+@@ -1565,7 +1565,7 @@ void DolphinMainWindow::slotWriteStateChanged(bool isFolderWritable)
+     });
+ }
+ 
+-void DolphinMainWindow::openContextMenu(const QPoint &pos, const KFileItem &item, const KFileItemList &selectedItems, const QUrl &url)
++void DolphinMainWindow::openContextMenu(const QPoint &pos, const KFileItem &item, const KFileItemList &selectedItems, const QUrl &url, const QRect &origin)
+ {
+     // Building the menu queries KFileItemAction plugins, which are free to spin the event loop, so
+     // replacing m_fileItemActions has to wait until the menu is gone. Otherwise the plugins queried
+@@ -1580,6 +1580,7 @@ void DolphinMainWindow::openContextMenu(const QPoint &pos, const KFileItem &item
+     });
+ 
+     QPointer<DolphinContextMenu> contextMenu = new DolphinContextMenu(this, item, selectedItems, url, m_fileItemActions);
++    contextMenu->setProperty("X-KDE-PopupOrigin", origin);
+     contextMenu->exec(pos);
+     delete contextMenu;
+ }
+diff --git a/src/dolphinmainwindow.h b/src/dolphinmainwindow.h
+index 2feb28a97ed877af207c36b1b0dcb7fe67e61bdc..3a6001edc7c35908eed557f1aca7b709f5ccd6c2 100644
+--- a/src/dolphinmainwindow.h
++++ b/src/dolphinmainwindow.h
+@@ -578,8 +578,9 @@ private Q_SLOTS:
+      * @selectedItems The selected items for which the context menu
+      *                is opened. This list generally includes \a item.
+      * @url           URL which contains \a item.
++     * @origin        See KItemListView::popupOrigin().
+      */
+-    void openContextMenu(const QPoint &pos, const KFileItem &item, const KFileItemList &selectedItems, const QUrl &url);
++    void openContextMenu(const QPoint &pos, const KFileItem &item, const KFileItemList &selectedItems, const QUrl &url, const QRect &origin);
+ 
+     /**
+      * Updates the menu that is by default at the right end of the toolbar.
+diff --git a/src/dolphinnavigatorswidgetaction.cpp b/src/dolphinnavigatorswidgetaction.cpp
+index 388daf4a138cb1a18bdfd6eb9bffc62cb960f5d0..6a9699e0773e365f41ca0db2e016085dbc76fd2b 100644
+--- a/src/dolphinnavigatorswidgetaction.cpp
++++ b/src/dolphinnavigatorswidgetaction.cpp
+@@ -65,6 +65,14 @@ void DolphinNavigatorsWidgetAction::adjustSpacing()
+     const QList<int> splitterSizes = {widthOfSplitterPrimary, m_splitter->width() - widthOfSplitterPrimary - m_splitter->handleWidth()};
+     m_splitter->setSizes(splitterSizes);
+ 
++    if (viewGeometries.globalXOfSecondary == INT_MIN) {
++        // There is only one view that the UrlNavigator can belong to, so it can use all of the space.
++        Q_ASSERT(viewGeometries.widthOfSecondary == INT_MIN);
++        spacing(Primary, Leading)->setMinimumWidth(0);
++        spacing(Primary, Trailing)->setFixedWidth(0);
++        return;
++    }
++
+     // primary side of m_splitter
+     int leadingSpacing = viewGeometries.globalXOfPrimary - viewGeometries.globalXOfNavigatorsWidget;
+     if (leadingSpacing < 0) {
+@@ -90,10 +98,6 @@ void DolphinNavigatorsWidgetAction::adjustSpacing()
+     spacing(Primary, Trailing)->setFixedWidth(trailingSpacing);
+ 
+     // secondary side of m_splitter
+-    if (viewGeometries.globalXOfSecondary == INT_MIN) {
+-        Q_ASSERT(viewGeometries.widthOfSecondary == INT_MIN);
+-        return;
+-    }
+     spacing(Primary, Trailing)->setFixedWidth(0);
+ 
+     trailingSpacing = (viewGeometries.globalXOfNavigatorsWidget + m_splitter->width()) - (viewGeometries.globalXOfSecondary + viewGeometries.widthOfSecondary);
+diff --git a/src/dolphintabpage.cpp b/src/dolphintabpage.cpp
+index 3ab66576e1c1f8ed4b6012aa072d66919a38047c..e4723c6a8c8f4a582bb8580054aa91e355cc6575 100644
+--- a/src/dolphintabpage.cpp
++++ b/src/dolphintabpage.cpp
+@@ -83,8 +83,7 @@ void DolphinTabPage::setSplitViewEnabled(bool enabled, Animated animated, const
+     }
+ 
+     m_splitViewEnabled = enabled;
+-    if (animated == WithAnimation
+-        && (style()->styleHint(QStyle::SH_Widget_Animation_Duration, nullptr, this) < 1 || GlobalConfig::animationDurationFactor() <= 0.0)) {
++    if (animated == WithAnimation && style()->styleHint(QStyle::SH_Widget_Animation_Duration, nullptr, this) < 1) {
+         animated = WithoutAnimation;
+     }
+     if (m_expandViewAnimation) {
+@@ -586,7 +585,7 @@ void DolphinTabPage::startExpandViewAnimation(DolphinViewContainer *expandingCon
+     m_expandingContainer = expandingContainer;
+ 
+     m_expandViewAnimation = new QVariantAnimation(m_splitter);
+-    m_expandViewAnimation->setDuration(2 * style()->styleHint(QStyle::SH_Widget_Animation_Duration, nullptr, this) * GlobalConfig::animationDurationFactor());
++    m_expandViewAnimation->setDuration(2 * style()->styleHint(QStyle::SH_Widget_Animation_Duration, nullptr, this));
+     for (int i = 0; i < m_splitter->count(); ++i) {
+         m_splitter->widget(i)->setMinimumWidth(1);
+     }
+diff --git a/src/dolphintabwidget.cpp b/src/dolphintabwidget.cpp
+index 46b3c8a5d552d92ea16dd7e8bf6ce3e7849ea78b..49d6eb25489002d6b8518645773c22fd07d4367f 100644
+--- a/src/dolphintabwidget.cpp
++++ b/src/dolphintabwidget.cpp
+@@ -280,10 +280,35 @@ void DolphinTabWidget::openDirectories(const QList<QUrl> &dirs, bool splitView)
+ {
+     Q_ASSERT(dirs.size() > 0);
+ 
++    QList<QUrl> dirsToOpen;
++    dirsToOpen.reserve(dirs.size());
++
++    // Record which files to select based on the #select= URL hash.
++    QList<QUrl> urlsToSelect;
++    constexpr QLatin1String selectPrefix{"select="};
++    for (QUrl dir : dirs) {
++        const QString fragment = dir.fragment();
++        if (!fragment.startsWith(selectPrefix)) {
++            dirsToOpen.append(dir);
++            continue;
++        }
++
++        const auto filesToSelect = QStringView(fragment).mid(selectPrefix.size()).split(QLatin1Char('/'));
++        // Don't leak the fragment into the view, otherwise e.g. KUrlNavigator would no longer match up with a place.
++        dir.setFragment(QString());
++        dirsToOpen.append(dir);
++
++        for (const auto &fileName : filesToSelect) {
++            QUrl urlToSelect = dir;
++            urlToSelect.setPath(urlToSelect.path() + QLatin1Char('/') + fileName);
++            urlsToSelect.append(urlToSelect);
++        }
++    }
++
+     bool somethingWasAlreadyOpen = false;
+ 
+-    QList<QUrl>::const_iterator it = dirs.constBegin();
+-    while (it != dirs.constEnd()) {
++    QList<QUrl>::const_iterator it = dirsToOpen.constBegin();
++    while (it != dirsToOpen.constEnd()) {
+         const QUrl &primaryUrl = *(it++);
+         const std::optional<ViewIndex> viewIndexAtDirectory = viewOpenAtDirectory(primaryUrl);
+ 
+@@ -292,7 +317,7 @@ void DolphinTabWidget::openDirectories(const QList<QUrl> &dirs, bool splitView)
+         if (viewIndexAtDirectory.has_value()) {
+             somethingWasAlreadyOpen = true;
+             activateViewContainerAt(viewIndexAtDirectory.value());
+-        } else if (splitView && (it != dirs.constEnd())) {
++        } else if (splitView && (it != dirsToOpen.constEnd())) {
+             const QUrl &secondaryUrl = *(it++);
+             if (somethingWasAlreadyOpen) {
+                 openNewTab(primaryUrl, secondaryUrl);
+@@ -308,23 +333,6 @@ void DolphinTabWidget::openDirectories(const QList<QUrl> &dirs, bool splitView)
+         }
+     }
+ 
+-    // Now select any files based on the #select= URL hash.
+-    QList<QUrl> urlsToSelect;
+-    constexpr QLatin1String selectPrefix{"select="};
+-    for (const QUrl &dir : dirs) {
+-        const QString fragment = dir.fragment();
+-        if (!fragment.startsWith(selectPrefix)) {
+-            continue;
+-        }
+-
+-        const auto filesToSelect = QStringView(fragment).mid(selectPrefix.size()).split(QLatin1Char('/'));
+-        for (const auto &fileName : filesToSelect) {
+-            QUrl urlToSelect = dir;
+-            urlToSelect.setPath(urlToSelect.path() + QLatin1Char('/') + fileName);
+-            urlsToSelect.append(urlToSelect);
+-        }
+-    }
+-
+     if (!urlsToSelect.isEmpty()) {
+         // Select the files. Although the files can be split between several
+         // tabs, there is no need to split 'files' accordingly, as
+diff --git a/src/dolphinviewcontainer.cpp b/src/dolphinviewcontainer.cpp
+index a3511fb1e9526346476cb2c488135991aa0b9a9c..7d135a0341f15f5a6cc3fe1a7c1b4d90f362fdc9 100644
+--- a/src/dolphinviewcontainer.cpp
++++ b/src/dolphinviewcontainer.cpp
+@@ -71,9 +71,6 @@ struct LayoutStructure {
+ };
+ constexpr LayoutStructure positionFor;
+ 
+-// The gap between the small status bar and the edges of the view, so that the bar floats.
+-constexpr int smallStatusBarFloat = 4;
+-
+ DolphinViewContainer::DolphinViewContainer(const QUrl &url, QWidget *parent)
+     : QWidget(parent)
+     , m_topLayout(nullptr)
+@@ -1403,7 +1400,7 @@ void DolphinViewContainer::updateStatusBarGeometry()
+         QRect statusBarRect(preferredSmallStatusBarGeometry());
+         m_statusBar->setGeometry(statusBarRect);
+         // Add 1 due to how qrect coordinates work.
+-        m_view->setStatusBarOffset(m_statusBar->geometry().height() + smallStatusBarFloat + 1);
++        m_view->setStatusBarOffset(m_statusBar->geometry().height() + m_statusBar->floatingMargins().bottom() + 1);
+     } else {
+         m_view->setStatusBarOffset(0);
+     }
+@@ -1444,13 +1441,10 @@ QRect DolphinViewContainer::preferredSmallStatusBarGeometry()
+     }
+ 
+     // Make the statusbar "float". Move the whole rect up: raising only its top makes the bar taller.
+-    auto floatAmount = smallStatusBarFloat;
+-    statusBarRect.translate(0, -floatAmount);
++    const QMargins floatAmount = m_statusBar->floatingMargins();
++    statusBarRect.translate(0, -floatAmount.bottom());
+     // For RTL this value needs to be positive, LTR negative
+-    if (m_view->layoutDirection() == Qt::LeftToRight) {
+-        floatAmount = floatAmount * -1;
+-    }
+-    statusBarRect = statusBarRect.adjusted(floatAmount, 0, 0, 0);
++    statusBarRect.adjust(m_view->layoutDirection() == Qt::LeftToRight ? -floatAmount.right() : floatAmount.left(), 0, 0, 0);
+     return statusBarRect;
+ }
+ 
+diff --git a/src/filterbar/filterbar.cpp b/src/filterbar/filterbar.cpp
+index 70350a653f97e4a61c09032ad01cd98db0ffb19f..97e5a32da2580e5ec704d8e5ec4663181d369b36 100644
+--- a/src/filterbar/filterbar.cpp
++++ b/src/filterbar/filterbar.cpp
+@@ -9,6 +9,8 @@
+ 
+ #include "filterbar.h"
+ 
++#include "global.h"
++
+ #include <KConfigGroup>
+ #include <KLocalizedString>
+ #include <KSharedConfig>
+@@ -82,7 +84,7 @@ FilterBar::FilterBar(QWidget *parent)
+ 
+     // Apply layout
+     QHBoxLayout *hLayout = new QHBoxLayout(contentsContainer);
+-    hLayout->setContentsMargins(0, 0, 0, 0);
++    hLayout->setContentsMargins(Dolphin::LAYOUT_SPACING_SMALL, Dolphin::LAYOUT_SPACING_SMALL, Dolphin::LAYOUT_SPACING_SMALL, Dolphin::LAYOUT_SPACING_SMALL);
+     hLayout->addWidget(m_lockButton);
+     hLayout->addWidget(m_filterInput);
+     hLayout->addWidget(m_caseSensitiveButton);
+@@ -231,7 +233,8 @@ int FilterBar::preferredHeight() const
+     return std::max({m_filterInput->sizeHint().height(),
+                      m_lockButton->sizeHint().height(),
+                      m_caseSensitiveButton->sizeHint().height(),
+-                     m_filterModeComboBox->sizeHint().height()});
++                     m_filterModeComboBox->sizeHint().height()})
++        + 2 * Dolphin::LAYOUT_SPACING_SMALL;
+ }
+ 
+ #include "moc_filterbar.cpp"
+diff --git a/src/global.cpp b/src/global.cpp
+index 59bacec9cfd55fd11b008c186ab1a70cbd384987..9e4b62719361d228cbf52760e1ac8c3eef497aef 100644
+--- a/src/global.cpp
++++ b/src/global.cpp
+@@ -11,7 +11,6 @@
+ #include "dolphinmainwindowinterface.h"
+ #include "views/viewproperties.h"
+ 
+-#include <KConfigWatcher>
+ #include <KDialogJobUiDelegate>
+ #include <KIO/ApplicationLauncherJob>
+ #include <KService>
+@@ -194,28 +193,3 @@ std::pair<QString, Qt::SortOrder> Dolphin::sortOrderForUrl(QUrl &url)
+     ViewProperties globalProps(url);
+     return std::pair<QString, Qt::SortOrder>(globalProps.sortRole(), globalProps.sortOrder());
+ }
+-
+-double GlobalConfig::animationDurationFactor()
+-{
+-    if (s_animationDurationFactor >= 0.0) {
+-        return s_animationDurationFactor;
+-    }
+-    // This is the first time this method is called.
+-    auto kdeGlobalsConfig = KConfigGroup(KSharedConfig::openConfig(), QStringLiteral("KDE"));
+-    updateAnimationDurationFactor(kdeGlobalsConfig, {"AnimationDurationFactor"});
+-
+-    KConfigWatcher::Ptr configWatcher = KConfigWatcher::create(KSharedConfig::openConfig());
+-    connect(configWatcher.data(), &KConfigWatcher::configChanged, &GlobalConfig::updateAnimationDurationFactor);
+-    return s_animationDurationFactor;
+-}
+-
+-void GlobalConfig::updateAnimationDurationFactor(const KConfigGroup &group, const QByteArrayList &names)
+-{
+-    if (group.name() == QLatin1String("KDE") && names.contains(QByteArrayLiteral("AnimationDurationFactor"))) {
+-        s_animationDurationFactor = std::max(0.0, group.readEntry("AnimationDurationFactor", 1.0));
+-    }
+-}
+-
+-double GlobalConfig::s_animationDurationFactor = -1.0;
+-
+-#include "moc_global.cpp"
+diff --git a/src/global.h b/src/global.h
+index 17feb3df793dea9da8b032432f43e5b058acf838..a6e381da7137af3df4ffdf0b57111fc4aa84446b 100644
+--- a/src/global.h
++++ b/src/global.h
+@@ -13,7 +13,6 @@
+ 
+ #include <utility>
+ 
+-class KConfigGroup;
+ class OrgKdeDolphinMainWindowInterface;
+ 
+ namespace Dolphin
+@@ -69,26 +68,4 @@ enum Animated {
+     WithoutAnimation
+ };
+ 
+-class GlobalConfig : public QObject
+-{
+-    Q_OBJECT
+-
+-public:
+-    GlobalConfig() = delete;
+-
+-    /**
+-     * @return a value from the global KDE config that should be
+-     *         multiplied with every animation duration once.
+-     *         0.0 is returned if animations are globally turned off.
+-     *         1.0 is the default value.
+-     */
+-    static double animationDurationFactor();
+-
+-private:
+-    static void updateAnimationDurationFactor(const KConfigGroup &group, const QByteArrayList &names);
+-
+-private:
+-    static double s_animationDurationFactor;
+-};
+-
+ #endif // GLOBAL_H
+diff --git a/src/kitemviews/kfileitemlistview.cpp b/src/kitemviews/kfileitemlistview.cpp
+index 7f69e9c1309fa6d1ef7954d066d441ca4efab85b..11cffec3d58ed040b036e8687729eec4e7484918 100644
+--- a/src/kitemviews/kfileitemlistview.cpp
++++ b/src/kitemviews/kfileitemlistview.cpp
+@@ -534,7 +534,7 @@ QSize KFileItemListView::availableIconSize() const
+     const KItemListStyleOption &option = styleOption();
+     const int iconSize = option.iconSize;
+     if (itemLayout() == IconsLayout) {
+-        const int maxIconWidth = itemSize().width() - 2 * option.padding;
++        const int maxIconWidth = itemSize().width() - option.itemPadding.left() - option.itemPadding.right();
+         return QSize(maxIconWidth, iconSize);
+     }
+ 
+diff --git a/src/kitemviews/kfileitemmodelrolesupdater.cpp b/src/kitemviews/kfileitemmodelrolesupdater.cpp
+index 7e05c999df553fdbef745b3546e6e737fa4dce2b..b03cf18e1e2d9dd073b0356dd7b2d6fc680713e8 100644
+--- a/src/kitemviews/kfileitemmodelrolesupdater.cpp
++++ b/src/kitemviews/kfileitemmodelrolesupdater.cpp
+@@ -1051,7 +1051,8 @@ QPixmap KFileItemModelRolesUpdater::transformPreviewImage(const QImage &image)
+ 
+     QImage scaledImage = image;
+ 
+-    if (!image.hasAlphaChannel() && m_iconSize.width() > KIconLoader::SizeSmallMedium && m_iconSize.height() > KIconLoader::SizeSmallMedium) {
++    if (!KPixmapModifier::hasTransparentPixels(image) && m_iconSize.width() > KIconLoader::SizeSmallMedium
++        && m_iconSize.height() > KIconLoader::SizeSmallMedium) {
+         if (m_enlargeSmallPreviews) {
+             KPixmapModifier::applyFrame(scaledImage, m_iconSize);
+         } else {
+diff --git a/src/kitemviews/kitemliststyleoption.cpp b/src/kitemviews/kitemliststyleoption.cpp
+index d8961c4e3af53688a6e257486c626b7fe9debfe8..179bf80424dea281f38259ad7d28c6e09cd0c5c9 100644
+--- a/src/kitemviews/kitemliststyleoption.cpp
++++ b/src/kitemviews/kitemliststyleoption.cpp
+@@ -12,6 +12,9 @@ KItemListStyleOption::KItemListStyleOption()
+     , fontMetrics(QFont())
+     , palette()
+     , padding(-1)
++    , itemPadding(-1, -1, -1, -1)
++    , iconSpacing(-1)
++    , namePadding(0, 0, 0, 0)
+     , horizontalMargin(-1)
+     , verticalMargin(-1)
+     , iconSize(-1)
+@@ -27,6 +30,7 @@ KItemListStyleOption::~KItemListStyleOption() = default;
+ bool KItemListStyleOption::operator==(const KItemListStyleOption &other) const
+ {
+     return rect == other.rect && font == other.font && fontMetrics == other.fontMetrics && palette == other.palette && padding == other.padding
++        && itemPadding == other.itemPadding && iconSpacing == other.iconSpacing && namePadding == other.namePadding
+         && horizontalMargin == other.horizontalMargin && verticalMargin == other.verticalMargin && iconSize == other.iconSize
+         && extendedSelectionRegion == other.extendedSelectionRegion && maxTextLines == other.maxTextLines && maxTextWidth == other.maxTextWidth
+         && neutralInactiveSelection == other.neutralInactiveSelection;
+diff --git a/src/kitemviews/kitemliststyleoption.h b/src/kitemviews/kitemliststyleoption.h
+index 7bd2d3ff4d1825769d7067d3890ec13b4077bfa8..674857106dd136ac027e5753d635d4e277a858e6 100644
+--- a/src/kitemviews/kitemliststyleoption.h
++++ b/src/kitemviews/kitemliststyleoption.h
+@@ -11,6 +11,7 @@
+ 
+ #include <QFont>
+ #include <QFontMetrics>
++#include <QMargins>
+ #include <QPalette>
+ #include <QRect>
+ 
+@@ -25,6 +26,12 @@ public:
+     QFontMetrics fontMetrics;
+     QPalette palette;
+     int padding;
++    /// The space between the edges of an item and its icon and text.
++    QMargins itemPadding;
++    /// The space between the icon and the text of an item.
++    int iconSpacing;
++    /// The space around the name of an item in the icons layout, for the background that the style draws for it.
++    QMargins namePadding;
+     int horizontalMargin;
+     int verticalMargin;
+     int iconSize;
+diff --git a/src/kitemviews/kitemlistview.cpp b/src/kitemviews/kitemlistview.cpp
+index 96db4f78435f32b2721c578ea5cfc5f173d05320..535e3a4179de9a9f029ca2668f9eb8ed178a22c9 100644
+--- a/src/kitemviews/kitemlistview.cpp
++++ b/src/kitemviews/kitemlistview.cpp
+@@ -30,6 +30,7 @@
+ #include <QGraphicsView>
+ #include <QGuiApplication>
+ #include <QPropertyAnimation>
++#include <QStyle>
+ #include <QStyleOptionRubberBand>
+ #include <QTimer>
+ #include <QVariantAnimation>
+@@ -43,9 +44,6 @@ const int InitialAutoScrollDelay = 700;
+ // Delay in ms for triggering the next autoscroll
+ const int RepeatingAutoScrollDelay = 1000 / 60;
+ 
+-// Copied from the Kirigami.Units.shortDuration
+-const int RubberFadeSpeed = 150;
+-
+ const char *RubberPropertyName = "_kitemviews_rubberBandPosition";
+ 
+ #ifndef QT_NO_ACCESSIBILITY
+@@ -128,7 +126,7 @@ KItemListView::KItemListView(QGraphicsWidget *parent)
+     m_indicatorAnimation = new QPropertyAnimation(m_tapAndHoldIndicator, "endPosition", this);
+     connect(m_tapAndHoldIndicator, &KItemListRubberBand::activationChanged, this, [this](bool active) {
+         if (active) {
+-            m_indicatorAnimation->setDuration(150);
++            m_indicatorAnimation->setDuration(style()->styleHint(QStyle::SH_Widget_Animation_Duration));
+             m_indicatorAnimation->setStartValue(QPointF(1, 1));
+             m_indicatorAnimation->setEndValue(QPointF(40, 40));
+             m_indicatorAnimation->start();
+@@ -702,6 +700,18 @@ QRectF KItemListView::itemContextRect(int index) const
+     return contextRect;
+ }
+ 
++QRect KItemListView::popupOrigin(int index) const
++{
++    const KItemListWidget *item = m_visibleItems.value(index);
++    if (!item || !scene() || scene()->views().isEmpty()) {
++        return QRect();
++    }
++
++    const QGraphicsView *view = scene()->views().constFirst();
++    const QRect rect = view->mapFromScene(item->mapRectToScene(item->selectionRectFull())).boundingRect() & view->viewport()->rect();
++    return QRect(view->viewport()->mapToGlobal(rect.topLeft()), rect.size());
++}
++
+ bool KItemListView::isElided(int index) const
+ {
+     return m_sizeHintResolver->isElided(index);
+@@ -1906,7 +1916,7 @@ void KItemListView::slotRubberBandActivationChanged(bool active)
+         auto animation = new QVariantAnimation(this);
+         animation->setStartValue(1.0);
+         animation->setEndValue(0.0);
+-        animation->setDuration(RubberFadeSpeed);
++        animation->setDuration(style()->styleHint(QStyle::SH_Widget_Animation_Duration));
+         animation->setProperty(RubberPropertyName, rubberBandRect);
+ 
+         QEasingCurve curve;
+@@ -1919,10 +1929,10 @@ void KItemListView::slotRubberBandActivationChanged(bool active)
+         });
+         connect(animation, &QVariantAnimation::finished, this, [=, this]() {
+             m_rubberBandAnimations.removeAll(animation);
+-            delete animation;
++            animation->deleteLater();
+         });
+-        animation->start();
+         m_rubberBandAnimations << animation;
++        animation->start();
+ 
+         disconnect(m_rubberBand, &KItemListRubberBand::startPositionChanged, this, &KItemListView::slotRubberBandPosChanged);
+         disconnect(m_rubberBand, &KItemListRubberBand::endPositionChanged, this, &KItemListView::slotRubberBandPosChanged);
+diff --git a/src/kitemviews/kitemlistview.h b/src/kitemviews/kitemlistview.h
+index b6b8a33fe00001eeb8e73580a1a224790be012d1..22172f54cf8f263d11535294d9378c232bf69258 100644
+--- a/src/kitemviews/kitemlistview.h
++++ b/src/kitemviews/kitemlistview.h
+@@ -268,6 +268,13 @@ public:
+      */
+     QRectF itemContextRect(int index) const;
+ 
++    /**
++     * @return The visible part of the item with the background that the style draws for it, in global
++     *         coordinates. A menu or tool tip for the item should have it as its property
++     *         "X-KDE-PopupOrigin", see KStyleExtensions. The style can't know the items of this view.
++     */
++    QRect popupOrigin(int index) const;
++
+     /**
+      * @return Whether or not the name of the file has been elided. At present this will
+      *         only ever be true when in icons view.
+@@ -311,6 +318,12 @@ public:
+      */
+     KItemListHeader *header() const;
+ 
++    /**
++     * @return Boundaries of the header. An empty rectangle is returned
++     *         if no header is shown.
++     */
++    QRectF headerBoundaries() const;
++
+     /**
+      * @return Pixmap that is used for a drag operation based on the
+      *         items given by \a indexes.
+@@ -690,12 +703,6 @@ private:
+      */
+     qreal columnWidthsSum() const;
+ 
+-    /**
+-     * @return Boundaries of the header. An empty rectangle is returned
+-     *         if no header is shown.
+-     */
+-    QRectF headerBoundaries() const;
+-
+     /**
+      * @return True if the number of columns or rows will be changed when applying
+      *         the new grid- and item-size. Used to determine whether an animation
+diff --git a/src/kitemviews/kitemlistwidget.cpp b/src/kitemviews/kitemlistwidget.cpp
+index 92ab175aebf0ab883a93dacd78cf4dc285b7f847..9f5cbc245e048d0f6f6c65a56323d45884d7fe64 100644
+--- a/src/kitemviews/kitemlistwidget.cpp
++++ b/src/kitemviews/kitemlistwidget.cpp
+@@ -43,7 +43,6 @@ KItemListWidget::KItemListWidget(KItemListWidgetInformant *informant, QGraphicsI
+     , m_styleOption()
+     , m_siblingsInfo()
+     , m_hoverOpacity(0)
+-    , m_hoverCache(nullptr)
+     , m_hoverSequenceIndex(0)
+     , m_selectionToggle(nullptr)
+     , m_editedRole()
+@@ -54,7 +53,6 @@ KItemListWidget::KItemListWidget(KItemListWidgetInformant *informant, QGraphicsI
+ 
+ KItemListWidget::~KItemListWidget()
+ {
+-    clearHoverCache();
+ }
+ 
+ void KItemListWidget::setIndex(int index)
+@@ -65,8 +63,6 @@ void KItemListWidget::setIndex(int index)
+ 
+         m_hoverOpacity = 0;
+ 
+-        clearHoverCache();
+-
+         m_index = index;
+     }
+ }
+@@ -78,7 +74,6 @@ int KItemListWidget::index() const
+ 
+ void KItemListWidget::setData(const SmallHash &data, const QSet<QByteArray> &roles)
+ {
+-    clearHoverCache();
+     if (roles.isEmpty()) {
+         m_data = data;
+         dataChanged(m_data);
+@@ -118,35 +113,17 @@ void KItemListWidget::paint(QPainter *painter, const QStyleOptionGraphicsItem *o
+             }
+         }
+ 
+-        const QRectF backgroundRect(0, 0, size().width(), size().height());
+-        painter->fillRect(backgroundRect, backgroundColor);
++        auto rowOption = viewItemOption(*widget);
++        rowOption.features |= QStyleOptionViewItem::Alternate;
++        // The selection is not drawn for the whole row, but for the item.
++        rowOption.state.setFlag(QStyle::State_Selected, false);
++        rowOption.palette.setColor(QPalette::AlternateBase, backgroundColor);
++        rowOption.rect = rect().toRect();
++        style()->drawPrimitive(QStyle::PE_PanelItemViewRow, &rowOption, painter, widget);
+     }
+ 
+-    const QStyle::State selectedState(m_selected ? QStyle::State_Selected : QStyle::State(0));
+-    if ((m_selected || m_current) && m_editedRole.isEmpty()) {
+-        const QStyle::State activeState(isActiveWindow() && widget->hasFocus() ? QStyle::State_Active : 0);
+-        // Only pass State_Selected when the item is actually selected, not just when
+-        // it has keyboard focus (m_current), to avoid styles drawing a persistent
+-        // selection highlight on focused but unselected items.
+-        drawItemStyleOption(painter, widget, activeState | selectedState | QStyle::State_Enabled | QStyle::State_Item);
+-    }
+-
+-    if (m_hoverOpacity > 0.0) {
+-        if (!m_hoverCache) {
+-            // Initialize the m_hoverCache pixmap to improve the drawing performance
+-            // when fading the hover background
+-            m_hoverCache = new QPixmap(size().toSize());
+-            m_hoverCache->fill(Qt::transparent);
+-
+-            QPainter pixmapPainter(m_hoverCache);
+-            const QStyle::State activeState(isActiveWindow() && widget->hasFocus() ? QStyle::State_Active : 0);
+-            drawItemStyleOption(&pixmapPainter, widget, activeState | selectedState | QStyle::State_Enabled | QStyle::State_MouseOver | QStyle::State_Item);
+-        }
+-
+-        const qreal opacity = painter->opacity();
+-        painter->setOpacity(m_hoverOpacity * opacity);
+-        painter->drawPixmap(0, 0, *m_hoverCache);
+-        painter->setOpacity(opacity);
++    if (m_editedRole.isEmpty() || m_hovered) {
++        drawItemStyleOption(painter, widget);
+     }
+ }
+ 
+@@ -217,7 +194,6 @@ void KItemListWidget::setStyleOption(const KItemListStyleOption &option)
+     }
+ 
+     const KItemListStyleOption previous = m_styleOption;
+-    clearHoverCache();
+     m_styleOption = option;
+     styleOptionChanged(option, previous);
+     update();
+@@ -236,7 +212,6 @@ void KItemListWidget::setSelected(bool selected)
+             m_selectionToggle->setChecked(selected);
+         }
+         selectedChanged(selected);
+-        clearHoverCache();
+         update();
+     }
+ }
+@@ -287,7 +262,7 @@ void KItemListWidget::setHovered(bool hovered)
+         setHoverOpacity(0.0);
+ 
+         if (m_selectionToggle) {
+-            m_selectionToggle->deleteLater();
++            fadeSelectionToggle(0.0);
+             m_selectionToggle = nullptr;
+         }
+ 
+@@ -344,13 +319,12 @@ void KItemListWidget::setEnabledSelectionToggle(bool enable)
+     if (m_enabledSelectionToggle != enable) {
+         m_enabledSelectionToggle = enable;
+ 
+-        // We want the change to take effect immediately.
+         if (m_enabledSelectionToggle) {
+             if (m_hovered) {
+                 initializeSelectionToggle();
+             }
+         } else if (m_selectionToggle) {
+-            m_selectionToggle->deleteLater();
++            fadeSelectionToggle(0.0);
+             m_selectionToggle = nullptr;
+         }
+ 
+@@ -538,7 +512,6 @@ void KItemListWidget::iconSizeChanged(int current, int previous)
+ void KItemListWidget::resizeEvent(QGraphicsSceneResizeEvent *event)
+ {
+     QGraphicsWidget::resizeEvent(event);
+-    clearHoverCache();
+ 
+     if (m_selectionToggle) {
+         const QRectF &toggleRect = selectionToggleRect();
+@@ -582,6 +555,8 @@ void KItemListWidget::initializeSelectionToggle()
+ 
+     if (!m_selectionToggle) {
+         m_selectionToggle = new KItemListSelectionToggle(this);
++        m_selectionToggle->setOpacity(0.0);
++        fadeSelectionToggle(1.0);
+     }
+ 
+     const QRectF toggleRect = selectionToggleRect();
+@@ -591,27 +566,23 @@ void KItemListWidget::initializeSelectionToggle()
+     m_selectionToggle->setChecked(isSelected());
+ }
+ 
++void KItemListWidget::fadeSelectionToggle(qreal opacity)
++{
++    auto animation = new QPropertyAnimation(m_selectionToggle, "opacity", m_selectionToggle);
++    animation->setEndValue(opacity);
++    animation->setDuration(style()->styleHint(QStyle::SH_Widget_Animation_Duration));
++    if (opacity <= 0.0) {
++        connect(animation, &QPropertyAnimation::finished, m_selectionToggle, &QObject::deleteLater);
++    }
++    animation->start(QAbstractAnimation::DeleteWhenStopped);
++}
++
+ void KItemListWidget::setHoverOpacity(qreal opacity)
+ {
+     m_hoverOpacity = opacity;
+-    if (m_selectionToggle) {
+-        m_selectionToggle->setOpacity(opacity);
+-    }
+-
+-    if (m_hoverOpacity <= 0.0) {
+-        delete m_hoverCache;
+-        m_hoverCache = nullptr;
+-    }
+-
+     update();
+ }
+ 
+-void KItemListWidget::clearHoverCache()
+-{
+-    delete m_hoverCache;
+-    m_hoverCache = nullptr;
+-}
+-
+ bool KItemListWidget::isPressed() const
+ {
+     return m_clickHighlighted;
+@@ -621,22 +592,39 @@ void KItemListWidget::setPressed(bool enabled)
+ {
+     if (m_clickHighlighted != enabled) {
+         m_clickHighlighted = enabled;
+-        clearHoverCache();
+         pressedChanged(enabled);
+         update();
+     }
+ }
+ 
+-void KItemListWidget::drawItemStyleOption(QPainter *painter, QWidget *widget, QStyle::State styleState)
++QStyleOptionViewItem::Position KItemListWidget::iconPosition() const
++{
++    return QStyleOptionViewItem::Left;
++}
++
++QStyleOptionViewItem KItemListWidget::viewItemOption(const QWidget &widget) const
++{
++    QStyleOptionViewItem option;
++    initStyleOption(&option);
++    option.state = QStyle::State_Enabled | QStyle::State_Item;
++    option.state.setFlag(QStyle::State_Active, isActiveWindow() && widget.hasFocus());
++    // Only pass State_Selected when the item is actually selected, not just when
++    // it has keyboard focus (m_current), to avoid styles drawing a persistent
++    // selection highlight on focused but unselected items.
++    option.state.setFlag(QStyle::State_Selected, m_selected);
++    option.state.setFlag(QStyle::State_MouseOver, m_hovered);
++    option.viewItemPosition = QStyleOptionViewItem::OnlyOne;
++    option.decorationPosition = iconPosition();
++    option.showDecorationSelected = true;
++    return option;
++}
++
++void KItemListWidget::drawItemStyleOption(QPainter *painter, QWidget *widget)
+ {
+     painter->save();
+-    QStyleOptionViewItem viewItemOption;
+-    initStyleOption(&viewItemOption);
+-    viewItemOption.state = styleState;
+-    viewItemOption.viewItemPosition = QStyleOptionViewItem::OnlyOne;
+-    viewItemOption.showDecorationSelected = true;
++    QStyleOptionViewItem viewItemOption = this->viewItemOption(*widget);
+     viewItemOption.rect = selectionRectFull().toRect();
+-    const bool current = m_current && styleState & QStyle::State_Active;
++    const bool current = m_current && viewItemOption.state & QStyle::State_Active;
+     const bool neutralSelection = m_selected && m_styleOption.neutralInactiveSelection && !widget->hasFocus();
+     const QColor neutralColor =
+         KColorUtils::mix(m_styleOption.palette.color(QPalette::Base), m_styleOption.palette.color(QPalette::Text), m_hovered ? 0.24 : 0.18);
+diff --git a/src/kitemviews/kitemlistwidget.h b/src/kitemviews/kitemlistwidget.h
+index d4098545c1a77fc9679b28d34a4edff1e1a04e02..20510dbf0dcdfdfc16655e083f03ea46699f0bcd 100644
+--- a/src/kitemviews/kitemlistwidget.h
++++ b/src/kitemviews/kitemlistwidget.h
+@@ -16,6 +16,7 @@
+ #include <QBitArray>
+ #include <QGraphicsWidget>
+ #include <QStyle>
++#include <QStyleOptionViewItem>
+ #include <QTimer>
+ 
+ class KItemListSelectionToggle;
+@@ -221,7 +222,17 @@ protected:
+     virtual void editedRoleChanged(const QByteArray &current, const QByteArray &previous);
+     virtual void iconSizeChanged(int current, int previous);
+     void resizeEvent(QGraphicsSceneResizeEvent *event) override;
+-    void clearHoverCache();
++
++    /**
++     * @return Where the icon is, relative to the text. The style may draw items differently
++     *         depending on it. Per default it is at the left side.
++     */
++    virtual QStyleOptionViewItem::Position iconPosition() const;
++
++    /**
++     * @return An option to draw this item with the style of \a widget, without its rect.
++     */
++    QStyleOptionViewItem viewItemOption(const QWidget &widget) const;
+ 
+     /**
+      * Called when the user starts hovering this item.
+@@ -255,8 +266,9 @@ private Q_SLOTS:
+ 
+ private:
+     void initializeSelectionToggle();
++    void fadeSelectionToggle(qreal opacity);
+     void setHoverOpacity(qreal opacity);
+-    void drawItemStyleOption(QPainter *painter, QWidget *widget, QStyle::State styleState);
++    void drawItemStyleOption(QPainter *painter, QWidget *widget);
+ 
+ private:
+     KItemListWidgetInformant *m_informant;
+@@ -277,7 +289,6 @@ private:
+     QBitArray m_siblingsInfo;
+ 
+     qreal m_hoverOpacity;
+-    mutable QPixmap *m_hoverCache;
+ 
+     int m_hoverSequenceIndex;
+     QTimer m_hoverSequenceTimer;
+diff --git a/src/kitemviews/kstandarditemlistview.cpp b/src/kitemviews/kstandarditemlistview.cpp
+index 4480cf15a2e89da89462ba100f6ca057e7e8bddb..2728c48158726a73a2f218cce0b65dcf1a818f00 100644
+--- a/src/kitemviews/kstandarditemlistview.cpp
++++ b/src/kitemviews/kstandarditemlistview.cpp
+@@ -9,9 +9,13 @@
+ #include "kstandarditemlistview.h"
+ 
+ #include "kstandarditemlistwidget.h"
++#include "private/kitemviewsstyle.h"
+ 
+ #include <KIconLoader>
+ 
++#include <QGraphicsScene>
++#include <QGraphicsView>
++
+ KStandardItemListView::KStandardItemListView(QGraphicsWidget *parent)
+     : KItemListView(parent)
+     , m_itemLayout(DetailsLayout)
+@@ -177,6 +181,9 @@ void KStandardItemListView::applyDefaultStyleOption(int iconSize, int padding, i
+     if (option.padding < 0) {
+         option.padding = padding;
+     }
++    if (option.iconSpacing < 0) {
++        initializeItemLayout(option);
++    }
+     if (option.horizontalMargin < 0) {
+         option.horizontalMargin = horizontalMargin;
+     }
+@@ -187,6 +194,26 @@ void KStandardItemListView::applyDefaultStyleOption(int iconSize, int padding, i
+     setStyleOption(option);
+ }
+ 
++void KStandardItemListView::initializeItemLayout(KItemListStyleOption &option) const
++{
++    const bool iconOnTop = m_itemLayout == IconsLayout;
++
++    if (scene() && !scene()->views().isEmpty()) {
++        const auto view = const_cast<KStandardItemListView *>(this);
++        const auto position = iconOnTop ? QStyleOptionViewItem::Top : QStyleOptionViewItem::Left;
++        if (const auto layout = KItemViewsStyle::itemLayout(view, option.iconSize, position, option.font, scene()->views().constFirst()->parentWidget())) {
++            option.itemPadding = layout->padding;
++            option.iconSpacing = layout->spacing;
++            option.namePadding = layout->namePadding;
++            return;
++        }
++    }
++
++    option.itemPadding = QMargins(option.padding, option.padding, option.padding, option.padding);
++    option.iconSpacing = iconOnTop ? option.padding : 2 * option.padding;
++    option.namePadding = QMargins();
++}
++
+ void KStandardItemListView::updateLayoutOfVisibleItems()
+ {
+     if (model()) {
+diff --git a/src/kitemviews/kstandarditemlistview.h b/src/kitemviews/kstandarditemlistview.h
+index 380fd313a2fb582af5b399398c4c86f321a72632..f6c4e3ead9e059d551844948f195b4067a8ee19e 100644
+--- a/src/kitemviews/kstandarditemlistview.h
++++ b/src/kitemviews/kstandarditemlistview.h
+@@ -58,6 +58,12 @@ protected:
+     void onSupportsItemExpandingChanged(bool supportsExpanding) override;
+     void polishEvent() override;
+ 
++    /**
++     * Sets the space around and between the contents of the items in \a option to what the style
++     * wants for the current item layout, or to the padding of \a option if it doesn't know that.
++     */
++    void initializeItemLayout(KItemListStyleOption &option) const;
++
+ private:
+     void applyDefaultStyleOption(int iconSize, int padding, int horizontalMargin, int verticalMargin);
+     void updateLayoutOfVisibleItems();
+diff --git a/src/kitemviews/kstandarditemlistwidget.cpp b/src/kitemviews/kstandarditemlistwidget.cpp
+index 70c0aa778888c0ab1b07eb59f7f53ae954d8ba8e..91e4e72a96f5c41a733c9e1416dacb9f1dc5bd9f 100644
+--- a/src/kitemviews/kstandarditemlistwidget.cpp
++++ b/src/kitemviews/kstandarditemlistwidget.cpp
+@@ -10,6 +10,7 @@
+ #include "kfileitemlistview.h"
+ #include "private/kfileitemclipboard.h"
+ #include "private/kitemlistroleeditor.h"
++#include "private/kitemviewsstyle.h"
+ #include "private/kitemviewsutils.h"
+ #include "private/kpixmapmodifier.h"
+ 
+@@ -84,12 +85,12 @@ qreal KStandardItemListWidgetInformant::preferredRoleColumnWidth(const QByteArra
+             if (view->supportsItemExpanding()) {
+                 // Increase the width by the expansion-toggle and the current expansion level
+                 const int expandedParentsCount = values.value("expandedParentsCount", 0).toInt();
+-                const qreal height = option.padding * 2 + qMax(option.iconSize, fontMetrics.height());
++                const qreal height = option.itemPadding.top() + option.itemPadding.bottom() + qMax(option.iconSize, fontMetrics.height());
+                 width += (expandedParentsCount + 1) * height;
+             }
+ 
+             // Increase the width by the required space for the icon
+-            width += option.padding * 2 + option.iconSize;
++            width += option.itemPadding.left() + option.iconSize + option.iconSpacing - option.padding;
+         }
+     }
+ 
+@@ -140,9 +141,10 @@ void KStandardItemListWidgetInformant::calculateIconsLayoutItemSizeHints(QVector
+     const int additionalRolesCount = qMax(view->visibleRoles().count() - 1, 0);
+ 
+     const qreal itemWidth = view->itemSize().width();
+-    const qreal maxWidth = itemWidth - 2 * option.padding;
++    const QMargins textPadding = option.itemPadding + option.namePadding;
++    const qreal maxWidth = itemWidth - textPadding.left() - textPadding.right();
+     const qreal additionalRolesSpacing = additionalRolesCount * option.fontMetrics.lineSpacing();
+-    const qreal spacingAndIconHeight = option.iconSize + option.padding * 3;
++    const qreal spacingAndIconHeight = textPadding.top() + option.iconSize + option.iconSpacing + textPadding.bottom();
+ 
+     const QFont linkFont = customizedFontForLinks(normalFont);
+ 
+@@ -203,8 +205,9 @@ void KStandardItemListWidgetInformant::calculateCompactLayoutItemSizeHints(QVect
+     const QList<QByteArray> &visibleRoles = view->visibleRoles();
+     const bool showOnlyTextRole = (visibleRoles.count() == 1) && (visibleRoles.first() == "text");
+     const qreal maxWidth = option.maxTextWidth;
+-    const qreal paddingAndIconWidth = option.padding * 4 + option.iconSize;
+-    const qreal height = option.padding * 2 + qMax(option.iconSize, (1 + additionalRolesCount) * normalFontMetrics.lineSpacing());
++    const qreal paddingAndIconWidth = option.itemPadding.left() + option.iconSize + option.iconSpacing + option.itemPadding.right();
++    const qreal height =
++        option.itemPadding.top() + option.itemPadding.bottom() + qMax(option.iconSize, (1 + additionalRolesCount) * normalFontMetrics.lineSpacing());
+ 
+     const QFontMetrics linkFontMetrics(customizedFontForLinks(option.font));
+ 
+@@ -247,7 +250,7 @@ void KStandardItemListWidgetInformant::calculateDetailsLayoutItemSizeHints(QVect
+                                                                            const KItemListView *view) const
+ {
+     const KItemListStyleOption &option = view->styleOption();
+-    const qreal height = option.padding * 2 + qMax(option.iconSize, option.fontMetrics.height());
++    const qreal height = option.itemPadding.top() + option.itemPadding.bottom() + qMax(option.iconSize, option.fontMetrics.height());
+     logicalHeightHints.fill(std::make_pair(height, false));
+     logicalWidthHint = -1.0;
+ }
+@@ -342,7 +345,7 @@ void KStandardItemListWidget::paint(QPainter *painter, const QStyleOptionGraphic
+     KItemListWidget::paint(painter, option, widget);
+ 
+     if (!m_expansionArea.isEmpty()) {
+-        drawSiblingsInformation(painter);
++        drawSiblingsInformation(painter, *widget);
+     }
+ 
+     // Overlays are not baked into the icon pixmap: it gets rescaled to its final
+@@ -402,6 +405,10 @@ void KStandardItemListWidget::paint(QPainter *painter, const QStyleOptionGraphic
+         drawOverlays(painter);
+     }
+ 
++    if (m_layout == IconsLayout && isSelected() && !m_roleEditor) {
++        KItemViewsStyle::drawNameBackground(viewItemOption(*widget), m_nameRect.marginsAdded(itemListStyleOption.namePadding), painter, widget);
++    }
++
+     painter->setFont(m_customizedFont);
+     painter->setPen(textColor(*widget));
+     const TextInfo *textInfo = m_textInfo.value("text");
+@@ -427,14 +434,14 @@ void KStandardItemListWidget::paint(QPainter *painter, const QStyleOptionGraphic
+         // This needs to work both for left-to-right as well as right-to-left layout directions.
+         const TextInfo *potentiallyOverlappingRoleText = m_textInfo.value(m_sortedVisibleRoles[1]); // Only the first column after the name column can overlap.
+         if (layoutDirection() == Qt::LeftToRight) { // In left-to-right languages the left end of text would overlap. This is mirrored for right-to-left.
+-            const qreal minX = m_iconRect.right() + 2 * itemListStyleOption.padding;
++            const qreal minX = m_iconRect.right() + itemListStyleOption.iconSpacing;
+             if (potentiallyOverlappingRoleText->pos.x() < minX) {
+                 clipAdditionalInfoBounds = true;
+                 painter->save();
+                 painter->setClipRect(minX, 0, size().width() - minX, size().height(), Qt::IntersectClip);
+             }
+         } else {
+-            const qreal maxX = m_iconRect.left() - 2 * itemListStyleOption.padding;
++            const qreal maxX = m_iconRect.left() - itemListStyleOption.iconSpacing;
+             if (potentiallyOverlappingRoleText->pos.x() + m_customizedFontMetrics.horizontalAdvance(potentiallyOverlappingRoleText->staticText.text()) > maxX) {
+                 clipAdditionalInfoBounds = true;
+                 painter->save();
+@@ -539,7 +546,10 @@ QRectF KStandardItemListWidget::selectionRectFull() const
+                 rect.setLeft(size().width() - m_columnWidthSum - rightPadding());
+             }
+         }
+-        return rect.adjusted(-padding, 0, padding, 0);
++        if (layoutDirection() == Qt::LeftToRight) {
++            return rect.adjusted(-styleOption().itemPadding.left(), 0, padding, 0);
++        }
++        return rect.adjusted(-padding, 0, styleOption().itemPadding.left(), 0);
+     } else {
+         if (m_layout == CompactLayout) {
+             return rect().adjusted(-padding, 0, padding, 0);
+@@ -711,6 +721,11 @@ QPalette::ColorRole KStandardItemListWidget::normalTextColorRole() const
+     }
+ }
+ 
++QStyleOptionViewItem::Position KStandardItemListWidget::iconPosition() const
++{
++    return m_layout == IconsLayout ? QStyleOptionViewItem::Top : QStyleOptionViewItem::Left;
++}
++
+ void KStandardItemListWidget::setTextColor(const QColor &color)
+ {
+     if (color != m_customTextColor) {
+@@ -730,6 +745,12 @@ QColor KStandardItemListWidget::textColor(const QWidget &widget) const
+         }
+     }
+ 
++    if (isSelected()) {
++        if (const QColor color = KItemViewsStyle::nameColor(viewItemOption(widget), &widget); color.isValid()) {
++            return color;
++        }
++    }
++
+     const QPalette::ColorGroup group = isActiveWindow() && widget.hasFocus() ? QPalette::Active : QPalette::Inactive;
+     const QPalette::ColorRole role = normalTextColorRole();
+     return styleOption().palette.color(group, role);
+@@ -966,7 +987,6 @@ void KStandardItemListWidget::hideEvent(QHideEvent *event)
+ bool KStandardItemListWidget::event(QEvent *event)
+ {
+     if (event->type() == QEvent::WindowDeactivate || event->type() == QEvent::WindowActivate) {
+-        clearHoverCache();
+         if (isPressed()) {
+             invalidateIconCache();
+         }
+@@ -1055,7 +1075,6 @@ void KStandardItemListWidget::triggerCacheRefreshing()
+     updateExpansionArea();
+     updateTextsCache();
+     updatePixmapCache();
+-    clearHoverCache();
+ 
+     m_dirtyLayout = false;
+     m_dirtyContent = false;
+@@ -1095,11 +1114,11 @@ void KStandardItemListWidget::updatePixmapCache()
+     const QSizeF widgetSize = size();
+     const bool iconOnTop = (m_layout == IconsLayout);
+     const KItemListStyleOption &option = styleOption();
+-    const qreal padding = option.padding;
++    const QMargins padding = option.itemPadding;
+     const qreal dpr = KItemViewsUtils::devicePixelRatio(this);
+ 
+     const int widgetIconSize = option.iconSize;
+-    const int maxIconWidth = iconOnTop ? widgetSize.width() - 2 * padding : widgetIconSize;
++    const int maxIconWidth = iconOnTop ? widgetSize.width() - padding.left() - padding.right() : widgetIconSize;
+     const int maxIconHeight = widgetIconSize;
+ 
+     const SmallHash values = data();
+@@ -1176,14 +1195,14 @@ void KStandardItemListWidget::updatePixmapCache()
+     int scaledIconSize = 0;
+     if (iconOnTop) {
+         const TextInfo *textInfo = m_textInfo.value("text");
+-        scaledIconSize = static_cast<int>(textInfo->pos.y() - 2 * padding);
++        scaledIconSize = static_cast<int>(textInfo->pos.y() - option.namePadding.top() - option.iconSpacing - padding.top());
+     } else {
+         const int textRowsCount = (m_layout == CompactLayout) ? visibleRoles().count() : 1;
+         const qreal requiredTextHeight = textRowsCount * m_customizedFontMetrics.height();
+-        scaledIconSize = (requiredTextHeight < maxIconHeight) ? widgetSize.height() - 2 * padding : maxIconHeight;
++        scaledIconSize = (requiredTextHeight < maxIconHeight) ? widgetSize.height() - padding.top() - padding.bottom() : maxIconHeight;
+     }
+ 
+-    const int maxScaledIconWidth = iconOnTop ? widgetSize.width() - 2 * padding : scaledIconSize;
++    const int maxScaledIconWidth = iconOnTop ? widgetSize.width() - padding.left() - padding.right() : scaledIconSize;
+     const int maxScaledIconHeight = scaledIconSize;
+ 
+     m_scaledPixmapSize = m_pixmap.size();
+@@ -1193,14 +1212,14 @@ void KStandardItemListWidget::updatePixmapCache()
+     if (iconOnTop) {
+         // Center horizontally and align on bottom within the icon-area
+         m_pixmapPos.setX((widgetSize.width() - m_scaledPixmapSize.width()) / 2.0);
+-        m_pixmapPos.setY(padding + scaledIconSize - m_scaledPixmapSize.height());
++        m_pixmapPos.setY(padding.top() + scaledIconSize - m_scaledPixmapSize.height());
+     } else {
+         // Center horizontally and vertically within the icon-area
+         const TextInfo *textInfo = m_textInfo.value("text");
+         if (QApplication::isRightToLeft()) {
+-            m_pixmapPos.setX(m_textRect.right() + 2.0 * padding);
++            m_pixmapPos.setX(m_textRect.right() - option.padding + option.iconSpacing);
+         } else {
+-            m_pixmapPos.setX(textInfo->pos.x() - 2.0 * padding - (scaledIconSize + m_scaledPixmapSize.width()) / 2.0);
++            m_pixmapPos.setX(textInfo->pos.x() - option.iconSpacing - (scaledIconSize + m_scaledPixmapSize.width()) / 2.0);
+         }
+ 
+         // Derive icon's vertical center from the center of the text frame, including
+@@ -1341,8 +1360,9 @@ void KStandardItemListWidget::updateIconsLayoutTextCache()
+     const SmallHash values = data();
+ 
+     const KItemListStyleOption &option = styleOption();
+-    const qreal padding = option.padding;
+-    const qreal maxWidth = size().width() - 2 * padding;
++    // The name has the same position whether there is a background around it or not.
++    const QMargins padding = option.itemPadding + option.namePadding;
++    const qreal maxWidth = size().width() - padding.left() - padding.right();
+     const qreal lineSpacing = m_customizedFontMetrics.lineSpacing();
+ 
+     // Initialize properties for the "text" role. It will be used as anchor
+@@ -1399,11 +1419,12 @@ void KStandardItemListWidget::updateIconsLayoutTextCache()
+ 
+     // Use one line for each additional information
+     nameTextInfo->staticText.setTextWidth(maxWidth);
+-    nameTextInfo->pos = QPointF(padding, styleOption().iconSize + 2 * padding);
+-    m_textRect = QRectF(padding + (maxWidth - nameWidth) / 2, nameTextInfo->pos.y(), nameWidth, nameHeight);
++    nameTextInfo->pos = QPointF(padding.left(), padding.top() + option.iconSize + option.iconSpacing);
++    m_textRect = QRectF(padding.left() + (maxWidth - nameWidth) / 2, nameTextInfo->pos.y(), nameWidth, nameHeight);
++    m_nameRect = m_textRect;
+ 
+     // Calculate the position for each additional information
+-    qreal y = nameTextInfo->pos.y() + nameHeight;
++    qreal y = nameTextInfo->pos.y() + nameHeight + option.namePadding.bottom();
+     for (const QByteArray &role : std::as_const(m_sortedVisibleRoles)) {
+         if (role == "text") {
+             continue;
+@@ -1436,10 +1457,10 @@ void KStandardItemListWidget::updateIconsLayoutTextCache()
+         }
+         layout.endLayout();
+ 
+-        textInfo->pos = QPointF(padding, y);
++        textInfo->pos = QPointF(padding.left(), y);
+         textInfo->staticText.setTextWidth(maxWidth);
+ 
+-        const QRectF textRect(padding + (maxWidth - requiredWidth) / 2, y, requiredWidth, lineSpacing);
++        const QRectF textRect(padding.left() + (maxWidth - requiredWidth) / 2, y, requiredWidth, lineSpacing);
+ 
+         // Ignore empty roles. Avoids a text rect taller than the area that actually contains text.
+         if (!textRect.isEmpty()) {
+@@ -1450,7 +1471,7 @@ void KStandardItemListWidget::updateIconsLayoutTextCache()
+     }
+ 
+     // Add a padding to the text rectangle
+-    m_textRect.adjust(-padding, -padding, padding, padding);
++    m_textRect.adjust(-option.padding, -option.padding, option.padding, option.padding);
+ }
+ 
+ void KStandardItemListWidget::updateCompactLayoutTextCache()
+@@ -1467,9 +1488,9 @@ void KStandardItemListWidget::updateCompactLayoutTextCache()
+     const qreal textLinesHeight = qMax(visibleRoles().count(), 1) * lineSpacing;
+ 
+     qreal maximumRequiredTextWidth = 0;
+-    const qreal x = QApplication::isRightToLeft() ? option.padding : option.padding * 3 + styleOption().iconSize;
++    const qreal x = QApplication::isRightToLeft() ? option.itemPadding.right() : option.itemPadding.left() + option.iconSize + option.iconSpacing;
+     qreal y = qRound((widgetHeight - textLinesHeight) / 2);
+-    const qreal maxWidth = size().width() - styleOption().iconSize - 4 * option.padding;
++    const qreal maxWidth = size().width() - option.itemPadding.left() - option.iconSize - option.iconSpacing - option.itemPadding.right();
+     for (const QByteArray &role : std::as_const(m_sortedVisibleRoles)) {
+         const QString text = escapeString(roleText(role, values));
+         TextInfo *textInfo = m_textInfo.value(role);
+@@ -1517,7 +1538,8 @@ void KStandardItemListWidget::updateDetailsLayoutTextCache()
+     const int fontHeight = m_customizedFontMetrics.height();
+ 
+     const qreal columnWidthInc = columnPadding(option);
+-    qreal firstColumnInc = styleOption().iconSize;
++    // The text begins half a column padding after this.
++    qreal firstColumnInc = option.itemPadding.left() + option.iconSize + option.iconSpacing - columnWidthInc / 2;
+     if (m_supportsItemExpanding) {
+         firstColumnInc += isLeftToRight ? (m_expansionArea.left() + m_expansionArea.right() + widgetHeight) / 2
+                                         : ((size().width() - m_expansionArea.left()) + (size().width() - m_expansionArea.right()) + widgetHeight) / 2;
+@@ -1526,7 +1548,7 @@ void KStandardItemListWidget::updateDetailsLayoutTextCache()
+     }
+ 
+     qreal x = firstColumnInc;
+-    const qreal standardY = qMax(qreal(option.padding), (widgetHeight - fontHeight) / 2.0);
++    const qreal standardY = qMax(qreal(option.itemPadding.top()), (widgetHeight - fontHeight) / 2.0);
+ 
+     for (const QByteArray &role : std::as_const(m_sortedVisibleRoles)) {
+         QString text = roleText(role, values);
+@@ -1580,8 +1602,16 @@ void KStandardItemListWidget::updateDetailsLayoutTextCache()
+ 
+ void KStandardItemListWidget::updateAdditionalInfoTextColor()
+ {
++    const QWidget *widget = scene()->views().constFirst()->parentWidget();
++    if (!m_customTextColor.isValid() || isSelected()) {
++        if (const QColor color = KItemViewsStyle::additionalInfoColor(viewItemOption(*widget), widget); color.isValid()) {
++            m_additionalInfoTextColor = color;
++            return;
++        }
++    }
++
+     QColor c1;
+-    const bool hasFocus = scene()->views().constFirst()->parentWidget()->hasFocus();
++    const bool hasFocus = widget->hasFocus();
+     if (m_customTextColor.isValid()) {
+         c1 = m_customTextColor;
+     } else if (isSelected() && hasFocus && (m_layout != DetailsLayout || m_highlightEntireRow)) {
+@@ -1687,7 +1717,7 @@ void KStandardItemListWidget::drawPixmap(QPainter *painter, const QPixmap &pixma
+     }
+ }
+ 
+-void KStandardItemListWidget::drawSiblingsInformation(QPainter *painter)
++void KStandardItemListWidget::drawSiblingsInformation(QPainter *painter, const QWidget &widget)
+ {
+     const int siblingSize = size().height();
+     const int x = (m_expansionArea.left() + m_expansionArea.right() - siblingSize) / 2;
+@@ -1696,10 +1726,11 @@ void KStandardItemListWidget::drawSiblingsInformation(QPainter *painter)
+     bool isItemSibling = true;
+ 
+     const QBitArray siblings = siblingsInformation();
+-    QStyleOption option;
++    auto option = viewItemOption(widget);
+     for (int i = siblings.count() - 1; i >= 0; --i) {
+         option.rect = siblingRect;
+-        option.state = siblings.at(i) ? QStyle::State_Sibling : QStyle::State_None;
++        option.state = QStyle::State_Enabled;
++        option.state.setFlag(QStyle::State_Sibling, siblings.at(i));
+         if (isItemSibling) {
+             option.state |= QStyle::State_Item;
+             if (m_isExpandable) {
+@@ -1711,7 +1742,7 @@ void KStandardItemListWidget::drawSiblingsInformation(QPainter *painter)
+             isItemSibling = false;
+         }
+ 
+-        style()->drawPrimitive(QStyle::PE_IndicatorBranch, &option, painter);
++        style()->drawPrimitive(QStyle::PE_IndicatorBranch, &option, painter, &widget);
+ 
+         siblingRect.translate(layoutDirection() == Qt::LeftToRight ? -siblingRect.width() : siblingRect.width(), 0);
+     }
+diff --git a/src/kitemviews/kstandarditemlistwidget.h b/src/kitemviews/kstandarditemlistwidget.h
+index d78df4fa1a1f3480f1f7e431e1b0ca3146eeaa9f..ae59b2cc6ee5667652523eaa71c8d042714c4591 100644
+--- a/src/kitemviews/kstandarditemlistwidget.h
++++ b/src/kitemviews/kstandarditemlistwidget.h
+@@ -162,6 +162,8 @@ protected:
+ 
+     virtual QPalette::ColorRole normalTextColorRole() const;
+ 
++    QStyleOptionViewItem::Position iconPosition() const override;
++
+     void setTextColor(const QColor &color);
+     QColor textColor(const QWidget &widget) const;
+ 
+@@ -228,7 +230,7 @@ private:
+ 
+     void drawPixmap(QPainter *painter, const QPixmap &pixmap);
+     /** Draw the lines and arrows that visualize the expanded state and level of this row. */
+-    void drawSiblingsInformation(QPainter *painter);
++    void drawSiblingsInformation(QPainter *painter, const QWidget &widget);
+ 
+     QRectF roleEditingRect(const QByteArray &role) const;
+ 
+@@ -298,6 +300,7 @@ private:
+     QRectF m_iconRect; // Cache for KItemListWidget::iconRect()
+ 
+     QRectF m_textRect;
++    QRectF m_nameRect; // Rect of the name in the icons layout
+ 
+     QList<QByteArray> m_sortedVisibleRoles;
+ 
+diff --git a/src/kitemviews/private/kitemlistviewlayouter.cpp b/src/kitemviews/private/kitemlistviewlayouter.cpp
+index 6fe64ff2fac0a3e356f585008da1cdcee0e18b53..6f7a730eb481560da0b47b3c30b2dbd61bccd31f 100644
+--- a/src/kitemviews/private/kitemlistviewlayouter.cpp
++++ b/src/kitemviews/private/kitemlistviewlayouter.cpp
+@@ -12,6 +12,8 @@
+ #include <QGuiApplication>
+ #include <QScopeGuard>
+ 
++#include <cmath>
++
+ // #define KITEMLISTVIEWLAYOUTER_DEBUG
+ 
+ KItemListViewLayouter::KItemListViewLayouter(KItemListSizeHintResolver *sizeHintResolver, QObject *parent)
+@@ -448,12 +450,17 @@ void KItemListViewLayouter::doLayout()
+ 
+     const int itemCount = m_model->count();
+     if (itemCount > m_columnCount && m_columnWidth >= 32) {
+-        // Apply the unused width equally to each column
+         const qreal unusedWidth = widthForColumns - m_columnCount * m_columnWidth;
+         if (unusedWidth > 0) {
+-            const qreal columnInc = unusedWidth / (m_columnCount + 1);
+-            m_columnWidth += columnInc;
+-            m_xPosInc += columnInc;
++            if (horizontalScrolling) {
++                // Apply the unused width equally to each column
++                const qreal columnInc = unusedWidth / (m_columnCount + 1);
++                m_columnWidth += columnInc;
++                m_xPosInc += columnInc;
++            } else {
++                // Keep the distance between the columns, whatever the width of the view is, and center all of them.
++                m_xPosInc += std::floor(unusedWidth / 2);
++            }
+         }
+     }
+ 
+@@ -461,7 +468,7 @@ void KItemListViewLayouter::doLayout()
+ 
+     // Calculate the offset of each column, i.e., the x-coordinate where the column starts.
+     m_columnOffsets.resize(m_columnCount);
+-    qreal currentOffset = isRightToLeft && !horizontalScrolling ? widthForColumns : m_xPosInc;
++    qreal currentOffset = isRightToLeft && !horizontalScrolling ? widthForColumns + 2 * itemMargin.width() - m_xPosInc : m_xPosInc;
+ 
+     if (grouped && horizontalScrolling) {
+         // All group headers will always be aligned on the top and not
+diff --git a/src/kitemviews/private/kitemviewsstyle.cpp b/src/kitemviews/private/kitemviewsstyle.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..e0902cdab1ffff1de78bd500fc9111a7d728320c
+--- /dev/null
++++ b/src/kitemviews/private/kitemviewsstyle.cpp
+@@ -0,0 +1,92 @@
++/*
++ * SPDX-FileCopyrightText: 2026 Niccolò Venerandi <niccolo@venerandi.com>
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "kitemviewsstyle.h"
++
++#include <KStyleExtensions>
++#include <kwidgetsaddons_version.h>
++
++#include <QGraphicsWidget>
++#include <QPainter>
++#include <QStyle>
++#include <QWidget>
++
++using namespace Qt::StringLiterals;
++
++std::optional<KItemViewsStyle::ItemLayout>
++KItemViewsStyle::itemLayout(QGraphicsWidget *view, int iconSize, QStyleOptionViewItem::Position iconPosition, const QFont &font, const QWidget *widget)
++{
++    const auto nameBackground = KStyleExtensions::customSubElement(u"dolphin.SE_ItemNameBackground"_s, widget);
++    if (!nameBackground) {
++        return std::nullopt;
++    }
++
++    // Any size with enough space for the contents does it, the views only need the space around them.
++    constexpr int size = 10000;
++    QStyleOptionViewItem option;
++    option.initFrom(widget);
++    option.widget = widget;
++    // Tells the style that this is about a view that draws its items on its own, like all other options do.
++    option.styleObject = view;
++    option.direction = Qt::LeftToRight;
++    option.font = font;
++    option.fontMetrics = QFontMetrics(font);
++    option.rect = QRect(0, 0, size, size);
++    option.features = QStyleOptionViewItem::HasDecoration | QStyleOptionViewItem::HasDisplay;
++    option.showDecorationSelected = true;
++    option.decorationPosition = iconPosition;
++    option.decorationSize = QSize(iconSize, iconSize);
++    option.decorationAlignment = iconPosition == QStyleOptionViewItem::Top ? Qt::AlignHCenter | Qt::AlignTop : Qt::AlignLeft | Qt::AlignTop;
++    option.text = u"0"_s;
++
++    const auto style = widget->style();
++    const QRect icon = style->subElementRect(QStyle::SE_ItemViewItemDecoration, &option, widget);
++    // Styles count the margin that is always drawn next to the text as a part of it.
++    const int textMargin = style->pixelMetric(QStyle::PM_FocusFrameHMargin, &option, widget) + 1;
++    const QRect text = style->subElementRect(QStyle::SE_ItemViewItemText, &option, widget).adjusted(textMargin, 0, -textMargin, 0);
++
++    ItemLayout layout;
++    if (iconPosition == QStyleOptionViewItem::Top) {
++        layout.padding = QMargins(text.left(), icon.top(), size - text.right() - 1, size - text.bottom() - 1);
++        layout.spacing = text.top() - icon.bottom() - 1;
++    } else {
++        layout.padding = QMargins(icon.left(), icon.top(), size - text.right() - 1, size - text.bottom() - 1);
++        layout.spacing = text.left() - icon.right() - 1;
++    }
++
++    option.rect = text;
++    const QRect background = style->subElementRect(nameBackground, &option, widget);
++    layout.namePadding =
++        QMargins(text.left() - background.left(), text.top() - background.top(), background.right() - text.right(), background.bottom() - text.bottom());
++    return layout;
++}
++
++QColor KItemViewsStyle::nameColor([[maybe_unused]] const QStyleOptionViewItem &option, [[maybe_unused]] const QWidget *widget)
++{
++#if KWIDGETSADDONS_VERSION >= QT_VERSION_CHECK(6, 34, 0)
++    return KStyleExtensions::textColor(option, widget);
++#else
++    return QColor();
++#endif
++}
++
++QColor KItemViewsStyle::additionalInfoColor([[maybe_unused]] const QStyleOptionViewItem &option, [[maybe_unused]] const QWidget *widget)
++{
++#if KWIDGETSADDONS_VERSION >= QT_VERSION_CHECK(6, 34, 0)
++    return KStyleExtensions::textColor(option, widget, QColor(), KStyleExtensions::TextRole::Subtitle);
++#else
++    return QColor();
++#endif
++}
++
++void KItemViewsStyle::drawNameBackground(QStyleOptionViewItem option, const QRectF &rect, QPainter *painter, const QWidget *widget)
++{
++    if (const auto element = KStyleExtensions::customControlElement(u"dolphin.CE_ItemNameBackground"_s, widget)) {
++        option.features |= QStyleOptionViewItem::HasDisplay;
++        option.rect = rect.toAlignedRect();
++        widget->style()->drawControl(element, &option, painter, widget);
++    }
++}
+diff --git a/src/kitemviews/private/kitemviewsstyle.h b/src/kitemviews/private/kitemviewsstyle.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..14cfd19c743a6ca0fda64efe97a886b1f8b71458
+--- /dev/null
++++ b/src/kitemviews/private/kitemviewsstyle.h
+@@ -0,0 +1,69 @@
++/*
++ * SPDX-FileCopyrightText: 2026 Niccolò Venerandi <niccolo@venerandi.com>
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#ifndef KITEMVIEWSSTYLE_H
++#define KITEMVIEWSSTYLE_H
++
++#include <QColor>
++#include <QMargins>
++#include <QStyleOptionViewItem>
++
++#include <optional>
++
++class QGraphicsWidget;
++class QPainter;
++class QWidget;
++
++/**
++ * What a style can say about items, apart from drawing their background.
++ *
++ * The item views lay out and draw the contents of an item on their own. These functions use
++ * KStyleExtensions to ask the style of \a widget about that. Most styles know nothing about it, so
++ * the views have to have defaults for all of it.
++ *
++ * Styles that know these views have the elements "dolphin.SE_ItemNameBackground", the rect of that
++ * background around the rect of the name in the option, and "dolphin.CE_ItemNameBackground", which
++ * draws it. All options are QStyleOptionViewItem and have the graphics widget that draws the item as
++ * their styleObject. The places of icon and text are Qt's own SE_ItemViewItemDecoration and
++ * SE_ItemViewItemText, but only such styles are asked for them.
++ */
++namespace KItemViewsStyle
++{
++struct ItemLayout {
++    /// The space between the edges of the item and its contents.
++    QMargins padding;
++    /// The space between the icon and the text.
++    int spacing;
++    /// The space around the name for the background that the style draws for it, if the item is selected.
++    QMargins namePadding;
++};
++
++/**
++ * @return The layout of the items of \a view, that have an icon with \a iconSize at \a iconPosition of their text.
++ */
++std::optional<ItemLayout>
++itemLayout(QGraphicsWidget *view, int iconSize, QStyleOptionViewItem::Position iconPosition, const QFont &font, const QWidget *widget);
++
++/**
++ * @return The color of the name of an item with the state and the decorationPosition of \a option,
++ * which is invalid if the style doesn't say one.
++ */
++QColor nameColor(const QStyleOptionViewItem &option, const QWidget *widget);
++
++/**
++ * @return The color of the additional information of an item with the state and the
++ * decorationPosition of \a option, which is invalid if the style doesn't say one.
++ */
++QColor additionalInfoColor(const QStyleOptionViewItem &option, const QWidget *widget);
++
++/**
++ * Draws the background of the name of an item with the state and the decorationPosition of \a option.
++ * \a rect is the rect of the name with the ItemLayout::namePadding around it.
++ */
++void drawNameBackground(QStyleOptionViewItem option, const QRectF &rect, QPainter *painter, const QWidget *widget);
++}
++
++#endif
+diff --git a/src/kitemviews/private/kpixmapmodifier.cpp b/src/kitemviews/private/kpixmapmodifier.cpp
+index a047930517215f96cd60edac9eed7bd7d862635a..fae05129d97d7fa45bb42f19c09e7e437ac06aae 100644
+--- a/src/kitemviews/private/kpixmapmodifier.cpp
++++ b/src/kitemviews/private/kpixmapmodifier.cpp
+@@ -19,6 +19,7 @@
+ #include <QImage>
+ #include <QPainter>
+ 
++#include <algorithm>
+ #include <utility>
+ 
+ static const quint32 stackBlur8Mul[255] = {
+@@ -350,3 +351,21 @@ QSize KPixmapModifier::sizeInsideFrame(const QSize &frameSize)
+ {
+     return QSize(frameSize.width() - TileSet::LeftMargin - TileSet::RightMargin, frameSize.height() - TileSet::TopMargin - TileSet::BottomMargin);
+ }
++
++bool KPixmapModifier::hasTransparentPixels(const QImage &image)
++{
++    if (!image.hasAlphaChannel()) {
++        return false;
++    }
++
++    const QImage pixels = image.convertToFormat(QImage::Format_ARGB32);
++    for (int y = 0; y < pixels.height(); ++y) {
++        const auto line = reinterpret_cast<const QRgb *>(pixels.constScanLine(y));
++        if (std::any_of(line, line + pixels.width(), [](QRgb pixel) {
++                return qAlpha(pixel) < 255;
++            })) {
++            return true;
++        }
++    }
++    return false;
++}
+diff --git a/src/kitemviews/private/kpixmapmodifier.h b/src/kitemviews/private/kpixmapmodifier.h
+index e27384cfcb7f7c95fd535f0bfeb8c371bd907064..7fe6951d4a580d1cd46bb871ea62e7b75debe846 100644
+--- a/src/kitemviews/private/kpixmapmodifier.h
++++ b/src/kitemviews/private/kpixmapmodifier.h
+@@ -42,6 +42,12 @@ public:
+      */
+ 
+     static QSize sizeInsideFrame(const QSize &frameSize);
++
++    /**
++     * @return Whether something is visible behind \a image. Many thumbnailers create opaque images
++     *         in a format that has an alpha channel.
++     */
++    static bool hasTransparentPixels(const QImage &image);
+ };
+ 
+ #endif
+diff --git a/src/panels/folders/folderspanel.cpp b/src/panels/folders/folderspanel.cpp
+index ce709886542219c706493c62b4fc774d952f6cc5..216f2d5816861fd8a0291499d9f7fca660195234 100644
+--- a/src/panels/folders/folderspanel.cpp
++++ b/src/panels/folders/folderspanel.cpp
+@@ -31,6 +31,7 @@
+ #include <QGraphicsSceneDragDropEvent>
+ #include <QGraphicsView>
+ #include <QPropertyAnimation>
++#include <QStyle>
+ #include <QTimer>
+ 
+ FoldersPanel::FoldersPanel(QWidget *parent)
+@@ -229,7 +230,7 @@ void FoldersPanel::slotItemContextMenuRequested(int index, const QPointF &pos)
+     const KFileItem fileItem = m_model->fileItem(index);
+ 
+     QPointer<TreeViewContextMenu> contextMenu = new TreeViewContextMenu(this, fileItem);
+-    contextMenu.data()->open(pos.toPoint());
++    contextMenu.data()->open(pos.toPoint(), m_controller->view()->popupOrigin(index));
+     if (contextMenu.data()) {
+         delete contextMenu.data();
+     }
+@@ -238,7 +239,7 @@ void FoldersPanel::slotItemContextMenuRequested(int index, const QPointF &pos)
+ void FoldersPanel::slotViewContextMenuRequested(const QPointF &pos)
+ {
+     QPointer<TreeViewContextMenu> contextMenu = new TreeViewContextMenu(this, KFileItem());
+-    contextMenu.data()->open(pos.toPoint());
++    contextMenu.data()->open(pos.toPoint(), QRect());
+     if (contextMenu.data()) {
+         delete contextMenu.data();
+     }
+@@ -316,8 +317,8 @@ void FoldersPanel::startFadeInAnimation()
+     anim->setStartValue(0);
+     anim->setEndValue(1);
+     anim->setEasingCurve(QEasingCurve::InOutQuad);
++    anim->setDuration(style()->styleHint(QStyle::SH_Widget_Animation_Duration, nullptr, this));
+     anim->start(QAbstractAnimation::DeleteWhenStopped);
+-    anim->setDuration(200);
+ }
+ 
+ void FoldersPanel::loadTree(const QUrl &url, FoldersPanel::NavigationBehaviour navigationBehaviour)
+diff --git a/src/panels/folders/treeviewcontextmenu.cpp b/src/panels/folders/treeviewcontextmenu.cpp
+index 4e140b2e872b1b9555881f018545d162fe5e1f4f..d0e6ecce42a17aa75ad59306ae6a5d4979feed0f 100644
+--- a/src/panels/folders/treeviewcontextmenu.cpp
++++ b/src/panels/folders/treeviewcontextmenu.cpp
+@@ -37,7 +37,7 @@ TreeViewContextMenu::TreeViewContextMenu(FoldersPanel *parent, const KFileItem &
+ 
+ TreeViewContextMenu::~TreeViewContextMenu() = default;
+ 
+-void TreeViewContextMenu::open(const QPoint &pos)
++void TreeViewContextMenu::open(const QPoint &pos, const QRect &origin)
+ {
+     QMenu *popup = new QMenu(m_parent);
+ 
+@@ -142,6 +142,7 @@ void TreeViewContextMenu::open(const QPoint &pos)
+     }
+ 
+     QPointer<QMenu> popupPtr = popup;
++    popup->setProperty("X-KDE-PopupOrigin", origin);
+     popup->exec(pos);
+     if (popupPtr.data()) {
+         popupPtr.data()->deleteLater();
+diff --git a/src/panels/folders/treeviewcontextmenu.h b/src/panels/folders/treeviewcontextmenu.h
+index 2e9228b00fe842ef0873731b9455dad0a95c8c8f..8a2802917fb094f19e292ef5501c63421d2f18f2 100644
+--- a/src/panels/folders/treeviewcontextmenu.h
++++ b/src/panels/folders/treeviewcontextmenu.h
+@@ -34,8 +34,8 @@ public:
+ 
+     ~TreeViewContextMenu() override;
+ 
+-    /** Opens the context menu modal. */
+-    void open(const QPoint &pos);
++    /** Opens the context menu modal. \a origin is the KItemListView::popupOrigin() of its item. */
++    void open(const QPoint &pos, const QRect &origin);
+ 
+ private Q_SLOTS:
+     /** Cuts the item m_fileItem. */
+diff --git a/src/statusbar/dolphinstatusbar.cpp b/src/statusbar/dolphinstatusbar.cpp
+index c05094ffd94044bef982a2d4d48d3544b76e031c..9d3f451148401b4c07ef2eb28b9c3690bf19787e 100644
+--- a/src/statusbar/dolphinstatusbar.cpp
++++ b/src/statusbar/dolphinstatusbar.cpp
+@@ -13,6 +13,8 @@
+ 
+ #include <KLocalizedString>
+ #include <KSqueezedTextLabel>
++#include <KStyleExtensions>
++#include <kwidgetsaddons_version.h>
+ 
+ #include <QApplication>
+ #include <QHBoxLayout>
+@@ -287,15 +289,18 @@ void DolphinStatusBar::updateWidthToContent()
+         // Make sure minimum height takes clipping into account.
+         setMinimumHeight(m_label->height());
+         const int scrollbarWidth = style()->pixelMetric(QStyle::PM_ScrollBarExtent, &opt, this);
+-        // Make sure maximumViewWidth does not go below 0. The 4 is the floating amount.
+-        const int maximumViewWidth = qMax(0, parentWidget()->width() - scrollbarWidth - 4);
++        const QMargins floatAmount = floatingMargins();
++        // Make sure maximumViewWidth does not go below 0.
++        const int maximumViewWidth =
++            qMax(0, parentWidget()->width() - scrollbarWidth - (layoutDirection() == Qt::LeftToRight ? floatAmount.right() : floatAmount.left()));
+         if (m_stopButton->isVisible() || m_progressTextLabel->isVisible() || m_progressBar->isVisible()) {
+             // Use maximum width when interactable elements are shown, to keep them
+             // from "jumping around" when user tries to interact with them.
+             setFixedWidth(maximumViewWidth);
+         } else {
+             // Make sure we have room for the text
+-            const int contentWidth = labelSize.width() + QFontMetrics(font()).averageCharWidth();
++            const QMargins margins = m_topLayout->contentsMargins();
++            const int contentWidth = labelSize.width() + qMax(margins.left() + margins.right(), QFontMetrics(font()).averageCharWidth());
+             setFixedWidth(qMin(contentWidth, maximumViewWidth));
+         }
+         Q_EMIT widthUpdated();
+@@ -306,8 +311,22 @@ void DolphinStatusBar::updateWidthToContent()
+     }
+ }
+ 
++QMargins DolphinStatusBar::floatingMargins() const
++{
++    QStyleOption option;
++    option.initFrom(this);
++    // Styles that have nothing to say about this return an invalid rect, or the rect of the bar.
++    const QRect bar = option.rect;
++    const QRect area = style()->subElementRect(QStyle::SE_FrameLayoutItem, &option, this);
++    if (!area.isValid() || area == bar || !area.contains(bar)) {
++        return QMargins(4, 4, 4, 4);
++    }
++    return QMargins(bar.left() - area.left(), bar.top() - area.top(), area.right() - bar.right(), area.bottom() - bar.bottom());
++}
++
+ void DolphinStatusBar::updateMode()
+ {
++    updateContentsMargins();
+     switch (GeneralSettings::showStatusBar()) {
+     case GeneralSettings::EnumShowStatusBar::Small:
+         setEnabled(true);
+@@ -424,10 +443,29 @@ void DolphinStatusBar::setExtensionsVisible(bool visible)
+     updateContentsMargins();
+ }
+ 
++bool DolphinStatusBar::event(QEvent *event)
++{
++    const bool result = AnimatedHeightWidget::event(event);
++    // The style knows this widget only once it is polished
++    if (event->type() == QEvent::Polish || event->type() == QEvent::StyleChange || event->type() == QEvent::LayoutDirectionChange) {
++        updateContentsMargins();
++    }
++    return result;
++}
++
+ void DolphinStatusBar::updateContentsMargins()
+ {
+     // We reduce the outside margin for the flat button so it visually has the same margin as the status bar text label on the other end of the bar.
+-    m_topLayout->setContentsMargins(4, 0, 2, 0);
++    QMargins margins(4, 0, 2, 0);
++    const bool isSmall = GeneralSettings::showStatusBar() == GeneralSettings::EnumShowStatusBar::Small;
++    // Tells the style that this is not a bar at the edge of a window then.
++    setProperty("X-KDE-StyleElement", isSmall ? QVariant(QByteArrayLiteral("floatingmessage")) : QVariant());
++#if KWIDGETSADDONS_VERSION >= QT_VERSION_CHECK(6, 34, 0)
++    if (isSmall) {
++        margins = KStyleExtensions::contentsMargins(this, margins);
++    }
++#endif
++    m_topLayout->setContentsMargins(margins);
+     setContentsMargins(0, 0, 0, 0);
+ }
+ 
+diff --git a/src/statusbar/dolphinstatusbar.h b/src/statusbar/dolphinstatusbar.h
+index c75bd2b031196a6847c675ee3a540751e20b0427..c82a4e73469c834e504836e51f0ac5afa7306fd4 100644
+--- a/src/statusbar/dolphinstatusbar.h
++++ b/src/statusbar/dolphinstatusbar.h
+@@ -98,6 +98,11 @@ public:
+      */
+     void updateWidthToContent();
+ 
++    /**
++     * @returns the gap between the small statusbar and the edges of the view, so that the bar floats.
++     */
++    QMargins floatingMargins() const;
++
+ public Q_SLOTS:
+     void setUrl(const QUrl &url);
+     void setZoomLevel(int zoomLevel);
+@@ -131,6 +136,7 @@ Q_SIGNALS:
+     void urlChanged();
+ 
+ protected:
++    bool event(QEvent *event) override;
+     void contextMenuEvent(QContextMenuEvent *event) override;
+     void paintEvent(QPaintEvent *paintEvent) override;
+ 
+diff --git a/src/tests/dolphinmainwindowtest.cpp b/src/tests/dolphinmainwindowtest.cpp
+index 71983ebb6d92ebbae408e46325d5abe0e0ebd3da..4296ce0423bf02f0ca2a3354d3e42aeebff1d48e 100644
+--- a/src/tests/dolphinmainwindowtest.cpp
++++ b/src/tests/dolphinmainwindowtest.cpp
+@@ -2564,7 +2564,7 @@ void DolphinMainWindowTest::testFileItemActionsOutliveContextMenu()
+     });
+     reentrancyTimer.start();
+ 
+-    m_mainWindow->openContextMenu(m_mainWindow->mapToGlobal(m_mainWindow->rect().center()), KFileItem(), KFileItemList(), view->url());
++    m_mainWindow->openContextMenu(m_mainWindow->mapToGlobal(m_mainWindow->rect().center()), KFileItem(), KFileItemList(), view->url(), QRect());
+ 
+     QVERIFY(menuWasShown);
+     QVERIFY(keptSameInstance);
+diff --git a/src/tests/dolphinviewtest.cpp b/src/tests/dolphinviewtest.cpp
+index 034e6a6689e654d58834b6cad31f7a241156eb18..2ddafdfb6e1e363504cfb8395fa4fe6ed44c58f1 100644
+--- a/src/tests/dolphinviewtest.cpp
++++ b/src/tests/dolphinviewtest.cpp
+@@ -11,6 +11,7 @@
+ #include "dolphin_iconsmodesettings.h"
+ #include "kitemviews/kitemlistcontainer.h"
+ #include "kitemviews/kitemlistcontroller.h"
++#include "kitemviews/kitemlistview.h"
+ #include "testdir.h"
+ #include "testenvironment.h"
+ #include "views/viewproperties.h"
+@@ -43,6 +44,7 @@ private Q_SLOTS:
+     void cleanup();
+ 
+     void selectionIsAnnouncedBeforeTheBackgroundContextMenu();
++    void theContextMenuKnowsWhereItsItemIs();
+     void hoveringAnItemShowsItsInformation();
+     void defaultZoomLevelComesFromThePreviewSizeWhenPreviewsAreShown();
+     void switchingViewModeAdoptsTheNewModesConfiguredSize_data();
+@@ -114,6 +116,29 @@ void DolphinViewTest::selectionIsAnnouncedBeforeTheBackgroundContextMenu()
+     QCOMPARE(selectionChanged.last().first().value<KFileItemList>().count(), 0);
+ }
+ 
++/**
++ * The style is told which part of the view the menu is for, so that it can show it.
++ */
++void DolphinViewTest::theContextMenuKnowsWhereItsItemIs()
++{
++    QSignalSpy requestContextMenu(m_view, &DolphinView::requestContextMenu);
++    const auto *container = m_view->itemListContainer();
++    auto *controller = container->controller();
++    QTRY_VERIFY(!controller->view()->itemContextRect(1).isEmpty());
++
++    const QPoint center = container->mapToGlobal(controller->view()->itemContextRect(1).center().toPoint());
++    Q_EMIT controller->itemContextMenuRequested(1, center);
++    QCOMPARE(requestContextMenu.count(), 1);
++    const auto origin = requestContextMenu.last().last().toRect();
++    QVERIFY(origin.contains(center));
++    QVERIFY(QRect(container->mapToGlobal(QPoint()), container->size()).contains(origin));
++    QVERIFY(!origin.intersects(controller->view()->popupOrigin(0)));
++
++    requestBackgroundContextMenu();
++    QCOMPARE(requestContextMenu.count(), 2);
++    QVERIFY(requestContextMenu.last().last().toRect().isNull());
++}
++
+ /**
+  * The Information panel follows the item under the mouse, and goes back to the folder once the
+  * mouse leaves it.
+diff --git a/src/tests/kfileitemlistviewtest.cpp b/src/tests/kfileitemlistviewtest.cpp
+index eca888ff6b603b8b852dab1658c1f45a83c22a06..ced17709fedb083e260d254880883fe56ecf53f8 100644
+--- a/src/tests/kfileitemlistviewtest.cpp
++++ b/src/tests/kfileitemlistviewtest.cpp
+@@ -6,6 +6,7 @@
+ 
+ #include "kitemviews/kfileitemlistview.h"
+ #include "dolphin_contentdisplaysettings.h"
++#include "kitemviews/kfileitemlistwidget.h"
+ #include "kitemviews/kfileitemmodel.h"
+ #include "kitemviews/kitemlistcontainer.h"
+ #include "kitemviews/kitemlistcontroller.h"
+@@ -42,6 +43,7 @@ private Q_SLOTS:
+     void testGroupedItemChanges();
+     void testEmptiedFolderShowsNoGroupHeader();
+     void testInstantAnimationDuration();
++    void testSelectionToggleFades();
+     void testRelativeDateFollowsTheClock();
+     void testColumnSizeRecalculationAfterItemCountChange_data();
+     void testColumnSizeRecalculationAfterItemCountChange();
+@@ -247,6 +249,25 @@ void KFileItemListViewTest::testInstantAnimationDuration()
+     QVERIFY(!anim.isStarted(&widget, KItemListViewAnimation::DeleteAnimation));
+ }
+ 
++void KFileItemListViewTest::testSelectionToggleFades()
++{
++    KFileItemListWidgetInformant informant;
++    KFileItemListWidget item(&informant, nullptr);
++    m_graphicsView->setScene(new QGraphicsScene(m_graphicsView));
++    m_graphicsView->scene()->addItem(&item);
++    item.setEnabledSelectionToggle(true);
++    QCOMPARE(item.childItems().count(), 0);
++
++    item.setHovered(true);
++    QCOMPARE(item.childItems().count(), 1);
++    QCOMPARE_LT(item.childItems().constFirst()->opacity(), 1.0);
++    QTRY_COMPARE(item.childItems().constFirst()->opacity(), 1.0);
++
++    item.setHovered(false);
++    QCOMPARE(item.childItems().count(), 1);
++    QTRY_COMPARE(item.childItems().count(), 0);
++}
++
+ void KFileItemListViewTest::testColumnSizeRecalculationAfterItemCountChange_data()
+ {
+     QTest::addColumn<KStandardItemListView::ItemLayout>("layout");
+diff --git a/src/tests/kfileitemmodelrolesupdatertest.cpp b/src/tests/kfileitemmodelrolesupdatertest.cpp
+index 3749484024fb084c9cda9b3dbeed237f2aa31b6a..d111529cb70e431ca56fe9ac311bcd66672462ff 100644
+--- a/src/tests/kfileitemmodelrolesupdatertest.cpp
++++ b/src/tests/kfileitemmodelrolesupdatertest.cpp
+@@ -23,6 +23,7 @@
+ #endif
+ 
+ #include "kitemviews/private/kdirectorycontentscounterworker.h"
++#include "kitemviews/private/kpixmapmodifier.h"
+ #include "testenvironment.h"
+ 
+ class KFileItemModelRolesUpdaterTest : public QObject
+@@ -43,6 +44,7 @@ private Q_SLOTS:
+     void testDirectoryContentsCounterWorkerTotals();
+     void testDirectoryContentsCounterWorkerMissingFolder();
+     void testAFileThatKeepsChangingGetsItsPreviewOnceItIsQuiet();
++    void testTransparentPixels();
+     void testFolderItemCountFollowsHiddenFiles_data();
+     void testFolderItemCountFollowsHiddenFiles();
+ };
+@@ -328,6 +330,19 @@ void KFileItemModelRolesUpdaterTest::testDirectoryContentsCounterWorkerMissingFo
+     QCOMPARE(arguments.at(2).toLongLong(), -1LL);
+ }
+ 
++void KFileItemModelRolesUpdaterTest::testTransparentPixels()
++{
++    // Decides if there is a frame around a preview. The format alone doesn't say that, as PDF files for example have opaque
++    // previews with an alpha channel.
++    QImage image{8, 8, QImage::Format_ARGB32_Premultiplied};
++    image.fill(Qt::white);
++    QVERIFY(!KPixmapModifier::hasTransparentPixels(image));
++    QVERIFY(!KPixmapModifier::hasTransparentPixels(image.convertToFormat(QImage::Format_RGB32)));
++
++    image.setPixelColor(7, 7, QColor(255, 255, 255, 254));
++    QVERIFY(KPixmapModifier::hasTransparentPixels(image));
++}
++
+ QTEST_MAIN(KFileItemModelRolesUpdaterTest)
+ 
+ #include "kfileitemmodelrolesupdatertest.moc"
+diff --git a/src/views/dolphincolumnpane.cpp b/src/views/dolphincolumnpane.cpp
+index c278386249d30f42d28fcec6d2c35f0d48cac5c8..0993bd7f7f63359ff7333b20e6879ff5363c9c58 100644
+--- a/src/views/dolphincolumnpane.cpp
++++ b/src/views/dolphincolumnpane.cpp
+@@ -331,7 +331,7 @@ int DolphinColumnPane::calculateOptimalWidth() const
+     qreal maxWidth = 0;
+     if (m_widestName >= 0) {
+         maxWidth = option.padding * 6; // matches KStandardItemListWidget::columnPadding()
+-        maxWidth += option.padding * 2 + option.iconSize;
++        maxWidth += option.itemPadding.left() + option.iconSize + option.iconSpacing - option.padding;
+         maxWidth += m_widestName;
+     }
+ 
+diff --git a/src/views/dolphinitemlistview.cpp b/src/views/dolphinitemlistview.cpp
+index 77bedf5497825d6b0c630f6e9152347ef9cdaa1c..8453e7c07c14d9552e9775ac6a63454958c05f7a 100644
+--- a/src/views/dolphinitemlistview.cpp
++++ b/src/views/dolphinitemlistview.cpp
+@@ -201,6 +201,14 @@ void DolphinItemListView::updateFont()
+     setStyleOption(option);
+ }
+ 
++void DolphinItemListView::polishEvent()
++{
++    KFileItemListView::polishEvent();
++
++    // The style can only be asked for the layout of the items now that there is a widget.
++    updateGridSize();
++}
++
+ void DolphinItemListView::updateGridSize()
+ {
+     const ViewModeSettings settings = viewModeSettings();
+@@ -216,7 +224,11 @@ void DolphinItemListView::updateGridSize()
+     m_zoomLevel = ZoomLevelInfo::zoomLevelForIconSize(QSize(iconSize, iconSize));
+     KItemListStyleOption option = styleOption();
+ 
+-    const int padding = 2;
++    option.padding = 2;
++    option.iconSize = iconSize;
++    initializeItemLayout(option);
++    const int horizontalPadding = option.itemPadding.left() + option.itemPadding.right();
++    const int verticalPadding = option.itemPadding.top() + option.itemPadding.bottom();
+     int horizontalMargin = 0;
+     int verticalMargin = 0;
+ 
+@@ -234,25 +246,31 @@ void DolphinItemListView::updateGridSize()
+         // wider in CJK fonts, and allocate 8 character widths per text width step.
+         const int charWidth = option.fontMetrics.horizontalAdvance(u'0');
+         // 48 is chosen as the magic number here to give more room for the text to be readable
+-        itemWidth = 48 + IconsModeSettings::textWidthIndex() * 8 * charWidth * zoomFactor;
++        constexpr int narrowestWidth = 48;
++        itemWidth = narrowestWidth + IconsModeSettings::textWidthIndex() * 8 * charWidth * zoomFactor;
+ 
+-        if (itemWidth < iconSize + padding * 2 * zoomFactor) {
+-            itemWidth = iconSize + padding * 2 * zoomFactor;
++        if (itemWidth < iconSize + horizontalPadding * zoomFactor) {
++            itemWidth = iconSize + horizontalPadding * zoomFactor;
+         }
+ 
+-        itemHeight = padding * 3 + iconSize + option.fontMetrics.lineSpacing();
++        // The space that a style needs around the names must not take away the little that the narrowest items have.
++        const int minTextWidth = narrowestWidth - 2 * option.padding;
++        itemWidth = qMax(itemWidth, minTextWidth + horizontalPadding + option.namePadding.left() + option.namePadding.right());
++
++        itemHeight =
++            verticalPadding + option.iconSpacing + iconSize + option.namePadding.top() + option.fontMetrics.lineSpacing() + option.namePadding.bottom();
+ 
+         // Compact spacing keeps the room for the names and narrows the gap between items.
+-        const auto margin = IconsModeSettings::compactSpacing() ? padding * 2 : style()->pixelMetric(QStyle::PM_SizeGripSize);
++        const auto margin = IconsModeSettings::compactSpacing() ? option.padding * 2 : style()->pixelMetric(QStyle::PM_SizeGripSize);
+         horizontalMargin = margin;
+         verticalMargin = margin;
+         maxTextLines = IconsModeSettings::maximumTextLines();
+         break;
+     }
+     case KFileItemListView::CompactLayout: {
+-        itemWidth = padding * 4 + iconSize + option.fontMetrics.height() * 5;
++        itemWidth = horizontalPadding + option.iconSpacing + iconSize + option.fontMetrics.height() * 5;
+         const int textLinesCount = visibleRoles().count();
+-        itemHeight = padding * 2 + qMax(iconSize, textLinesCount * option.fontMetrics.lineSpacing());
++        itemHeight = verticalPadding + qMax(iconSize, textLinesCount * option.fontMetrics.lineSpacing());
+ 
+         if (CompactModeSettings::maximumTextWidthIndex() > 0) {
+             // A restriction is given for the maximum width of the text (0 means
+@@ -265,7 +283,7 @@ void DolphinItemListView::updateGridSize()
+     }
+     case KFileItemListView::DetailsLayout: {
+         itemWidth = -1;
+-        itemHeight = padding * 2 + qMax(iconSize, option.fontMetrics.lineSpacing());
++        itemHeight = verticalPadding + qMax(iconSize, option.fontMetrics.lineSpacing());
+         break;
+     }
+     default:
+@@ -276,10 +294,8 @@ void DolphinItemListView::updateGridSize()
+     }
+ 
+     // Apply the calculated values
+-    option.padding = padding;
+     option.horizontalMargin = horizontalMargin;
+     option.verticalMargin = verticalMargin;
+-    option.iconSize = iconSize;
+     option.maxTextLines = maxTextLines;
+     option.maxTextWidth = maxTextWidth;
+     // The folders that lead to the active column are told apart from the selection in it.
+diff --git a/src/views/dolphinitemlistview.h b/src/views/dolphinitemlistview.h
+index 08fbb1f1da660e3140d584b4a35b283da5b686ae..0d07e4847278313b64d1d161dadacc4afec474d2 100644
+--- a/src/views/dolphinitemlistview.h
++++ b/src/views/dolphinitemlistview.h
+@@ -65,6 +65,7 @@ protected:
+     void onVisibleRolesChanged(const QList<QByteArray> &current, const QList<QByteArray> &previous) override;
+ 
+     void updateFont() override;
++    void polishEvent() override;
+ 
+ private:
+     void updateGridSize();
+diff --git a/src/views/dolphinview.cpp b/src/views/dolphinview.cpp
+index 65b485ce7df8a99e3080e1691180903164d4ae20..122b127a76efb869950f9e9d20f737f1acd9c6db 100644
+--- a/src/views/dolphinview.cpp
++++ b/src/views/dolphinview.cpp
+@@ -12,6 +12,7 @@
+ #include "dolphinitemlistview.h"
+ #include "dolphinnewfilemenuobserver.h"
+ #include "draganddrophelper.h"
++#include "foldertransition.h"
+ #ifndef QT_NO_ACCESSIBILITY
+ #include "kitemviews/accessibility/kitemlistviewaccessible.h"
+ #endif
+@@ -95,6 +96,9 @@ namespace
+ // other parts of the state.
+ constexpr qsizetype maxUrlListStateSize = 256 * 1024;
+ 
++// The opacity of the placeholder label of Kirigami
++constexpr qreal PlaceholderOpacity = 0.5;
++
+ template<typename UrlContainer>
+ bool fitsInASession(const UrlContainer &urls)
+ {
+@@ -844,6 +848,14 @@ void DolphinView::setUrl(const QUrl &url)
+         return;
+     }
+ 
++    FolderTransition::Direction direction = FolderTransition::Direction::None;
++    if (m_url.isParentOf(url)) {
++        direction = FolderTransition::Direction::Deeper;
++    } else if (url.isParentOf(m_url)) {
++        direction = FolderTransition::Direction::Back;
++    }
++    FolderTransition *const transition = FolderTransition::create(m_view, m_placeholderLabel, direction, this);
++
+     clearSelection();
+ 
+     m_url = url;
+@@ -865,7 +877,18 @@ void DolphinView::setUrl(const QUrl &url)
+     // anyhow afterwards by loadDirectory().
+     m_model->clear();
+     applyViewProperties();
++    if (transition) {
++        connect(transition, &FolderTransition::opacityChanged, this, [this](qreal opacity) {
++            static_cast<QGraphicsOpacityEffect *>(m_placeholderLabel->graphicsEffect())->setOpacity(PlaceholderOpacity * opacity);
++        });
++        m_view->setGraphicsEffect(transition);
++        m_folderTransition = transition;
++    }
+     loadDirectory(url);
++    if (m_folderTransition && m_loadingState != LoadingState::Loading) {
++        // Nothing gets loaded, so the old folder is all that there was.
++        m_folderTransition->start();
++    }
+ 
+     Q_EMIT urlChanged(url);
+ }
+@@ -1379,7 +1402,7 @@ void DolphinView::slotItemMiddleClicked(int index)
+     }
+ }
+ 
+-void DolphinView::slotItemContextMenuRequested(int index, const QPointF &pos)
++void DolphinView::slotItemContextMenuRequested(int index, const QPointF &pos, const QRect &origin)
+ {
+     // Force emit of a selection changed signal before we request the
+     // context menu, to update the edit-actions first. (See Bug 294013)
+@@ -1391,7 +1414,7 @@ void DolphinView::slotItemContextMenuRequested(int index, const QPointF &pos)
+     }
+ 
+     const KFileItem item = activeModel()->fileItem(index);
+-    Q_EMIT requestContextMenu(pos.toPoint(), item, selectedItems(), url());
++    Q_EMIT requestContextMenu(pos.toPoint(), item, selectedItems(), url(), origin);
+ }
+ 
+ void DolphinView::slotViewContextMenuRequested(const QPointF &pos)
+@@ -1403,7 +1426,7 @@ void DolphinView::slotViewContextMenuRequested(const QPointF &pos)
+         emitSelectionChangedSignal();
+     }
+ 
+-    Q_EMIT requestContextMenu(pos.toPoint(), KFileItem(), selectedItems(), url());
++    Q_EMIT requestContextMenu(pos.toPoint(), KFileItem(), selectedItems(), url(), QRect());
+ }
+ 
+ void DolphinView::slotHeaderContextMenuRequested(const QPointF &pos)
+@@ -1566,7 +1589,12 @@ QList<QMetaObject::Connection> DolphinView::connectItemController(KItemListContr
+         connect(controller->selectionManager(), &KItemListSelectionManager::selectionChanged, this, &DolphinView::slotSelectionChanged),
+         connect(controller, &KItemListController::itemsActivated, this, &DolphinView::slotItemsActivated),
+         connect(controller, &KItemListController::itemMiddleClicked, this, &DolphinView::slotItemMiddleClicked),
+-        connect(controller, &KItemListController::itemContextMenuRequested, this, &DolphinView::slotItemContextMenuRequested),
++        connect(controller,
++                &KItemListController::itemContextMenuRequested,
++                this,
++                [this, controller](int index, const QPointF &pos) {
++                    slotItemContextMenuRequested(index, pos, controller->view()->popupOrigin(index));
++                }),
+         connect(controller, &KItemListController::viewContextMenuRequested, this, &DolphinView::slotViewContextMenuRequested),
+         connect(controller, &KItemListController::escapePressed, this, &DolphinView::stopLoading),
+         connect(controller, &KItemListController::increaseZoom, this, &DolphinView::slotIncreaseZoom),
+@@ -1592,7 +1620,7 @@ void DolphinView::showHoveredItem(KItemListContainer *container, const KFileItem
+ #if HAVE_BALOO
+         auto nativeParent = nativeParentWidget();
+         if (nativeParent) {
+-            m_toolTipManager->showToolTip(item, itemRect, nativeParent->windowHandle());
++            m_toolTipManager->showToolTip(item, itemRect, container->controller()->view()->popupOrigin(index), nativeParent->windowHandle());
+         }
+ #endif
+     }
+@@ -3047,6 +3075,9 @@ void DolphinView::showLoadingPlaceholder()
+ {
+     m_placeholderLabel->setText(i18n("Loading…"));
+     m_placeholderLabel->setVisible(true);
++    if (m_folderTransition) {
++        m_folderTransition->start();
++    }
+ #ifndef QT_NO_ACCESSIBILITY
+     if (QAccessible::isActive()) {
+         static_cast<KItemListViewAccessible *>(QAccessible::queryAccessibleInterface(m_view))->announceNewlyLoadedLocation(m_placeholderLabel->text());
+@@ -3068,9 +3099,8 @@ QLabel *DolphinView::createPlaceholderLabel(QWidget *container)
+     label->setFont(placeholderLabelFont);
+     label->setWordWrap(true);
+     label->setAlignment(Qt::AlignCenter);
+-    // Match opacity of QML placeholder label component
+     auto *effect = new QGraphicsOpacityEffect(label);
+-    effect->setOpacity(0.5);
++    effect->setOpacity(PlaceholderOpacity);
+     label->setGraphicsEffect(effect);
+ 
+     auto *centeringLayout = new QVBoxLayout(container);
+@@ -3120,6 +3150,9 @@ QString DolphinView::emptyFolderText(const QUrl &url, const QString &nameFilter)
+ void DolphinView::updatePlaceholderLabel()
+ {
+     m_showLoadingPlaceholderTimer->stop();
++    if (m_folderTransition && (itemsCount() > 0 || m_loadingState != LoadingState::Loading)) {
++        m_folderTransition->start();
++    }
+     if (itemsCount() > 0) {
+ #ifndef QT_NO_ACCESSIBILITY
+         if (QAccessible::isActive()) {
+diff --git a/src/views/dolphinview.h b/src/views/dolphinview.h
+index 6a891b4c82211b18d934a5000982a2a0a622c901..dee6c5099dec6c395fe4ca494ad4b51b59e225e9 100644
+--- a/src/views/dolphinview.h
++++ b/src/views/dolphinview.h
+@@ -31,6 +31,7 @@
+ using CommandType = KIO::FileUndoManager::CommandType;
+ class QVBoxLayout;
+ class DolphinItemListView;
++class FolderTransition;
+ class KFileItemModel;
+ class KItemListContainer;
+ class KItemListController;
+@@ -60,6 +61,8 @@ class QRegularExpression;
+ class DOLPHIN_EXPORT DolphinView : public QWidget
+ {
+     Q_OBJECT
++    // See KStyleExtensions: a page is a folder.
++    Q_CLASSINFO("X-KDE-StyleElement", "stackedwidget")
+ 
+ public:
+     /**
+@@ -668,9 +671,9 @@ Q_SIGNALS:
+     /**
+      * Is emitted if a context menu is requested for the item \a item,
+      * which is part of \a url. If the item is null, the context menu
+-     * for the URL should be shown.
++     * for the URL should be shown. \a origin is the KItemListView::popupOrigin() of the item.
+      */
+-    void requestContextMenu(const QPoint &pos, const KFileItem &item, const KFileItemList &selectedItems, const QUrl &url);
++    void requestContextMenu(const QPoint &pos, const KFileItem &item, const KFileItemList &selectedItems, const QUrl &url, const QRect &origin);
+ 
+     /**
+      * Is emitted if an information message with the content \a msg
+@@ -920,7 +923,7 @@ private Q_SLOTS:
+     void slotItemActivated(int index);
+     void slotItemsActivated(const KItemSet &indexes);
+     void slotItemMiddleClicked(int index);
+-    void slotItemContextMenuRequested(int index, const QPointF &pos);
++    void slotItemContextMenuRequested(int index, const QPointF &pos, const QRect &origin);
+     void slotViewContextMenuRequested(const QPointF &pos);
+     void slotHeaderContextMenuRequested(const QPointF &pos);
+     void slotHeaderColumnWidthChangeFinished(const QByteArray &role, qreal current);
+@@ -1204,6 +1207,8 @@ private:
+     QUrl m_twoClicksRenamingItemUrl;
+     QLabel *m_placeholderLabel;
+     QTimer *m_showLoadingPlaceholderTimer;
++    /// Only there while the view goes from one folder to another one.
++    QPointer<FolderTransition> m_folderTransition;
+ 
+     /// The information roleIndex of the list column header currently hovered
+     std::optional<int> m_hoveredColumnHeaderIndex;
+diff --git a/src/views/foldertransition.cpp b/src/views/foldertransition.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..ae8addec831e2773332dc368745388cf2aeee734
+--- /dev/null
++++ b/src/views/foldertransition.cpp
+@@ -0,0 +1,140 @@
++/*
++ * SPDX-FileCopyrightText: 2026 Niccolò Venerandi <niccolo@venerandi.com>
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "foldertransition.h"
++
++#include "kitemviews/kitemlistview.h"
++
++#include <QGraphicsScene>
++#include <QGraphicsView>
++#include <QPainter>
++
++/// @return What \a view paints, without the background.
++static QPixmap pictureOf(QWidget *viewport, QWidget *label)
++{
++    QPixmap picture(viewport->size() * viewport->devicePixelRatio());
++    picture.setDevicePixelRatio(viewport->devicePixelRatio());
++    picture.fill(Qt::transparent);
++
++    const bool hasBackground = viewport->autoFillBackground();
++    viewport->setAutoFillBackground(false);
++    QPainter painter(&picture);
++    viewport->render(&painter, QPoint(), QRegion(), QWidget::RenderFlags());
++    viewport->setAutoFillBackground(hasBackground);
++
++    if (label->isVisible()) {
++        label->render(&painter, viewport->mapFromGlobal(label->mapToGlobal(QPoint())), QRegion(), QWidget::RenderFlags());
++    }
++    return picture;
++}
++
++FolderTransition *FolderTransition::create(KItemListView *view, QWidget *label, Direction direction, const QWidget *widget)
++{
++    const auto graphicsViews = view->scene() ? view->scene()->views() : QList<QGraphicsView *>();
++    if (graphicsViews.isEmpty() || !graphicsViews.constFirst()->isVisible()) {
++        return nullptr;
++    }
++
++    const auto enter = KStyleExtensions::partTransition(widget, KStyleExtensions::PartChange::Enter);
++    const auto leave = KStyleExtensions::partTransition(widget, KStyleExtensions::PartChange::Leave);
++    if (enter.duration <= 0 && leave.duration <= 0) {
++        return nullptr;
++    }
++
++    const auto transition = new FolderTransition(view, direction);
++    transition->m_enter = enter;
++    transition->m_leave = leave;
++    transition->m_viewport = graphicsViews.constFirst()->viewport();
++    transition->m_oldContents = pictureOf(transition->m_viewport, label);
++    return transition;
++}
++
++FolderTransition::FolderTransition(KItemListView *view, Direction direction)
++    : m_view(view)
++{
++    if (direction != Direction::None) {
++        m_side = (direction == Direction::Deeper) == (view->layoutDirection() == Qt::LeftToRight) ? 1 : -1;
++    }
++}
++
++void FolderTransition::start()
++{
++    if (m_isStarted) {
++        return;
++    }
++    m_isStarted = true;
++
++    const int duration = std::max(m_enter.duration, m_leave.duration);
++    m_animation.setStartValue(0);
++    m_animation.setEndValue(duration);
++    m_animation.setDuration(duration);
++    connect(&m_animation, &QVariantAnimation::valueChanged, this, &FolderTransition::advance);
++    connect(&m_animation, &QVariantAnimation::finished, this, &QObject::deleteLater);
++    if (m_viewport->isVisible()) {
++        // It can take a while until the new folder is painted for the first time, so that starts the animation.
++        advance();
++    } else {
++        m_animation.start();
++    }
++}
++
++void FolderTransition::advance()
++{
++    Q_EMIT opacityChanged(m_enter.opacityAt(m_animation.currentTime()));
++    // Not QGraphicsEffect::update(): that says that the contents have changed, too.
++    m_viewport->update();
++}
++
++void FolderTransition::sourceChanged(ChangeFlags flags)
++{
++    if (flags & (SourceInvalidated | SourceBoundingRectChanged) && m_viewport) {
++        m_newContents = QPixmap();
++        // Only what is exposed gets painted, and the picture needs everything.
++        m_viewport->update();
++    }
++}
++
++void FolderTransition::draw(QPainter *painter)
++{
++    if (!m_isStarted) {
++        painter->drawPixmap(QPointF(), m_oldContents);
++        return;
++    }
++
++    QRectF area = m_view->rect();
++    if (m_newContents.isNull()) {
++        const qreal devicePixelRatio = m_viewport->devicePixelRatio();
++        m_newContents = QPixmap((area.size() * devicePixelRatio).toSize());
++        m_newContents.setDevicePixelRatio(devicePixelRatio);
++        m_newContents.fill(Qt::transparent);
++        QPainter contentsPainter(&m_newContents);
++        contentsPainter.setRenderHints(painter->renderHints());
++        drawSource(&contentsPainter);
++    }
++    const int time = m_animation.currentTime();
++
++    painter->save();
++    if (const QRectF header = m_view->headerBoundaries(); !header.isEmpty()) {
++        painter->setClipRect(header, Qt::IntersectClip);
++        painter->drawPixmap(QPointF(), m_newContents);
++        painter->restore();
++        painter->save();
++        area.setTop(header.bottom());
++    }
++    painter->setClipRect(area, Qt::IntersectClip);
++
++    painter->setOpacity(m_leave.opacityAt(time));
++    painter->drawPixmap(QPointF(-m_side * m_leave.offsetAt(time), 0), m_oldContents);
++    painter->setOpacity(m_enter.opacityAt(time));
++    painter->drawPixmap(QPointF(m_side * m_enter.offsetAt(time), 0), m_newContents);
++    painter->restore();
++
++    if (m_animation.state() == QAbstractAnimation::Stopped && time == 0) {
++        m_animation.start();
++    }
++}
++
++#include "moc_foldertransition.cpp"
+diff --git a/src/views/foldertransition.h b/src/views/foldertransition.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..0497ab1a736142258f56178d29a3e697141b7951
+--- /dev/null
++++ b/src/views/foldertransition.h
+@@ -0,0 +1,82 @@
++/*
++ * SPDX-FileCopyrightText: 2026 Niccolò Venerandi <niccolo@venerandi.com>
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#ifndef FOLDERTRANSITION_H
++#define FOLDERTRANSITION_H
++
++#include <KStyleExtensions>
++
++#include <QGraphicsEffect>
++#include <QPixmap>
++#include <QPointer>
++#include <QVariantAnimation>
++
++class KItemListView;
++class QWidget;
++
++/**
++ * Shows how a view goes from one folder to another one, if the style wants that.
++ *
++ * The items of the old folder are only a picture, which stays until start() is called and
++ * then moves away and fades. The view has those of the new folder already. Only where they are painted
++ * and their opacity change, so everything reacts to input like it does without this. The header and
++ * the background stay where they are.
++ *
++ * This is an effect of the view while it is needed and deletes itself afterwards.
++ */
++class FolderTransition : public QGraphicsEffect
++{
++    Q_OBJECT
++
++public:
++    enum class Direction {
++        /// The new folder is somewhere else.
++        None,
++        /// The new folder is inside of the old one.
++        Deeper,
++        /// The old folder is inside of the new one.
++        Back,
++    };
++
++    /**
++     * Has to be created while \a view still shows the old folder.
++     *
++     * @param view The view, which has to get this as its effect once it shows the new folder.
++     * @param label Text that the view shows instead of items if there are none.
++     * @param widget What the style is asked about.
++     */
++    static FolderTransition *create(KItemListView *view, QWidget *label, Direction direction, const QWidget *widget);
++
++    /// The new folder has something to show.
++    void start();
++
++Q_SIGNALS:
++    /// Tells the opacity that the contents of the new folder have now.
++    void opacityChanged(qreal opacity);
++
++protected:
++    void draw(QPainter *painter) override;
++    void sourceChanged(ChangeFlags flags) override;
++
++private:
++    FolderTransition(KItemListView *view, Direction direction);
++
++    void advance();
++
++    KItemListView *const m_view;
++    QPointer<QWidget> m_viewport;
++    KStyleExtensions::PartTransition m_enter;
++    KStyleExtensions::PartTransition m_leave;
++    /// The side that the new folder comes from: 1 is right, -1 is left, 0 is the same place.
++    int m_side = 0;
++    QPixmap m_oldContents;
++    /// What the view paints now. Null if it has changed since.
++    QPixmap m_newContents;
++    QVariantAnimation m_animation;
++    bool m_isStarted = false;
++};
++
++#endif
+diff --git a/src/views/tooltips/tooltipmanager.cpp b/src/views/tooltips/tooltipmanager.cpp
+index b13d40b9b3d64dc75f0eaeeb664aeab0041084c5..675eb15451911b5709c490a9ec62e38d2fd69022 100644
+--- a/src/views/tooltips/tooltipmanager.cpp
++++ b/src/views/tooltips/tooltipmanager.cpp
+@@ -67,7 +67,7 @@ ToolTipManager::~ToolTipManager()
+     }
+ }
+ 
+-void ToolTipManager::showToolTip(const KFileItem &item, const QRectF &itemRect, QWindow *transientParent)
++void ToolTipManager::showToolTip(const KFileItem &item, const QRectF &itemRect, const QRect &origin, QWindow *transientParent)
+ {
+     hideToolTip(HideBehavior::Instantly);
+ 
+@@ -75,6 +75,7 @@ void ToolTipManager::showToolTip(const KFileItem &item, const QRectF &itemRect,
+ 
+     m_itemRect.adjust(-m_margin, -m_margin, m_margin, m_margin);
+     m_item = item;
++    m_origin = origin;
+ 
+     m_transientParent = transientParent;
+ 
+@@ -215,6 +216,7 @@ void ToolTipManager::showToolTip()
+     if (!m_tooltipWidget) {
+         m_tooltipWidget.reset(new KToolTipWidget());
+     }
++    m_tooltipWidget->setProperty("X-KDE-PopupOrigin", m_origin);
+     m_tooltipWidget->showBelow(m_itemRect, m_fileMetaDataWidget, m_transientParent);
+     // At this point KToolTipWidget adopted our parent-less metadata widget.
+     m_fileMetaDatWidgetOwnershipTransferred = true;
+diff --git a/src/views/tooltips/tooltipmanager.h b/src/views/tooltips/tooltipmanager.h
+index ef0024a9d8b0892411abceef15d2b1ddcdcd639a..543b98c216d50a7d71835902df4a663278bc28a4 100644
+--- a/src/views/tooltips/tooltipmanager.h
++++ b/src/views/tooltips/tooltipmanager.h
+@@ -42,8 +42,9 @@ public:
+      * where the item has the maximum boundaries of \p itemRect.
+      * The tooltip manager takes care that the tooltip is shown
+      * slightly delayed and with a proper \p transientParent.
++     * \p origin is the KItemListView::popupOrigin() of the item.
+      */
+-    void showToolTip(const KFileItem &item, const QRectF &itemRect, QWindow *transientParent);
++    void showToolTip(const KFileItem &item, const QRectF &itemRect, const QRect &origin, QWindow *transientParent);
+ 
+     /**
+      * Hides the currently shown tooltip.
+@@ -90,6 +91,7 @@ private:
+     int m_margin;
+     KFileItem m_item;
+     QRect m_itemRect;
++    QRect m_origin;
+ };
+ 
+ #endif
+diff --git a/src/views/zoomwidgetaction.cpp b/src/views/zoomwidgetaction.cpp
+index b86042d941cac4719d9548f28c075fe265e3b59a..1cdd02a1e3177e7adf32b0cdf7eb5be36327a7dd 100644
+--- a/src/views/zoomwidgetaction.cpp
++++ b/src/views/zoomwidgetaction.cpp
+@@ -122,7 +122,10 @@ QWidget *ZoomWidgetAction::createWidget(QWidget *parent)
+ 
+     ZoomWidget *zoomWidget = new ZoomWidget(parent);
+     QHBoxLayout *zoomWidgetLayout = new QHBoxLayout;
+-    zoomWidgetLayout->setContentsMargins(0, 2, 0, 2);
++    zoomWidgetLayout->setContentsMargins(parent->style()->pixelMetric(QStyle::PM_LayoutLeftMargin),
++                                         2,
++                                         parent->style()->pixelMetric(QStyle::PM_LayoutRightMargin),
++                                         2);
+     zoomWidget->setLayout(zoomWidgetLayout);
+     zoomWidget->setFocusPolicy(Qt::StrongFocus);
+ 

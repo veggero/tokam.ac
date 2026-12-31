@@ -1,0 +1,66 @@
+#!/bin/sh
+# mark boot-ok|session: how the Tokamak that "pick" chose is doing. Each of the two risky moments, the boot and the start of the
+# Tokamak session, costs one of the update's tries, and gives it back when it went well: a computer that is only switched on and
+# off never uses them up, one whose desktop doesn't come up goes back to the last Tokamak that worked. The boot entry of a new KDE Linux
+# image has tries too, counted by the boot loader, and they are treated the same: without a working desktop the image before comes back.
+#   boot-ok  the login screen is up (tokamak-boot-ok.service)
+#   session  a session started, or works since 40 seconds (tokamak-session.path; written by tokamak-session and "good"),
+#            or stock Plasma works, which says that the image is fine
+# When it works, it becomes the one to go back to, and its own copy of these files replaces the ones in /etc (setup).
+set -u
+D=/var/lib/tokamak; S=/run/tokamak
+exec 9>"$S/lock"; flock 9
+f=$(cat $S/file); phase=$(cat $S/phase)
+V=$(. /usr/lib/os-release; echo "$IMAGE_VERSION")
+count() {   # count FILE -1|1: rename it to have one try less or more, print the new name
+  x=.${1##*.}; c=${1##*+}; c=${c%"$x"}; left=$((${c%-*} + $2)); used=$((${c#*-} - $2))
+  if [ $left -ge 0 ] && [ $used -ge 0 ] && mv "$1" "${1%+*}+$left-$used$x"; then sync -f "${1%/*}"; echo "${1%+*}+$left-$used$x"; else echo "$1"; fi
+}
+entry() { for e in "$(bootctl -x)"/EFI/Linux/*_"$V"+*-*.efi; do [ ! -e "$e" ] || count "$e" $1; done; }
+tries() {   # tries -1|1
+  case $f in *+*) f=$(count "$f" $1); echo "$f" > $S/file;; esac
+  entry $1
+}
+bless() {   # KDE Linux marks the boot entry as good (kde-linux-bless-boot.path)
+  [ "$phase" != idle ] || entry -1      # it looks for the name that the boot loader gave it
+  : > $S/bless
+}
+started() {
+  case $phase in idle|session) tries -1;; good) return;; esac   # "boot": its try is still taken
+  phase=session
+}
+good() {
+  [ "$phase" != good ] || return
+  bless; phase=good
+  case $f in *+*) mv "$f" "${f%+*}.raw" && f=${f%+*}.raw && echo "$f" > $S/file;; esac
+  if ! [ $D/current.raw -ef "$D/tokamak-$V.raw" ]; then
+    ln -f $D/current.raw $D/.next && mv -fT $D/.next "$D/tokamak-$V.raw"
+  fi
+  # The update that came with the image has no number in its name: note it, so that it isn't downloaded again.
+  r=$(sed -n 's/^TOKAMAK_RELEASE=//p' /usr/lib/extension-release.d/extension-release.tokamak)
+  if [ -n "$r" ] && ! ls "$D/tokamak-$V.raw.v/tokamak-${V}_$r"*.raw >/dev/null 2>&1; then
+    mkdir -p "$D/tokamak-$V.raw.v" && ln -f $D/current.raw "$D/tokamak-$V.raw.v/tokamak-${V}_$r.raw"
+  fi
+  # The one before it stays too ("tokamakctl back"), older and failed ones go.
+  old=$(ls "$D/tokamak-$V.raw.v" | sed "/_$r[.+]/,\$d")
+  for x in $(echo "$old" | grep -vF + | sed '$d'; echo "$old" | grep -F +); do rm -f "$D/tokamak-$V.raw.v/$x"; done
+  # Other images: only the Tokamak to go back to, and nothing for images that are gone.
+  for x in $D/tokamak-*.raw.v; do
+    [ "$x" = "$D/tokamak-$V.raw.v" ] || [ ! -e "$x" ] || rm -rf "$x"
+  done
+  for x in $D/tokamak-*.raw; do
+    v=${x##*/tokamak-}; v=${v%.raw}
+    [ "$v" = "$V" ] || [ ! -e "$x" ] || ls /system/*_"$v".erofs >/dev/null 2>&1 || rm -f "$x"
+  done
+  sync -f $D
+  /usr/lib/tokamak/updater/setup
+}
+case $1 in
+  boot-ok) systemctl -q is-active display-manager.service && [ "$phase" = boot ] && { tries 1; phase=idle; };;
+  session)
+    m=$(ls $S/session); find $S/session -mindepth 1 -delete
+    case $m in *started*) started;; esac
+    case $m in *good*) good;; *plasma*) bless;; esac;;
+esac
+echo "$phase" > $S/phase
+echo "$1: $phase, $f"

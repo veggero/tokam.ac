@@ -1,0 +1,185 @@
+From 9217fe726d853329123320c6c01afae3e666e91d Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Thu, 24 Dec 2026 21:37:54 +0000
+Subject: [PATCH] device, manager: don't block on NetworkManager while connecting
+
+New active connections were read with a blocking GetAll and activated
+devices fetched their IP config paths synchronously, so the UI froze
+while NetworkManager was busy; use the InterfacesAdded data and async.
+
+BUG: 427739
+---
+diff --git a/src/device.cpp b/src/device.cpp
+index 263ecb9575ad22b7fc548d371e245a35d719a901..f127def23c4193e05d418c2d252a0f2d69ad5b5a 100644
+--- a/src/device.cpp
++++ b/src/device.cpp
+@@ -17,6 +17,8 @@
+ 
+ #include <QDBusMetaType>
+ #include <QDBusObjectPath>
++#include <QDBusPendingCallWatcher>
++#include <QDBusPendingReply>
+ 
+ // logging category for this framework, default: log stuff >= warning
+ Q_LOGGING_CATEGORY(NMQT, "kf.networkmanagerqt", QtWarningMsg)
+@@ -654,8 +656,23 @@ void NetworkManager::DevicePrivate::propertiesChanged(const QVariantMap &propert
+     // because NM doesn't Q_EMIT the updated value when the device is activated
+     // BUG: https://bugzilla.gnome.org/show_bug.cgi?id=725657
+     if (properties.contains(QLatin1String("State")) && connectionState == NetworkManager::Device::Activated) {
+-        propertyChanged(QLatin1String("Ip4Config"), QVariant::fromValue<QDBusObjectPath>(deviceIface.ip4Config()));
+-        propertyChanged(QLatin1String("Ip6Config"), QVariant::fromValue<QDBusObjectPath>(deviceIface.ip6Config()));
++        QDBusMessage message =
++            QDBusMessage::createMethodCall(NetworkManagerPrivate::DBUS_SERVICE, uni, NetworkManagerPrivate::FDO_DBUS_PROPERTIES, QStringLiteral("GetAll"));
++        message << deviceIface.staticInterfaceName();
++        auto watcher = new QDBusPendingCallWatcher(deviceIface.connection().asyncCall(message), this);
++        connect(watcher, &QDBusPendingCallWatcher::finished, this, [this](QDBusPendingCallWatcher *watcher) {
++            watcher->deleteLater();
++            const QDBusPendingReply<QVariantMap> reply = *watcher;
++            if (reply.isError()) {
++                return;
++            }
++            const QVariantMap deviceProperties = reply.value();
++            for (const QString &property : {QStringLiteral("Ip4Config"), QStringLiteral("Ip6Config")}) {
++                if (deviceProperties.contains(property)) {
++                    propertyChanged(property, deviceProperties.value(property));
++                }
++            }
++        });
+     }
+ }
+ 
+diff --git a/src/manager.cpp b/src/manager.cpp
+index 5b285d8ac7278187ae425c242c1ddd80b00bfec3..f296eafe961ad6f464174dce469e2e68b8ba1a0d 100644
+--- a/src/manager.cpp
++++ b/src/manager.cpp
+@@ -66,6 +66,11 @@ const QString NetworkManager::NetworkManagerPrivate::FDO_DBUS_OBJECT_MANAGER(QSt
+ 
+ Q_GLOBAL_STATIC(NetworkManager::NetworkManagerPrivate, globalNetworkManager)
+ 
++// Properties of new active connections as sent with InterfacesAdded and kept up to date, so creating
++// their objects doesn't need a blocking GetAll, which freezes the UI while NetworkManager is busy
++using AnnouncedProperties = QHash<QString, NMVariantMapMap>;
++Q_GLOBAL_STATIC(AnnouncedProperties, announcedProperties)
++
+ NetworkManager::NetworkManagerPrivate::NetworkManagerPrivate()
+ #ifdef NMQT_STATIC
+     : watcher(DBUS_SERVICE, QDBusConnection::sessionBus(), QDBusServiceWatcher::WatchForOwnerChange, this)
+@@ -114,6 +119,26 @@ NetworkManager::NetworkManagerPrivate::NetworkManagerPrivate()
+                                this,
+                                SLOT(dbusInterfacesAdded(QDBusObjectPath, QVariantMap)));
+ 
++    qDBusRegisterMetaType<NMVariantMapMap>();
++    iface.connection().connect(NetworkManagerPrivate::DBUS_SERVICE,
++                               "/org/freedesktop",
++                               NetworkManagerPrivate::FDO_DBUS_OBJECT_MANAGER,
++                               QLatin1String("InterfacesAdded"),
++                               this,
++                               SLOT(dbusObjectAdded(QDBusObjectPath, NMVariantMapMap)));
++    iface.connection().connect(NetworkManagerPrivate::DBUS_SERVICE,
++                               "/org/freedesktop",
++                               NetworkManagerPrivate::FDO_DBUS_OBJECT_MANAGER,
++                               QLatin1String("InterfacesRemoved"),
++                               this,
++                               SLOT(dbusObjectRemoved(QDBusObjectPath, QStringList)));
++    iface.connection().connect(NetworkManagerPrivate::DBUS_SERVICE,
++                               QString(),
++                               NetworkManagerPrivate::FDO_DBUS_PROPERTIES,
++                               QLatin1String("PropertiesChanged"),
++                               this,
++                               SLOT(dbusObjectPropertiesChanged(QString, QVariantMap, QStringList, QDBusMessage)));
++
+     connect(&watcher, &QDBusServiceWatcher::serviceRegistered, this, &NetworkManagerPrivate::daemonRegistered);
+     connect(&watcher, &QDBusServiceWatcher::serviceUnregistered, this, &NetworkManagerPrivate::daemonUnregistered);
+ 
+@@ -251,6 +276,15 @@ NetworkManager::Device::Types NetworkManager::NetworkManagerPrivate::supportedIn
+ 
+ QVariantMap NetworkManager::NetworkManagerPrivate::retrieveInitialProperties(const QString &interfaceName, const QString &path)
+ {
++    const auto announced = announcedProperties->find(path);
++    if (announced != announcedProperties->end() && announced->contains(interfaceName)) {
++        const QVariantMap result = announced->take(interfaceName);
++        if (announced->isEmpty()) {
++            announcedProperties->erase(announced);
++        }
++        return result;
++    }
++
+     QDBusMessage message = QDBusMessage::createMethodCall(DBUS_SERVICE, path, FDO_DBUS_PROPERTIES, QLatin1String("GetAll"));
+     message << interfaceName;
+ #ifdef NMQT_STATIC
+@@ -941,6 +975,49 @@ void NetworkManager::NetworkManagerPrivate::dbusInterfacesAdded(const QDBusObjec
+     daemonRegistered();
+ }
+ 
++void NetworkManager::NetworkManagerPrivate::dbusObjectAdded(const QDBusObjectPath &path, const NMVariantMapMap &addedInterfaces)
++{
++    for (auto it = addedInterfaces.constBegin(); it != addedInterfaces.constEnd(); ++it) {
++        if (it.key() == QLatin1String("org.freedesktop.NetworkManager.Connection.Active")
++            || it.key() == QLatin1String("org.freedesktop.NetworkManager.VPN.Connection")) {
++            (*announcedProperties)[path.path()].insert(it.key(), it.value());
++        }
++    }
++}
++
++void NetworkManager::NetworkManagerPrivate::dbusObjectRemoved(const QDBusObjectPath &path, const QStringList &removedInterfaces)
++{
++    const auto announced = announcedProperties->find(path.path());
++    if (announced == announcedProperties->end()) {
++        return;
++    }
++    for (const QString &interfaceName : removedInterfaces) {
++        announced->remove(interfaceName);
++    }
++    if (announced->isEmpty()) {
++        announcedProperties->erase(announced);
++    }
++}
++
++void NetworkManager::NetworkManagerPrivate::dbusObjectPropertiesChanged(const QString &interfaceName,
++                                                                        const QVariantMap &properties,
++                                                                        const QStringList &invalidatedProperties,
++                                                                        const QDBusMessage &message)
++{
++    const auto announced = announcedProperties->find(message.path());
++    if (announced == announcedProperties->end() || !announced->contains(interfaceName)) {
++        return;
++    }
++    if (invalidatedProperties.isEmpty()) {
++        (*announced)[interfaceName].insert(properties);
++    } else {
++        announced->remove(interfaceName);
++        if (announced->isEmpty()) {
++            announcedProperties->erase(announced);
++        }
++    }
++}
++
+ void NetworkManager::NetworkManagerPrivate::daemonRegistered()
+ {
+     if (iface.version().isEmpty()) {
+@@ -969,6 +1046,7 @@ void NetworkManager::NetworkManagerPrivate::daemonUnregistered()
+         ++it;
+     }
+     m_activeConnections.clear();
++    announcedProperties->clear();
+ 
+     qobject_cast<SettingsPrivate *>(settingsNotifier())->daemonUnregistered();
+ 
+diff --git a/src/manager_p.h b/src/manager_p.h
+index 91f23eaf6c897453b62194411ebda5871d564ec0..0ba5cf0e5e5a9876e5eca3a2c7d0532ffba1a3a1 100644
+--- a/src/manager_p.h
++++ b/src/manager_p.h
+@@ -127,6 +127,12 @@ protected Q_SLOTS:
+     void dbusPropertiesChanged(const QString &interfaceName, const QVariantMap &properties, const QStringList &invalidatedProperties);
+     void propertiesChanged(const QVariantMap &changedProperties);
+     void dbusInterfacesAdded(const QDBusObjectPath &path, const QVariantMap &addedInterfaces);
++    void dbusObjectAdded(const QDBusObjectPath &path, const NMVariantMapMap &addedInterfaces);
++    void dbusObjectRemoved(const QDBusObjectPath &path, const QStringList &removedInterfaces);
++    void dbusObjectPropertiesChanged(const QString &interfaceName,
++                                     const QVariantMap &properties,
++                                     const QStringList &invalidatedProperties,
++                                     const QDBusMessage &message);
+     void daemonRegistered();
+     void daemonUnregistered();
+ 
+

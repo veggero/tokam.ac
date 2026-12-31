@@ -1,0 +1,98 @@
+From 47e5481bc3d1f36d6ded1f5cdd1939984669e019 Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Thu, 24 Dec 2026 15:04:32 +0000
+Subject: [PATCH] handlebuttonevents: don't run the lid action around user switching
+
+An inactive session loses its outputs, so it saw the external screen as
+unplugged and suspended, and did so again when switched back to. Ignore
+lid and outputs while inactive and recheck them 10 s after reactivation.
+
+BUG: 528430
+---
+diff --git a/daemon/actions/bundled/handlebuttonevents.cpp b/daemon/actions/bundled/handlebuttonevents.cpp
+index ed260d35a6c37e2d7273bcff18c9be9d0715409f..f94643f2360136d8db20473adc24db7721774e58 100644
+--- a/daemon/actions/bundled/handlebuttonevents.cpp
++++ b/daemon/actions/bundled/handlebuttonevents.cpp
+@@ -51,6 +51,7 @@ HandleButtonEvents::HandleButtonEvents(QObject *parent)
+             processLidAction();
+         }
+     });
++    connect(PowerDevil::PolicyAgent::instance(), &PowerDevil::PolicyAgent::sessionActiveChanged, this, &HandleButtonEvents::onSessionActiveChanged);
+ 
+     KActionCollection *actionCollection = new KActionCollection(this);
+     actionCollection->setComponentDisplayName(i18nc("Name for powerdevil shortcuts category", "Power Management"));
+@@ -161,6 +162,11 @@ void HandleButtonEvents::onLidClosedChanged(bool closed)
+             // once there's a screen configuration, checkOutputs will call this method again if needed
+             return;
+         }
++        if (!m_sessionActive || m_delayedDisplayHotunplugTimer.isActive()) {
++            // another session handles the lid, or the outputs are still settling
++            // and reactToDisplayHotunplug will check the lid again
++            return;
++        }
+         if (!triggersLidAction()) {
+             qCWarning(POWERDEVIL) << "Lid action was suppressed because an external monitor is present";
+             return;
+@@ -205,6 +211,21 @@ void HandleButtonEvents::triggerLidAction()
+     processLidAction();
+ }
+ 
++void HandleButtonEvents::onSessionActiveChanged(bool active)
++{
++    m_sessionActive = active;
++    if (!active) {
++        m_delayedDisplayHotunplugTimer.stop();
++        m_wakeupCheckTimer.stop();
++        return;
++    }
++
++    // the outputs of a session that was switched away from only come back after it is active again,
++    // so like after resuming, give them some time before acting on a closed lid
++    checkOutputs();
++    m_delayedDisplayHotunplugTimer.start(10s);
++}
++
+ void HandleButtonEvents::processAction(PowerDevil::PowerButtonAction action)
+ {
+     if (!PolicyAgent::instance()->isSessionActive()) {
+@@ -308,6 +329,10 @@ void HandleButtonEvents::checkOutputs()
+         qCWarning(POWERDEVIL) << "Handle button events action could not check for screen configuration";
+         return;
+     }
++    if (!m_sessionActive) {
++        // outputs go away while another session is active, that's no hotunplug
++        return;
++    }
+ 
+     const bool old_triggersLidAction = triggersLidAction();
+     const std::optional<bool> oldExternalMonitorPresent = m_externalMonitorPresent;
+@@ -362,7 +387,7 @@ void HandleButtonEvents::onResumeFromSuspend()
+ 
+ void HandleButtonEvents::checkWakeup()
+ {
+-    if (!triggersLidAction() || !core()->lidController()->isLidClosed()) {
++    if (!m_sessionActive || !triggersLidAction() || !core()->lidController()->isLidClosed()) {
+         return;
+     }
+     if (m_lidAction != PowerButtonAction::Sleep && m_lidAction != PowerButtonAction::Hibernate) {
+diff --git a/daemon/actions/bundled/handlebuttonevents.h b/daemon/actions/bundled/handlebuttonevents.h
+index d4f8983bb7376b8b8fd07fd0a25b91e4b76fb8be..4058014667f055a13de7573d5f55b958cc574cc8 100644
+--- a/daemon/actions/bundled/handlebuttonevents.h
++++ b/daemon/actions/bundled/handlebuttonevents.h
+@@ -43,6 +43,7 @@ public Q_SLOTS:
+ 
+ private Q_SLOTS:
+     void onLidClosedChanged(bool closed);
++    void onSessionActiveChanged(bool active);
+     void powerOffButtonTriggered();
+     void powerDownButtonTriggered();
+     void sleep();
+@@ -65,6 +66,7 @@ private:
+     bool m_triggerLidActionWhenExternalMonitorUnplugged = true;
+     bool m_externalMonitorUnplugged = false;
+     std::optional<bool> m_externalMonitorPresent;
++    bool m_sessionActive = true;
+ 
+     PowerDevil::PowerButtonAction m_powerButtonAction = PowerDevil::PowerButtonAction::NoAction;
+     PowerDevil::PowerButtonAction m_powerDownButtonAction = PowerDevil::PowerButtonAction::NoAction;
+

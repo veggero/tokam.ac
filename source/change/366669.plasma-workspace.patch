@@ -1,0 +1,381 @@
+From 13cac8a6080deb96a41489e095512d832e328d09 Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Thu, 24 Dec 2026 09:41:15 +0000
+Subject: [PATCH] klipper: add a Share button to clipboard entries
+
+There was no way to send a clipboard entry to another app or device
+without pasting it somewhere first. Entries now have a Share button that
+lists Purpose's share targets, with text and images shared as files.
+
+BUG: 366669
+---
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 223aacd7de9652ca3eb154d49f937af12a008dea..a63b75298ee344b498d1e62090026f5a8e54360b 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -116,6 +116,13 @@ set_package_properties(KF6QuickCharts PROPERTIES
+     TYPE RUNTIME
+ )
+ 
++find_package(KF6Purpose ${KF6_MIN_VERSION} CONFIG)
++set_package_properties(KF6Purpose PROPERTIES
++    DESCRIPTION "Framework for providing abstractions to get the developer's purposes fulfilled"
++    PURPOSE "Required at runtime for sharing clipboard entries"
++    TYPE RUNTIME
++)
++
+ find_package(KF6UserFeedback)
+ 
+ find_package(KF6Baloo)
+diff --git a/klipper/declarative/CMakeLists.txt b/klipper/declarative/CMakeLists.txt
+index 498c3ad0e427bac3bc3547b1d1a6a234a45b47ec..e7abf3cf520d69d4de554b2ccd7e0c5128e9ca68 100644
+--- a/klipper/declarative/CMakeLists.txt
++++ b/klipper/declarative/CMakeLists.txt
+@@ -16,6 +16,7 @@ ecm_add_qml_module(klipperplugin
+         "org.kde.plasma.components"
+         "org.kde.plasma.extras"
+         "org.kde.prison"
++        "org.kde.purpose"
+     NO_GENERATE_PLUGIN_SOURCE
+ )
+ 
+@@ -40,6 +41,7 @@ ecm_target_qml_sources(klipperplugin VERSION 0.1 SOURCES
+     qml/UrlItemDelegate.qml
+     qml/ImageItemDelegate.qml
+     qml/BarcodePage.qml
++    qml/SharePage.qml
+     qml/DelegateToolButtons.qml
+     qml/EditPage.qml
+     qml/HoverBlocker.qml
+diff --git a/klipper/declarative/declarativehistorymodel.cpp b/klipper/declarative/declarativehistorymodel.cpp
+index 9c44a5188bb34207acf70a1cf193de61d91d7e8f..c2c52f916e836d10b1616b096a86a431696f5cc6 100644
+--- a/klipper/declarative/declarativehistorymodel.cpp
++++ b/klipper/declarative/declarativehistorymodel.cpp
+@@ -9,6 +9,14 @@
+ #include "historymodel.h"
+ #include "klipper.h"
+ 
++#include <QDir>
++#include <QFile>
++#include <QJsonArray>
++#include <QMimeDatabase>
++#include <QTemporaryDir>
++
++using namespace Qt::StringLiterals;
++
+ DeclarativeHistoryModel::DeclarativeHistoryModel(QObject *parent)
+     : QSortFilterProxyModel(parent)
+     , m_model(HistoryModel::self())
+@@ -98,6 +106,89 @@ void DeclarativeHistoryModel::invokeAction(const QString &uuid)
+     }
+ }
+ 
++QJsonObject DeclarativeHistoryModel::shareData(const QString &uuid)
++{
++    const qsizetype row = m_model->indexOf(uuid);
++    if (row < 0) {
++        return {};
++    }
++    const auto &item = m_model->m_items[row];
++
++    // Purpose plugins share files, so text and images are shared as files with a readable name
++    auto shareFilePath = [this, &uuid](const QString &fileName) -> QString {
++        if (!m_shareDir) {
++            m_shareDir = std::make_unique<QTemporaryDir>();
++        }
++        if (!m_shareDir->isValid() || !QDir(m_shareDir->path()).mkpath(uuid)) {
++            return {};
++        }
++        const QString path = m_shareDir->filePath(uuid + u'/' + fileName);
++        QFile::remove(path);
++        return path;
++    };
++
++    QList<QUrl> urls;
++    QString mimeType;
++    switch (item->type()) {
++    case HistoryItemType::Url:
++        for (const QStringList parts = item->text().split(u' ', Qt::SkipEmptyParts); const QString &part : parts) {
++            urls.append(QUrl::fromEncoded(part.toUtf8()));
++        }
++        break;
++    case HistoryItemType::Text: {
++        const QString text = item->text();
++        if (const QUrl url(text.trimmed(), QUrl::StrictMode); url.isValid() && (url.scheme() == u"http" || url.scheme() == u"https")) {
++            urls.append(url);
++            break;
++        }
++        QFile file(shareFilePath(u"clipboard.txt"_s));
++        if (file.fileName().isEmpty() || !file.open(QIODevice::WriteOnly) || file.write(text.toUtf8()) < 0) {
++            return {};
++        }
++        urls.append(QUrl::fromLocalFile(file.fileName()));
++        mimeType = u"text/plain"_s;
++        break;
++    }
++    case HistoryItemType::Image: {
++        const QString source = m_model->index(row).data(HistoryModel::ImageUrlRole).toUrl().toLocalFile();
++        const QMimeType type = QMimeDatabase().mimeTypeForFile(source, QMimeDatabase::MatchContent);
++        const QString path = shareFilePath(u"image."_s + type.preferredSuffix());
++        if (source.isEmpty() || path.isEmpty() || !QFile::copy(source, path)) {
++            return {};
++        }
++        urls.append(QUrl::fromLocalFile(path));
++        mimeType = type.name();
++        break;
++    }
++    default:
++        return {};
++    }
++
++    if (mimeType.isEmpty()) {
++        QMimeDatabase db;
++        for (const QUrl &url : std::as_const(urls)) {
++            const QString urlMimeType = url.isLocalFile() ? db.mimeTypeForUrl(url).name() : u"text/x-uri"_s;
++            if (mimeType.isEmpty()) {
++                mimeType = urlMimeType;
++            } else if (mimeType != urlMimeType) {
++                mimeType = u"application/octet-stream"_s;
++                break;
++            }
++        }
++    }
++
++    QJsonArray urlArray;
++    for (const QUrl &url : std::as_const(urls)) {
++        if (url.isValid()) {
++            urlArray.append(url.toString());
++        }
++    }
++    if (urlArray.isEmpty()) {
++        return {};
++    }
++    return {{u"urls"_s, urlArray}, {u"mimeType"_s, mimeType}};
++}
++
+ bool DeclarativeHistoryModel::filterAcceptsRow(int sourceRow, const QModelIndex &sourceParent) const
+ {
+     if (m_starredOnly) {
+diff --git a/klipper/declarative/declarativehistorymodel.h b/klipper/declarative/declarativehistorymodel.h
+index bd239fbbc8b7e5fad3bd318ac276d0f15fb3edc0..04694237393f75b87830eb40c8ec1d433100358b 100644
+--- a/klipper/declarative/declarativehistorymodel.h
++++ b/klipper/declarative/declarativehistorymodel.h
+@@ -6,11 +6,15 @@
+ 
+ #pragma once
+ 
++#include <QJsonObject>
+ #include <QPropertyNotifier>
+ #include <QSortFilterProxyModel>
+ #include <qqmlregistration.h>
+ 
++#include <memory>
++
+ class HistoryModel;
++class QTemporaryDir;
+ 
+ /**
+  * This class provides a view for history clip items in QML
+@@ -46,6 +50,11 @@ public:
+ 
+     Q_INVOKABLE void invokeAction(const QString &uuid);
+ 
++    /**
++     * @return the input data to share the item with Purpose
++     */
++    Q_INVOKABLE QJsonObject shareData(const QString &uuid);
++
+ Q_SIGNALS:
+     void countChanged();
+     void sourceCountChanged();
+@@ -60,4 +69,5 @@ private:
+     std::shared_ptr<HistoryModel> m_model;
+     bool m_starredOnly = false;
+     QPropertyNotifier m_starredCountNotifier;
++    std::unique_ptr<QTemporaryDir> m_shareDir;
+ };
+diff --git a/klipper/declarative/qml/ClipboardItemDelegate.qml b/klipper/declarative/qml/ClipboardItemDelegate.qml
+index 77751c1e56258dd238395f82e49b336edc1a2598..47fd056c11579dcf8e6a0cb16e3a0e1ddd8370c5 100644
+--- a/klipper/declarative/qml/ClipboardItemDelegate.qml
++++ b/klipper/declarative/qml/ClipboardItemDelegate.qml
+@@ -56,6 +56,7 @@ PlasmaComponents.ItemDelegate {
+     signal remove()
+     signal edit()
+     signal barcode()
++    signal share()
+     signal triggerAction()
+ 
+     // the 1.6 comes from ToolButton's default height
+@@ -78,6 +79,7 @@ PlasmaComponents.ItemDelegate {
+     onRemove: (menuItem.ListView.view.parent as ClipboardMenu).remove(uuid)
+     onEdit: (menuItem.ListView.view.parent as ClipboardMenu).edit(model)
+     onBarcode: (menuItem.ListView.view.parent as ClipboardMenu).barcode(model.display)
++    onShare: (menuItem.ListView.view.parent as ClipboardMenu).share(uuid)
+     onTriggerAction: (menuItem.ListView.view.parent as ClipboardMenu).triggerAction(uuid)
+ 
+     Accessible.onPressAction: menuItem.itemSelected()
+diff --git a/klipper/declarative/qml/ClipboardMenu.qml b/klipper/declarative/qml/ClipboardMenu.qml
+index 0a2ce195842dce806bc08a07ed8638bebf5fce12..3441e7da8669b0d61381317195e680a64bdc7047 100644
+--- a/klipper/declarative/qml/ClipboardMenu.qml
++++ b/klipper/declarative/qml/ClipboardMenu.qml
+@@ -28,6 +28,7 @@ PlasmaComponents3.ScrollView {
+     signal remove(var uuid)
+     signal edit(var modelData)
+     signal barcode(string text)
++    signal share(var uuid)
+     signal triggerAction(var uuid)
+     signal configureClicked
+ 
+@@ -79,6 +80,14 @@ PlasmaComponents3.ScrollView {
+             showHeader: clipboardMenu.showHeader
+         });
+     }
++    onShare: uuid => {
++        hoverBlock.reset();
++        clipboardMenu.T.StackView.view.push(Qt.resolvedUrl("SharePage.qml"), {
++            stack: clipboardMenu.T.StackView.view,
++            inputData: clipboardMenu.model.shareData(uuid),
++            showHeader: clipboardMenu.showHeader
++        });
++    }
+     onTriggerAction: uuid => {
+         hoverBlock.reset();
+         model.invokeAction(uuid);
+diff --git a/klipper/declarative/qml/DelegateToolButtons.qml b/klipper/declarative/qml/DelegateToolButtons.qml
+index 2574e6df257d6833e91a3b750ff6fa79d7b27f47..2607757d90ee609df1694746b89cca2ddcd36114 100644
+--- a/klipper/declarative/qml/DelegateToolButtons.qml
++++ b/klipper/declarative/qml/DelegateToolButtons.qml
+@@ -20,6 +20,7 @@ GridLayout {
+         ToggleStar,
+         InvokeAction,
+         ShowQRCode,
++        Share,
+         Edit,
+         Remove
+     }
+@@ -43,6 +44,11 @@ GridLayout {
+             text: i18nd("klipper", "Show QR code"),
+             visible: menuItem.type === toolButtonsLayout.textItemType
+         },
++        {
++            role: DelegateToolButtons.ButtonRole.Share,
++            icon: "document-share",
++            text: i18nd("klipper", "Share")
++        },
+         {
+             role: DelegateToolButtons.ButtonRole.Edit,
+             icon: "document-edit",
+@@ -97,6 +103,9 @@ GridLayout {
+         case DelegateToolButtons.ButtonRole.ShowQRCode:
+             menuItem.barcode();
+             break;
++        case DelegateToolButtons.ButtonRole.Share:
++            menuItem.share();
++            break;
+         case DelegateToolButtons.ButtonRole.Edit:
+             menuItem.edit();
+             break;
+diff --git a/klipper/declarative/qml/SharePage.qml b/klipper/declarative/qml/SharePage.qml
+new file mode 100644
+index 0000000000000000000000000000000000000000..d3292a0e62b1d53bd60a0d0cb3ccecb227e17e45
+--- /dev/null
++++ b/klipper/declarative/qml/SharePage.qml
+@@ -0,0 +1,97 @@
++/*
++    SPDX-FileCopyrightText: 2026 Niccolò Venerandi <niccolo@venerandi.com>
++
++    SPDX-License-Identifier: GPL-2.0-or-later
++*/
++
++pragma ComponentBehavior: Bound
++
++import QtQuick
++import QtQuick.Templates as T
++import QtQuick.Layouts
++import org.kde.plasma.components as PlasmaComponents3
++import org.kde.plasma.extras as PlasmaExtras
++import org.kde.kirigami as Kirigami
++
++import org.kde.purpose as Purpose
++
++Item {
++    id: shareView
++
++    required property T.StackView stack
++    required property var inputData
++    required property bool showHeader
++
++    Keys.onPressed: event => {
++        if (event.key == Qt.Key_Escape) {
++            shareView.stack.popCurrentItem();
++            event.accepted = true;
++        }
++    }
++
++    property PlasmaExtras.PlasmoidHeading header: PlasmaExtras.PlasmoidHeading {
++        visible: shareView.showHeader
++        RowLayout {
++            anchors.fill: parent
++            PlasmaComponents3.ToolButton {
++                icon.name: "go-previous-view"
++                text: i18nd("klipper", "Return to Clipboard")
++                onClicked: {
++                    shareView.stack.popCurrentItem()
++                    shareView.stack.forceActiveFocus(Qt.OtherFocusReason)
++                }
++                visible: shareView.showHeader
++            }
++
++            Item {
++                Layout.fillWidth: true
++            }
++        }
++    }
++
++    Purpose.AlternativesView {
++        id: alternatives
++
++        anchors.fill: parent
++        anchors.margins: Kirigami.Units.smallSpacing
++        visible: errorMessage.text.length === 0
++
++        pluginType: "Export"
++        disabledPlugins: ["clipboardplugin"]
++        inputData: shareView.inputData
++        focus: true
++
++        delegate: PlasmaComponents3.ItemDelegate {
++            required property var model
++            required property int index
++
++            width: ListView.view.width
++            text: model.display
++            icon.name: model.iconName
++            onClicked: alternatives.createJob(index)
++            Keys.onReturnPressed: clicked()
++            Keys.onEnterPressed: clicked()
++        }
++
++        onFinished: (output, error, message) => {
++            // 1 is KIO::ERR_USER_CANCELED
++            if (error !== 0 && error !== 1) {
++                errorMessage.text = message;
++                return;
++            }
++            alternatives.reset();
++            if (error === 0) {
++                shareView.stack.popCurrentItem();
++            }
++        }
++    }
++
++    PlasmaExtras.PlaceholderMessage {
++        id: errorMessage
++        anchors.centerIn: parent
++        width: parent.width - (Kirigami.Units.gridUnit * 4)
++        visible: text.length > 0
++        iconName: "dialog-error"
++        text: shareView.inputData.urls ? "" : i18nd("klipper", "This item cannot be shared")
++    }
++}
+

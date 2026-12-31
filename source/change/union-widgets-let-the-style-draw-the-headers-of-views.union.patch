@@ -1,0 +1,293 @@
+From 68fbaa844964d39a142c900b4ff0f76f7856e7c3 Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Tue, 22 Dec 2026 15:09:29 +0000
+Subject: [PATCH] Widgets: Let the style draw the headers of views
+
+Konsole draws the header of a split terminal with a fixed shade over the
+ones without focus. It is an element now, which is highlighted for the
+view with the focus.
+
+The text in the sections of a header has the alignment that the view or
+the model asks for, and that of the style if neither does.
+---
+diff --git a/autotests/output/widgets/TestWidgets.cpp b/autotests/output/widgets/TestWidgets.cpp
+index bec053bb0c16dac138a8ef9340357e1834f10dda..ff683d23d22e81bb341227771b4c43174b720231 100644
+--- a/autotests/output/widgets/TestWidgets.cpp
++++ b/autotests/output/widgets/TestWidgets.cpp
+@@ -7,6 +7,7 @@
+ #include <memory>
+ #include <numbers>
+ #include <optional>
++#include <utility>
+ 
+ #include <QAbstractButton>
+ #include <QAction>
+@@ -23,6 +24,7 @@
+ #include <QGraphicsOpacityEffect>
+ #include <QGraphicsView>
+ #include <QGraphicsWidget>
++#include <QHeaderView>
+ #include <QLabel>
+ #include <QLineEdit>
+ #include <QListView>
+@@ -1061,6 +1063,80 @@ private Q_SLOTS:
+         QCOMPARE(grab(text, width - 14), grab(elided, width - 14));
+     }
+ 
++    void testHeaderAlignment()
++    {
++        // How far the text is from the left and from the right side of its section.
++        const auto spaceOf = [](QHeaderView *header, int section) {
++            const auto width = header->sectionSize(section);
++            const auto image = header->viewport()->grab().toImage().copy(header->sectionViewportPosition(section), 0, width, header->height());
++            const auto background = image.pixelColor(width / 4, 0);
++            auto left = width;
++            auto right = width;
++            for (int y = 0; y < image.height(); ++y) {
++                for (int x = 0; x < width; ++x) {
++                    if (image.pixelColor(x, y) != background) {
++                        left = std::min(left, x);
++                        right = std::min(right, width - 1 - x);
++                    }
++                }
++            }
++            return std::pair{left, right};
++        };
++
++        QTableWidget table{1, 3};
++        table.setHorizontalHeaderLabels({u"H"_s, u"H"_s, u"H"_s});
++        table.horizontalHeaderItem(1)->setTextAlignment(Qt::AlignRight | Qt::AlignVCenter);
++        const auto header = table.horizontalHeader();
++        for (int i = 0; i < 3; ++i) {
++            table.setColumnWidth(i, 100);
++        }
++        table.resize(400, 200);
++        table.show();
++        QVERIFY(QTest::qWaitForWindowExposed(&table));
++
++        // The style says where it is, also in the section after one that has its own alignment.
++        for (const int section : {0, 2}) {
++            const auto [left, right] = spaceOf(header, section);
++            QCOMPARE_GT(left, 30);
++            QCOMPARE_LE(std::abs(left - right), 3);
++        }
++        QCOMPARE_LT(spaceOf(header, 1).second, 10);
++
++        header->setDefaultAlignment(Qt::AlignLeft | Qt::AlignVCenter);
++        QCOMPARE_LT(spaceOf(header, 0).first, 10);
++        QCOMPARE_LT(spaceOf(header, 1).second, 10);
++
++        // That's what trees do on their own.
++        QTreeWidget tree;
++        tree.setHeaderLabels({u"H"_s, u"H"_s});
++        tree.show();
++        QVERIFY(QTest::qWaitForWindowExposed(&tree));
++        QCOMPARE_LT(spaceOf(tree.header(), 0).first, 10);
++    }
++
++    // The last section can look different, for example without a line after it.
++    void testHeaderLast()
++    {
++        QHeaderView header{Qt::Horizontal};
++        header.ensurePolished();
++        const auto colorOf = [&](QStyleOptionHeader::SectionPosition position) {
++            QStyleOptionHeader option;
++            option.initFrom(&header);
++            option.rect = QRect{0, 0, 40, 20};
++            option.position = position;
++            QImage image{option.rect.size(), QImage::Format_ARGB32_Premultiplied};
++            image.fill(Qt::transparent);
++            QPainter painter{&image};
++            header.style()->drawControl(QStyle::CE_Header, &option, &painter, &header);
++            painter.end();
++            return image.pixelColor(20, 10);
++        };
++
++        QCOMPARE(colorOf(QStyleOptionHeader::End), QColor(Qt::blue));
++        QCOMPARE(colorOf(QStyleOptionHeader::OnlyOneSection), QColor(Qt::blue));
++        QCOMPARE_NE(colorOf(QStyleOptionHeader::Middle), QColor(Qt::blue));
++    }
++
+     // Everything with a side is on the other one, where it is also painted.
+     void testRightToLeft()
+     {
+@@ -1956,6 +2032,37 @@ private Q_SLOTS:
+         QTRY_COMPARE(red(), 0);
+     }
+ 
++    void testViewHeader()
++    {
++        QWidget header;
++        header.setProperty("X-KDE-StyleElement", u"viewheader"_s);
++        header.ensurePolished();
++
++        const auto draw = [&](QStyle::State state) {
++            QStyleOption option;
++            option.initFrom(&header);
++            option.rect = QRect{0, 0, 20, 20};
++            option.state |= state;
++            QImage image{20, 20, QImage::Format_ARGB32_Premultiplied};
++            image.fill(Qt::transparent);
++            QPainter painter{&image};
++            header.style()->drawPrimitive(QStyle::PE_Widget, &option, &painter, &header);
++            return image.pixelColor(10, 10);
++        };
++        QCOMPARE(draw(QStyle::State_None), QColor(255, 0, 0));
++        // The one of the current view
++        QCOMPARE(draw(QStyle::State_Selected), QColor(0, 255, 0));
++
++        const auto textColor = [&](QStyle::State state) {
++            QStyleOption option;
++            option.initFrom(&header);
++            option.state |= state;
++            return QColor::fromRgba(header.style()->styleHint(static_cast<QStyle::StyleHint>(customElement(u"SH_Text_Color"_s, &header)), &option, &header));
++        };
++        QCOMPARE(textColor(QStyle::State_None), QColor(0, 0, 255));
++        QCOMPARE(textColor(QStyle::State_Selected), QColor(255, 255, 0));
++    }
++
+     void testViews()
+     {
+         const auto padding = [](const QAbstractItemView &view) {
+diff --git a/autotests/output/widgets/TestWidgetsData/test/contents/css/style.css b/autotests/output/widgets/TestWidgetsData/test/contents/css/style.css
+index 746b9feceb891627bfa45afb7b078700162fe5cb..20453171de35f63e589f788e16f6ba4c1dbd7b67 100644
+--- a/autotests/output/widgets/TestWidgetsData/test/contents/css/style.css
++++ b/autotests/output/widgets/TestWidgetsData/test/contents/css/style.css
+@@ -161,6 +161,23 @@ combobox {
+     }
+ }
+ 
++/* testHeaderAlignment */
++
++headerviewdelegate {
++    layout-alignment: content fill center 0;
++
++    &::part(text) {
++        layout-alignment: content fill center 0;
++        text-align: center;
++    }
++}
++
++/* testHeaderLast */
++
++headerviewdelegate.last {
++    background-color: #0000ff;
++}
++
+ /* testCheckBoxShadow, testButtonOutline */
+ 
+ checkbox::part(indicator) {
+@@ -352,8 +369,18 @@ itemviewitem::part(branch) {
+     height: 4px;
+     border-left: 1px solid #0000ff;
+ }
++
++/* testViewHeader */
++
++viewheader {
++    background-color: #ff0000;
+     color: #0000ff;
++
++    &:highlighted {
++        background-color: #00ff00;
+         color: #ffff00;
++    }
++}
+ 
+ /* testSubWindow */
+ 
+diff --git a/doc/elements.qdoc b/doc/elements.qdoc
+index ccff0935642538dc6df83a49b69595d26188a338..652c6d3702926573a5bc2a48e0e7b4e8b17a4294 100644
+--- a/doc/elements.qdoc
++++ b/doc/elements.qdoc
+@@ -5458,4 +5458,23 @@ in the padding at the end.
+ 
+ 
+ 
++\section2 ViewHeader
++
++The header of one of several views that are next to each other, like the terminals of a split tab.
++
++\table
++\row
++    \li \b{Type}
++    \li{2, 1} ViewHeader
++
++\row
++    \li{1, 1} \b{States}
++    \li{2, 1} Highlighted
++
++
++
++\endtable
++
++
++
+ */
+\ No newline at end of file
+diff --git a/src/output/qtwidgets/elements/HeaderViewElement.cpp b/src/output/qtwidgets/elements/HeaderViewElement.cpp
+index dee0399d2ca4410d7dcb18fa6bfa5056297cbb75..5d4d09315207dfd154fa5f7e5ef874d426c36f39 100644
+--- a/src/output/qtwidgets/elements/HeaderViewElement.cpp
++++ b/src/output/qtwidgets/elements/HeaderViewElement.cpp
+@@ -28,6 +28,22 @@ static TypeMapping::Registration headerViewRegistration{[] {
+     TypeMapping::registerFallbackElement<HeaderViewElement, QStyle::ContentsType, QStyle::CT_HeaderSection>();
+ }};
+ 
++// Where the text of a section has to be, if the view or its model say so. Otherwise
++// that is up to the style.
++static std::optional<Qt::Alignment> textAlignment(const QHeaderView *header, const QStyleOptionHeader *option)
++{
++    if (!header || !header->model()) {
++        return std::nullopt;
++    }
++
++    // What headers have when nobody changed it.
++    const auto alignment = option->orientation == Qt::Horizontal ? Qt::Alignment{Qt::AlignCenter} : Qt::AlignLeft | Qt::AlignVCenter;
++    if (header->defaultAlignment() == alignment && !header->model()->headerData(option->section, option->orientation, Qt::TextAlignmentRole).isValid()) {
++        return std::nullopt;
++    }
++    return option->textAlignment;
++}
++
+ HeaderViewElement::HeaderViewElement(const UnionStyle *style, QWidget *widget)
+     : AbstractElement(style, widget)
+     , m_isHorizontal(false)
+@@ -59,6 +75,7 @@ void HeaderViewElement::update(const QStyleOption *option)
+     e->setHint(u"vertical"_s, !m_isHorizontal);
+     // Views also use sections for the space before the first and after the last column.
+     e->setHint(u"empty"_s, !m_hasText && !m_hasIcon);
++    e->setHint(u"last"_s, headerOption->position == QStyleOptionHeader::End || headerOption->position == QStyleOptionHeader::OnlyOneSection);
+ 
+     // Due to how Breeze style does this, these need to be inverted
+     // to follow QtQuick style
+@@ -68,6 +85,7 @@ void HeaderViewElement::update(const QStyleOption *option)
+     withFirstChild<TextSubElement>(m_hasText, [&](auto element) {
+         element->setFlag(AbstractElementFlag::DrawMnemonics, false);
+         element->setText(headerOption->text);
++        element->setAlignment(textAlignment(qobject_cast<const QHeaderView *>(widget()), headerOption));
+     });
+ 
+     withFirstChild<IconSubElement>(m_hasIcon, [&](auto element) {
+diff --git a/tools/elementdocgenerator/10_widgets.yml b/tools/elementdocgenerator/10_widgets.yml
+index f3c45b87c6eb19fce3783a0e9fc975838a348a79..48df338da9b51914b8b1b6c4654185feae977ecc 100644
+--- a/tools/elementdocgenerator/10_widgets.yml
++++ b/tools/elementdocgenerator/10_widgets.yml
+@@ -157,6 +157,7 @@
+     group: QtWidget Elements
+     description: The style of a QSplitter widget. The background is also the color of the grid of a TableView.
+     type: Splitter
++
+ -   name: LocationBar
+     group: QtWidget Elements
+     description: |
+@@ -187,3 +188,9 @@
+         in the padding at the end.
+     type: Terminal
+ 
++-   name: ViewHeader
++    group: QtWidget Elements
++    description: The header of one of several views that are next to each other, like the terminals of a split tab.
++    type: ViewHeader
++    states:
++    -   Highlighted
+

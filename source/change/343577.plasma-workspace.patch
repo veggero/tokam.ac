@@ -1,0 +1,203 @@
+From 6a5df55f04b1e003867c5e4dcc7ea5b5b66916a6 Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Sat, 28 Nov 2026 11:51:49 +0000
+Subject: [PATCH] shell: keep panel view settings separate for each shell package
+
+Panel view settings were stored in plasmashellrc by panel id only, so
+another shell package's panel with the same id overwrote the desktop's
+ones. Nest them under the shell name and copy existing settings there.
+
+BUG: 343577
+---
+diff --git a/shell/kconf_update/CMakeLists.txt b/shell/kconf_update/CMakeLists.txt
+index 9884aebbe190d66a4f85f6fa9935a795e1f160b1..17b36b85bc951736b61d8f74c38cb99f2d6ad70f 100644
+--- a/shell/kconf_update/CMakeLists.txt
++++ b/shell/kconf_update/CMakeLists.txt
+@@ -28,3 +28,10 @@ target_link_libraries(plasmashell-6.5-remove-stop-activity-shortcut PRIVATE KF6:
+ 
+ install(FILES plasmashell-6.5-remove-stop-activity-shortcut.upd DESTINATION ${KDE_INSTALL_KCONFUPDATEDIR})
+ install(TARGETS plasmashell-6.5-remove-stop-activity-shortcut DESTINATION ${KDE_INSTALL_LIBDIR}/kconf_update_bin/)
++
++add_executable(plasmashell-6.9-panel-config-per-shell)
++target_sources(plasmashell-6.9-panel-config-per-shell PRIVATE plasmashell-6.9-panel-config-per-shell.cpp)
++target_link_libraries(plasmashell-6.9-panel-config-per-shell PRIVATE KF6::ConfigCore)
++
++install(FILES plasmashell-6.9-panel-config-per-shell.upd DESTINATION ${KDE_INSTALL_KCONFUPDATEDIR})
++install(TARGETS plasmashell-6.9-panel-config-per-shell DESTINATION ${KDE_INSTALL_LIBDIR}/kconf_update_bin/)
+diff --git a/shell/kconf_update/plasmashell-6.9-panel-config-per-shell.cpp b/shell/kconf_update/plasmashell-6.9-panel-config-per-shell.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..9b2db4827e1986589646b799a5efd095ca234451
+--- /dev/null
++++ b/shell/kconf_update/plasmashell-6.9-panel-config-per-shell.cpp
+@@ -0,0 +1,47 @@
++/*
++    SPDX-FileCopyrightText: 2026 Niccolò Venerandi <niccolo@venerandi.com>
++
++    SPDX-License-Identifier: GPL-2.0-or-later
++*/
++
++#include <cstdlib>
++#include <iostream>
++
++#include <KConfigGroup>
++#include <KSharedConfig>
++
++using namespace Qt::StringLiterals;
++
++/**
++ * Copy the panel views configuration from [PlasmaViews][Panel N] to
++ * [PlasmaViews][<shell>][Panel N], so that panels of different shell
++ * packages that happen to have the same id don't share their settings.
++ * The old groups are kept for older Plasma versions.
++ *
++ * @since 6.9
++ */
++int main()
++{
++    const KSharedConfigPtr configPtr = KSharedConfig::openConfig(QStringLiteral("plasmashellrc"), KConfig::FullConfig);
++    KConfigGroup views(configPtr, QStringLiteral("PlasmaViews"));
++    if (!views.exists() || views.groupList().empty()) {
++        std::cout << "plasmashellrc doesn't have any PlasmaViews. No need to update config." << std::endl;
++        return EXIT_SUCCESS;
++    }
++
++    const QStringList groupList = views.groupList();
++    for (const QString &name : groupList) {
++        if (!name.startsWith(QLatin1String("Panel "))) {
++            continue;
++        }
++
++        KConfigGroup oldGroup(&views, name);
++        // Panels saved before the shell was written to their config are most likely Plasma Desktop ones
++        const QString shell = oldGroup.readEntry("shell", u"org.kde.plasma.desktop"_s);
++        KConfigGroup newGroup = views.group(shell).group(name);
++        oldGroup.copyTo(&newGroup);
++        newGroup.deleteEntry("shell");
++    }
++
++    return configPtr->sync() ? EXIT_SUCCESS : EXIT_FAILURE;
++}
+diff --git a/shell/kconf_update/plasmashell-6.9-panel-config-per-shell.upd b/shell/kconf_update/plasmashell-6.9-panel-config-per-shell.upd
+new file mode 100644
+index 0000000000000000000000000000000000000000..83d82a73d969412476bb9f847b82b13cb91411f0
+--- /dev/null
++++ b/shell/kconf_update/plasmashell-6.9-panel-config-per-shell.upd
+@@ -0,0 +1,7 @@
++# SPDX-FileCopyrightText: 2026 Niccolò Venerandi <niccolo@venerandi.com>
++# SPDX-License-Identifier: GPL-2.0-or-later
++
++Version=6
++
++Id=plasmashell-6.9-panel-config-per-shell
++Script=plasmashell-6.9-panel-config-per-shell
+diff --git a/shell/panelview.cpp b/shell/panelview.cpp
+index be7aeab5ca79b419b83fa2015e26c23afc2f02ed..856f31004c925b22b905c2281a2ec06a783df029 100644
+--- a/shell/panelview.cpp
++++ b/shell/panelview.cpp
+@@ -147,7 +147,7 @@ KConfigGroup PanelView::panelConfig(ShellCorona *corona, Plasma::Containment *co
+     if (!containment || !screen) {
+         return {};
+     }
+-    KConfigGroup views(corona->applicationConfig(), u"PlasmaViews"_s);
++    KConfigGroup views = corona->panelViewsConfig();
+     views = KConfigGroup(&views, QStringLiteral("Panel %1").arg(containment->id()));
+ 
+     if (containment->formFactor() == Plasma::Types::Vertical) {
+@@ -164,7 +164,7 @@ KConfigGroup PanelView::panelConfigDefaults(ShellCorona *corona, Plasma::Contain
+         return {};
+     }
+ 
+-    KConfigGroup views(corona->applicationConfig(), u"PlasmaViews"_s);
++    KConfigGroup views = corona->panelViewsConfig();
+     views = KConfigGroup(&views, QStringLiteral("Panel %1").arg(containment->id()));
+ 
+     return KConfigGroup(&views, QStringLiteral("Defaults"));
+@@ -186,7 +186,7 @@ KConfigGroup PanelView::resolutionIndependentConfig()
+     if (!containment()) {
+         return {};
+     }
+-    KConfigGroup views(m_corona->applicationConfig(), u"PlasmaViews"_s);
++    KConfigGroup views = m_corona->panelViewsConfig();
+     return KConfigGroup(&views, QStringLiteral("Panel %1").arg(containment()->id()));
+ }
+ 
+@@ -823,8 +823,6 @@ void PanelView::restore()
+     if (!panelConfig.isValid()) {
+         return;
+     }
+-    panelConfig.parent().writeEntry("shell", m_corona->shell());
+-    m_corona->requestApplicationConfigSync();
+ 
+     // All the defaults are based on whatever are the current values
+     // so won't be weirdly reset after screen resolution change
+@@ -1500,7 +1498,7 @@ void PanelView::refreshContainment()
+         // containment()->destroyed() is true only when the user deleted it
+         // so the config is to be thrown away, not during shutdown
+         if (cont->destroyed()) {
+-            KConfigGroup views(m_corona->applicationConfig(), u"PlasmaViews"_s);
++            KConfigGroup views = m_corona->panelViewsConfig();
+             for (auto grp : views.groupList()) {
+                 if (grp.contains(QRegularExpression(QStringLiteral("Panel %1$").arg(QString::number(cont->id()))))) {
+                     qDebug() << "Panel" << cont->id() << "removed by user";
+diff --git a/shell/shellcorona.cpp b/shell/shellcorona.cpp
+index 6ee79a234326ecaef9753af59bae6cbbcb50969f..d1f768f6aa0f2026faa7db5892d269127a582903 100644
+--- a/shell/shellcorona.cpp
++++ b/shell/shellcorona.cpp
+@@ -1049,6 +1049,11 @@ KSharedConfig::Ptr ShellCorona::applicationConfig()
+     return KSharedConfig::openConfig();
+ }
+ 
++KConfigGroup ShellCorona::panelViewsConfig()
++{
++    return applicationConfig()->group(u"PlasmaViews"_s).group(m_shell);
++}
++
+ void ShellCorona::requestApplicationConfigSync()
+ {
+     m_appConfigSyncTimer.start();
+@@ -2181,17 +2186,13 @@ QString ShellCorona::evaluateScript(const QString &script)
+ 
+ void ShellCorona::cleanupOldPanelConfig()
+ {
+-    const QStringList groups = applicationConfig()->group(u"PlasmaViews"_s).groupList();
++    KConfigGroup views = panelViewsConfig();
++    const QStringList groups = views.groupList();
+     for (const QString &groupName : groups) {
+         static const QRegularExpression reg(u"Panel (\\d+)"_s);
+ 
+         if (auto match = reg.match(groupName); match.hasMatch()) {
+             const uint id = match.captured(1).toInt();
+-            const KConfigGroup panelConfig = applicationConfig()->group(u"PlasmaViews"_s).group(groupName);
+-            const QString panelShell = panelConfig.readEntry("shell", QString());
+-            if (panelShell.isEmpty() || panelShell != m_shell) {
+-                continue;
+-            }
+ 
+             const auto conts = containments();
+             const bool exists = std::any_of(conts.begin(), conts.end(), [id](Plasma::Containment *c) {
+@@ -2200,7 +2201,7 @@ void ShellCorona::cleanupOldPanelConfig()
+ 
+             if (!exists) {
+                 qCDebug(PLASMASHELL) << "Cleaning up config for no longer exisiting panel" << id;
+-                applicationConfig()->group(u"PlasmaViews"_s).deleteGroup(groupName);
++                views.deleteGroup(groupName);
+             }
+         }
+     }
+diff --git a/shell/shellcorona.h b/shell/shellcorona.h
+index 206d9e00a0104781fbe98c4c22f0c7913ec34325..606b8aa02ea63a8f3fe55c4f6f29d9431b622df8 100644
+--- a/shell/shellcorona.h
++++ b/shell/shellcorona.h
+@@ -75,6 +75,11 @@ public:
+      */
+     KSharedConfig::Ptr applicationConfig();
+ 
++    /**
++     * Where the panel views of the current shell package save their configuration
++     */
++    KConfigGroup panelViewsConfig();
++
+     uint numScreens() const override;
+     Q_INVOKABLE QRect screenGeometry(uint id) const override;
+     Q_INVOKABLE QRegion availableScreenRegion(uint id) const override;
+

@@ -1,0 +1,183 @@
+From 5a5f7791c0a879b65704a992dd08061d6534fc39 Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Sat, 21 Nov 2026 18:30:06 +0000
+Subject: [PATCH] applets/weather: show observation time and when notices end
+
+The widget never said how old the current conditions were, and notices
+only showed when they start. Show the observation time under the current
+conditions, and give notices an end time where DWD and NOAA provide one.
+
+BUG: 523652
+---
+diff --git a/applets/weather/ions/dwd/ion_dwd.cpp b/applets/weather/ions/dwd/ion_dwd.cpp
+index 15c1d651e85b2c28f7a8832637f9b4d85bb172b7..b65782d69173743cee7771ce44f8ba8ecfd9cabb 100644
+--- a/applets/weather/ions/dwd/ion_dwd.cpp
++++ b/applets/weather/ions/dwd/ion_dwd.cpp
+@@ -543,6 +543,10 @@ bool DWDIon::parseForecastData(const QByteArray &data)
+         if (timestamp.has_value()) {
+             warning.setTimestamp(timestamp.value());
+         }
++        const auto endTimestamp = parseDateFromMSecs(warningMap[u"end"_s]);
++        if (endTimestamp.has_value()) {
++            warning.setEndTimestamp(endTimestamp.value());
++        }
+ 
+         warnings->addWarning(warning);
+     }
+diff --git a/applets/weather/ions/noaa/ion_noaa.cpp b/applets/weather/ions/noaa/ion_noaa.cpp
+index 27f0783b4dd147e13780865dee77325f09c74057..d866072f9bde9a9ae680597d1f63279b7de143f0 100644
+--- a/applets/weather/ions/noaa/ion_noaa.cpp
++++ b/applets/weather/ions/noaa/ion_noaa.cpp
+@@ -622,6 +622,9 @@ void NOAAIon::updateWeather()
+             }
+             warning.setIdentifier(alert.id);
+             warning.setTimestamp(alert.startTime);
++            if (alert.endTime.isValid()) {
++                warning.setEndTimestamp(alert.endTime);
++            }
+             warnings->addWarning(warning);
+         }
+ 
+diff --git a/applets/weather/qml/TopPanel.qml b/applets/weather/qml/TopPanel.qml
+index 44bdd0ac5a44eaf994db778416a9cebc75f29886..daaaa353798927b8839946d069688c3018c458bc 100644
+--- a/applets/weather/qml/TopPanel.qml
++++ b/applets/weather/qml/TopPanel.qml
+@@ -160,6 +160,30 @@ ColumnLayout {
+ 
+                 opacity: 0.75
+             }
++
++            PlasmaComponents.Label {
++                id: observationTimeLabel
++
++                visible: !!root.lastObservation?.observationTimestamp
++
++                Layout.fillWidth: true
++                Layout.alignment: Qt.AlignTop
++
++                text: {
++                    if (!visible) {
++                        return "";
++                    }
++                    const timestamp = root.lastObservation.observationTimestamp;
++                    const isToday = timestamp.toDateString() === new Date().toDateString();
++                    const timeString = isToday ? timestamp.toLocaleTimeString(Qt.locale(), Locale.ShortFormat) : timestamp.toLocaleString(Qt.locale(), Locale.ShortFormat);
++                    return i18nc("@info:status %1 is the time, or date and time, at which the current weather conditions were observed", "Observed at %1", timeString);
++                }
++
++                wrapMode: Text.Wrap
++                textFormat: Text.PlainText
++
++                opacity: 0.75
++            }
+         }
+ 
+         DetailsView {
+diff --git a/applets/weather/qml/WarningsPage.qml b/applets/weather/qml/WarningsPage.qml
+index 36d9148f9954056f8d699016dddc59f2b95a0ac0..21982d89d7db52ee889effb65519a2cf5eb2f5cf 100644
+--- a/applets/weather/qml/WarningsPage.qml
++++ b/applets/weather/qml/WarningsPage.qml
+@@ -33,7 +33,14 @@ Kirigami.ScrollablePage {
+                 Layout.maximumWidth: Kirigami.Units.gridUnit * 10
+                 Layout.margins: Kirigami.Units.largeSpacing
+ 
+-                text: model.timestamp.toLocaleString(Qt.locale(), "ddd yyyy-MM-dd hh:mm:ss")
++                text: {
++                    const format = "ddd yyyy-MM-dd hh:mm:ss";
++                    const start = model.timestamp.toLocaleString(Qt.locale(), format);
++                    if (!model.endTimestamp) {
++                        return start;
++                    }
++                    return i18nc("@label time range of a weather notice, %1 is when it starts and %2 when it ends", "%1 – %2", start, model.endTimestamp.toLocaleString(Qt.locale(), format));
++                }
+                 textFormat: Text.PlainText
+                 horizontalAlignment: Text.AlignRight
+                 wrapMode: Text.Wrap
+diff --git a/applets/weather/weatherdata/warnings.cpp b/applets/weather/weatherdata/warnings.cpp
+index d246734791d009ec3510d03a9b2fefa77ab215e1..55e2d4a9ba7f2394346ff8eb2313ef51fd30d617 100644
+--- a/applets/weather/weatherdata/warnings.cpp
++++ b/applets/weather/weatherdata/warnings.cpp
+@@ -45,6 +45,8 @@ QVariant Warnings::data(const QModelIndex &index, int role) const
+         return warning.info().has_value() ? *warning.info() : QVariant();
+     case Timestamp:
+         return warning.timestamp() ? *warning.timestamp() : QVariant();
++    case EndTimestamp:
++        return warning.endTimestamp() ? *warning.endTimestamp() : QVariant();
+     }
+ 
+     return {};
+@@ -60,6 +62,7 @@ QHash<int, QByteArray> Warnings::roleNames() const
+     roles[Info] = "info";
+     roles[Priority] = "priority";
+     roles[Timestamp] = "timestamp";
++    roles[EndTimestamp] = "endTimestamp";
+ 
+     return roles;
+ }
+@@ -129,6 +132,11 @@ std::optional<QDateTime> Warning::timestamp() const
+     return m_timestamp;
+ }
+ 
++std::optional<QDateTime> Warning::endTimestamp() const
++{
++    return m_endTimestamp;
++}
++
+ void Warning::setHeadline(const QString &headline)
+ {
+     m_headline = headline;
+@@ -149,4 +157,9 @@ void Warning::setTimestamp(const QDateTime &timestamp)
+     m_timestamp = timestamp;
+ }
+ 
++void Warning::setEndTimestamp(const QDateTime &endTimestamp)
++{
++    m_endTimestamp = endTimestamp;
++}
++
+ #include "moc_warnings.cpp"
+diff --git a/applets/weather/weatherdata/warnings.h b/applets/weather/weatherdata/warnings.h
+index 0e984a080a29748129ec0e8a3f845c598f578c21..30ca246bfeeb05bc9080ed699ac2ee1475c95ad1 100644
+--- a/applets/weather/weatherdata/warnings.h
++++ b/applets/weather/weatherdata/warnings.h
+@@ -27,6 +27,7 @@ class Warning;
+  * "Identifier " + number, string, free text string, optional
+  * "Info " + number, string, free text string, optional
+  * "Timestamp " + number, string, free text string, optional
++ * "EndTimestamp " + number, string, free text string, optional
+  */
+ class PLASMAWEATHERDATA_EXPORT Warnings : public QAbstractListModel
+ {
+@@ -43,6 +44,7 @@ public:
+         Timestamp,
+         Headline,
+         Identifier,
++        EndTimestamp,
+     };
+ 
+     Q_ENUM(WarningModel);
+@@ -93,6 +95,7 @@ public:
+     std::optional<QString> identifier() const;
+     std::optional<QString> info() const;
+     std::optional<QDateTime> timestamp() const;
++    std::optional<QDateTime> endTimestamp() const;
+ 
+     void setHeadline(const QString &headline);
+     /*!
+@@ -101,6 +104,7 @@ public:
+     void setIdentifier(const QString &identifier);
+     void setInfo(const QString &info);
+     void setTimestamp(const QDateTime &timestamp);
++    void setEndTimestamp(const QDateTime &endTimestamp);
+ 
+ private:
+     Warnings::PriorityClass m_priority;
+@@ -109,6 +113,7 @@ private:
+     std::optional<QString> m_identifier;
+     std::optional<QString> m_info;
+     std::optional<QDateTime> m_timestamp;
++    std::optional<QDateTime> m_endTimestamp;
+ };
+ 
+ struct WarningsForeign {
+

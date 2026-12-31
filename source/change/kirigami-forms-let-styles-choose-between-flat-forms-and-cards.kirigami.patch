@@ -1,0 +1,166 @@
+From 204e7997ae2e4d47e43d98c0316ee25b6912d73f Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Tue, 22 Dec 2026 09:38:25 +0000
+Subject: [PATCH] forms: Let styles choose between flat forms and cards
+
+Which of the two is used only depends on an environment variable, which System
+Settings and KCMShell set to flat. That is a choice for the look of the default
+style, so a style that is made for the other one had no way to say so.
+
+Add StyleHints::setFormAppearance() for the platform plugin of a style. Nothing
+changes for styles that don't call it.
+
+The plugin is asked in initializeEngine(), which is called in the GUI thread before
+the imports of the module are resolved. registerTypes() is called in the thread that
+loads QML files, so the plugin and everything that it needs would be created there and
+its objects wouldn't get any events.
+---
+diff --git a/src/forms/kirigamiformsplugin.cpp b/src/forms/kirigamiformsplugin.cpp
+index 00c51a607571d440adec2c27611361b6682a1a56..926a8bdc49d88902d1a171205c3e68e592add41a 100644
+--- a/src/forms/kirigamiformsplugin.cpp
++++ b/src/forms/kirigamiformsplugin.cpp
+@@ -8,6 +8,10 @@
+ 
+ #include "kirigamiformsplugin.h"
+ 
++#include <utility>
++
++#include "platform/platformpluginfactory.h"
++#include "platform/stylehints.h"
+ #include "platform/styleselector.h"
+ 
+ using namespace Qt::StringLiterals;
+@@ -39,17 +43,26 @@ void KirigamiFormsPlugin::registerTypes(const char *uri)
+     qmlRegisterType(componentUrl("FormEntryTitle.qml"_L1), styleUri, 1, 0, "FormEntryTitle");
+     qmlRegisterType(componentUrl("FormEntrySubtitle.qml"_L1), styleUri, 1, 0, "FormEntrySubtitle");
+     qmlRegisterType(componentUrl("FormEntryBackground.qml"_L1), styleUri, 1, 0, "FormEntryBackground");
++}
+ 
+-    QString formsChoice = QString::fromLocal8Bit(qgetenv("KDE_KIRIGAMI_FORMS_STYLE"));
+-    if (formsChoice.isEmpty() || formsChoice != QStringLiteral("flat")) {
+-        formsChoice = QStringLiteral("cards");
++void KirigamiFormsPlugin::initializeEngine(QQmlEngine *, const char *uri)
++{
++    if (std::exchange(m_initialized, true)) {
++        return;
+     }
+ 
+-    qmlRegisterModuleImport(uri,
+-                            QQmlModuleImportModuleAny,
+-                            (QLatin1String("org.kde.kirigami.forms.private.") % formsChoice).toUtf8().constData(),
+-                            QQmlModuleImportLatest,
+-                            QQmlModuleImportAuto);
++    // Applications set the variable to choose what they look best with, but only if the style has no opinion about it.
++    using FormAppearance = Kirigami::Platform::StyleHints::FormAppearance;
++    // The plugin of the style is what sets the appearance. Unlike registerTypes(), this is called in the GUI thread, which
++    // is where the objects of that plugin belong. It is still early enough, imports are resolved afterwards.
++    Kirigami::Platform::PlatformPluginFactory::findPlugin();
++    auto appearance = Kirigami::Platform::StyleHints::formAppearance();
++    if (appearance == FormAppearance::Unspecified) {
++        appearance = qgetenv("KDE_KIRIGAMI_FORMS_STYLE") == "flat" ? FormAppearance::Flat : FormAppearance::Cards;
++    }
++    const auto formsModule = appearance == FormAppearance::Flat ? "org.kde.kirigami.forms.private.flat" : "org.kde.kirigami.forms.private.cards";
++
++    qmlRegisterModuleImport(uri, QQmlModuleImportModuleAny, formsModule, QQmlModuleImportLatest, QQmlModuleImportAuto);
+ }
+ 
+ #include "moc_kirigamiformsplugin.cpp"
+diff --git a/src/forms/kirigamiformsplugin.h b/src/forms/kirigamiformsplugin.h
+index 3a14d5c96e95a581158341e5a99c30d7cd4802d1..4f2e959262548765e06d8046ed82574a309a0521 100644
+--- a/src/forms/kirigamiformsplugin.h
++++ b/src/forms/kirigamiformsplugin.h
+@@ -20,6 +20,10 @@ class KirigamiFormsPlugin : public QQmlExtensionPlugin
+ public:
+     KirigamiFormsPlugin(QObject *parent = nullptr);
+     void registerTypes(const char *uri) override;
++    void initializeEngine(QQmlEngine *engine, const char *uri) override;
++
++private:
++    bool m_initialized = false;
+ };
+ 
+ #endif
+diff --git a/src/platform/stylehints.cpp b/src/platform/stylehints.cpp
+index c5301e1ce853d33ff4bdeacc6785fe27a61304a1..88d7b1090acbc0fb75d7d7fa2d6ea746474e1b34 100644
+--- a/src/platform/stylehints.cpp
++++ b/src/platform/stylehints.cpp
+@@ -24,6 +24,7 @@ public:
+     QUrl iconSource;
+ 
+     inline static std::function<StyleHints *(QObject *)> s_makeStyleHintsFunction;
++    inline static FormAppearance s_formAppearance = FormAppearance::Unspecified;
+ };
+ 
+ StyleHints::StyleHints(QObject *parent)
+@@ -130,6 +131,16 @@ void StyleHints::setMakeStyleHintsFunction(const std::function<StyleHints *(QObj
+     Private::s_makeStyleHintsFunction = function;
+ }
+ 
++StyleHints::FormAppearance StyleHints::formAppearance()
++{
++    return Private::s_formAppearance;
++}
++
++void StyleHints::setFormAppearance(FormAppearance appearance)
++{
++    Private::s_formAppearance = appearance;
++}
++
+ void StyleHints::propertyChanged([[maybe_unused]] ChangedProperty change)
+ {
+ }
+diff --git a/src/platform/stylehints.h b/src/platform/stylehints.h
+index b268e2c288b299cb092aa453f423d35498720010..9f9ab688cb16dcd513e90146b5d9cfec287485ef 100644
+--- a/src/platform/stylehints.h
++++ b/src/platform/stylehints.h
+@@ -59,6 +59,24 @@ public:
+         IconSource,
+     };
+ 
++    /*!
++     * How the forms of org.kde.kirigami.forms look like.
++     *
++     * \value Unspecified
++     *        The style has no preference.
++     * \value Flat
++     *        The entries are right on the background of the page, with a line between groups.
++     * \value Cards
++     *        Each group of entries is a card.
++     *
++     * \since 6.34
++     */
++    enum class FormAppearance {
++        Unspecified,
++        Flat,
++        Cards,
++    };
++
+     explicit StyleHints(QObject *parent = nullptr);
+     ~StyleHints() override;
+ 
+@@ -137,6 +155,24 @@ public:
+      */
+     static void setMakeStyleHintsFunction(const std::function<StyleHints *(QObject *)> &function);
+ 
++    // TODO KF7: Move this to PlatformPluginFactory, like the function above.
++    /*!
++     * How the current style wants forms to look like.
++     *
++     * \since 6.34
++     */
++    static FormAppearance formAppearance();
++
++    /*!
++     * Set how forms should look like.
++     *
++     * This is meant for platform plugins, which are created before the first form is.
++     * It makes no difference for forms if it is called later.
++     *
++     * \since 6.34
++     */
++    static void setFormAppearance(FormAppearance appearance);
++
+ protected:
+     /*!
+      * Helper function to notify subclasses of a property change.
+

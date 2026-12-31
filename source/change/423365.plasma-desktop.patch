@@ -1,0 +1,378 @@
+From 18d1b83e9905fbbe060e335215ccd2034693ef8d Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Thu, 26 Nov 2026 17:54:26 +0000
+Subject: [PATCH] applets/taskmanager: allow pinning files to the context menu
+
+The context menu only lists the last few recent files, so a document you
+open often can drop out of it. A Pin File submenu now pins a recent file
+to a Pinned Files section above them, which Unpin File removes it from.
+
+BUG: 423365
+---
+diff --git a/applets/taskmanager/backend.cpp b/applets/taskmanager/backend.cpp
+index 385cef19660079661b62897ae70705e0b99fa056..9132403e0afb1981358dc030af02293a639d5e38 100644
+--- a/applets/taskmanager/backend.cpp
++++ b/applets/taskmanager/backend.cpp
+@@ -6,6 +6,8 @@
+ 
+ #include "backend.h"
+ 
++#include "log_settings.h"
++
+ #include <KActionCollection>
+ #include <KConfigGroup>
+ #include <KDesktopFile>
+@@ -17,16 +19,20 @@
+ #include <KWindowEffects>
+ #include <KWindowSystem>
+ 
++#include <KApplicationTrader>
+ #include <KIO/ApplicationLauncherJob>
+ #include <kio_version.h>
+ 
+ #include <QAction>
+ #include <QActionGroup>
+ #include <QApplication>
++#include <QFileInfo>
+ #include <QJsonArray>
++#include <QMenu>
+ #include <QMimeData>
+ #include <QQuickItem>
+ #include <QQuickWindow>
++#include <QStandardPaths>
+ #include <QTimer>
+ #include <QVersionNumber>
+ 
+@@ -39,7 +45,9 @@
+ 
+ #include <PlasmaActivities/Consumer>
+ #include <PlasmaActivities/ResourceInstance>
++#include <PlasmaActivities/Stats/Cleaning>
+ #include <PlasmaActivities/Stats/ResultSet>
++#include <PlasmaActivities/Stats/ResultWatcher>
+ #include <PlasmaActivities/Stats/Terms>
+ 
+ #include <jumplistactions.h>
+@@ -296,17 +304,60 @@ QVariantList Backend::placesActions(const QUrl &launcherUrl, bool showAllPlaces,
+     return actions;
+ }
+ 
+-QVariantList Backend::recentDocumentActions(const QUrl &launcherUrl, QObject *parent)
++static QString documentName(const QUrl &url)
+ {
+-    QVariantList actions;
+-    if (!parent) {
+-        return actions;
++    if (url.isLocalFile() && !url.fileName().isEmpty()) {
++        return url.fileName();
++    }
++    return url.toDisplayString();
++}
++
++static void setDocumentPinned(const QString &agent, const QUrl &url, bool pinned)
++{
++    KAStats::ResultWatcher watcher(LinkedResources | Agent(agent) | Type::any() | Activity::global());
++    if (pinned) {
++        watcher.linkToActivity(url);
++    } else {
++        watcher.unlinkFromActivity(url);
++    }
++}
++
++QAction *Backend::documentAction(const QUrl &url, const QString &mimetype, const QString &agent, const QUrl &desktopEntryUrl, QObject *parent)
++{
++    QAction *action = new QAction(parent);
++    action->setText(documentName(url));
++    action->setIcon(QIcon::fromTheme(KIO::iconNameForUrl(url)));
++    action->setProperty("agent", agent);
++    action->setProperty("entryPath", desktopEntryUrl);
++    action->setProperty("mimeType", mimetype);
++    action->setData(url);
++    connect(action, &QAction::triggered, this, &Backend::handleRecentDocumentAction);
++    return action;
++}
++
++QAction *Backend::pinDocumentsAction(const QString &text, const QString &iconName, const QList<QUrl> &urls, const QString &agent, bool pin, QObject *parent)
++{
++    QAction *action = new QAction(QIcon::fromTheme(iconName), text, parent);
++    QMenu *subMenu = new QMenu();
++    // See placesActions().
++    subMenu->setAttribute(Qt::WA_TranslucentBackground);
++    connect(parent, &QObject::destroyed, subMenu, &QObject::deleteLater);
++    action->setMenu(subMenu);
++
++    for (const QUrl &url : urls) {
++        QAction *urlAction = subMenu->addAction(QIcon::fromTheme(KIO::iconNameForUrl(url)), documentName(url));
++        connect(urlAction, &QAction::triggered, this, [agent, url, pin] {
++            setDocumentPinned(agent, url, pin);
++        });
+     }
+ 
+-    QUrl desktopEntryUrl = tryDecodeApplicationsUrl(launcherUrl);
++    return action;
++}
+ 
++static QString documentsAgent(const QUrl &desktopEntryUrl)
++{
+     if (!desktopEntryUrl.isValid() || !desktopEntryUrl.isLocalFile() || !KDesktopFile::isDesktopFile(desktopEntryUrl.toLocalFile())) {
+-        return QVariantList();
++        return QString();
+     }
+ 
+     QString storageId = desktopEntryUrl.fileName();
+@@ -315,22 +366,209 @@ QVariantList Backend::recentDocumentActions(const QUrl &launcherUrl, QObject *pa
+         storageId = storageId.left(storageId.length() - 8);
+     }
+ 
+-    QString title;
+-    const auto recentDocumentActions =
+-        TaskManager::recentDocumentActions(KService::serviceByDesktopPath(desktopEntryUrl.toLocalFile()), storageId, parent, &title);
++    return storageId;
++}
+ 
+-    if (!recentDocumentActions.isEmpty()) {
+-        // Overrides section heading on QML side
+-        actions << title;
++static QList<ResultSet::Result> pinnedDocuments(const QString &agent)
++{
++    const ResultSet results(LinkedResources | Agent(agent) | Type::any() | Activity::global());
++    QList<ResultSet::Result> documents;
++    for (const ResultSet::Result &result : results) {
++        if (result.url().isValid()) {
++            documents << result;
++        }
++    }
++    std::sort(documents.begin(), documents.end(), [](const ResultSet::Result &a, const ResultSet::Result &b) {
++        return QString::localeAwareCompare(documentName(a.url()), documentName(b.url())) < 0;
++    });
++    return documents;
++}
++
++QVariantList Backend::pinnedDocumentActions(const QUrl &launcherUrl, QObject *parent)
++{
++    QVariantList actions;
++    if (!parent) {
++        return actions;
+     }
+ 
+-    for (QAction *action : recentDocumentActions) {
+-        actions << QVariant::fromValue(action);
++    const QUrl desktopEntryUrl = tryDecodeApplicationsUrl(launcherUrl);
++    const QString storageId = documentsAgent(desktopEntryUrl);
++
++    if (storageId.isEmpty()) {
++        return actions;
++    }
++
++    QList<QUrl> urls;
++    const auto documents = pinnedDocuments(storageId);
++    for (const ResultSet::Result &document : documents) {
++        if (document.url().isLocalFile() && !QFileInfo::exists(document.url().toLocalFile())) {
++            continue;
++        }
++        actions << QVariant::fromValue<QAction *>(documentAction(document.url(), document.mimetype(), storageId, desktopEntryUrl, parent));
++        urls << document.url();
++    }
++
++    if (!urls.isEmpty()) {
++        QAction *separatorAction = new QAction(parent);
++        separatorAction->setSeparator(true);
++        actions << QVariant::fromValue<QAction *>(separatorAction);
++
++        actions << QVariant::fromValue<QAction *>(
++            pinDocumentsAction(i18nc("@action:inmenu", "Unpin File"), QStringLiteral("window-unpin"), urls, storageId, false, parent));
+     }
+ 
+     return actions;
+ }
+ 
++QVariantList Backend::recentDocumentActions(const QUrl &launcherUrl, QObject *parent)
++{
++    QVariantList actions;
++    if (!parent) {
++        return actions;
++    }
++
++    if (m_activityManagerPluginsSettings.whatToRemember() == NoApplications) {
++        return actions;
++    }
++
++    QUrl desktopEntryUrl = tryDecodeApplicationsUrl(launcherUrl);
++    const QString storageId = documentsAgent(desktopEntryUrl);
++
++    if (storageId.isEmpty()) {
++        return QVariantList();
++    }
++
++    QList<QUrl> pinnedUrls;
++    const auto pinned = pinnedDocuments(storageId);
++    for (const ResultSet::Result &document : pinned) {
++        pinnedUrls << document.url();
++    }
++    QList<QUrl> recentUrls;
++
++    auto query = UsedResources | RecentlyUsedFirst | Agent(storageId) | Type::any() | Activity::current();
++
++    ResultSet results(query);
++
++    ResultSet::const_iterator resultIt = results.begin();
++
++    int actionCount = 0;
++
++    bool allFolders = true;
++    bool allDownloads = true;
++    bool allRemoteWithoutFileName = true;
++    const QString downloadsPath = QStandardPaths::writableLocation(QStandardPaths::DownloadLocation);
++
++    while (actionCount < 5 && resultIt != results.end()) {
++        const QString mimetype = (*resultIt).mimetype();
++        const QUrl url = (*resultIt).url();
++        ++resultIt;
++
++        if (!url.isValid() || pinnedUrls.contains(url)) {
++            continue;
++        }
++
++        allFolders = allFolders && mimetype == QLatin1String("inode/directory");
++        allDownloads = allDownloads && url.toLocalFile().startsWith(downloadsPath);
++        allRemoteWithoutFileName = allRemoteWithoutFileName && !url.isLocalFile() && url.fileName().isEmpty();
++
++        actions << QVariant::fromValue<QAction *>(documentAction(url, mimetype, storageId, desktopEntryUrl, parent));
++        recentUrls << url;
++
++        ++actionCount;
++    }
++
++    if (actionCount > 0) {
++        // Overrides section heading on QML side
++        if (allDownloads) {
++            actions.prepend(i18n("Recent Downloads"));
++        } else if (allRemoteWithoutFileName) {
++            actions.prepend(i18n("Recent Connections"));
++        } else if (allFolders) {
++            actions.prepend(i18n("Recent Places"));
++        }
++
++        QAction *separatorAction = new QAction(parent);
++        separatorAction->setSeparator(true);
++        actions << QVariant::fromValue<QAction *>(separatorAction);
++
++        actions << QVariant::fromValue<QAction *>(
++            pinDocumentsAction(i18nc("@action:inmenu", "Pin File"), QStringLiteral("pin"), recentUrls, storageId, true, parent));
++
++        QAction *action = new QAction(parent);
++        if (allDownloads) {
++            action->setText(i18nc("@action:inmenu", "Forget Recent Downloads"));
++        } else if (allRemoteWithoutFileName) {
++            action->setText(i18nc("@action:inmenu", "Forget Recent Connections"));
++        } else if (allFolders) {
++            action->setText(i18nc("@action:inmenu", "Forget Recent Places"));
++        } else {
++            action->setText(i18nc("@action:inmenu", "Forget Recent Files"));
++        }
++        action->setIcon(QIcon::fromTheme(QStringLiteral("edit-clear-history")));
++        action->setProperty("agent", storageId);
++        connect(action, &QAction::triggered, this, &Backend::handleRecentDocumentAction);
++        actions << QVariant::fromValue<QAction *>(action);
++    }
++
++    return actions;
++}
++
++void Backend::handleRecentDocumentAction() const
++{
++    const QAction *action = qobject_cast<QAction *>(sender());
++
++    if (!action) {
++        return;
++    }
++
++    const QString agent = action->property("agent").toString();
++
++    if (agent.isEmpty()) {
++        return;
++    }
++
++    const QString desktopPath = action->property("entryPath").toUrl().toLocalFile();
++    const QUrl url = action->data().toUrl();
++
++    if (desktopPath.isEmpty() || url.isEmpty()) {
++        auto query = UsedResources | Agent(agent) | Type::any() | Activity::current();
++
++        KAStats::forgetResources(query);
++
++        return;
++    }
++
++    KService::Ptr service = KService::serviceByDesktopPath(desktopPath);
++
++    if (!service) {
++        return;
++    }
++
++    // prevents using a service file that does not support opening a mime type for a file it created
++    // for instance spectacle
++    const auto mimetype = action->property("mimeType").toString();
++    if (!mimetype.isEmpty() && mimetype != QLatin1String("application/octet-stream")) {
++        if (!service->hasMimeType(mimetype)) {
++            // needs to find the application that supports this mimetype
++            service = KApplicationTrader::preferredService(mimetype);
++
++            if (!service) {
++                // no service found to handle the mimetype
++                return;
++            } else {
++                qCWarning(TASKMANAGER_DEBUG) << "Preventing the file to open with " << service->desktopEntryName() << "no alternative found";
++            }
++        }
++    }
++
++    auto *job = new KIO::ApplicationLauncherJob(service);
++    auto *delegate = new KNotificationJobUiDelegate;
++    delegate->setAutoErrorHandlingEnabled(true);
++    job->setUiDelegate(delegate);
++    job->setUrls({url});
++    job->start();
++}
++
+ void Backend::setActionGroup(QAction *action) const
+ {
+     if (action) {
+diff --git a/applets/taskmanager/backend.h b/applets/taskmanager/backend.h
+index 8a8ee081f7514809483dba48df0a36ba79924f5e..e03eea47b973495e896f48e22ee9572ff4edd8ca 100644
+--- a/applets/taskmanager/backend.h
++++ b/applets/taskmanager/backend.h
+@@ -57,6 +57,7 @@ public:
+ 
+     Q_INVOKABLE QVariantList jumpListActions(const QUrl &launcherUrl, QObject *parent);
+     Q_INVOKABLE QVariantList placesActions(const QUrl &launcherUrl, bool showAllPlaces, QObject *parent);
++    Q_INVOKABLE QVariantList pinnedDocumentActions(const QUrl &launcherUrl, QObject *parent);
+     Q_INVOKABLE QVariantList recentDocumentActions(const QUrl &launcherUrl, QObject *parent);
+     Q_INVOKABLE void setActionGroup(QAction *action) const;
+ 
+@@ -105,6 +106,8 @@ private:
+     static void dispatchMoveActiveTaskForward();
+ 
+     QVariantList systemSettingsActions(QObject *parent) const;
++    QAction *documentAction(const QUrl &url, const QString &mimetype, const QString &agent, const QUrl &desktopEntryUrl, QObject *parent);
++    QAction *pinDocumentsAction(const QString &text, const QString &iconName, const QList<QUrl> &urls, const QString &agent, bool pin, QObject *parent);
+ 
+     QActionGroup *m_actionGroup = nullptr;
+     KActivities::Consumer *m_activitiesConsumer = nullptr;
+diff --git a/applets/taskmanager/qml/ContextMenu.qml b/applets/taskmanager/qml/ContextMenu.qml
+index c54be22dabcc5bf4003220ddf82801de007a892d..a847e3d9f93c34e474743c92b0d9487986531809 100644
+--- a/applets/taskmanager/qml/ContextMenu.qml
++++ b/applets/taskmanager/qml/ContextMenu.qml
+@@ -103,6 +103,11 @@ PlasmaExtras.Menu {
+                 actions: placesActions
+             });
+         } else {
++            sections.push({
++                title: i18nc("@title:group for section of menu items", "Pinned Files"),
++                group: "pinned",
++                actions: backend.pinnedDocumentActions(launcherUrl, menu)
++            });
+             sections.push({
+                 title:  i18nc("@title:group for section of menu items", "Recent Files"),
+                 group:   "recents",
+

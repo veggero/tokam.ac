@@ -1,0 +1,180 @@
+From fcc811b47404c13533f98dfc7682f3aef0264fbe Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Tue, 24 Nov 2026 18:40:46 +0000
+Subject: [PATCH] components: let the battery icon turn red at a given charge level
+
+The low battery icons are red in the icon theme, so the battery icon
+turned red below 15% regardless of when the battery is considered low.
+Add an optional low level to it and use powerdevil's on the lock screen.
+
+BUG: 492798
+---
+diff --git a/components/batterycontrol/batterycontrol.cpp b/components/batterycontrol/batterycontrol.cpp
+index ff192e1b7baa8a47f09035f425dd2f6115e9ea37..98befa7b3fc6ab87ed08cd93d613d1224e05d282 100644
+--- a/components/batterycontrol/batterycontrol.cpp
++++ b/components/batterycontrol/batterycontrol.cpp
+@@ -181,6 +181,22 @@ void BatteryControlModel::onServiceRegistered(const QString &serviceName)
+             watcher->deleteLater();
+         });
+ 
++        QDBusMessage batteryLowLevelMessage = QDBusMessage::createMethodCall(SOLID_POWERMANAGEMENT_SERVICE,
++                                                                             SOLID_POWERMANAGEMENT_PATH,
++                                                                             SOLID_POWERMANAGEMENT_IFACE,
++                                                                             QStringLiteral("batteryLowLevel"));
++        QDBusPendingCall batteryLowLevelCall = QDBusConnection::sessionBus().asyncCall(batteryLowLevelMessage);
++        auto batteryLowLevelWatcher = new QDBusPendingCallWatcher(batteryLowLevelCall, this);
++        connect(batteryLowLevelWatcher, &QDBusPendingCallWatcher::finished, this, [this](QDBusPendingCallWatcher *watcher) {
++            QDBusReply<int> reply = *watcher;
++            if (reply.isValid()) {
++                m_batteryLowLevel = reply.value();
++            } else {
++                qCDebug(COMPONENTS::BATTERYCONTROL) << "error getting battery low level";
++            }
++            watcher->deleteLater();
++        });
++
+         if (!QDBusConnection::sessionBus().connect(SOLID_POWERMANAGEMENT_SERVICE,
+                                                    SOLID_POWERMANAGEMENT_PATH,
+                                                    SOLID_POWERMANAGEMENT_IFACE,
+@@ -216,6 +232,15 @@ void BatteryControlModel::onServiceRegistered(const QString &serviceName)
+                                                    SLOT(updateBatteryChargeStopThresholds(QVariantMap)))) {
+             qCDebug(COMPONENTS::BATTERYCONTROL) << "error connecting to battery charge stop threshold changes via dbus";
+         }
++
++        if (!QDBusConnection::sessionBus().connect(SOLID_POWERMANAGEMENT_SERVICE,
++                                                   SOLID_POWERMANAGEMENT_PATH,
++                                                   SOLID_POWERMANAGEMENT_IFACE,
++                                                   QStringLiteral("batteryLowLevelChanged"),
++                                                   this,
++                                                   SLOT(updateBatteryLowLevel(int)))) {
++            qCDebug(COMPONENTS::BATTERYCONTROL) << "error connecting to battery low level changes via dbus";
++        }
+     }
+ }
+ 
+@@ -246,6 +271,12 @@ void BatteryControlModel::onServiceUnregistered(const QString &serviceName)
+                                                  QStringLiteral("batteryChargeStopThresholdsChanged"),
+                                                  this,
+                                                  SLOT(updateBatteryChargeStopThresholds(QVariantMap)));
++        QDBusConnection::sessionBus().disconnect(SOLID_POWERMANAGEMENT_SERVICE,
++                                                 SOLID_POWERMANAGEMENT_PATH,
++                                                 SOLID_POWERMANAGEMENT_IFACE,
++                                                 QStringLiteral("batteryLowLevelChanged"),
++                                                 this,
++                                                 SLOT(updateBatteryLowLevel(int)));
+     }
+ }
+ 
+@@ -590,6 +621,11 @@ void BatteryControlModel::updateBatteryChargeStopThresholds(const QVariantMap &t
+     batteryChargeStopThresholdsChanged();
+ }
+ 
++void BatteryControlModel::updateBatteryLowLevel(int level)
++{
++    m_batteryLowLevel = level;
++}
++
+ void BatteryControlModel::batteryChargeStopThresholdsChanged()
+ {
+     if (!m_batterySources.isEmpty()) {
+@@ -717,6 +753,11 @@ QBindable<int> BatteryControlModel::bindableChargeStopThresholdChanged()
+     return &m_chargeStopThreshold;
+ }
+ 
++QBindable<int> BatteryControlModel::bindableBatteryLowLevel()
++{
++    return &m_batteryLowLevel;
++}
++
+ QBindable<qulonglong> BatteryControlModel::bindableRemainingMsec()
+ {
+     return &m_remainingMsec;
+diff --git a/components/batterycontrol/batterycontrol.h b/components/batterycontrol/batterycontrol.h
+index 88726c891fcef3b9a0408f14b23abb5b23483389..d77bb1af08af064832e5dcf3b3aee030decccb68 100644
+--- a/components/batterycontrol/batterycontrol.h
++++ b/components/batterycontrol/batterycontrol.h
+@@ -32,6 +32,7 @@ class BatteryControlModel : public QAbstractListModel
+     Q_PROPERTY(bool hasInternalBatteries READ default NOTIFY hasInternalBatteriesChanged BINDABLE bindableHasInternalBatteries)
+     Q_PROPERTY(ChargeStateEnum state READ default NOTIFY stateChanged BINDABLE bindableState)
+     Q_PROPERTY(int chargeStopThreshold READ default NOTIFY chargeStopThresholdChanged BINDABLE bindableChargeStopThresholdChanged)
++    Q_PROPERTY(int batteryLowLevel READ default NOTIFY batteryLowLevelChanged BINDABLE bindableBatteryLowLevel)
+     Q_PROPERTY(qulonglong remainingMsec READ default NOTIFY remainingMsecChanged BINDABLE bindableRemainingMsec)
+     Q_PROPERTY(qulonglong smoothedRemainingMsec READ default NOTIFY smoothedRemainingMsecChanged BINDABLE bindableSmoothedRemainingMsec)
+     Q_PROPERTY(int percent READ default NOTIFY percentChanged BINDABLE bindablePercent)
+@@ -72,6 +73,7 @@ private:
+     QBindable<bool> bindableHasInternalBatteries();
+     QBindable<ChargeStateEnum> bindableState();
+     QBindable<int> bindableChargeStopThresholdChanged();
++    QBindable<int> bindableBatteryLowLevel();
+     QBindable<qulonglong> bindableRemainingMsec();
+     QBindable<qulonglong> bindableSmoothedRemainingMsec();
+     QBindable<int> bindablePercent();
+@@ -100,6 +102,7 @@ private Q_SLOTS:
+     void smoothedBatteryRemainingTimeChanged(qulonglong time);
+     void updateBatteryChargeStopThreshold(int threshold);
+     void updateBatteryChargeStopThresholds(const QVariantMap &thresholds);
++    void updateBatteryLowLevel(int level);
+     void updatePluggedIn(bool onBattery);
+     void updateOverallBattery();
+ 
+@@ -113,6 +116,7 @@ Q_SIGNALS:
+     void hasInternalBatteriesChanged(bool status);
+     void stateChanged(ChargeStateEnum state);
+     void chargeStopThresholdChanged(int threshold);
++    void batteryLowLevelChanged(int level);
+     void remainingMsecChanged(qulonglong time);
+     void smoothedRemainingMsecChanged(qulonglong time);
+     void percentChanged(int percent);
+@@ -124,6 +128,7 @@ private:
+     Q_OBJECT_BINDABLE_PROPERTY_WITH_ARGS(BatteryControlModel, bool, m_pluggedIn, true, &BatteryControlModel::pluggedInChanged)
+     Q_OBJECT_BINDABLE_PROPERTY(BatteryControlModel, ChargeStateEnum, m_state, &BatteryControlModel::stateChanged)
+     Q_OBJECT_BINDABLE_PROPERTY_WITH_ARGS(BatteryControlModel, int, m_chargeStopThreshold, 0, &BatteryControlModel::chargeStopThresholdChanged)
++    Q_OBJECT_BINDABLE_PROPERTY_WITH_ARGS(BatteryControlModel, int, m_batteryLowLevel, -1, &BatteryControlModel::batteryLowLevelChanged)
+     Q_OBJECT_BINDABLE_PROPERTY_WITH_ARGS(BatteryControlModel, qulonglong, m_remainingMsec, 0, &BatteryControlModel::remainingMsecChanged)
+     Q_OBJECT_BINDABLE_PROPERTY_WITH_ARGS(BatteryControlModel, qulonglong, m_smoothedRemainingMsec, 0, &BatteryControlModel::smoothedRemainingMsecChanged)
+     Q_OBJECT_BINDABLE_PROPERTY_WITH_ARGS(BatteryControlModel, int, m_percent, 0, &BatteryControlModel::percentChanged)
+diff --git a/components/workspace/BatteryIcon.qml b/components/workspace/BatteryIcon.qml
+index 2879aac2b54466e827b26f9a5357bd7987ee1535..c1c5452bbf9462bf6bdeaae9b0f6ad078bf500fa 100644
+--- a/components/workspace/BatteryIcon.qml
++++ b/components/workspace/BatteryIcon.qml
+@@ -22,6 +22,9 @@ Item {
+     property bool active: false
+     property string powerProfileIconName: ""
+     property bool preferSymbolic: false
++    // Charge level at or below which the battery is shown as low, or -1 to
++    // use the icon theme's own low battery icons
++    property int lowPercent: -1
+ 
+     // Icon for current charge level, charging status, and optionally power
+     // profile indication (for batteries that support it by setting
+@@ -31,6 +34,7 @@ Item {
+         source: (root.hasBattery ? fillElement(root.percent) : "battery-missing") + (root.preferSymbolic ? "-symbolic" : "")
+         visible: !otherBatteriesIcon.visible
+         active: root.active
++        color: root.hasBattery && root.percent <= root.lowPercent ? Kirigami.Theme.negativeTextColor : "transparent"
+ 
+         function fillElement(p: int): string {
+             // Don't show the battery icon when fully charged and plugged in;
+@@ -56,7 +60,8 @@ Item {
+                 name = "battery-040";
+             } else if (p >= 25) {
+                 name = "battery-030";
+-            } else if (p >= 15) {
++            } else if (p >= 15 || (root.lowPercent >= 0 && p > root.lowPercent)) {
++                // Lower level icons are red, so only use them when the battery is low
+                 name = "battery-020";
+             } else if (p > 5) {
+                 name = "battery-010";
+diff --git a/lookandfeel/components/Battery.qml b/lookandfeel/components/Battery.qml
+index dabb3b07621c7dcadf93c5392a98fedb01cfe0df..7ba2a8f13ef4e6caabec688669e49fe26d851fd2 100644
+--- a/lookandfeel/components/Battery.qml
++++ b/lookandfeel/components/Battery.qml
+@@ -30,6 +30,7 @@ RowLayout {
+             && (batteryControl.state === BatteryControlModel.Charging || batteryControl.state === BatteryControlModel.FullyCharged)
+         hasBattery: batteryControl.hasCumulative
+         percent: batteryControl.percent
++        lowPercent: batteryControl.batteryLowLevel
+ 
+         Layout.preferredHeight: Math.max(Kirigami.Units.iconSizes.medium, batteryLabel.implicitHeight)
+         Layout.preferredWidth: Layout.preferredHeight
+

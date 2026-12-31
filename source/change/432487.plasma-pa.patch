@@ -1,0 +1,413 @@
+From c2534dfe5149441fd05150f035090021ce7f5f4c Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Sat, 26 Dec 2026 21:17:25 +0000
+Subject: [PATCH] applet: show which streams don't follow the default device
+
+Streams moved to another device ignore default changes, but the widget
+didn't show that and only "Play all audio via this device" brought them
+back. Drop that item, show their device and let them follow the default.
+
+BUG: 432487
+---
+diff --git a/applet/ListItemBase.qml b/applet/ListItemBase.qml
+index 6c06e44d5f54136b39494be58a2d8a0153937520..f43b67d91ec39cd74b7ef3d8421188e437f8f48f 100644
+--- a/applet/ListItemBase.qml
++++ b/applet/ListItemBase.qml
+@@ -25,6 +25,7 @@ PC3.ItemDelegate {
+     // TODO: convert to a proper enum?
+     property string /* "sink" | "sink-input" | "source" | "source-output" */ type
+     property string fullNameToShowOnHover: ""
++    property bool showFullName: false
+     readonly property bool isStream: item.type === "sink-input" || item.type === "source-output"
+     property bool expandable: false
+     property bool expanded: false
+@@ -194,7 +195,7 @@ PC3.ItemDelegate {
+                         }
+ 
+                         visible: width > 0 && opacity > 0
+-                        opacity: labelHoverHandler.hovered ? 1 : 0
++                        opacity: labelHoverHandler.hovered || item.showFullName ? 1 : 0
+                         Behavior on opacity {
+                             NumberAnimation {
+                                 duration: Kirigami.Units.shortDuration
+diff --git a/applet/StreamListItem.qml b/applet/StreamListItem.qml
+index a0cae68dc40522d11db3989da4576555618c2509..413be2fba6a7bfd4850cee89f7304de2cfe42fb3 100644
+--- a/applet/StreamListItem.qml
++++ b/applet/StreamListItem.qml
+@@ -13,6 +13,9 @@ ListItemBase {
+     id: item
+ 
+     property DeviceFilterModel devicesModel
++    readonly property var defaultDevice: type === "sink-input" ? Server.defaultSink : Server.defaultSource
++    // Streams kept on another device than the default one don't follow the default device
++    readonly property bool followsDefaultDevice: !defaultDevice || model.DeviceIndex === defaultDevice.index
+ 
+     // An application playing or recording several streams, which can be expanded to show each of them
+     expandable: model.Streams?.length > 1
+@@ -20,6 +23,7 @@ ListItemBase {
+     Accessible.onToggleAction: toggleMuteItem()
+     Keys.onSpacePressed: toggleMuteItem()
+     draggable: devicesModel && devicesModel.count > 1
++    showFullName: !followsDefaultDevice && fullNameToShowOnHover !== ""
+     label: {
+         let parts = []
+         if (model.Client && model.Client.name && model.Client.name != "pipewire-media-session") {
+diff --git a/applet/main.qml b/applet/main.qml
+index ce3734edaa48114d817f517f00d266207ed6f2b1..847ca45dfe45b4e5d9c245542bd1683c90ee2fe8 100644
+--- a/applet/main.qml
++++ b/applet/main.qml
+@@ -135,6 +135,18 @@ PlasmoidItem {
+         return Math.round(volume / VolumeInfo.normalVolume * 100.0);
+     }
+ 
++    function moveStreamsToDefault(streamsModel, defaultDevice) {
++        const pulseObjectRole = streamsModel.KItemModels.KRoleNames.role("PulseObject");
++        let streams = [];
++        for (let i = 0; i < streamsModel.count; ++i) {
++            streams.push(streamsModel.data(streamsModel.index(i, 0), pulseObjectRole));
++        }
++        // Moving a stream to the default device makes it follow the default device again
++        for (const stream of streams) {
++            stream.deviceIndex = defaultDevice.index;
++        }
++    }
++
+     function playFeedback(sinkIndex) {
+         if (!volumeFeedback) {
+             return;
+@@ -200,6 +212,19 @@ PlasmoidItem {
+         sourceModel: paSourceOutputFilterModel
+     }
+ 
++    // streams kept on another device than the default one, which don't follow the default device
++    readonly property StreamFilterModel paPinnedSinkInputModel: StreamFilterModel {
++        id: paPinnedSinkInputModel
++        sourceModel: paSinkInputFilterModel
++        excludedDevice: Server.defaultSink
++    }
++
++    readonly property StreamFilterModel paPinnedSourceOutputModel: StreamFilterModel {
++        id: paPinnedSourceOutputModel
++        sourceModel: paSourceOutputFilterModel
++        excludedDevice: Server.defaultSource
++    }
++
+     readonly property CardModel paCardModel: CardModel {
+         id: paCardModel
+ 
+@@ -570,6 +595,18 @@ PlasmoidItem {
+                     lowerType: "source-output"
+                     iconName: "edit-none"
+                     placeholderText: i18n("No applications playing or recording audio")
++                    upperSectionAction: Kirigami.Action {
++                        text: i18nc("@action:button", "Move All to Default Device")
++                        tooltip: i18nc("@info:tooltip", "Play all applications through the default output device and follow it when it changes")
++                        visible: paSinkFilterModel.count > 1 && !!Server.defaultSink && paPinnedSinkInputModel.count > 0
++                        onTriggered: main.moveStreamsToDefault(paPinnedSinkInputModel, Server.defaultSink)
++                    }
++                    lowerSectionAction: Kirigami.Action {
++                        text: i18nc("@action:button", "Move All to Default Device")
++                        tooltip: i18nc("@info:tooltip", "Record all applications through the default input device and follow it when it changes")
++                        visible: paSourceFilterModel.count > 1 && !!Server.defaultSource && paPinnedSourceOutputModel.count > 0
++                        onTriggered: main.moveStreamsToDefault(paPinnedSourceOutputModel, Server.defaultSource)
++                    }
+                     upperDelegate: ApplicationListItem {
+                         width: ListView.view.width
+                         type: streamsView.upperType
+@@ -641,6 +678,8 @@ PlasmoidItem {
+             property string placeholderText: ""
+             property string explanationText: ""
+             property Kirigami.Action helpfulAction: null
++            property Kirigami.Action upperSectionAction: null
++            property Kirigami.Action lowerSectionAction: null
+ 
+              // HACK: workaround for https://bugreports.qt.io/browse/QTBUG-83890
+             PC3.ScrollBar.horizontal.policy: PC3.ScrollBar.AlwaysOff
+@@ -703,6 +742,16 @@ PlasmoidItem {
+                                     return ""
+                             }
+                         }
++
++                        PC3.ToolButton {
++                            action: scrollView.upperSectionAction
++                            visible: action?.visible ?? false
++                            display: PC3.AbstractButton.TextOnly
++
++                            PC3.ToolTip.text: action?.tooltip ?? ""
++                            PC3.ToolTip.visible: hovered || visualFocus
++                            PC3.ToolTip.delay: Kirigami.Units.toolTipDelay
++                        }
+                     }
+ 
+                     ListView {
+@@ -763,6 +812,16 @@ PlasmoidItem {
+                                     return ""
+                             }
+                         }
++
++                        PC3.ToolButton {
++                            action: scrollView.lowerSectionAction
++                            visible: action?.visible ?? false
++                            display: PC3.AbstractButton.TextOnly
++
++                            PC3.ToolTip.text: action?.tooltip ?? ""
++                            PC3.ToolTip.visible: hovered || visualFocus
++                            PC3.ToolTip.delay: Kirigami.Units.toolTipDelay
++                        }
+                     }
+                     ListView {
+                         id: lowerSection
+diff --git a/src/qml/listitemmenu.cpp b/src/qml/listitemmenu.cpp
+index cc6ac2ad0c136161584c57f3cddbee0e2e6e6255..187439a1f3e21a1228bee7bad46bfae11313e6ca 100644
+--- a/src/qml/listitemmenu.cpp
++++ b/src/qml/listitemmenu.cpp
+@@ -24,6 +24,7 @@
+ #include <PulseAudioQt/Models>
+ #include <PulseAudioQt/Port>
+ #include <PulseAudioQt/PulseObject>
++#include <PulseAudioQt/Server>
+ #include <PulseAudioQt/Sink>
+ #include <PulseAudioQt/Source>
+ #include <PulseAudioQt/Stream>
+@@ -34,6 +35,41 @@ using namespace PulseAudioQt;
+ 
+ static const auto s_offProfile = QLatin1String("off");
+ 
++// The plugged-in device of the other direction on the same card, like a headset's microphone
++static Device *counterpartDevice(Device *device, ListItemMenu::ItemType itemType)
++{
++    if (device->cardIndex() == static_cast<quint32>(-1)) {
++        return nullptr;
++    }
++
++    QList<Device *> candidates;
++    if (itemType == ListItemMenu::Sink) {
++        const auto sources = Context::instance()->sources();
++        candidates = {sources.cbegin(), sources.cend()};
++    } else if (itemType == ListItemMenu::Source) {
++        const auto sinks = Context::instance()->sinks();
++        candidates = {sinks.cbegin(), sinks.cend()};
++    }
++    Device *counterpart = nullptr;
++    QList<Device *> available;
++    for (Device *candidate : std::as_const(candidates)) {
++        // Skip unplugged ones, like the applet's device list does
++        const auto ports = candidate->ports();
++        if (candidate->cardIndex() != device->cardIndex()
++            || (ports.length() == 1 && static_cast<Port *>(ports.at(0))->availability() == Port::Unavailable)) {
++            continue;
++        }
++        available.append(candidate);
++        if (candidate->isDefault()) {
++            counterpart = candidate;
++        }
++    }
++    if (available.length() == 1) {
++        counterpart = available.first();
++    }
++    return counterpart;
++}
++
+ ListItemMenu::ListItemMenu(QObject *parent)
+     : QObject(parent)
+ {
+@@ -181,14 +217,19 @@ void ListItemMenu::setVisualParent(QQuickItem *visualParent)
+ 
+ bool ListItemMenu::checkHasContent()
+ {
+-    // If there are at least two sink/source devices to choose from.
+-    if (m_sourceModel && m_sourceModel->rowCount() > 1) {
++    // If there are at least two sink/source devices for a stream to choose from.
++    if ((m_itemType == SinkInput || m_itemType == SourceOutput) && m_sourceModel && m_sourceModel->rowCount() > 1) {
+         return true;
+     }
+ 
+     auto *device = qobject_cast<PulseAudioQt::Device *>(m_pulseObject.data());
+ 
+     if (device) {
++        // If all audio can be switched to this device and its counterpart at once.
++        if (m_sourceModel && m_sourceModel->rowCount() > 1 && counterpartDevice(device, m_itemType)) {
++            return true;
++        }
++
+         const auto ports = device->ports();
+         if (ports.length() > 1) {
+             // In case an unavailable port is active.
+@@ -315,60 +356,9 @@ QMenu *ListItemMenu::createMenu()
+     });
+ 
+     if (auto *device = qobject_cast<PulseAudioQt::Device *>(m_pulseObject.data())) {
+-        // Switch all streams of the relevant kind to this device
++        // Switch both directions at once to a physical device that can play and record, like a headset
+         if (m_sourceModel->rowCount() > 1) {
+-            const bool mirrored = QGuiApplication::layoutDirection() == Qt::RightToLeft;
+-            QAction *switchStreamsAction = nullptr;
+-
+-            if (m_itemType == Sink) {
+-                const QString audioOnIcon = mirrored ? QStringLiteral("audio-on-rtl") : QStringLiteral("audio-on");
+-                const QString audioReadyIcon = mirrored ? QStringLiteral("audio-ready-rtl") : QStringLiteral("audio-ready");
+-                const QString speakersIcon = mirrored ? QStringLiteral("audio-speakers-symbolic-rtl") : QStringLiteral("audio-speakers-symbolic");
+-                switchStreamsAction = menu->addAction(QIcon::fromTheme(audioOnIcon, QIcon::fromTheme(audioReadyIcon, QIcon::fromTheme(speakersIcon))),
+-                                                      i18n("Play all audio via this device"));
+-            } else if (m_itemType == Source) {
+-                const QString micOnIcon = mirrored ? QStringLiteral("mic-on-rtl") : QStringLiteral("mic-on");
+-                const QString micReadyIcon = mirrored ? QStringLiteral("mic-ready-rtl") : QStringLiteral("mic-ready");
+-                const QString microphoneIcon =
+-                    mirrored ? QStringLiteral("audio-input-microphone-symbolic-rtl") : QStringLiteral("audio-input-microphone-symbolic");
+-                switchStreamsAction = menu->addAction(QIcon::fromTheme(micOnIcon, QIcon::fromTheme(micReadyIcon, QIcon::fromTheme(microphoneIcon))),
+-                                                      i18n("Record all audio via this device"));
+-            }
+-
+-            if (switchStreamsAction) {
+-                connect(switchStreamsAction, &QAction::triggered, device, &Device::switchStreams);
+-            }
+-
+-            // Switch both directions at once to a physical device that can play and record, like a headset
+-            Device *counterpart = nullptr;
+-            if (device->cardIndex() != static_cast<quint32>(-1)) {
+-                QList<Device *> candidates;
+-                if (m_itemType == Sink) {
+-                    const auto sources = Context::instance()->sources();
+-                    candidates = {sources.cbegin(), sources.cend()};
+-                } else if (m_itemType == Source) {
+-                    const auto sinks = Context::instance()->sinks();
+-                    candidates = {sinks.cbegin(), sinks.cend()};
+-                }
+-                QList<Device *> available;
+-                for (Device *candidate : std::as_const(candidates)) {
+-                    // Skip unplugged ones, like the applet's device list does
+-                    const auto ports = candidate->ports();
+-                    if (candidate->cardIndex() != device->cardIndex()
+-                        || (ports.length() == 1 && static_cast<Port *>(ports.at(0))->availability() == Port::Unavailable)) {
+-                        continue;
+-                    }
+-                    available.append(candidate);
+-                    if (candidate->isDefault()) {
+-                        counterpart = candidate;
+-                    }
+-                }
+-                if (available.length() == 1) {
+-                    counterpart = available.first();
+-                }
+-            }
+-
+-            if (counterpart) {
++            if (Device *counterpart = counterpartDevice(device, m_itemType)) {
+                 auto *switchAllAction = menu->addAction(QIcon::fromTheme(QStringLiteral("audio-headset")), i18n("Play and record all audio via this device"));
+                 connect(switchAllAction, &QAction::triggered, device, [device, counterpart = QPointer<Device>(counterpart)] {
+                     device->setDefault(true);
+@@ -544,6 +534,23 @@ QMenu *ListItemMenu::createMenu()
+ 
+                 deviceGroup->addAction(item);
+             }
++
++            Device *defaultDevice = nullptr;
++            if (m_itemType == SinkInput) {
++                defaultDevice = Context::instance()->server()->defaultSink();
++            } else {
++                defaultDevice = Context::instance()->server()->defaultSource();
++            }
++
++            // Moving a stream to the default device makes it follow the default device again
++            if (defaultDevice && stream->deviceIndex() != defaultDevice->index()) {
++                menu->addSeparator();
++                auto *followDefaultAction = menu->addAction(i18nc("@action:inmenu", "Follow Default Device"));
++                const quint32 defaultIndex = defaultDevice->index();
++                connect(followDefaultAction, &QAction::triggered, stream, [stream, defaultIndex] {
++                    stream->setDeviceIndex(defaultIndex);
++                });
++            }
+         }
+     }
+ 
+diff --git a/src/qml/streamfiltermodel.cpp b/src/qml/streamfiltermodel.cpp
+index 5ae17be7134a31ce7a0e5f9ef23717f5d4bd5c01..fa13f752950e1aef83f9cb4f2b2ffdf33f9f9ebd 100644
+--- a/src/qml/streamfiltermodel.cpp
++++ b/src/qml/streamfiltermodel.cpp
+@@ -12,6 +12,9 @@
+ StreamFilterModel::StreamFilterModel(QObject *parent)
+     : QSortFilterProxyModel(parent)
+ {
++    connect(this, &StreamFilterModel::modelReset, this, &StreamFilterModel::rowCountChanged);
++    connect(this, &StreamFilterModel::rowsInserted, this, &StreamFilterModel::rowCountChanged);
++    connect(this, &StreamFilterModel::rowsRemoved, this, &StreamFilterModel::rowCountChanged);
+ }
+ 
+ bool StreamFilterModel::filterVirtualStreams() const
+@@ -44,6 +47,21 @@ void StreamFilterModel::setExcludedClients(const QStringList &excludedClients)
+     }
+ }
+ 
++PulseAudioQt::Device *StreamFilterModel::excludedDevice() const
++{
++    return m_excludedDevice;
++}
++
++void StreamFilterModel::setExcludedDevice(PulseAudioQt::Device *excludedDevice)
++{
++    if (excludedDevice != m_excludedDevice) {
++        beginFilterChange();
++        m_excludedDevice = excludedDevice;
++        Q_EMIT excludedDeviceChanged();
++        endFilterChange(QSortFilterProxyModel::Direction::Rows);
++    }
++}
++
+ bool StreamFilterModel::filterAcceptsRow(int source_row, const QModelIndex &source_parent) const
+ {
+     const QModelIndex index = sourceModel()->index(source_row, 0, source_parent);
+@@ -60,6 +78,10 @@ bool StreamFilterModel::filterAcceptsRow(int source_row, const QModelIndex &sour
+         return false;
+     }
+ 
++    if (m_excludedDevice && stream->deviceIndex() == m_excludedDevice->index()) {
++        return false;
++    }
++
+     if (stream->client()) {
+         for (const auto &clientName : std::as_const(m_excludedClients)) {
+             if (clientName == stream->client()->name()) {
+diff --git a/src/qml/streamfiltermodel.h b/src/qml/streamfiltermodel.h
+index e8a4fbff1c2dc3ac58eb09b14b00a79982866dfe..c854dcff8f54bcbaf9388e2ac7574cfcb068c39b 100644
+--- a/src/qml/streamfiltermodel.h
++++ b/src/qml/streamfiltermodel.h
+@@ -7,9 +7,12 @@
+ #pragma once
+ 
+ #include <QObject>
++#include <QPointer>
+ #include <QSortFilterProxyModel>
+ #include <qqmlregistration.h>
+ 
++#include <PulseAudioQt/Device>
++
+ class StreamFilterModel : public QSortFilterProxyModel
+ {
+     Q_OBJECT
+@@ -17,6 +20,8 @@ class StreamFilterModel : public QSortFilterProxyModel
+ 
+     Q_PROPERTY(bool filterVirtualStreams READ filterVirtualStreams WRITE setFilterVirtualStreams NOTIFY filterVirtualStreamsChanged FINAL)
+     Q_PROPERTY(QStringList excludedClients READ excludedClients WRITE setExcludedClients NOTIFY excludedClientsChanged FINAL)
++    Q_PROPERTY(PulseAudioQt::Device *excludedDevice READ excludedDevice WRITE setExcludedDevice NOTIFY excludedDeviceChanged FINAL)
++    Q_PROPERTY(int count READ rowCount NOTIFY rowCountChanged FINAL)
+ 
+ public:
+     StreamFilterModel(QObject *parent = nullptr);
+@@ -29,9 +34,16 @@ public:
+     void setExcludedClients(const QStringList &excludedClients);
+     Q_SIGNAL void excludedClientsChanged();
+ 
++    PulseAudioQt::Device *excludedDevice() const;
++    void setExcludedDevice(PulseAudioQt::Device *excludedDevice);
++    Q_SIGNAL void excludedDeviceChanged();
++
++    Q_SIGNAL void rowCountChanged();
++
+     bool filterAcceptsRow(int source_row, const QModelIndex &source_parent) const override;
+ 
+ private:
+     bool m_filterVirtualStreams = false;
+     QStringList m_excludedClients;
++    QPointer<PulseAudioQt::Device> m_excludedDevice;
+ };
+

@@ -1,0 +1,2054 @@
+From f09fa4ed85f62c79cda9ececdb1306d37e5ccddf Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Tue, 22 Dec 2026 15:13:29 +0000
+Subject: [PATCH] Quick: Position items on physical pixels, also without style rules
+
+With a scale factor, whole logical pixels are too coarse, and anything
+that is centered can be off by up to half of one. Use physical pixels,
+also for icons, and native text rendering with all integer scale factors.
+
+If the parent of positioned items was not matched by any rule, the layout
+stopped halfway and was never done again. Such items use the default
+values now.
+
+Implicit sizes were 0 until the first frame, so popups grew in several
+steps. They are now up to date once an object is complete, like in Qt
+Quick Layouts. Changes are collected and applied once, from the innermost
+control to the outermost one.
+
+An element also notices if one of its ancestors gets another parent, as
+Plasma does with containments, and is no longer updated while its parent
+is destroyed.
+
+This also changes Breeze: text is sharp with a scale factor of 2.
+---
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index f69a8fc5c54ea64a3ab63e41dc68611173e55f4f..588efb39c2a6aff56186e361fb8630c5e9ebc650 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -77,6 +77,9 @@ endif()
+ 
+ if (BUILD_OUTPUT_QTQUICK)
+     find_package(Qt6Quick ${QT_MIN_VERSION} CONFIG REQUIRED)
++    find_package(Qt6QuickPrivate ${QT_MIN_VERSION} CONFIG REQUIRED)
++    find_package(Qt6QuickLayoutsPrivate ${QT_MIN_VERSION} CONFIG REQUIRED)
++    find_package(Qt6QuickTemplates2Private ${QT_MIN_VERSION} CONFIG REQUIRED)
+     find_package(Qt6QuickControls2 ${QT_MIN_VERSION} CONFIG REQUIRED)
+     find_package(Qt6ShaderTools ${QT_MIN_VERSION} CONFIG REQUIRED)
+ endif()
+diff --git a/autotests/output/quick/CMakeLists.txt b/autotests/output/quick/CMakeLists.txt
+index b48e4a3576c17ac0ad374fac55fd89a2077d56ab..ae2a13a5b0e1f71864ef80f8997ea870987ac8ea 100644
+--- a/autotests/output/quick/CMakeLists.txt
++++ b/autotests/output/quick/CMakeLists.txt
+@@ -8,6 +8,13 @@ ecm_add_test(TestControls.cpp
+ target_include_directories(TestControls PRIVATE ${CMAKE_SOURCE_DIR}/src/output/qtquick/plugin)
+ add_dependencies(TestControls UnionQuickImplplugin UnionQuickStyleplugin)
+ 
++ecm_add_test(TestQuickElement.cpp
++    ENVIRONMENT "UNION_DISABLE_STYLE_CACHE=1" "QML_IMPORT_PATH=${CMAKE_BINARY_DIR}/bin"
++    LINK_LIBRARIES Qt6::Test Qt6::Quick UnionQuickImpl
++)
++target_include_directories(TestQuickElement PRIVATE ${CMAKE_SOURCE_DIR}/src/output/qtquick/plugin)
++add_dependencies(TestQuickElement UnionQuickImplplugin)
++
+ ecm_add_test(TestPositionerLayout.cpp LINK_LIBRARIES Qt6::Test Qt6::Quick Union::Union)
+ 
+ ecm_add_test(TEST_NAME TestMnemonics
+@@ -16,3 +23,13 @@ ecm_add_test(TEST_NAME TestMnemonics
+     LINK_LIBRARIES Qt6::Test Qt6::Quick Union::Union
+ )
+ target_include_directories(TestMnemonics PRIVATE ${CMAKE_SOURCE_DIR}/src/output/qtquick/plugin)
++
++if (BUILD_INPUT_CSS)
++    ecm_add_test(TestQuickPositioner.cpp
++        ENVIRONMENT "UNION_DISABLE_STYLE_CACHE=1" "QML_IMPORT_PATH=${CMAKE_BINARY_DIR}/bin"
++        LINK_LIBRARIES Qt6::Test Qt6::Quick UnionQuickImpl union-input-css-loader
++    )
++    target_include_directories(TestQuickPositioner PRIVATE ${CMAKE_SOURCE_DIR}/autotests/output)
++    target_compile_definitions(TestQuickPositioner PRIVATE CSS_DEFAULTS_PATH="${CMAKE_SOURCE_DIR}/src/input/css/defaults")
++    add_dependencies(TestQuickPositioner UnionQuickImplplugin UnionQuickStyleplugin)
++endif()
+diff --git a/autotests/output/quick/TestControls.cpp b/autotests/output/quick/TestControls.cpp
+index 86f7b784f2fb5f09a47c1edc51aa1d8fdd3284c2..7e4b684a1d77350f235168b5e2ec05b3bfa6fa29 100644
+--- a/autotests/output/quick/TestControls.cpp
++++ b/autotests/output/quick/TestControls.cpp
+@@ -6,6 +6,8 @@
+ 
+ #include <QQmlComponent>
+ #include <QQmlEngine>
++#include <QQuickItem>
++#include <QQuickWindow>
+ #include <QStandardItemModel>
+ 
+ #include <memory>
+@@ -88,6 +90,190 @@ private Q_SLOTS:
+         }
+     }
+ 
++    void testPositionedChildren()
++    {
++        QQmlComponent component(&m_engine);
++        component.setData(
++            "import QtQuick\n"
++            "import org.kde.union.impl as Union\n"
++            "Window {\n"
++            "    property alias model: repeater.model\n"
++            "    property alias container: container\n"
++            "    Item {\n"
++            "        width: 200\n"
++            "        height: 20\n"
++            "        Union.Element.type: \"control\"\n"
++            "        Union.Positioner.positionItems: [container]\n"
++            "        Item {\n"
++            "            id: container\n"
++            "            Union.PositionedItem.positionChildren: true\n"
++            "            Repeater {\n"
++            "                id: repeater\n"
++            "                Item {\n"
++            "                    implicitWidth: 10\n"
++            "                    implicitHeight: 10\n"
++            "                    Union.Element.type: \"item\"\n"
++            "                    Union.PositionedItem.horizontalAlignment: Union.Alignment.Start\n"
++            "                }\n"
++            "            }\n"
++            "        }\n"
++            "    }\n"
++            "}\n",
++            QUrl{});
++
++        std::unique_ptr<QObject> instance{component.create()};
++        QVERIFY2(instance, qPrintable(component.errorString()));
++        const auto window = qobject_cast<QQuickWindow *>(instance.get());
++        window->show();
++        QVERIFY(QTest::qWaitForWindowExposed(window));
++
++        const auto positions = [container = window->property("container").value<QQuickItem *>()] {
++            QList<qreal> result;
++            const auto items = container->childItems();
++            for (const auto item : items) {
++                if (item->implicitWidth() > 0.0) {
++                    result.append(item->x());
++                }
++            }
++            return result;
++        };
++        window->setProperty("model", 1);
++        QTRY_COMPARE(positions(), QList<qreal>({0.0}));
++        window->setProperty("model", 2);
++        QTRY_COMPARE(positions(), QList<qreal>({0.0, 10.0}));
++        window->setProperty("model", 4);
++        QTRY_COMPARE(positions(), QList<qreal>({0.0, 10.0, 20.0, 30.0}));
++        window->setProperty("model", 3);
++        QTRY_COMPARE(positions(), QList<qreal>({0.0, 10.0, 20.0}));
++    }
++
++    void testParentElementOfObject()
++    {
++        QQmlComponent component(&m_engine);
++        component.setData(
++            "import QtQuick\n"
++            "import org.kde.union.impl as Union\n"
++            "Item {\n"
++            "    Union.Element.type: 'Control'\n"
++            "    Item {\n"
++            "        QtObject {\n"
++            "            objectName: 'helper'\n"
++            "            Union.Element.subElement: 'Icon'\n"
++            "        }\n"
++            "    }\n"
++            "}\n",
++            QUrl{});
++
++        std::unique_ptr<QObject> instance{component.create()};
++        QVERIFY2(instance, qPrintable(component.errorString()));
++
++        auto element = qobject_cast<Union::Quick::QuickElement *>(qmlAttachedPropertiesObject<Union::Quick::QuickElement>(instance.get()));
++        QVERIFY(element);
++        QVERIFY(element->query());
++
++        auto helper = instance->findChild<QObject *>(u"helper"_s);
++        QVERIFY(helper);
++        auto helperElement = qobject_cast<Union::Quick::QuickElement *>(qmlAttachedPropertiesObject<Union::Quick::QuickElement>(helper));
++        QVERIFY(helperElement);
++        QCOMPARE(helperElement->parentElement(), element);
++        QVERIFY(helperElement->query());
++        QCOMPARE(helperElement->query()->elements().size(), element->query()->elements().size() + 1);
++
++        QSignalSpy spy(helperElement, &Union::Quick::QuickElement::updated);
++        element->setType(u"Other"_s);
++        QCOMPARE(spy.count(), 1);
++    }
++
++    void testContentWithoutRoom_data()
++    {
++        QTest::addColumn<qreal>("width");
++
++        QTest::addRow("no width") << 0.0;
++        QTest::addRow("less than the padding") << 10.0;
++    }
++
++    void testContentWithoutRoom()
++    {
++        QFETCH(qreal, width);
++
++        auto alignment = std::make_unique<Union::Properties::AlignmentPropertyGroup>();
++        alignment->setContainer(Union::Properties::AlignmentContainer::Content);
++        alignment->setHorizontal(Union::Properties::Alignment::Fill);
++        alignment->setVertical(Union::Properties::Alignment::Fill);
++        auto layout = std::make_unique<Union::Properties::LayoutPropertyGroup>();
++        layout->setAlignment(std::move(alignment));
++        auto properties = std::make_unique<Union::Properties::StylePropertyGroup>();
++        properties->setLayout(std::move(layout));
++        auto rule = Union::StyleRule::create();
++        rule->setSelectors({Union::Selector::create<Union::SelectorType::Type>(Union::Identifier(u"WithoutRoom"_s))});
++        rule->setProperties(std::move(properties));
++        m_style->insert(rule);
++
++        QQuickWindow window;
++        window.resize(200, 200);
++
++        // The height of the contents depends on their width, so each change of
++        // the width asks for another layout.
++        QQmlComponent component(&m_engine);
++        component.setData(R"(
++            import QtQuick
++            import org.kde.union
++
++            ItemDelegate {
++                property int changes: 0
++                height: implicitHeight
++                leftPadding: 12
++                rightPadding: 12
++                contentItem: Item {
++                    implicitWidth: 100
++                    implicitHeight: width > 0 ? 20 : 40
++                    onWidthChanged: if (++parent.changes > 50) implicitHeight = 40
++                }
++            }
++        )",
++                          QUrl{});
++        std::unique_ptr<QObject> instance{component.create()};
++        QVERIFY2(instance, qPrintable(component.errorString()));
++
++        auto item = qobject_cast<QQuickItem *>(instance.get());
++        item->setWidth(width);
++        item->setParentItem(window.contentItem());
++        window.show();
++        QVERIFY(QTest::qWaitForWindowExposed(&window));
++        QTest::qWait(100);
++
++        auto contentItem = item->property("contentItem").value<QQuickItem *>();
++        QCOMPARE(contentItem->width(), 0.0);
++        QVERIFY(instance->property("changes").toInt() < 10);
++
++        item->setWidth(124);
++        QTRY_COMPARE(contentItem->width(), 100.0);
++    }
++
++    // A control gives its content item all space between its paddings whenever it is moved.
++    void testMovedControl()
++    {
++        QQmlComponent component(&m_engine);
++        component.setData("import org.kde.union\nSpinBox { width: 300; height: 50 }", QUrl{});
++        std::unique_ptr<QObject> instance{component.create()};
++        QVERIFY2(instance, qPrintable(component.errorString()));
++
++        QQuickWindow window;
++        window.resize(400, 200);
++        auto item = qobject_cast<QQuickItem *>(instance.get());
++        item->setParentItem(window.contentItem());
++        window.show();
++        QVERIFY(QTest::qWaitForWindowExposed(&window));
++
++        auto contentItem = item->property("contentItem").value<QQuickItem *>();
++        QTRY_COMPARE(contentItem->width(), contentItem->implicitWidth());
++        QVERIFY(contentItem->width() < 300);
++
++        item->setPosition(QPointF{20, 20});
++        QTRY_COMPARE(contentItem->width(), contentItem->implicitWidth());
++        QTRY_COMPARE(contentItem->height(), std::ceil(contentItem->implicitHeight() * dpr) / dpr);
++    }
++
+     void testControls_data()
+     {
+         QTest::addColumn<QString>("control");
+diff --git a/autotests/output/quick/TestPositionerLayoutData/stack-margins.json b/autotests/output/quick/TestPositionerLayoutData/stack-margins.json
+new file mode 100644
+index 0000000000000000000000000000000000000000..ceea300757ca9ec0a728b6bf82304c7633e5112c
+--- /dev/null
++++ b/autotests/output/quick/TestPositionerLayoutData/stack-margins.json
+@@ -0,0 +1,63 @@
++{
++    "layout": {
++        "width": 100,
++        "height": 32,
++        "spacing": 0.0,
++        "item": {
++            "end": {
++                "items": [
++                    {
++                        "implicitWidth": 20.0,
++                        "implicitHeight": 10.0,
++                        "verticalAlignment": "stack-fill",
++                        "margins": {
++                            "left": 2.0,
++                            "right": 6.0,
++                            "top": 6.0,
++                            "bottom": 0.0
++                        }
++                    },
++                    {
++                        "implicitWidth": 20.0,
++                        "implicitHeight": 10.0,
++                        "verticalAlignment": "stack-fill",
++                        "margins": {
++                            "left": 2.0,
++                            "right": 6.0,
++                            "top": 0.0,
++                            "bottom": 6.0
++                        }
++                    }
++                ]
++            }
++        }
++    },
++    "expected": {
++        "item": {
++            "x": 0.0,
++            "y": 0.0,
++            "width": 100.0,
++            "height": 32.0,
++            "end": {
++                "x": 72.0,
++                "y": 0.0,
++                "width": 28.0,
++                "height": 32.0,
++                "items": [
++                    {
++                        "x": 74.0,
++                        "y": 6.0,
++                        "width": 20.0,
++                        "height": 10.0
++                    },
++                    {
++                        "x": 74.0,
++                        "y": 16.0,
++                        "width": 20.0,
++                        "height": 10.0
++                    }
++                ]
++            }
++        }
++    }
++}
+diff --git a/autotests/output/quick/TestQuickElement.cpp b/autotests/output/quick/TestQuickElement.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..3274f222419527295652db0cb7188d0e9f732cf7
+--- /dev/null
++++ b/autotests/output/quick/TestQuickElement.cpp
+@@ -0,0 +1,243 @@
++// SPDX-License-Identifier: LGPL-2.1-only OR LGPL-3.0-only OR LicenseRef-KDE-Accepted-LGPL
++// SPDX-FileCopyrightText: 2026 Niccolò Venerandi <niccolo@venerandi.com>
++
++#include <QQmlComponent>
++#include <QQmlEngine>
++#include <QQuickItem>
++#include <QQuickWindow>
++#include <QtTest>
++
++#include <Style.h>
++#include <StyleLoader.h>
++#include <StyleRegistry.h>
++
++#include "QuickElement.h"
++#include "QuickStyle.h"
++
++using namespace Qt::StringLiterals;
++using namespace Union;
++using namespace Union::Properties;
++
++class TestStyleLoader : public StyleLoader
++{
++public:
++    bool load(std::shared_ptr<Style> style) override
++    {
++        const SelectorList box{Selector::create<SelectorType::Type>(Identifier{u"box"_s})};
++        addRule(style.get(), box, 0.5);
++
++        SelectorList boxInPanel{Selector::create<SelectorType::Type>(Identifier{u"panel"_s})};
++        boxInPanel.append(Selector::create<SelectorType::DescendantCombinator>());
++        boxInPanel.append(box);
++        addRule(style.get(), boxInPanel, 0.75);
++        return true;
++    }
++
++private:
++    static void addRule(Style *style, const SelectorList &selectors, qreal opacity)
++    {
++        auto properties = std::make_unique<StylePropertyGroup>();
++        auto display = std::make_unique<DisplayPropertyGroup>();
++        display->setOpacity(opacity);
++        properties->setDisplay(std::move(display));
++
++        auto rule = StyleRule::create();
++        rule->setSelectors(selectors);
++        rule->setProperties(std::move(properties));
++        style->insert(rule);
++    }
++};
++
++class TestQuickElement : public QObject
++{
++    Q_OBJECT
++
++private Q_SLOTS:
++    void initTestCase()
++    {
++        qputenv("UNION_DISABLE_INPUT_PLUGINS", "1");
++        qputenv("UNION_STYLE_NAME", "test");
++
++        StyleRegistry::instance()->load();
++        const auto testStyle = Style::create(std::filesystem::path("test"), std::make_unique<TestStyleLoader>());
++        QVERIFY(testStyle->load());
++        StyleRegistry::instance()->addStyle(testStyle);
++    }
++
++    // An item without an element of its own moves to another parent, together with the elements inside of it.
++    void testAncestorChangesParent()
++    {
++        QQmlEngine engine;
++        QQmlComponent component(&engine);
++        component.setData(R"(
++            import QtQuick
++            import org.kde.union.impl as Union
++
++            Item {
++                property alias panel: panel
++                property alias container: container
++                property alias box: box
++
++                Item {
++                    id: panel
++                    Union.Element.type: "panel"
++
++                    Item {
++                        id: panelContents
++                    }
++                }
++
++                Item {
++                    id: container
++
++                    Item {
++                        Item {
++                            id: box
++                            Union.Element.type: "box"
++                            opacity: Union.Style.properties.display.opacity
++                        }
++                    }
++                }
++
++                function moveIn() {
++                    container.parent = panelContents;
++                }
++                function moveOut() {
++                    container.parent = this;
++                }
++            }
++        )"_ba,
++                          QUrl{});
++
++        std::unique_ptr<QObject> instance{component.create()};
++        QVERIFY2(instance, qPrintable(component.errorString()));
++
++        QQuickWindow window;
++        qobject_cast<QQuickItem *>(instance.get())->setParentItem(window.contentItem());
++
++        const auto box = instance->property("box").value<QQuickItem *>();
++        const auto element = qobject_cast<Quick::QuickElement *>(qmlAttachedPropertiesObject<Quick::QuickElement>(box, false));
++        const auto panel = instance->property("panel").value<QQuickItem *>();
++        const auto panelElement = qobject_cast<Quick::QuickElement *>(qmlAttachedPropertiesObject<Quick::QuickElement>(panel, false));
++        QVERIFY(element);
++        QVERIFY(panelElement);
++        QCOMPARE(box->opacity(), 0.5);
++
++        QMetaObject::invokeMethod(instance.get(), "moveIn");
++        QCOMPARE(element->parentElement(), panelElement);
++        QCOMPARE(box->opacity(), 0.75);
++
++        QMetaObject::invokeMethod(instance.get(), "moveOut");
++        QVERIFY(element->parentElement() != panelElement);
++        QCOMPARE(box->opacity(), 0.5);
++
++        // It needs to work more than once.
++        QMetaObject::invokeMethod(instance.get(), "moveIn");
++        QCOMPARE(box->opacity(), 0.75);
++    }
++
++    // The contents of controls are created before they become a part of the control.
++    void testAncestorChangesParentWhileCreated()
++    {
++        QQmlEngine engine;
++        QQmlComponent component(&engine);
++        component.setData(R"(
++            import QtQuick
++            import org.kde.union.impl as Union
++
++            Item {
++                property Item contents: Item {
++                    Item {
++                        Union.Element.type: "box"
++                        opacity: Union.Style.properties.display.opacity
++                    }
++                }
++                Union.Element.type: "panel"
++                children: [contents]
++            }
++        )"_ba,
++                          QUrl{});
++
++        const std::unique_ptr<QObject> instance{component.create()};
++        QVERIFY2(instance, qPrintable(component.errorString()));
++        const auto contents = instance->property("contents").value<QQuickItem *>();
++        QCOMPARE(contents->childItems().constFirst()->opacity(), 0.75);
++    }
++
++    // Bindings cannot be evaluated any more when an item is destroyed.
++    void testDestroy_data()
++    {
++        QTest::addColumn<QString>("destroyed");
++        QTest::newRow("parent") << u"parent"_s;
++        QTest::newRow("item") << u"element"_s;
++        QTest::newRow("item in between") << u"between"_s;
++    }
++
++    void testDestroy()
++    {
++        QFETCH(QString, destroyed);
++        QQmlEngine engine;
++        QQmlComponent component(&engine);
++        component.setData(R"(
++            import QtQuick
++            import org.kde.union.impl as Union
++
++            Item {
++                Union.Element.type: "panel"
++
++                Item {
++                    objectName: "between"
++
++                    Item {
++                        objectName: "element"
++                        Union.Element.type: "box"
++                        opacity: Union.Style.properties.display.opacity
++
++                        Item {
++                            opacity: Union.Style.properties.layout.width ?? 0
++                        }
++                    }
++                }
++                Item {
++                    objectName: "style"
++                    opacity: Union.Style.properties.display.opacity ?? 1
++                }
++            }
++        )"_ba,
++                          QUrl{});
++
++        std::unique_ptr<QObject> instance{component.create()};
++        QVERIFY2(instance, qPrintable(component.errorString()));
++
++        const auto between = instance->findChild<QQuickItem *>(u"between"_s);
++        const auto element = instance->findChild<QQuickItem *>(u"element"_s);
++        const auto style = instance->findChild<QQuickItem *>(u"style"_s);
++        const auto quickElement = qobject_cast<Quick::QuickElement *>(qmlAttachedPropertiesObject<Quick::QuickElement>(element, false));
++        const auto quickStyle = qobject_cast<Quick::QuickStyle *>(qmlAttachedPropertiesObject<Quick::QuickStyle>(style, false));
++        QVERIFY(quickElement);
++        QVERIFY(quickStyle);
++
++        QSignalSpy elementSpy{quickElement, &Quick::QuickElement::updated};
++        QSignalSpy styleSpy{quickStyle, &Quick::QuickStyle::updated};
++        // Items lose their parent before they are destroyed, so nothing happens until there is a new one.
++        element->setParentItem(nullptr);
++        QCOMPARE(elementSpy.count(), 0);
++        element->setParentItem(between);
++        QCOMPARE(elementSpy.count(), 1);
++
++        elementSpy.clear();
++        styleSpy.clear();
++        QTest::failOnWarning();
++        if (destroyed == "parent"_L1) {
++            instance.reset();
++        } else {
++            delete instance->findChild<QQuickItem *>(destroyed);
++        }
++        QCOMPARE(elementSpy.count(), 0);
++        QCOMPARE(styleSpy.count(), 0);
++    }
++};
++
++QTEST_MAIN(TestQuickElement)
++
++#include "TestQuickElement.moc"
+diff --git a/autotests/output/quick/TestQuickPositioner.cpp b/autotests/output/quick/TestQuickPositioner.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..e9b4f1fd3bcf840a9212911960e4b4aca86c7789
+--- /dev/null
++++ b/autotests/output/quick/TestQuickPositioner.cpp
+@@ -0,0 +1,182 @@
++// SPDX-License-Identifier: LGPL-2.1-only OR LGPL-3.0-only OR LicenseRef-KDE-Accepted-LGPL
++// SPDX-FileCopyrightText: 2026 Niccolò Venerandi <niccolo@venerandi.com>
++
++#include <QQmlComponent>
++#include <QQmlEngine>
++#include <QQmlExpression>
++#include <QQuickItem>
++#include <QQuickWindow>
++#include <QtTest>
++
++#include "TestStyle.h"
++
++using namespace Qt::StringLiterals;
++using namespace Union;
++
++static int s_layoutCount = 0;
++static QtMessageHandler s_messageHandler = nullptr;
++
++// Positioners tell when they collect the sizes of their items if they have "debug" set.
++static void countLayouts(QtMsgType type, const QMessageLogContext &context, const QString &message)
++{
++    if (message.startsWith("Performing layout"_L1)) {
++        ++s_layoutCount;
++    } else if (qstrcmp(context.category, "union.quick") != 0 || type != QtDebugMsg) {
++        s_messageHandler(type, context, message);
++    }
++}
++
++class TestQuickPositioner : public QObject
++{
++    Q_OBJECT
++
++private:
++    std::unique_ptr<QObject> create(const QByteArray &code)
++    {
++        QQmlComponent component{&m_engine};
++        component.setData("import QtQuick\nimport QtQuick.Layouts\nimport org.kde.union\nimport org.kde.union.impl as Union\n" + code, QUrl{});
++        std::unique_ptr<QObject> result{component.create()};
++        if (!result) {
++            qWarning() << component.errorString();
++        }
++        return result;
++    }
++
++    static QSizeF implicitSize(const QQuickItem *item)
++    {
++        return QSizeF{item->implicitWidth(), item->implicitHeight()};
++    }
++
++    QQmlEngine m_engine;
++
++private Q_SLOTS:
++    void initTestCase()
++    {
++        s_messageHandler = qInstallMessageHandler(countLayouts);
++        QVERIFY(useStyle(QFINDTESTDATA("../../../src/input/css/styles/breeze")));
++    }
++
++    void cleanupTestCase()
++    {
++        qInstallMessageHandler(s_messageHandler);
++    }
++
++    // The size of a window depends on the implicit sizes of what is in it, before it has a frame.
++    void testImplicitSize_data()
++    {
++        QTest::addColumn<QByteArray>("code");
++        for (const auto control : {"Button",
++                                   "CheckBox",
++                                   "RadioButton",
++                                   "Switch",
++                                   "ToolButton",
++                                   "TabButton",
++                                   "ItemDelegate",
++                                   "CheckDelegate",
++                                   "RadioDelegate",
++                                   "SwitchDelegate",
++                                   "MenuItem",
++                                   "MenuBarItem"}) {
++            QTest::addRow("%s", control) << QByteArray{control} + " { text: 'Some text'; Union.Positioner.debug: true }";
++        }
++        QTest::addRow("ComboBox") << "ComboBox { model: ['Some text', 'More']; Union.Positioner.debug: true }"_ba;
++        QTest::addRow("SpinBox") << "SpinBox { Union.Positioner.debug: true }"_ba;
++        QTest::addRow("TextField") << "TextField { text: 'Some text' }"_ba;
++        QTest::addRow("Nested") << "Frame { Union.Element.type: 'Outer'; Button { id: inner; text: 'Some text'; Union.Positioner.debug: true } }"_ba;
++        QTest::addRow("Row") << "Frame { contentItem: RowLayout { Button { text: 'Some text' } CheckBox { text: 'More' } } }"_ba;
++        QTest::addRow("Tabs") << "TabBar { TabButton { text: 'First'; width: implicitWidth } TabButton { text: 'Second'; width: implicitWidth } }"_ba;
++    }
++
++    void testImplicitSize()
++    {
++        QFETCH(QByteArray, code);
++
++        s_layoutCount = 0;
++        const auto instance = create("Item { property Item control: " + code + "; children: [control] }");
++        QVERIFY(instance);
++        const auto control = instance->property("control").value<QQuickItem *>();
++        const auto size = implicitSize(control);
++        QVERIFY2(!size.isEmpty(), qPrintable(QDebug::toString(size)));
++        if (code.contains("debug")) {
++            QCOMPARE(s_layoutCount, 1);
++        }
++
++        QQuickWindow window;
++        window.resize(400, 300);
++        static_cast<QQuickItem *>(instance.get())->setParentItem(window.contentItem());
++        window.show();
++        QVERIFY(QTest::qWaitForWindowExposed(&window));
++        QSignalSpy spy{&window, &QQuickWindow::afterAnimating};
++        window.requestUpdate();
++        QTRY_VERIFY(spy.count() > 0);
++        QCOMPARE(implicitSize(control), size);
++    }
++
++    // Everything that asks for the size after a change gets the new one.
++    void testChange()
++    {
++        const auto instance = create("Button { text: 'A'; Union.Positioner.debug: true }");
++        QVERIFY(instance);
++        const auto button = static_cast<QQuickItem *>(instance.get());
++        const auto width = button->implicitWidth();
++
++        s_layoutCount = 0;
++        button->setProperty("text", u"A longer text"_s);
++        QCOMPARE_GT(button->implicitWidth(), width);
++        QCOMPARE(s_layoutCount, 1);
++
++        // This has the same size, but other rules for the control and each of its parts.
++        s_layoutCount = 0;
++        button->setProperty("down", true);
++        QCOMPARE(s_layoutCount, 1);
++
++        // Only the position of the items depends on it.
++        s_layoutCount = 0;
++        button->setWidth(300);
++        QCOMPARE(s_layoutCount, 0);
++    }
++
++    // The size of a window has to be known before it is shown, so before anything in it is visible.
++    void testVisible()
++    {
++        const auto instance =
++            create("Item { visible: false; property alias button: button; Button { id: button; text: 'Text'; Union.Positioner.debug: true } }");
++        QVERIFY(instance);
++        const auto parent = static_cast<QQuickItem *>(instance.get());
++        const auto button = instance->property("button").value<QQuickItem *>();
++        const auto size = implicitSize(button);
++        QVERIFY(!size.isEmpty());
++
++        s_layoutCount = 0;
++        parent->setVisible(true);
++        parent->setVisible(false);
++        QCOMPARE(implicitSize(button), size);
++        QCOMPARE(s_layoutCount, 0);
++    }
++
++    // Items that are hidden have no influence on the size.
++    void testHiddenItem()
++    {
++        const auto instance = create(
++            "Item { Item { implicitWidth: Union.Positioner.implicitWidth; Union.Element.type: 'Test'\n"
++            "Union.Positioner.positionItems: [first, second]\n"
++            "Item { id: first; objectName: 'first'; implicitWidth: 20; implicitHeight: 10 } Item { id: second; implicitWidth: 30; implicitHeight: 10 } } }");
++        QVERIFY(instance);
++        const auto item = static_cast<QQuickItem *>(instance.get())->childItems().constFirst();
++        const auto first = item->findChild<QQuickItem *>(u"first"_s);
++        QVERIFY(first);
++        QCOMPARE(item->implicitWidth(), 50.0);
++        first->setVisible(false);
++        QCOMPARE(item->implicitWidth(), 30.0);
++
++        // Nothing tells about this change until the parent is visible.
++        item->setVisible(false);
++        first->setVisible(true);
++        item->setVisible(true);
++        QCOMPARE(item->implicitWidth(), 50.0);
++    }
++};
++
++QTEST_MAIN(TestQuickPositioner)
++
++#include "TestQuickPositioner.moc"
+diff --git a/src/output/qtquick/plugin/AncestorWatcher.h b/src/output/qtquick/plugin/AncestorWatcher.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..c2fbe97d7a2d1f8e26f1834112b2e6d8abec098d
+--- /dev/null
++++ b/src/output/qtquick/plugin/AncestorWatcher.h
+@@ -0,0 +1,93 @@
++// SPDX-License-Identifier: LGPL-2.1-only OR LGPL-3.0-only OR LicenseRef-KDE-Accepted-LGPL
++// SPDX-FileCopyrightText: 2026 Niccolò Venerandi <niccolo@venerandi.com>
++
++#pragma once
++
++#include <functional>
++#include <utility>
++
++#include <QPointer>
++#include <QQuickItem>
++
++namespace Union
++{
++namespace Quick
++{
++
++/*!
++ * \internal
++ *
++ * Tells when something between an item and one of its ancestors is moved to
++ * another parent.
++ *
++ * QQuickAttachedPropertyPropagator looks for the attached parent of an item
++ * again when that item gets a different parent item or window, but not when an
++ * item further up does. In that case, the attached object needs to do it itself.
++ */
++class AncestorWatcher : public QObject
++{
++public:
++    explicit AncestorWatcher(std::function<void()> callback)
++        : m_callback(std::move(callback))
++    {
++    }
++
++    /*!
++     * Watch the items between \a object and \a ancestor, or all ancestors if
++     * \a ancestor isn't an item.
++     */
++    void watch(QObject *object, QObject *ancestor)
++    {
++        for (const auto &connection : std::as_const(m_connections)) {
++            disconnect(connection);
++        }
++        m_connections.clear();
++
++        const auto item = qobject_cast<QQuickItem *>(object);
++        if (!item) {
++            return;
++        }
++
++        // The attached object is told about a new parent of its own item, but only if there is another
++        // attached parent because of that. Otherwise it does not need to do anything, unless it did
++        // not do so when it lost the last one.
++        m_connections.append(connect(item, &QQuickItem::parentChanged, this, [this, object, ancestor = QPointer{ancestor}](QQuickItem *newParent) {
++            watch(object, ancestor);
++            if (newParent && std::exchange(m_isDetached, false)) {
++                m_callback();
++            }
++        }));
++
++        for (auto parent = item->parentItem(); parent && parent != ancestor; parent = parent->parentItem()) {
++            m_connections.append(connect(parent, &QQuickItem::parentChanged, this, [this](QQuickItem *newParent) {
++                // Items that are being destroyed lose their parent.
++                if (newParent) {
++                    m_callback();
++                }
++            }));
++        }
++    }
++
++    /*!
++     * Returns whether the item of \a attached was taken out of its parent item, so that
++     * \a oldParent is not the attached parent any more.
++     *
++     * Nothing is shown then, and the item gets a parent again if it is used again. Usually it
++     * is not, as items that are being destroyed lose their parent first. The bindings that use
++     * the attached object cannot be evaluated any more in that case.
++     */
++    bool isDetached(const QObject *attached, const QObject *oldParent)
++    {
++        const auto item = qobject_cast<const QQuickItem *>(attached->parent());
++        m_isDetached = oldParent && item && !item->parentItem();
++        return m_isDetached;
++    }
++
++private:
++    std::function<void()> m_callback;
++    QList<QMetaObject::Connection> m_connections;
++    bool m_isDetached = false;
++};
++
++}
++}
+diff --git a/src/output/qtquick/plugin/CMakeLists.txt b/src/output/qtquick/plugin/CMakeLists.txt
+index b27ac6d240b1d5ede4935bfe3f12dc4f55feb49a..5fa7f820bf62aeee373dc9445ff1d468441af27a 100644
+--- a/src/output/qtquick/plugin/CMakeLists.txt
++++ b/src/output/qtquick/plugin/CMakeLists.txt
+@@ -18,6 +18,8 @@ target_sources(UnionQuickImpl PRIVATE
+     StyledRectangle.h
+     Mnemonics.cpp
+     Mnemonics.h
++    AncestorWatcher.h
++    ControlTypes.h
+     Positioner.h
+     Positioner.cpp
+     Icon.h
+@@ -73,7 +75,7 @@ ecm_generate_export_header(UnionQuickImpl
+ )
+ 
+ target_include_directories(UnionQuickImpl PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/properties)
+-target_link_libraries(UnionQuickImpl PUBLIC Qt6::Core Qt6::Qml Qt6::Quick Qt6::QuickControls2 Union::Union)
++target_link_libraries(UnionQuickImpl PUBLIC Qt6::Core Qt6::Qml Qt6::Quick Qt6::QuickControls2 Union::Union PRIVATE Qt6::QuickPrivate Qt6::QuickLayoutsPrivate Qt6::QuickTemplates2Private)
+ 
+ set_target_properties(UnionQuickImpl PROPERTIES
+     VERSION ${PROJECT_VERSION}
+diff --git a/src/output/qtquick/plugin/ControlTypes.h b/src/output/qtquick/plugin/ControlTypes.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..216d24cde74953cc4a20fb72cb551bfacb96f273
+--- /dev/null
++++ b/src/output/qtquick/plugin/ControlTypes.h
+@@ -0,0 +1,65 @@
++// SPDX-License-Identifier: LGPL-2.1-only OR LGPL-3.0-only OR LicenseRef-KDE-Accepted-LGPL
++// SPDX-FileCopyrightText: 2026 Niccolò Venerandi <niccolo@venerandi.com>
++
++#pragma once
++
++#include <utility>
++
++#include <QQuickItem>
++#include <QQuickRenderControl>
++#include <QQuickWindow>
++
++namespace Union
++{
++namespace Quick
++{
++
++// The types of Qt Quick Controls are only public in QML. Its C++ headers are
++// private, so C++ has to ask the meta object for them.
++
++inline bool isPopup(const QObject *object)
++{
++    return object && object->inherits("QQuickPopup");
++}
++
++// Popups that are not a separate window are children of the overlay, and so is
++// what dims everything below them.
++inline bool isOverlay(const QQuickItem *item)
++{
++    return item->inherits("QQuickOverlay");
++}
++
++// A drawer that is not modal is a side bar next to the contents of the window,
++// even though it is a child of the overlay like everything else that is a popup.
++inline bool isSideBar(const QQuickItem *popupItem)
++{
++    const auto popup = popupItem->parent();
++    return popup && popup->inherits("QQuickDrawer") && !popup->property("modal").toBool();
++}
++
++// Returns whether an item is on top of the contents of its window.
++inline bool isInOverlay(const QQuickItem *item)
++{
++    // The overlay is next to everything else in the window. Checking only what is
++    // on this level is a lot faster than comparing the types of all ancestors.
++    const auto contentItem = item->window() ? item->window()->contentItem() : nullptr;
++    const QQuickItem *popup = nullptr;
++    for (auto ancestor = item->parentItem(); ancestor && ancestor != contentItem; ancestor = ancestor->parentItem()) {
++        popup = std::exchange(item, ancestor);
++    }
++    return popup && isOverlay(item) && !isSideBar(popup);
++}
++
++// Returns whether an item is in a window that can be seen. That is a bit later than when the window becomes visible, and what
++// changes in between, for example because contents are only enabled in visible windows, is how the window appears.
++inline bool isShown(const QQuickItem *item)
++{
++    if (!item->isVisible() || !item->window()) {
++        return false;
++    }
++    // The window of a QQuickWidget is never shown, only the one it is rendered to.
++    const auto renderWindow = QQuickRenderControl::renderWindowFor(item->window());
++    return renderWindow ? renderWindow->isExposed() : item->window()->isExposed();
++}
++}
++}
+diff --git a/src/output/qtquick/plugin/Icon.cpp b/src/output/qtquick/plugin/Icon.cpp
+index 5f0c8b02976b07278e2c6fda4103a9bfcc8de9b7..c3ceae552c2990aed934204ee9369c186935ad9a 100644
+--- a/src/output/qtquick/plugin/Icon.cpp
++++ b/src/output/qtquick/plugin/Icon.cpp
+@@ -215,8 +215,8 @@ QSGNode *Icon::updatePaintNode(QSGNode *node, QQuickItem::UpdatePaintNodeData *)
+     auto dpr = renderWindow->devicePixelRatio();
+ 
+     auto bounds = boundingRect();
+-    auto centerPos = QPointF{std::round(bounds.x() + (bounds.width() - m_iconSize.width()) / 2.0), //
+-                             std::round(bounds.y() + (bounds.height() - m_iconSize.height()) / 2.0)};
++    auto centerPos = QPointF{bounds.x() + (bounds.width() - m_iconSize.width()) / 2.0, //
++                             bounds.y() + (bounds.height() - m_iconSize.height()) / 2.0};
+     imageNode->setRect(QRectF{alignPoint(centerPos, this), m_iconSize.toSizeF()});
+     imageNode->setOwnsTexture(true);
+ 
+diff --git a/src/output/qtquick/plugin/Positioner.cpp b/src/output/qtquick/plugin/Positioner.cpp
+index 92147157bb0c35187ff9624576df68cbb90458f6..a37d0ffd5d013ea9dda8ea041201730fdfafc209 100644
+--- a/src/output/qtquick/plugin/Positioner.cpp
++++ b/src/output/qtquick/plugin/Positioner.cpp
+@@ -35,65 +35,49 @@ void Positioner::setPositionItems(const ItemList &newItems)
+         return;
+     }
+ 
+-    auto [addedItems, removedItems] = findPositionedItemChanges(m_positionItems, newItems);
+-
+-    for (auto item : std::as_const(addedItems)) {
+-        auto positionedItemAttached = qobject_cast<PositionedItem *>(qmlAttachedPropertiesObject<PositionedItem>(item, false));
+-        if (positionedItemAttached && positionedItemAttached->positionChildren()) {
+-            connect(item, &QQuickItem::childrenChanged, this, [this, item]() {
+-                auto itr = std::find_if(m_positionChildrenItems.begin(), m_positionChildrenItems.end(), [item](const auto &watcher) {
+-                    return watcher.item == item;
+-                });
+-
+-                if (itr == m_positionChildrenItems.end()) {
+-                    return;
+-                }
+-
+-                const auto [addedItems, removedItems] = findPositionedItemChanges(itr->children, item->childItems());
+-                for (auto item : addedItems) {
+-                    m_layout->addItem(item);
+-                }
+-
+-                for (auto item : removedItems) {
+-                    m_layout->removeItem(item);
+-                }
+-            });
+-
+-            ChildrenWatcher watcher;
+-            watcher.item = item;
+-            watcher.children = item->childItems();
+-
+-            const auto childItems = item->childItems();
+-            for (auto childItem : childItems) {
+-                m_layout->addItem(childItem);
+-            }
+-
+-            m_positionChildrenItems.append(watcher);
+-        } else {
+-            m_layout->addItem(item);
++    for (const auto item : std::as_const(m_positionItems)) {
++        if (item && !newItems.contains(item)) {
++            item->disconnect(this);
+         }
+     }
+ 
+-    for (auto item : std::as_const(removedItems)) {
+-        auto itr = std::find_if(m_positionChildrenItems.begin(), m_positionChildrenItems.end(), [item](const auto &watcher) {
+-            return watcher.item == item;
+-        });
+-
+-        if (itr != m_positionChildrenItems.end()) {
+-            const auto childItems = itr->children;
+-            for (auto childItem : childItems) {
+-                m_layout->removeItem(childItem);
+-            }
+-            m_positionChildrenItems.erase(itr);
+-        } else {
+-            m_layout->removeItem(item);
++    for (const auto item : newItems) {
++        if (item) {
++            connect(item, &QQuickItem::childrenChanged, this, &Positioner::updateItems, Qt::UniqueConnection);
++            connect(item, &QObject::destroyed, this, &Positioner::itemDestroyed, Qt::UniqueConnection);
+         }
+     }
+ 
+     m_positionItems = newItems;
++    updateItems();
+     Q_EMIT positionItemsChanged();
+ }
+ 
++void Positioner::updateItems()
++{
++    ItemList items;
++    for (const auto item : std::as_const(m_positionItems)) {
++        if (!item) {
++            continue;
++        }
++
++        const auto positionedItem = qobject_cast<PositionedItem *>(qmlAttachedPropertiesObject<PositionedItem>(item, false));
++        if (positionedItem && positionedItem->positionChildren()) {
++            items.append(item->childItems());
++        } else {
++            items.append(item);
++        }
++    }
++    m_layout->setItems(items);
++}
++
++void Positioner::itemDestroyed(QObject *item)
++{
++    m_positionItems.removeIf([item](const QObject *other) {
++        return other == item;
++    });
++}
++
+ qreal Positioner::implicitWidth() const
+ {
+     return m_layout->implicitSize().width();
+@@ -124,26 +108,6 @@ void Union::Quick::Positioner::setLayoutDirection(Qt::LayoutDirection newLayoutD
+     m_layout->setLayoutDirection(newLayoutDirection);
+ }
+ 
+-std::pair<Positioner::ItemList, Positioner::ItemList> Positioner::findPositionedItemChanges(const ItemList &currentItems, const ItemList &newItems)
+-{
+-    ItemList removedItems = currentItems;
+-    ItemList addedItems;
+-
+-    for (auto item : newItems) {
+-        if (!item) {
+-            continue;
+-        }
+-
+-        if (removedItems.contains(item)) {
+-            removedItems.removeAll(item);
+-        } else {
+-            addedItems.append(item);
+-        }
+-    }
+-
+-    return std::make_pair(addedItems, removedItems);
+-}
+-
+ Positioner *Positioner::qmlAttachedProperties(QObject *parent)
+ {
+     return new Positioner(parent);
+diff --git a/src/output/qtquick/plugin/Positioner.h b/src/output/qtquick/plugin/Positioner.h
+index f1a29d47a0128b7c27530d6637503519ef04d42a..bd1e9a6b067407e9b6c9e4a8361543f4f2e2976c 100644
+--- a/src/output/qtquick/plugin/Positioner.h
++++ b/src/output/qtquick/plugin/Positioner.h
+@@ -101,15 +101,10 @@ public:
+     static Positioner *qmlAttachedProperties(QObject *parent);
+ 
+ private:
+-    std::pair<ItemList, ItemList> findPositionedItemChanges(const ItemList &currentItems, const ItemList &newItems);
+-
+-    struct ChildrenWatcher {
+-        QQuickItem *item;
+-        ItemList children;
+-    };
++    void updateItems();
++    void itemDestroyed(QObject *item);
+ 
+     ItemList m_positionItems;
+-    QList<ChildrenWatcher> m_positionChildrenItems;
+     PositionerLayout *m_layout;
+ };
+ 
+diff --git a/src/output/qtquick/plugin/QuickElement.cpp b/src/output/qtquick/plugin/QuickElement.cpp
+index 44f128f2dc1e1542a69f182b959f8a54f568959f..03e3e40c6d7f35bfa736ebc10d84a415b0b5ba9b 100644
+--- a/src/output/qtquick/plugin/QuickElement.cpp
++++ b/src/output/qtquick/plugin/QuickElement.cpp
+@@ -12,8 +12,10 @@
+ #include <Style.h>
+ #include <StyleRegistry.h>
+ 
++#include "ControlTypes.h"
+ #include "QuickStyle.h"
+ #include "WindowHandler.h"
++#include "positioner/PositionerLayout.h"
+ 
+ using namespace Union;
+ using namespace Union::Quick;
+@@ -294,6 +296,10 @@ void ElementAttribute::resetValue()
+ 
+ QuickElement::QuickElement(QObject *parent)
+     : QQuickAttachedPropertyPropagator(parent)
++    , m_ancestorWatcher([this] {
++        initialize();
++        watchAncestors();
++    })
+ {
+     m_element = Element::create();
+     m_element->installEventFilter(this);
+@@ -303,6 +309,7 @@ QuickElement::QuickElement(QObject *parent)
+     m_statesGroup = std::make_unique<StatesGroup>(this);
+ 
+     initialize();
++    watchAncestors();
+ 
+     update();
+ }
+@@ -414,6 +421,17 @@ Union::ElementQuery *QuickElement::query() const
+ 
+ QuickElement *QuickElement::parentElement() const
+ {
++    // QQuickAttachedPropertyPropagator only knows the hierarchy of items, popups and windows. An object that isn't one of
++    // these, like a QtObject that is only there to read the properties of a sub-element, belongs to the object it is declared in.
++    const auto object = parent();
++    if (!qobject_cast<QQuickItem *>(object) && !qobject_cast<QWindow *>(object) && !isPopup(object)) {
++        for (auto ancestor = object->parent(); ancestor; ancestor = ancestor->parent()) {
++            if (auto element = qobject_cast<QuickElement *>(qmlAttachedPropertiesObject<QuickElement>(ancestor, false))) {
++                return element;
++            }
++        }
++    }
++
+     return static_cast<QuickElement *>(attachedParent());
+ }
+ 
+@@ -422,8 +440,12 @@ QuickElement *QuickElement::qmlAttachedProperties(QObject *parent)
+     return new QuickElement(parent);
+ }
+ 
+-void QuickElement::attachedParentChange(QQuickAttachedPropertyPropagator *, QQuickAttachedPropertyPropagator *)
++void QuickElement::attachedParentChange(QQuickAttachedPropertyPropagator * /*newParent*/, QQuickAttachedPropertyPropagator *oldParent)
+ {
++    watchAncestors();
++    if (m_ancestorWatcher.isDetached(this, oldParent)) {
++        return;
++    }
+     updateStyleFromParent();
+     update();
+ }
+@@ -493,6 +515,7 @@ void QuickElement::componentComplete()
+         WindowHandler::instance()->addWindow(parentItem->window());
+     }
+ 
++    watchAncestors();
+     updateHints();
+     updateAttributes();
+     update();
+@@ -510,6 +533,11 @@ void QuickElement::componentComplete()
+         }
+         element = element->parentElement();
+     }
++
++    // The attached parent tells us about changes, others don't.
++    if (auto element = parentElement(); element && element != attachedParent()) {
++        connect(element, &QuickElement::updated, this, &QuickElement::update, Qt::UniqueConnection);
++    }
+ }
+ 
+ void QuickElement::setActiveStates(Union::Element::States newActiveStates)
+@@ -526,12 +554,8 @@ void QuickElement::setStyle(const std::shared_ptr<Union::Style> &newStyle)
+     m_style = newStyle;
+ 
+     if (!m_style) {
+-        if (attachedParent()) {
+-            auto attached = qobject_cast<QuickElement *>(attachedParent());
+-            while (attached && !m_style) {
+-                m_style = attached->style();
+-                attached = qobject_cast<QuickElement *>(attached->attachedParent());
+-            }
++        for (auto element = parentElement(); element && !m_style; element = element->parentElement()) {
++            m_style = element->style();
+         }
+ 
+         if (!m_style) {
+@@ -590,15 +614,16 @@ void QuickElement::update()
+         return;
+     }
+ 
+-    m_query = std::make_unique<Union::ElementQuery>(m_style);
++    // Everything in here changes at once.
++    const PositionerLayout::DelayedUpdates delayedUpdates;
++
++    const auto previousQuery = std::exchange(m_query, std::make_unique<Union::ElementQuery>(m_style));
+ 
+     QList<Element::Ptr> elements;
+     elements.append(m_element);
+ 
+-    auto attached = qobject_cast<QuickElement *>(attachedParent());
+-    while (attached) {
+-        elements.prepend(attached->m_element);
+-        attached = qobject_cast<QuickElement *>(attached->attachedParent());
++    for (auto element = parentElement(); element; element = element->parentElement()) {
++        elements.prepend(element->m_element);
+     }
+ 
+     m_query->setElements(elements);
+@@ -611,8 +636,12 @@ void QuickElement::update()
+         qmlAttachedPropertiesObject<QuickStyle>(parent(), true);
+     }
+ 
+-    QuickElementUpdatedEvent event;
+-    QCoreApplication::sendEvent(this, &event);
++    // An element is updated whenever anything about its ancestors changes, but
++    // usually this makes no difference.
++    if (!previousQuery || previousQuery->properties() != m_query->properties()) {
++        QuickElementUpdatedEvent event;
++        QCoreApplication::sendEvent(this, &event);
++    }
+ 
+     Q_EMIT updated();
+ 
+@@ -624,11 +653,16 @@ void QuickElement::update()
+ 
+ void Quick::QuickElement::updateStyleFromParent()
+ {
+-    if (m_styleId.isEmpty() && attachedParent()) {
+-        setStyle(qobject_cast<QuickElement *>(attachedParent())->style());
++    if (auto element = parentElement(); m_styleId.isEmpty() && element) {
++        setStyle(element->style());
+     }
+ }
+ 
++void QuickElement::watchAncestors()
++{
++    m_ancestorWatcher.watch(parent(), attachedParent() ? attachedParent()->parent() : nullptr);
++}
++
+ QuickElementUpdatedEvent::QuickElementUpdatedEvent()
+     : QEvent(QuickElementUpdatedEvent::s_type)
+ {
+diff --git a/src/output/qtquick/plugin/QuickElement.h b/src/output/qtquick/plugin/QuickElement.h
+index f70c93f5d7329d1bb0fa4b3b09ece33af8a97fb5..5deefbaed0fafb5c0cf75a6f70dfbea831880f8c 100644
+--- a/src/output/qtquick/plugin/QuickElement.h
++++ b/src/output/qtquick/plugin/QuickElement.h
+@@ -14,6 +14,7 @@
+ #include <ElementQuery.h>
+ #include <Selector.h>
+ 
++#include "AncestorWatcher.h"
+ #include "unionquickimpl_export.h"
+ 
+ namespace Union
+@@ -462,7 +463,7 @@ public:
+     void componentComplete() override;
+ 
+ protected:
+-    void attachedParentChange(QQuickAttachedPropertyPropagator *, QQuickAttachedPropertyPropagator *) override;
++    void attachedParentChange(QQuickAttachedPropertyPropagator *newParent, QQuickAttachedPropertyPropagator *oldParent) override;
+     bool eventFilter(QObject *watched, QEvent *event) override;
+ 
+     void classBegin() override;
+@@ -478,6 +479,7 @@ private:
+     void updateAttributes();
+     void update();
+     void updateStyleFromParent();
++    void watchAncestors();
+ 
+     std::shared_ptr<Union::Element> m_element;
+     std::unique_ptr<StatesGroup> m_statesGroup;
+@@ -490,6 +492,8 @@ private:
+     QString m_styleId;
+     std::shared_ptr<Union::Style> m_style;
+ 
++    AncestorWatcher m_ancestorWatcher;
++
+     bool m_completed = false;
+ };
+ 
+diff --git a/src/output/qtquick/plugin/QuickStyle.cpp b/src/output/qtquick/plugin/QuickStyle.cpp
+index 4e9f4cf4247f170682b6b2f7abbc47bb980d32a4..f20d0b5ad418919c8353b586985720c7bc1caf69 100644
+--- a/src/output/qtquick/plugin/QuickStyle.cpp
++++ b/src/output/qtquick/plugin/QuickStyle.cpp
+@@ -21,10 +21,15 @@ static EventTypeRegistration<QuickStyleUpdatedEvent, QuickStyleColorsChangedEven
+ QuickStyle::QuickStyle(QQmlEngine *engine, QObject *parent)
+     : QQuickAttachedPropertyPropagator(parent)
+     , m_engine(engine)
++    , m_ancestorWatcher([this] {
++        initialize();
++        watchAncestors();
++    })
+ {
+     m_properties = std::make_unique<StylePropertyGroupQuick>(this);
+ 
+     initialize();
++    watchAncestors();
+ 
+     update();
+ }
+@@ -53,11 +58,26 @@ QuickStyle *QuickStyle::qmlAttachedProperties(QObject *parent)
+     return new QuickStyle(qmlEngine(parent), parent);
+ }
+ 
+-void QuickStyle::attachedParentChange(QQuickAttachedPropertyPropagator *, QQuickAttachedPropertyPropagator *)
++void QuickStyle::attachedParentChange(QQuickAttachedPropertyPropagator * /*newParent*/, QQuickAttachedPropertyPropagator *oldParent)
+ {
++    watchAncestors();
++    if (m_ancestorWatcher.isDetached(this, oldParent)) {
++        return;
++    }
+     update();
+ }
+ 
++void QuickStyle::watchAncestors()
++{
++    // The element on the same item does this already, and that is the only one that matters here.
++    if (qmlAttachedPropertiesObject<QuickElement>(parent(), false)) {
++        m_ancestorWatcher.watch(nullptr, nullptr);
++        return;
++    }
++
++    m_ancestorWatcher.watch(parent(), attachedParent() ? attachedParent()->parent() : nullptr);
++}
++
+ bool QuickStyle::event(QEvent *event)
+ {
+     if (event->type() == QuickStyleUpdatedEvent::s_type || event->type() == QuickStyleColorsChangedEvent::s_type) {
+@@ -140,7 +160,10 @@ void QuickStyle::update()
+ 
+     const auto children = attachedChildren();
+     for (auto child : children) {
+-        qobject_cast<QuickStyle *>(child)->update();
++        // Those with an element of their own are updated together with it.
++        if (const auto style = qobject_cast<QuickStyle *>(child); !style->m_element || style->m_element->parent() != style->parent()) {
++            style->update();
++        }
+     }
+ }
+ 
+diff --git a/src/output/qtquick/plugin/QuickStyle.h b/src/output/qtquick/plugin/QuickStyle.h
+index 6bcb456e66f4318c3dc654f7c7196012ccd4fb54..ff3c8d5bbacfad4af7befe2f93d401557c684e6f 100644
+--- a/src/output/qtquick/plugin/QuickStyle.h
++++ b/src/output/qtquick/plugin/QuickStyle.h
+@@ -14,6 +14,7 @@
+ #include <ElementQuery.h>
+ #include <Selector.h>
+ 
++#include "AncestorWatcher.h"
+ #include "Types.h"
+ #include "properties/StylePropertyGroupQuick.h"
+ 
+@@ -85,18 +86,20 @@ public:
+     static QuickStyle *qmlAttachedProperties(QObject *parent);
+ 
+ protected:
+-    void attachedParentChange(QQuickAttachedPropertyPropagator *, QQuickAttachedPropertyPropagator *) override;
++    void attachedParentChange(QQuickAttachedPropertyPropagator *newParent, QQuickAttachedPropertyPropagator *oldParent) override;
+     bool event(QEvent *event) override;
+     bool eventFilter(QObject *watched, QEvent *event) override;
+ 
+ private:
+     void setElement(QuickElement *newElement);
+     void update();
++    void watchAncestors();
+ 
+     std::unique_ptr<StylePropertyGroupQuick> m_properties;
+     StylePropertyGroupPtr m_stylePropertyGroup;
+     QPointer<QuickElement> m_element = nullptr;
+     QQmlEngine *m_engine = nullptr;
++    AncestorWatcher m_ancestorWatcher;
+ };
+ 
+ class QuickStyleUpdatedEvent : public QEvent
+diff --git a/src/output/qtquick/plugin/UnionPlugin.cpp b/src/output/qtquick/plugin/UnionPlugin.cpp
+index f131453601e52cbbe3ef8a73ac7dbf3c5f5dc6da..49734c2319271d78140998ffc10ba5e3a178b411 100644
+--- a/src/output/qtquick/plugin/UnionPlugin.cpp
++++ b/src/output/qtquick/plugin/UnionPlugin.cpp
+@@ -4,16 +4,21 @@
+ #include "UnionPlugin.h"
+ #include <QGuiApplication>
+ #include <QQuickWindow>
++
+ #include <StyleRegistry.h>
+ 
++#include <cmath>
++
+ UnionPlugin::UnionPlugin(QObject *parent)
+     : QQmlEngineExtensionPlugin(parent)
+ {
+-    // NativeTextRendering is still distorted sometimes with fractional scale factors
+-    // Given Qt disables all hinting with native rendering when any scaling is used anyway
+-    // we can use Qt's rendering throughout
+-    // QTBUG-126577
+-    if (qApp->devicePixelRatio() == 1.0) {
++    // NativeTextRendering is still distorted sometimes with fractional scale factors,
++    // so use Qt's rendering with those. QTBUG-126577
++    // Otherwise it is better, also with a scale of 2: it is not distorted then, and it
++    // puts the baseline on a whole pixel. The distance fields of Qt's rendering make
++    // text look blurry and too bold if that isn't the case.
++    const qreal scale = qApp->devicePixelRatio();
++    if (qFuzzyCompare(scale, std::round(scale))) {
+         QQuickWindow::setTextRenderType(QQuickWindow::NativeTextRendering);
+     } else {
+         QQuickWindow::setTextRenderType(QQuickWindow::QtTextRendering);
+diff --git a/src/output/qtquick/plugin/positioner/PositionerLayout.cpp b/src/output/qtquick/plugin/positioner/PositionerLayout.cpp
+index 3eb9842bf0c326d946c9fbce91aa9fdd0143ad05..e02fb47cf89adbd79c0ec28e53239441534e82ff 100644
+--- a/src/output/qtquick/plugin/positioner/PositionerLayout.cpp
++++ b/src/output/qtquick/plugin/positioner/PositionerLayout.cpp
+@@ -3,13 +3,21 @@
+ 
+ #include "PositionerLayout.h"
+ 
++#include <QMap>
++#include <QPointer>
++#include <QQmlComponent>
+ #include <QQmlProperty>
+ #include <QQuickWindow>
+ 
++#include <private/qquickitem_p.h>
++#include <private/qquicklayout_p.h>
++
+ #include <properties/StylePropertyGroup.h>
+ 
+ #include "Layouter.h"
++#include "PixelAlignment.h"
+ #include "Positioner.h"
++#include "QuickElement.h"
+ #include "QuickStyle.h"
+ 
+ #include "qtquick_logging.h"
+@@ -19,19 +27,59 @@ using namespace Union::Quick;
+ 
+ using namespace Qt::StringLiterals;
+ 
++namespace
++{
++int s_delayedUpdates = 0;
++// By the number of items that are around each, as the size of a layout depends on those in it.
++QMap<int, QList<QPointer<PositionerLayout>>> s_changedLayouts;
++
++int depth(const QQuickItem *item)
++{
++    int result = 0;
++    for (auto parent = item->parentItem(); parent; parent = parent->parentItem()) {
++        ++result;
++    }
++    return result;
++}
++
++// Unlike QQuickItem::isVisible(), this does not depend on the items around it.
++bool isShown(QQuickItem *item)
++{
++    return QQuickItemPrivate::get(item)->explicitVisible;
++}
++
++// The layouts of Qt Quick wait for the next frame when the size of something in them changes.
++void updateLayoutsAround(const QQuickItem *item)
++{
++    for (auto parent = item->parentItem(); parent; parent = parent->parentItem()) {
++        if (qobject_cast<QQuickLayout *>(parent) && QQuickItemPrivate::get(parent)->polishScheduled) {
++            parent->ensurePolished();
++        }
++    }
++}
++}
++
+ class PositionerLayout::Private
+ {
+ public:
+-    QSet<QQuickItem *> items;
++    QList<QQuickItem *> items;
++    // Those of the items that the layout contains.
++    QList<QQuickItem *> shownItems;
+     QSizeF implicitSize;
+     QSizeF parentSize;
+ 
++    // Valid as long as the layout is not dirty, for the size it has.
++    std::unique_ptr<Layouter> layouter;
++
+     Qt::LayoutDirection layoutDirection = Qt::LayoutDirectionAuto;
+ 
+     bool layoutDirty : 1 = true;
+-    bool layouting : 1 = false;
+-    bool requeuePolish : 1 = false;
+-    bool ignorePositionChange : 1 = false;
++    bool placementDirty : 1 = true;
++    bool updating : 1 = false;
++    bool changedWhileUpdating : 1 = false;
++    bool ignoreGeometryChange : 1 = false;
++    bool completed : 1 = true;
++    bool delayed : 1 = false;
+ 
+     bool paddingValid : 1 = false;
+     bool insetValid : 1 = false;
+@@ -51,6 +99,30 @@ public:
+     QQmlProperty bottomInsetProperty;
+ };
+ 
++PositionerLayout::DelayedUpdates::DelayedUpdates()
++{
++    ++s_delayedUpdates;
++}
++
++PositionerLayout::DelayedUpdates::~DelayedUpdates()
++{
++    if (s_delayedUpdates == 1) {
++        // Updating one can change others that are around it.
++        while (!s_changedLayouts.isEmpty()) {
++            const auto innermost = std::prev(s_changedLayouts.end());
++            const auto layout = innermost->takeLast();
++            if (innermost->isEmpty()) {
++                s_changedLayouts.erase(innermost);
++            }
++            if (layout) {
++                layout->d->delayed = false;
++                layout->updateLayout();
++            }
++        }
++    }
++    --s_delayedUpdates;
++}
++
+ PositionerLayout::PositionerLayout(QQuickItem *parentItem)
+     : QQuickItem(parentItem)
+     , d(std::make_unique<Private>())
+@@ -58,8 +130,15 @@ PositionerLayout::PositionerLayout(QQuickItem *parentItem)
+     if (parentItem) {
+         connect(parentItem, &QQuickItem::widthChanged, this, &PositionerLayout::onParentSizeChanged);
+         connect(parentItem, &QQuickItem::heightChanged, this, &PositionerLayout::onParentSizeChanged);
++        connect(parentItem, &QQuickItem::visibleChanged, this, &PositionerLayout::onVisibleChanged);
+         parentItem->installEventFilter(this);
+ 
++        if (!QQuickItemPrivate::get(parentItem)->componentComplete) {
++            // This is after everything that is created together with it has completed.
++            d->completed = false;
++            connect(qmlAttachedPropertiesObject<QQmlComponent>(parentItem), SIGNAL(completed()), this, SLOT(onCompleted()));
++        }
++
+         d->mirroredProperty = QQmlProperty(parentItem, u"mirrored"_s);
+         d->mirroredProperty.connectNotifySignal(this, SLOT(markDirty()));
+ 
+@@ -95,44 +174,89 @@ PositionerLayout::PositionerLayout(QQuickItem *parentItem)
+ 
+ void PositionerLayout::markDirty()
+ {
+-    if (!d->layouting) {
+-        d->layoutDirty = true;
+-        polish();
+-    } else {
+-        d->requeuePolish = true;
++    d->layoutDirty = true;
++    markPlacementDirty();
++
++    if (d->updating || !d->completed || d->delayed) {
++        return;
+     }
++
++    // This is right now if nothing else is changing.
++    const DelayedUpdates delayedUpdates;
++    d->delayed = true;
++    s_changedLayouts[depth(this)].append(this);
++}
++
++void PositionerLayout::onCompleted()
++{
++    d->completed = true;
++    if (d->layoutDirty) {
++        markDirty();
++    }
++}
++
++void PositionerLayout::markPlacementDirty()
++{
++    d->placementDirty = true;
++    if (d->updating) {
++        d->changedWhileUpdating = true;
++    } else {
++        polish();
++    }
++}
++
++void PositionerLayout::setItems(const QList<QQuickItem *> &items)
++{
++    if (items == d->items) {
++        return;
++    }
++
++    for (const auto item : std::as_const(d->items)) {
++        if (!items.contains(item)) {
++            removeItem(item);
++        }
++    }
++    for (const auto item : items) {
++        if (!d->items.contains(item)) {
++            addItem(item);
++        }
++    }
++
++    d->items = items;
++    markDirty();
+ }
+ 
+ void PositionerLayout::addItem(QQuickItem *item)
+ {
+     connect(item, &QQuickItem::implicitWidthChanged, this, &PositionerLayout::markDirty);
+     connect(item, &QQuickItem::implicitHeightChanged, this, &PositionerLayout::markDirty);
+-    connect(item, &QQuickItem::visibleChanged, this, &PositionerLayout::markDirty);
+-    connect(item, &QQuickItem::xChanged, this, &PositionerLayout::onItemPositionChanged);
+-    connect(item, &QQuickItem::yChanged, this, &PositionerLayout::onItemPositionChanged);
++    connect(item, &QQuickItem::visibleChanged, this, &PositionerLayout::onVisibleChanged);
++    connect(item, &QQuickItem::xChanged, this, &PositionerLayout::onItemGeometryChanged);
++    connect(item, &QQuickItem::yChanged, this, &PositionerLayout::onItemGeometryChanged);
++    connect(item, &QQuickItem::widthChanged, this, &PositionerLayout::onItemGeometryChanged);
++    connect(item, &QQuickItem::heightChanged, this, &PositionerLayout::onItemGeometryChanged);
++    connect(item, &QObject::destroyed, this, &PositionerLayout::onItemDestroyed);
+     item->installEventFilter(this);
+ 
+-    d->items.insert(item);
+-
+     debug("Add item to layout", item);
+-
+-    markDirty();
+ }
+ 
+ void PositionerLayout::removeItem(QQuickItem *item)
+ {
+-    auto itr = std::find(d->items.begin(), d->items.end(), item);
+-    if (itr == d->items.end()) {
+-        return;
+-    }
++    item->disconnect(this);
++    item->removeEventFilter(this);
+ 
+-    (*itr)->disconnect(this);
+-    (*itr)->removeEventFilter(this);
++    debug("Remove item from layout", item);
++}
+ 
+-    debug("Remove item from layout", *itr);
+-    d->items.erase(itr);
+-
+-    markDirty();
++void PositionerLayout::onItemDestroyed(QObject *item)
++{
++    d->items.removeIf([item](const QObject *other) {
++        return other == item;
++    });
++    // The parent may be about to be destroyed as well, so do not tell it anything.
++    d->layoutDirty = true;
++    markPlacementDirty();
+ }
+ 
+ bool PositionerLayout::isDebugEnabled() const
+@@ -177,38 +301,68 @@ bool PositionerLayout::eventFilter(QObject *target, QEvent *event)
+ }
+ 
+ void PositionerLayout::updatePolish()
++{
++    if (!d->placementDirty || !parentItem() || !parentItem()->isVisible()) {
++        return;
++    }
++
++    // Usually this is up to date already.
++    if (!updateLayout()) {
++        return;
++    }
++
++    placeItems();
++}
++
++bool PositionerLayout::updateLayout()
+ {
+     if (!d->layoutDirty) {
+-        return;
++        return true;
+     }
+ 
+-    if (!parentItem()->isVisible()) {
+-        return;
++    const auto containerItem = parentItem();
++    if (!containerItem || d->updating) {
++        return false;
+     }
+ 
+-    d->layouting = true;
+-    d->layoutDirty = false;
++    const auto query = qobject_cast<QuickStyle *>(qmlAttachedPropertiesObject<QuickStyle>(containerItem, true))->query();
++    if (!query) {
++        return false;
++    }
+ 
+-    Layouter layout;
++    d->updating = true;
++    // Creating the attached objects also tells us that the style has changed.
++    for (const auto &item : std::as_const(d->items)) {
++        qmlAttachedPropertiesObject<QuickStyle>(item, true);
++    }
++    d->changedWhileUpdating = false;
++
++    auto layouter = std::make_unique<Layouter>();
++    auto &layout = *layouter;
++    d->shownItems.clear();
+ 
+     debug("Performing layout for positioner of", parentItem());
+ 
+     for (const auto &item : std::as_const(d->items)) {
+-        if (!item->isVisible()) {
++        if (!isShown(item)) {
+             debug("  Ignoring invisible item", item);
+             continue;
+         }
++        d->shownItems.append(item);
+ 
+         auto query = qobject_cast<QuickStyle *>(qmlAttachedPropertiesObject<QuickStyle>(item, true))->query();
+-        if (!query || !query->properties()) {
+-            // Apparently the item has not completed yet, abort layouting and
+-            // try again the next frame.
+-            polish();
+-            break;
++        if (!query) {
++            // Apparently the item has not completed yet. Its style will change
++            // once it has, so wait for that.
++            debug("  Item has not completed yet", item);
++            d->updating = false;
++            return false;
+         }
+ 
+-        auto properties = query->properties();
+-        auto layoutGroup = properties->layout();
++        // There may not be any properties, if there is no style rule for the
++        // item.
++        const auto properties = query->properties();
++        const auto layoutGroup = properties ? properties->layout() : nullptr;
+ 
+         auto horizontalAlignment =
+             safePropertyLookup(layoutGroup, Properties::Alignment::Unspecified, &LayoutPropertyGroup::alignment, &AlignmentPropertyGroup::horizontal);
+@@ -292,15 +446,8 @@ void PositionerLayout::updatePolish()
+         debug("    Order:", layoutItem.order);
+     }
+ 
+-    const auto containerItem = parentItem();
+-    const auto query = qobject_cast<QuickStyle *>(qmlAttachedPropertiesObject<QuickStyle>(containerItem, true))->query();
+-    if (!query || !query->properties()) {
+-        polish();
+-        return;
+-    }
+-
+     const auto properties = query->properties();
+-    const auto layoutGroup = properties->layout();
++    const auto layoutGroup = properties ? properties->layout() : nullptr;
+ 
+     layout.size = containerItem->size();
+ 
+@@ -326,13 +473,40 @@ void PositionerLayout::updatePolish()
+ 
+     layout.layout();
+ 
++    const auto first = !d->layouter;
++    d->layouter = std::move(layouter);
++    d->layoutDirty = d->changedWhileUpdating;
++    d->updating = false;
++
+     if (layout.implicitSize != d->implicitSize) {
+-        debug("  New implcit size is", layout.implicitSize);
++        debug("  New implicit size is", layout.implicitSize);
+         d->implicitSize = layout.implicitSize;
++        // The width and the height of the parent change separately.
++        const DelayedUpdates delayedUpdates;
+         Q_EMIT implicitSizeChanged();
++        if (first) {
++            // They completed before this did, but the item around them may be about to be shown.
++            updateLayoutsAround(containerItem);
++        }
+     }
+ 
+-    d->ignorePositionChange = true;
++    return true;
++}
++
++void PositionerLayout::placeItems()
++{
++    d->placementDirty = false;
++    d->updating = true;
++    d->changedWhileUpdating = false;
++
++    auto &layout = *d->layouter;
++    if (layout.size != parentItem()->size()) {
++        // The size has no influence on anything that was collected.
++        layout.size = parentItem()->size();
++        layout.layout();
++    }
++
++    d->ignoreGeometryChange = true;
+ 
+     auto direction = d->layoutDirection;
+     if (direction == Qt::LayoutDirectionAuto) {
+@@ -343,8 +517,20 @@ void PositionerLayout::updatePolish()
+         }
+     }
+ 
+-    // Apply our calculations to the items
+-    for (auto container : {layout.itemContainer, layout.backgroundContainer, layout.contentContainer}) {
++    // Apply our calculations to the items. These should match physical pixels, as
++    // whole logical pixels would be too coarse with a scale factor.
++    const auto dpr = window() ? devicePixelRatioFor(this) : 1.0;
++    const auto ceilToPixel = [dpr](qreal size) {
++        // Don't add a pixel because of rounding errors.
++        return std::ceil(size * dpr - 0.001) / dpr;
++    };
++    // An item without a size has no place to put its contents in: a control makes
++    // its content item empty then, and if we gave it a size here both would keep
++    // on correcting each other whenever the implicit height of the contents
++    // depends on their width.
++    const auto containers = layout.size.isEmpty() ? QList<Layouter::LayoutContainer>{} //
++                                                  : QList{layout.itemContainer, layout.backgroundContainer, layout.contentContainer};
++    for (auto container : containers) {
+         for (auto bucket : container.buckets()) {
+             for (auto item : std::as_const(bucket->items)) {
+                 auto quickItem = qobject_cast<QQuickItem *>(item.object);
+@@ -358,25 +544,34 @@ void PositionerLayout::updatePolish()
+                 }
+ 
+                 auto mapped = parentItem()->mapToItem(quickItem->parentItem(), positionInParent);
+-                quickItem->setX(std::round(mapped.x()));
+-                quickItem->setY(std::round(mapped.y()));
+-                quickItem->setSize(QSizeF{std::ceil(item.size.width()), std::ceil(item.size.height())});
++                quickItem->setPosition(roundPoint(mapped, dpr));
++                quickItem->setSize(QSizeF{ceilToPixel(item.size.width()), ceilToPixel(item.size.height())});
+             }
+         }
+     }
+ 
+-    d->ignorePositionChange = false;
++    d->ignoreGeometryChange = false;
+ 
+-    d->layouting = false;
++    d->updating = false;
+ 
+     Q_EMIT layoutFinished();
+ 
+-    if (d->requeuePolish) {
++    if (d->layoutDirty) {
+         markDirty();
+-        d->requeuePolish = false;
++    } else if (d->changedWhileUpdating) {
++        markPlacementDirty();
+     }
+ }
+ 
++void PositionerLayout::itemChange(ItemChange change, const ItemChangeData &data)
++{
++    if (change == ItemDevicePixelRatioHasChanged || (change == ItemSceneChange && data.window)) {
++        markPlacementDirty();
++    }
++
++    QQuickItem::itemChange(change, data);
++}
++
+ void PositionerLayout::onParentSizeChanged()
+ {
+     auto newSize = parentItem()->boundingRect().size();
+@@ -385,16 +580,31 @@ void PositionerLayout::onParentSizeChanged()
+     }
+ 
+     d->parentSize = newSize;
+-    markDirty();
++    markPlacementDirty();
+ }
+ 
+-void PositionerLayout::onItemPositionChanged()
++void PositionerLayout::onVisibleChanged()
+ {
+-    if (d->ignorePositionChange) {
++    // There is no signal if an item is shown or hidden while the parent is not visible.
++    auto shownItems = d->items;
++    shownItems.removeIf([](QQuickItem *item) {
++        return !isShown(item);
++    });
++    if (shownItems != d->shownItems) {
++        markDirty();
++    }
++    if (d->placementDirty) {
++        polish();
++    }
++}
++
++void PositionerLayout::onItemGeometryChanged()
++{
++    if (d->ignoreGeometryChange) {
+         return;
+     }
+ 
+-    markDirty();
++    markPlacementDirty();
+ }
+ 
+ #include "moc_PositionerLayout.cpp"
+diff --git a/src/output/qtquick/plugin/positioner/PositionerLayout.h b/src/output/qtquick/plugin/positioner/PositionerLayout.h
+index b6aef2b884dc16b476de99f1bb75c4e732480c69..b44060e102212d76757855c01aafa28e9e6ebd8f 100644
+--- a/src/output/qtquick/plugin/positioner/PositionerLayout.h
++++ b/src/output/qtquick/plugin/positioner/PositionerLayout.h
+@@ -44,6 +44,12 @@ struct LayoutContainer;
+  * end buckets of the Item container will reduce the space available for the
+  * Background and Content containers.
+  *
++ * The implicit size does not wait for the next frame, as the size of a window
++ * can depend on it before it has any. It is updated right after something
++ * changed, or after everything that changes because of the same change of the
++ * style or while an object is created, see DelayedUpdates. Only placing the items
++ * is done when polishing.
++ *
+  * Note also that this is a QQuickItem purely to allow for the usage of
+  * `polish()` and `updatePolish()`, for which there are no external hooks. An
+  * instance of this class will be added by PositionerAttached to the item it is
+@@ -54,12 +60,34 @@ class PositionerLayout : public QQuickItem
+     Q_OBJECT
+ 
+ public:
++    /*!
++     * Collects the layouts that change while an instance of this exists.
++     *
++     * Their implicit sizes are updated once when the last instance is gone,
++     * those of children before those of their parents.
++     */
++    class DelayedUpdates
++    {
++    public:
++        DelayedUpdates();
++        ~DelayedUpdates();
++        Q_DISABLE_COPY_MOVE(DelayedUpdates)
++    };
++
+     PositionerLayout(QQuickItem *parentItem);
+ 
++    /*!
++     * Something changed that the implicit size depends on.
++     */
+     Q_SLOT void markDirty();
+ 
+-    void addItem(QQuickItem *item);
+-    void removeItem(QQuickItem *item);
++    /*!
++     * Set the items to place.
++     *
++     * Items that have the same order in the style are placed in the order of
++     * this list.
++     */
++    void setItems(const QList<QQuickItem *> &items);
+ 
+     bool isDebugEnabled() const;
+     void setDebugEnabled(bool newDebug);
+@@ -76,10 +104,25 @@ public:
+ protected:
+     bool eventFilter(QObject *target, QEvent *event) override;
+     void updatePolish() override;
++    void itemChange(ItemChange change, const ItemChangeData &data) override;
+ 
+ private:
++    void addItem(QQuickItem *item);
++    void removeItem(QQuickItem *item);
++    void onItemDestroyed(QObject *item);
++    void onVisibleChanged();
+     void onParentSizeChanged();
+-    void onItemPositionChanged();
++    void onItemGeometryChanged();
++    void markPlacementDirty();
++
++    Q_SLOT void onCompleted();
++
++    /*
++     * Collect the items and lay them out, which updates the implicit size.
++     * Returns false if some are not complete yet.
++     */
++    bool updateLayout();
++    void placeItems();
+ 
+     template<typename... Args>
+     inline void debug(Args &&...args)
+diff --git a/src/output/qtquick/private/SpinBoxHelper.qml b/src/output/qtquick/private/SpinBoxHelper.qml
+index 38a7248d06ecb2be2b2098aff5e40a7a16c264bf..067fe00797c281065c71fe71820abd8f62df3f40 100644
+--- a/src/output/qtquick/private/SpinBoxHelper.qml
++++ b/src/output/qtquick/private/SpinBoxHelper.qml
+@@ -61,13 +61,13 @@ QtObject {
+         Item {
+             id: unconstrainedIncreaseIndicator
+             Union.Element.subElement: "Increase"
+-            width: Union.Style.properties.layout.width
++            width: Union.Style.properties.layout.width + (Union.Style.properties.layout.padding?.left ?? 0) + (Union.Style.properties.layout.padding?.right ?? 0)
+         }
+ 
+         Item {
+             id: unconstrainedDecreaseIndicator
+             Union.Element.subElement: "Decrease"
+-            width: Union.Style.properties.layout.width
++            width: Union.Style.properties.layout.width + (Union.Style.properties.layout.padding?.left ?? 0) + (Union.Style.properties.layout.padding?.right ?? 0)
+         }
+     }
+ }
+

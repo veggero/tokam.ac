@@ -1,0 +1,153 @@
+From c214782281065d6298980354a67cca1d35306bb0 Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Fri, 20 Nov 2026 23:44:51 +0000
+Subject: [PATCH] captive portal: open the portal's login page, not the check URI
+
+Log in opened the connectivity check URI, which browsers upgrade to
+HTTPS with HSTS or HTTPS-only mode, so the portal could never redirect
+it. Fetch the URI ourselves and open the page the portal redirects to.
+
+BUG: 527387
+---
+diff --git a/libs/CMakeLists.txt b/libs/CMakeLists.txt
+index bb7cca5ecf8ea7115a448228eb2b2ef3db3083a6..88146c79c83f1b7c38e5b6fa63eeb92bab94c01f 100644
+--- a/libs/CMakeLists.txt
++++ b/libs/CMakeLists.txt
+@@ -31,6 +31,7 @@ target_sources(plasmanm_internal PRIVATE
+     configurationproxy.h
+     handler.h
+     availabledevices.cpp
++    captiveportal.cpp
+     connectionicon.cpp
+     enabledconnections.cpp
+     enums.cpp
+@@ -39,6 +40,7 @@ target_sources(plasmanm_internal PRIVATE
+     traffichistory.cpp
+     wirelessstatus.cpp
+     availabledevices.h
++    captiveportal.h
+     connectionicon.h
+     enabledconnections.h
+     enums.h
+@@ -57,6 +59,7 @@ PUBLIC
+     PkgConfig::NETWORKMANAGER
+     QCoro::Core
+ PRIVATE
++    Qt6::Network
+     Qt6::Qml
+     KF6::BluezQt
+     KF6::I18n
+diff --git a/libs/captiveportal.cpp b/libs/captiveportal.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..d8ad19ab932e437689d8c8958ce04a806a185005
+--- /dev/null
++++ b/libs/captiveportal.cpp
+@@ -0,0 +1,47 @@
++/*
++    SPDX-FileCopyrightText: 2026 Niccolò Venerandi <niccolo@venerandi.com>
++
++    SPDX-License-Identifier: LGPL-2.1-only OR LGPL-3.0-only OR LicenseRef-KDE-Accepted-LGPL
++*/
++
++#include "captiveportal.h"
++
++#include <QCoreApplication>
++#include <QNetworkAccessManager>
++#include <QNetworkReply>
++
++#include <KIO/OpenUrlJob>
++
++#include <NetworkManagerQt/Manager>
++
++#include <chrono>
++
++using namespace std::chrono_literals;
++
++void CaptivePortal::openLoginPage(const QString &xdgActivationToken)
++{
++    // Browsers can upgrade the check URI to HTTPS (HSTS, HTTPS-only modes), which a captive portal
++    // can't intercept, so open the login page the portal redirects the plain HTTP request to instead
++    static auto manager = new QNetworkAccessManager(QCoreApplication::instance());
++    const QUrl checkUrl(NetworkManager::connectivityCheckUri());
++
++    QNetworkRequest request(checkUrl);
++    request.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::ManualRedirectPolicy);
++    request.setTransferTimeout(5s);
++
++    QNetworkReply *reply = manager->get(request);
++    QObject::connect(reply, &QNetworkReply::finished, reply, [reply, checkUrl, xdgActivationToken]() {
++        reply->deleteLater();
++
++        QUrl url = checkUrl;
++        const QUrl target = checkUrl.resolved(reply->attribute(QNetworkRequest::RedirectionTargetAttribute).toUrl());
++        // The redirect comes from an untrusted network, only follow it to a web page
++        if (target != checkUrl && (target.scheme() == QLatin1String("http") || target.scheme() == QLatin1String("https"))) {
++            url = target;
++        }
++
++        auto job = new KIO::OpenUrlJob(url);
++        job->setStartupId(xdgActivationToken.toUtf8());
++        job->start();
++    });
++}
+diff --git a/libs/captiveportal.h b/libs/captiveportal.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..8ffc5de0fd224e7c955c2694d025ca29c85c3942
+--- /dev/null
++++ b/libs/captiveportal.h
+@@ -0,0 +1,23 @@
++/*
++    SPDX-FileCopyrightText: 2026 Niccolò Venerandi <niccolo@venerandi.com>
++
++    SPDX-License-Identifier: LGPL-2.1-only OR LGPL-3.0-only OR LicenseRef-KDE-Accepted-LGPL
++*/
++
++#ifndef PLASMA_NM_CAPTIVE_PORTAL_H
++#define PLASMA_NM_CAPTIVE_PORTAL_H
++
++#include "plasmanm_internal_export.h"
++
++#include <QString>
++
++namespace CaptivePortal
++{
++/**
++ * Opens the captive portal's login page: the page the connectivity check URI redirects to,
++ * or the connectivity check URI itself when it isn't redirected
++ */
++PLASMANM_INTERNAL_EXPORT void openLoginPage(const QString &xdgActivationToken = QString());
++}
++
++#endif // PLASMA_NM_CAPTIVE_PORTAL_H
+diff --git a/libs/networkstatus.cpp b/libs/networkstatus.cpp
+index 3f17ffb988793ffe23612286b64496eb7c3cc880..4ec8fe2a6504839268df89c757007a9a4e6980dc 100644
+--- a/libs/networkstatus.cpp
++++ b/libs/networkstatus.cpp
+@@ -5,6 +5,7 @@
+ */
+ 
+ #include "networkstatus.h"
++#include "captiveportal.h"
+ #include "uiutils.h"
+ 
+ #include <QDBusConnection>
+@@ -14,7 +15,6 @@
+ #include <NetworkManagerQt/Connection>
+ 
+ #include <KIO/ApplicationLauncherJob>
+-#include <KIO/OpenUrlJob>
+ #include <KLocalizedString>
+ #include <KService>
+ 
+@@ -104,9 +104,7 @@ void NetworkStatus::openNetworkLoginPage(const QString &startupId)
+         job->setStartupId(startupId.toUtf8());
+         job->start();
+     } else {
+-        auto job = new KIO::OpenUrlJob(networkCheckUrl());
+-        job->setStartupId(startupId.toUtf8());
+-        job->start();
++        CaptivePortal::openLoginPage(startupId);
+     }
+ }
+ 
+

@@ -1,0 +1,207 @@
+From f8823b898247da81e5ae9dd2f6328de1f7d39349 Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Mon, 21 Dec 2026 22:56:02 +0000
+Subject: [PATCH] decorations: Tell decorations the position of the pointer over the whole window
+
+
+---
+diff --git a/autotests/integration/decoration_input_test.cpp b/autotests/integration/decoration_input_test.cpp
+index 57298e9539c2ec9b29588a32005df33a868a1bfc..995f127a84198c9342c4ee960a12d258195b0e5c 100644
+--- a/autotests/integration/decoration_input_test.cpp
++++ b/autotests/integration/decoration_input_test.cpp
+@@ -27,6 +27,7 @@
+ #include <KWayland/Client/shm_pool.h>
+ #include <KWayland/Client/surface.h>
+ 
++#include <KDecoration3/DecoratedWindow>
+ #include <KDecoration3/Decoration>
+ #include <KDecoration3/DecorationSettings>
+ 
+@@ -64,6 +65,7 @@ private Q_SLOTS:
+     void testModifierScrollOpacity();
+     void testTouchEvents();
+     void testTooltipDoesntEatKeyEvents();
++    void testPointerPosition();
+ 
+ private:
+     std::tuple<Window *, std::unique_ptr<KWayland::Client::Surface>, std::unique_ptr<Test::XdgToplevel>, std::unique_ptr<Test::XdgToplevelDecorationV1>> showWindow();
+@@ -765,6 +767,36 @@ void DecorationInputTest::testTooltipDoesntEatKeyEvents()
+     Test::waitForWindowClosed(internal);
+ }
+ 
++void DecorationInputTest::testPointerPosition()
++{
++    // this test verifies that decorations know the position of the pointer on the entire window
++    const auto [window, surface, shellSurface, decoration] = showWindow();
++    QVERIFY(window);
++    window->move(QPoint(20, 100));
++
++    const auto decoratedWindow = window->decoration()->window();
++    QSignalSpy pointerPositionChangedSpy(decoratedWindow, &KDecoration3::DecoratedWindow::pointerPositionChanged);
++
++    quint32 timestamp = 1;
++    MOTION(QPoint(10, 10));
++    QVERIFY(!decoratedWindow->pointerPosition());
++
++    // on the decoration
++    pointerPositionChangedSpy.clear();
++    MOTION(QPoint(120, 105));
++    QCOMPARE(pointerPositionChangedSpy.count(), 1);
++    QCOMPARE(decoratedWindow->pointerPosition(), QPointF(100, 5));
++
++    // on the contents of the window
++    const QPointF center = window->clientGeometry().center();
++    MOTION(center);
++    QCOMPARE(decoratedWindow->pointerPosition(), center - window->pos());
++
++    // outside of the window again
++    MOTION(QPoint(10, 10));
++    QVERIFY(!decoratedWindow->pointerPosition());
++}
++
+ }
+ 
+ WAYLANDTEST_MAIN(KWin::DecorationInputTest)
+diff --git a/src/decorations/decoratedwindow.cpp b/src/decorations/decoratedwindow.cpp
+index 446b6ec4ec83007cb6b382e21496d7148807d1d2..5c4f860d62cac4f3defdd4182e1d79c1664e7556 100644
+--- a/src/decorations/decoratedwindow.cpp
++++ b/src/decorations/decoratedwindow.cpp
+@@ -10,6 +10,8 @@
+ #include "cursor.h"
+ #include "decorationbridge.h"
+ #include "decorationpalette.h"
++#include "input.h"
++#include "pointer_input.h"
+ #include "tiles/tile.h"
+ #include "window.h"
+ #include "workspace.h"
+@@ -29,7 +31,7 @@ namespace Decoration
+ 
+ DecoratedWindowImpl::DecoratedWindowImpl(Window *window, KDecoration3::DecoratedWindow *decoratedClient, KDecoration3::Decoration *decoration)
+     : QObject()
+-    , DecoratedWindowPrivateV5(decoratedClient, decoration)
++    , DecoratedWindowPrivateV6(decoratedClient, decoration)
+     , m_window(window)
+     , m_clientSize(window->clientSize())
+ {
+@@ -82,6 +84,11 @@ DecoratedWindowImpl::DecoratedWindowImpl(Window *window, KDecoration3::Decorated
+     connect(window, &Window::applicationMenuChanged, decoratedClient, &KDecoration3::DecoratedWindow::applicationMenuChanged);
+     connect(window, &Window::tagChanged, decoratedClient, &KDecoration3::DecoratedWindow::tagChanged);
+ 
++    connect(input(), &InputRedirection::globalPointerChanged, this, &DecoratedWindowImpl::updatePointerPosition);
++    m_hoverConnection = connect(input()->pointer(), &PointerInputRedirection::hoverChanged, this, &DecoratedWindowImpl::updatePointerPosition);
++    connect(window, &Window::frameGeometryChanged, this, &DecoratedWindowImpl::updatePointerPosition);
++    updatePointerPosition();
++
+     m_toolTipWakeUp.setSingleShot(true);
+     connect(&m_toolTipWakeUp, &QTimer::timeout, this, [this]() {
+         int fallAsleepDelay = QApplication::style()->styleHint(QStyle::SH_ToolTip_FallAsleepDelay);
+@@ -94,6 +101,9 @@ DecoratedWindowImpl::DecoratedWindowImpl(Window *window, KDecoration3::Decorated
+ 
+ DecoratedWindowImpl::~DecoratedWindowImpl()
+ {
++    // The input devices look for another window below them when they receive destroyed().
++    disconnect(m_hoverConnection);
++
+     if (m_toolTipShowing) {
+         requestHideToolTip();
+     }
+@@ -325,6 +335,29 @@ QString DecoratedWindowImpl::tag() const
+     return m_window->tag();
+ }
+ 
++QString DecoratedWindowImpl::colorScheme() const
++{
++    const QString colorScheme = m_window->colorScheme();
++    return colorScheme != QLatin1String("kdeglobals") ? colorScheme : QString();
++}
++
++std::optional<QPointF> DecoratedWindowImpl::pointerPosition() const
++{
++    return m_pointerPosition;
++}
++
++void DecoratedWindowImpl::updatePointerPosition()
++{
++    std::optional<QPointF> position;
++    if (input()->pointer()->hover() == m_window) {
++        position = input()->pointer()->pos() - m_window->pos();
++    }
++    if (m_pointerPosition != position) {
++        m_pointerPosition = position;
++        Q_EMIT decoratedWindow()->pointerPositionChanged();
++    }
++}
++
+ qreal DecoratedWindowImpl::scale() const
+ {
+     return m_window->targetScale();
+diff --git a/src/decorations/decoratedwindow.h b/src/decorations/decoratedwindow.h
+index 9b7596c41dece004b61a542d7c7d6b34f981f433..4ca96123a8713079b2f49e1b1bece266419105dc 100644
+--- a/src/decorations/decoratedwindow.h
++++ b/src/decorations/decoratedwindow.h
+@@ -15,6 +15,8 @@
+ #include <QObject>
+ #include <QTimer>
+ 
++#include <optional>
++
+ namespace KWin
+ {
+ 
+@@ -23,7 +25,7 @@ class Window;
+ namespace Decoration
+ {
+ 
+-class DecoratedWindowImpl : public QObject, public KDecoration3::DecoratedWindowPrivateV5
++class DecoratedWindowImpl : public QObject, public KDecoration3::DecoratedWindowPrivateV6
+ {
+     Q_OBJECT
+ 
+@@ -56,6 +58,8 @@ public:
+     qreal width() const override;
+     QString windowClass() const override;
+     QString tag() const override;
++    QString colorScheme() const override;
++    std::optional<QPointF> pointerPosition() const override;
+     qreal scale() const override;
+     qreal nextScale() const override;
+     QString applicationMenuServiceName() const override;
+@@ -97,8 +101,12 @@ private Q_SLOTS:
+     void delayedRequestToggleMaximization(KWin::Options::WindowOperation operation);
+ 
+ private:
++    void updatePointerPosition();
++
+     Window *m_window;
+     QSizeF m_clientSize;
++    std::optional<QPointF> m_pointerPosition;
++    QMetaObject::Connection m_hoverConnection;
+ 
+     QString m_toolTipText;
+     QTimer m_toolTipWakeUp;
+diff --git a/src/input.cpp b/src/input.cpp
+index e0f7d9c7f112c91bea39a78c0c470686420bbf3f..ef13b84ddea04a17504f95d80c3bff8467fce24a 100644
+--- a/src/input.cpp
++++ b/src/input.cpp
+@@ -3629,6 +3629,7 @@ bool InputDeviceHandler::setHover(Window *window)
+     m_hover.surfaceCreatedConnection = QMetaObject::Connection();
+ 
+     m_hover.window = window;
++    Q_EMIT hoverChanged();
+     return true;
+ }
+ 
+diff --git a/src/input.h b/src/input.h
+index 068644eb6340740ac9d1059e629b3bfc2c769e9a..71e2000232c42361c0294b788ad6297b7591e144 100644
+--- a/src/input.h
++++ b/src/input.h
+@@ -527,6 +527,7 @@ public:
+     void setDecoration(Decoration::DecoratedWindowImpl *decoration);
+ 
+ Q_SIGNALS:
++    void hoverChanged();
+     void decorationChanged();
+ 
+ protected:
+

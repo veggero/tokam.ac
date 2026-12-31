@@ -1,0 +1,300 @@
+diff --git a/backends/kwayland/waylandconfig.cpp b/backends/kwayland/waylandconfig.cpp
+index 5cc9aeeba025b5a8f46754cbf7d460e0fcfeb621..9a5f8ac68d637f78ee055c974ce7a717be660dd5 100644
+--- a/backends/kwayland/waylandconfig.cpp
++++ b/backends/kwayland/waylandconfig.cpp
+@@ -29,7 +29,7 @@ using namespace KScreen;
+ 
+ WaylandConfig::WaylandConfig(QObject *parent)
+     : QObject(parent)
+-    , m_outputManagement(std::make_unique<WaylandOutputManagement>(22))
++    , m_outputManagement(std::make_unique<WaylandOutputManagement>(23))
+     , m_outputRegistry(std::make_unique<WaylandOutputDeviceRegistry>())
+     , m_blockSignals(false)
+     , m_kscreenConfig(new Config)
+@@ -38,7 +38,6 @@ WaylandConfig::WaylandConfig(QObject *parent)
+     , m_tabletModeAvailable(false)
+     , m_tabletModeEngaged(false)
+ {
+-    connect(m_outputManagement.get(), &WaylandOutputManagement::activeChanged, this, &WaylandConfig::handleActiveChanged);
+     connect(m_outputRegistry.get(), &WaylandOutputDeviceRegistry::outputAdded, this, &WaylandConfig::addOutput);
+     connect(m_outputRegistry.get(), &WaylandOutputDeviceRegistry::outputRemoved, this, &WaylandConfig::removeOutput);
+ 
+@@ -100,21 +99,6 @@ void WaylandConfig::unblockSignals()
+     m_blockSignals = false;
+ }
+ 
+-void WaylandConfig::handleActiveChanged()
+-{
+-    if (m_outputManagement->isActive()) {
+-        return;
+-    }
+-
+-    // the compositor went away, clean up all the resources
+-    m_initializingOutputs.clear();
+-    m_screen->setOutputs({});
+-
+-    if (!m_blockSignals) {
+-        Q_EMIT configChanged();
+-    }
+-}
+-
+ void WaylandConfig::addOutput(WaylandOutputDevice *output)
+ {
+     qCDebug(KSCREEN_WAYLAND) << "adding output" << output;
+diff --git a/backends/kwayland/waylandconfig.h b/backends/kwayland/waylandconfig.h
+index fd6cff787eebbe01e960d8cf79a8e05f3a234517..a4ef4e4755500df886b3cd81c0c1b900b7124ea9 100644
+--- a/backends/kwayland/waylandconfig.h
++++ b/backends/kwayland/waylandconfig.h
+@@ -41,8 +41,6 @@ Q_SIGNALS:
+     void configFailed(const QString &reason);
+ 
+ private:
+-    void handleActiveChanged();
+-
+     void initKWinTabletMode();
+ 
+     void addOutput(WaylandOutputDevice *output);
+diff --git a/backends/kwayland/waylandoutputdevice.cpp b/backends/kwayland/waylandoutputdevice.cpp
+index dc5b2d763ca979aea8460973988a367078be564a..1a152f1fd288aecff4b2d01dd8c621b9a99e090e 100644
+--- a/backends/kwayland/waylandoutputdevice.cpp
++++ b/backends/kwayland/waylandoutputdevice.cpp
+@@ -23,8 +23,21 @@
+ using namespace KScreen;
+ 
+ WaylandOutputDeviceRegistry::WaylandOutputDeviceRegistry()
+-    : QWaylandClientExtensionTemplate<WaylandOutputDeviceRegistry>(26)
++    : QWaylandClientExtensionTemplate<WaylandOutputDeviceRegistry>(27)
+ {
++    connect(this, &WaylandOutputDeviceRegistry::activeChanged, this, [this]() {
++        if (isActive()) {
++            return;
++        }
++
++        // The compositor went away and took the output devices with it, they will never
++        // send the removed event. Drop them so they don't linger next to the new ones
++        // announced after reconnecting.
++        const auto outputDevices = std::move(m_outputDevices);
++        for (const auto &outputDevice : outputDevices) {
++            Q_EMIT outputRemoved(outputDevice.get());
++        }
++    });
+     initialize();
+ }
+ 
+@@ -272,6 +285,8 @@ void WaylandOutputDevice::updateKScreenOutput(OutputPtr &output, const QMap<int,
+     output->setHdrIccProfilePath(m_hdrIccProfilePath);
+     output->setHdrColorProfileSource(Output::ColorProfileSource(m_hdrColorProfileSource));
+     output->setAbmLevel(m_abmLevel);
++    output->setReduceRefreshRateOnBattery(m_reduceRefreshRateOnBattery);
++    output->setOneTouchPlay(m_oneTouchPlay);
+ 
+     updateKScreenModes(output);
+ 
+@@ -491,6 +506,16 @@ bool WaylandOutputDevice::setWlConfig(WaylandOutputManagement *management,
+         wlConfig->set_abm_level(object(), output->abmLevel());
+         changed = true;
+     }
++    if (version >= KDE_OUTPUT_CONFIGURATION_V2_SET_REDUCE_REFRESH_RATE_ON_BATTERY_SINCE_VERSION
++        && m_reduceRefreshRateOnBattery != output->reduceRefreshRateOnBattery()) {
++        wlConfig->set_reduce_refresh_rate_on_battery(object(), output->reduceRefreshRateOnBattery());
++        changed = true;
++    }
++    if (version >= KDE_OUTPUT_CONFIGURATION_V2_SET_ONE_TOUCH_PLAY_SINCE_VERSION && (output->capabilities() & Output::Capability::HdmiCec)
++        && m_oneTouchPlay != output->oneTouchPlay()) {
++        wlConfig->set_one_touch_play(object(), output->oneTouchPlay());
++        changed = true;
++    }
+ 
+     return changed;
+ }
+@@ -717,6 +742,16 @@ void WaylandOutputDevice::kde_output_device_v2_abm_level(uint32_t level)
+     m_abmLevel = level;
+ }
+ 
++void WaylandOutputDevice::kde_output_device_v2_reduce_refresh_rate_on_battery(uint32_t enabled)
++{
++    m_reduceRefreshRateOnBattery = enabled;
++}
++
++void WaylandOutputDevice::kde_output_device_v2_one_touch_play(uint32_t enabled)
++{
++    m_oneTouchPlay = enabled;
++}
++
+ QByteArray WaylandOutputDevice::edid() const
+ {
+     return m_edid;
+diff --git a/backends/kwayland/waylandoutputdevice.h b/backends/kwayland/waylandoutputdevice.h
+index 668526d8294c63f9c5e9f451a4a615a65e869c06..abed54438494d4a183ae24700955ce46c00a52bc 100644
+--- a/backends/kwayland/waylandoutputdevice.h
++++ b/backends/kwayland/waylandoutputdevice.h
+@@ -132,6 +132,8 @@ protected:
+     void kde_output_device_v2_hdr_icc_profile_path(const QString &profile_path) override;
+     void kde_output_device_v2_hdr_color_profile_source(uint32_t source) override;
+     void kde_output_device_v2_abm_level(uint32_t level) override;
++    void kde_output_device_v2_reduce_refresh_rate_on_battery(uint32_t enabled) override;
++    void kde_output_device_v2_one_touch_play(uint32_t enabled) override;
+ 
+ private:
+     QString modeName(const WaylandOutputDeviceMode *m) const;
+@@ -190,6 +192,8 @@ private:
+     QString m_hdrIccProfilePath;
+     uint32_t m_hdrColorProfileSource = color_profile_source_EDID;
+     uint32_t m_abmLevel = 0;
++    bool m_reduceRefreshRateOnBattery = false;
++    bool m_oneTouchPlay = false;
+ };
+ 
+ }
+diff --git a/src/configserializer.cpp b/src/configserializer.cpp
+index 54a088199342220d450f739b9b6e057deabbe772..e9a062ed3c068da912fa088438874a64c3f69136 100644
+--- a/src/configserializer.cpp
++++ b/src/configserializer.cpp
+@@ -123,6 +123,9 @@ QJsonObject ConfigSerializer::serializeOutput(const OutputPtr &output)
+     if (output->capabilities() & Output::Capability::ExtendedDynamicRange) {
+         obj[QLatin1String("edrPolicy")] = static_cast<int>(output->edrPolicy());
+     }
++    if (output->capabilities() & Output::Capability::HdmiCec) {
++        obj[QLatin1String("oneTouchPlay")] = output->oneTouchPlay();
++    }
+ 
+     return obj;
+ }
+diff --git a/src/doctor/doctor.cpp b/src/doctor/doctor.cpp
+index 8fa9696d37b8532228241a25aa2b7e19679f4d34..86c37a01f43060da5a6ca69167c360e5cd8b7e04 100644
+--- a/src/doctor/doctor.cpp
++++ b/src/doctor/doctor.cpp
+@@ -600,6 +600,17 @@ void Doctor::parseOutputArgs()
+                     }
+                     output->setAbmLevel(level);
+                     m_changed = true;
++                } else if (ops.count() >= 4 && subcmd == "oneTouchPlay") {
++                    if (ops[3] == "enable") {
++                        output->setOneTouchPlay(true);
++                    } else if (ops[3] == "disable") {
++                        output->setOneTouchPlay(false);
++                    } else {
++                        qCWarning(KSCREEN_DOCTOR) << "Invalid input: Only 'enable' and 'disable' are allowed";
++                        qApp->exit(9);
++                        return;
++                    }
++                    m_changed = true;
+                 } else {
+                     cerr << "Unable to parse arguments: " << op << Qt::endl;
+                     qApp->exit(2);
+@@ -937,6 +948,11 @@ void Doctor::showOutputs() const
+         } else {
+             cout << cr << "unsupported" << endl;
+         }
++
++        if (output->capabilities() & Output::Capability::HdmiCec) {
++            cout << yellow << "\tHDMI-CEC One Touch Play: ";
++            cout << cr << (output->oneTouchPlay() ? "enabled" : "disabled") << endl;
++        }
+     }
+ }
+ 
+diff --git a/src/output.cpp b/src/output.cpp
+index 32f5ff22fcddc455c213f3fac4cec89a5e04d219..220bb97d3ba63d4621ff8c14e65f59bc447a0f6d 100644
+--- a/src/output.cpp
++++ b/src/output.cpp
+@@ -91,6 +91,8 @@ public:
+         , customModes(other.customModes)
+         , automaticBrightness(other.automaticBrightness)
+         , abmLevel(other.abmLevel)
++        , reduceRefreshRateOnBattery(other.reduceRefreshRateOnBattery)
++        , oneTouchPlay(other.oneTouchPlay)
+     {
+         const auto otherModeList = other.modeList;
+         for (const ModePtr &otherMode : otherModeList) {
+@@ -162,6 +164,8 @@ public:
+     QList<ModeInfo> customModes;
+     bool automaticBrightness = false;
+     uint32_t abmLevel = 0;
++    bool reduceRefreshRateOnBattery = false;
++    bool oneTouchPlay = false;
+ };
+ 
+ bool Output::Private::compareModeList(const ModeList &before, const ModeList &after)
+@@ -1116,6 +1120,32 @@ void Output::setAbmLevel(uint32_t level)
+     }
+ }
+ 
++bool Output::reduceRefreshRateOnBattery() const
++{
++    return d->reduceRefreshRateOnBattery;
++}
++
++void Output::setReduceRefreshRateOnBattery(bool reduce)
++{
++    if (d->reduceRefreshRateOnBattery != reduce) {
++        d->reduceRefreshRateOnBattery = reduce;
++        Q_EMIT reduceRefreshRateOnBatteryChanged();
++    }
++}
++
++bool Output::oneTouchPlay() const
++{
++    return d->oneTouchPlay;
++}
++
++void Output::setOneTouchPlay(bool enable)
++{
++    if (d->oneTouchPlay != enable) {
++        d->oneTouchPlay = enable;
++        Q_EMIT oneTouchPlayChanged();
++    }
++}
++
+ void Output::apply(const OutputPtr &other)
+ {
+     typedef void (KScreen::Output::*ChangeSignal)();
+@@ -1312,6 +1342,14 @@ void Output::apply(const OutputPtr &other)
+         changes << &Output::abmLevelChanged;
+         setAbmLevel(other->d->abmLevel);
+     }
++    if (d->reduceRefreshRateOnBattery != other->d->reduceRefreshRateOnBattery) {
++        changes << &Output::reduceRefreshRateOnBatteryChanged;
++        setReduceRefreshRateOnBattery(other->d->reduceRefreshRateOnBattery);
++    }
++    if (d->oneTouchPlay != other->d->oneTouchPlay) {
++        changes << &Output::oneTouchPlayChanged;
++        setOneTouchPlay(other->d->oneTouchPlay);
++    }
+ 
+     // Non-notifyable changes
+     if (other->d->edid) {
+diff --git a/src/output.h b/src/output.h
+index f3fe7e33ab59ad70ec776d269f3481fea342fd85..7d637ee890565ddf6faf9a56705a51e51788a674 100755
+--- a/src/output.h
++++ b/src/output.h
+@@ -133,6 +133,8 @@ public:
+         HdrIccProfile = 1 << 15,
+         AbmLevel = 1 << 16,
+         Disable = 1 << 17,
++        ReduceRefreshRateOnBattery = 1 << 18,
++        HdmiCec = 1 << 19,
+     };
+     Q_ENUM(Capability)
+     Q_DECLARE_FLAGS(Capabilities, Capability)
+@@ -622,6 +624,11 @@ public:
+     uint32_t abmLevel() const;
+     void setAbmLevel(uint32_t level);
+ 
++    bool reduceRefreshRateOnBattery() const;
++    void setReduceRefreshRateOnBattery(bool reduce);
++    bool oneTouchPlay() const;
++    void setOneTouchPlay(bool enable);
++
+     void apply(const OutputPtr &other);
+ 
+ Q_SIGNALS:
+@@ -670,6 +677,8 @@ Q_SIGNALS:
+     void automaticBrightnessChanged();
+     void hdrIccProfilePathChanged();
+     void abmLevelChanged();
++    void reduceRefreshRateOnBatteryChanged();
++    void oneTouchPlayChanged();
+ 
+     /** The mode list changed.
+      *

@@ -1,0 +1,883 @@
+diff --git a/src/accesspoint.cpp b/src/accesspoint.cpp
+index 2147ab1e986773d7ed2bbfc5ba28c2673ceaa6ef..f07be67afbfe5e158dbda98f72249ecd5644a3f4 100644
+--- a/src/accesspoint.cpp
++++ b/src/accesspoint.cpp
+@@ -38,6 +38,15 @@ NetworkManager::AccessPoint::Capabilities NetworkManager::AccessPointPrivate::co
+     if (caps & NM_802_11_AP_FLAGS_PRIVACY) {
+         capFlags |= AccessPoint::Privacy;
+     }
++    if (caps & NM_802_11_AP_FLAGS_WPS) {
++        capFlags |= AccessPoint::Wps;
++    }
++    if (caps & NM_802_11_AP_FLAGS_WPS_PBC) {
++        capFlags |= AccessPoint::WpsPbc;
++    }
++    if (caps & NM_802_11_AP_FLAGS_WPS_PIN) {
++        capFlags |= AccessPoint::WpsPin;
++    }
+ 
+     return capFlags;
+ }
+diff --git a/src/accesspoint.h b/src/accesspoint.h
+index 5a6a126d20c03de70acc6c87224c8b433790f70d..2f4b5491317e3b9e99f47dfab1d20e4f100bd93e 100644
+--- a/src/accesspoint.h
++++ b/src/accesspoint.h
+@@ -65,10 +65,19 @@ public:
+      *        Null capability - says nothing about the access point
+      * \value Privacy
+      *        Access point supports privacy measures
++     * \value[since 6.34] Wps
++     *        Access point supports some WPS method
++     * \value[since 6.34] WpsPbc
++     *        Access point supports push-button WPS
++     * \value[since 6.34] WpsPin
++     *        Access point supports PIN-based WPS
+      */
+     enum Capability {
+         None = 0x0,
+         Privacy = 0x1,
++        Wps = 0x2,
++        WpsPbc = 0x4,
++        WpsPin = 0x8,
+     };
+     /*!
+      *
+diff --git a/src/device.cpp b/src/device.cpp
+index cde113c7b11bd2c5e37296175d9fe21df99d4ac7..38c5b346e288e81f1eafde43e17e69f26e4f3c35 100644
+--- a/src/device.cpp
++++ b/src/device.cpp
+@@ -17,6 +17,8 @@
+ 
+ #include <QDBusMetaType>
+ #include <QDBusObjectPath>
++#include <QDBusPendingCallWatcher>
++#include <QDBusPendingReply>
+ 
+ // logging category for this framework, default: log stuff >= warning
+ Q_LOGGING_CATEGORY(NMQT, "kf.networkmanagerqt", QtWarningMsg)
+@@ -321,20 +323,28 @@ void NetworkManager::DevicePrivate::propertyChanged(const QString &property, con
+         Q_EMIT q->ipV4AddressChanged();
+     } else if (property == QLatin1String("Ip4Config")) {
+         QDBusObjectPath ip4ConfigObjectPathTmp = value.value<QDBusObjectPath>();
++        const QString oldPath = ipV4ConfigPath;
+         if (ip4ConfigObjectPathTmp.path().isNull() || ip4ConfigObjectPathTmp.path() == QLatin1String("/")) {
+             ipV4ConfigPath.clear();
+         } else {
+             ipV4ConfigPath = ip4ConfigObjectPathTmp.path();
+         }
++        if (oldPath != ipV4ConfigPath) {
++            watchIpConfig(oldPath, ipV4ConfigPath, SLOT(ipV4ConfigPropertiesChanged()));
++        }
+         ipV4Config = IpConfig();
+         Q_EMIT q->ipV4ConfigChanged();
+     } else if (property == QLatin1String("Ip6Config")) {
+         QDBusObjectPath ip6ConfigObjectPathTmp = value.value<QDBusObjectPath>();
++        const QString oldPath = ipV6ConfigPath;
+         if (ip6ConfigObjectPathTmp.path().isNull() || ip6ConfigObjectPathTmp.path() == QLatin1String("/")) {
+             ipV6ConfigPath.clear();
+         } else {
+             ipV6ConfigPath = ip6ConfigObjectPathTmp.path();
+         }
++        if (oldPath != ipV6ConfigPath) {
++            watchIpConfig(oldPath, ipV6ConfigPath, SLOT(ipV6ConfigPropertiesChanged()));
++        }
+         ipV6Config = IpConfig();
+         Q_EMIT q->ipV6ConfigChanged();
+     } else if (property == QLatin1String("IpInterface")) {
+@@ -454,7 +464,7 @@ bool NetworkManager::Device::autoconnect() const
+ void NetworkManager::Device::setAutoconnect(bool autoconnect)
+ {
+     Q_D(Device);
+-    d->deviceIface.setAutoconnect(autoconnect);
++    NetworkManagerPrivate::setPropertyNoBlock(d->deviceIface, QStringLiteral("Autoconnect"), autoconnect);
+ }
+ 
+ QString NetworkManager::Device::udi() const
+@@ -543,7 +553,7 @@ bool NetworkManager::Device::managed() const
+ void NetworkManager::Device::setManaged(bool managed)
+ {
+     Q_D(Device);
+-    d->deviceIface.setManaged(managed);
++    NetworkManagerPrivate::setPropertyNoBlock(d->deviceIface, QStringLiteral("Managed"), managed);
+ }
+ 
+ NetworkManager::Device::Interfaceflags NetworkManager::Device::interfaceFlags() const
+@@ -640,6 +650,36 @@ void NetworkManager::DevicePrivate::dbusPropertiesChanged(const QString &interfa
+     }
+ }
+ 
++void NetworkManager::DevicePrivate::watchIpConfig(const QString &oldPath, const QString &newPath, const char *slot)
++{
++    if (!oldPath.isEmpty()) {
++        QDBusConnection::systemBus().disconnect(NetworkManagerPrivate::DBUS_SERVICE,
++                                                oldPath,
++                                                NetworkManagerPrivate::FDO_DBUS_PROPERTIES,
++                                                QLatin1String("PropertiesChanged"),
++                                                this,
++                                                slot);
++    }
++    if (!newPath.isEmpty()) {
++        QDBusConnection::systemBus()
++            .connect(NetworkManagerPrivate::DBUS_SERVICE, newPath, NetworkManagerPrivate::FDO_DBUS_PROPERTIES, QLatin1String("PropertiesChanged"), this, slot);
++    }
++}
++
++void NetworkManager::DevicePrivate::ipV4ConfigPropertiesChanged()
++{
++    Q_Q(Device);
++    ipV4Config = IpConfig();
++    Q_EMIT q->ipV4ConfigChanged();
++}
++
++void NetworkManager::DevicePrivate::ipV6ConfigPropertiesChanged()
++{
++    Q_Q(Device);
++    ipV6Config = IpConfig();
++    Q_EMIT q->ipV6ConfigChanged();
++}
++
+ void NetworkManager::DevicePrivate::propertiesChanged(const QVariantMap &properties)
+ {
+     // qCDebug(NMQT) << Q_FUNC_INFO << properties;
+@@ -654,8 +694,23 @@ void NetworkManager::DevicePrivate::propertiesChanged(const QVariantMap &propert
+     // because NM doesn't Q_EMIT the updated value when the device is activated
+     // BUG: https://bugzilla.gnome.org/show_bug.cgi?id=725657
+     if (properties.contains(QLatin1String("State")) && connectionState == NetworkManager::Device::Activated) {
+-        propertyChanged(QLatin1String("Ip4Config"), QVariant::fromValue<QDBusObjectPath>(deviceIface.ip4Config()));
+-        propertyChanged(QLatin1String("Ip6Config"), QVariant::fromValue<QDBusObjectPath>(deviceIface.ip6Config()));
++        QDBusMessage message =
++            QDBusMessage::createMethodCall(NetworkManagerPrivate::DBUS_SERVICE, uni, NetworkManagerPrivate::FDO_DBUS_PROPERTIES, QStringLiteral("GetAll"));
++        message << deviceIface.staticInterfaceName();
++        auto watcher = new QDBusPendingCallWatcher(deviceIface.connection().asyncCall(message), this);
++        connect(watcher, &QDBusPendingCallWatcher::finished, this, [this](QDBusPendingCallWatcher *watcher) {
++            watcher->deleteLater();
++            const QDBusPendingReply<QVariantMap> reply = *watcher;
++            if (reply.isError()) {
++                return;
++            }
++            const QVariantMap deviceProperties = reply.value();
++            for (const QString &property : {QStringLiteral("Ip4Config"), QStringLiteral("Ip6Config")}) {
++                if (deviceProperties.contains(property)) {
++                    propertyChanged(property, deviceProperties.value(property));
++                }
++            }
++        });
+     }
+ }
+ 
+diff --git a/src/device_p.h b/src/device_p.h
+index 812ea5f0b2b4ee941461fb7314ee5bd286bece49..3bdfade837a7d74aa1c44db8e777d370f5184fe5 100644
+--- a/src/device_p.h
++++ b/src/device_p.h
+@@ -74,10 +74,15 @@ public:
+      */
+     virtual void propertyChanged(const QString &property, const QVariant &value);
+ 
++private:
++    void watchIpConfig(const QString &oldPath, const QString &newPath, const char *slot);
++
+ public Q_SLOTS:
+     void deviceStateChanged(uint, uint, uint);
+     void dbusPropertiesChanged(const QString &interfaceName, const QVariantMap &properties, const QStringList &invalidatedProperties);
+     void propertiesChanged(const QVariantMap &properties);
++    void ipV4ConfigPropertiesChanged();
++    void ipV6ConfigPropertiesChanged();
+ };
+ 
+ } // namespace NetworkManager
+diff --git a/src/devicestatistics.cpp b/src/devicestatistics.cpp
+index 7199c40c836afe52e8e523b7950d741c272823a8..cb00a8724ea0b5c0b138b67c010bc1dcc45fd1ab 100644
+--- a/src/devicestatistics.cpp
++++ b/src/devicestatistics.cpp
+@@ -55,18 +55,7 @@ uint NetworkManager::DeviceStatistics::refreshRateMs() const
+ void NetworkManager::DeviceStatistics::setRefreshRateMs(uint refreshRate)
+ {
+     Q_D(DeviceStatistics);
+-
+-    // HACK calling d->iface.setRefreshRateMs does a blocking DBus call as internally it does
+-    // setProperty which returns whether the call succeeded, so Qt waits for it.
+-    // Since this can occasionally take a quite a while, this is replaced with a manual DBus call.
+-
+-    QDBusMessage message = QDBusMessage::createMethodCall(NetworkManager::NetworkManagerPrivate::DBUS_SERVICE,
+-                                                          d->iface.path(),
+-                                                          NetworkManager::NetworkManagerPrivate::FDO_DBUS_PROPERTIES,
+-                                                          QLatin1String("Set"));
+-    message << d->iface.staticInterfaceName() << QLatin1String("RefreshRateMs") << QVariant::fromValue(QDBusVariant(refreshRate));
+-
+-    d->iface.connection().call(message, QDBus::NoBlock);
++    NetworkManagerPrivate::setPropertyNoBlock(d->iface, QStringLiteral("RefreshRateMs"), refreshRate);
+ }
+ 
+ qulonglong NetworkManager::DeviceStatistics::rxBytes() const
+diff --git a/src/manager.cpp b/src/manager.cpp
+index 1ac6648f0529905e27a4d8b9a9de27a1de0c80fa..f296eafe961ad6f464174dce469e2e68b8ba1a0d 100644
+--- a/src/manager.cpp
++++ b/src/manager.cpp
+@@ -66,6 +66,11 @@ const QString NetworkManager::NetworkManagerPrivate::FDO_DBUS_OBJECT_MANAGER(QSt
+ 
+ Q_GLOBAL_STATIC(NetworkManager::NetworkManagerPrivate, globalNetworkManager)
+ 
++// Properties of new active connections as sent with InterfacesAdded and kept up to date, so creating
++// their objects doesn't need a blocking GetAll, which freezes the UI while NetworkManager is busy
++using AnnouncedProperties = QHash<QString, NMVariantMapMap>;
++Q_GLOBAL_STATIC(AnnouncedProperties, announcedProperties)
++
+ NetworkManager::NetworkManagerPrivate::NetworkManagerPrivate()
+ #ifdef NMQT_STATIC
+     : watcher(DBUS_SERVICE, QDBusConnection::sessionBus(), QDBusServiceWatcher::WatchForOwnerChange, this)
+@@ -114,6 +119,26 @@ NetworkManager::NetworkManagerPrivate::NetworkManagerPrivate()
+                                this,
+                                SLOT(dbusInterfacesAdded(QDBusObjectPath, QVariantMap)));
+ 
++    qDBusRegisterMetaType<NMVariantMapMap>();
++    iface.connection().connect(NetworkManagerPrivate::DBUS_SERVICE,
++                               "/org/freedesktop",
++                               NetworkManagerPrivate::FDO_DBUS_OBJECT_MANAGER,
++                               QLatin1String("InterfacesAdded"),
++                               this,
++                               SLOT(dbusObjectAdded(QDBusObjectPath, NMVariantMapMap)));
++    iface.connection().connect(NetworkManagerPrivate::DBUS_SERVICE,
++                               "/org/freedesktop",
++                               NetworkManagerPrivate::FDO_DBUS_OBJECT_MANAGER,
++                               QLatin1String("InterfacesRemoved"),
++                               this,
++                               SLOT(dbusObjectRemoved(QDBusObjectPath, QStringList)));
++    iface.connection().connect(NetworkManagerPrivate::DBUS_SERVICE,
++                               QString(),
++                               NetworkManagerPrivate::FDO_DBUS_PROPERTIES,
++                               QLatin1String("PropertiesChanged"),
++                               this,
++                               SLOT(dbusObjectPropertiesChanged(QString, QVariantMap, QStringList, QDBusMessage)));
++
+     connect(&watcher, &QDBusServiceWatcher::serviceRegistered, this, &NetworkManagerPrivate::daemonRegistered);
+     connect(&watcher, &QDBusServiceWatcher::serviceUnregistered, this, &NetworkManagerPrivate::daemonUnregistered);
+ 
+@@ -251,6 +276,15 @@ NetworkManager::Device::Types NetworkManager::NetworkManagerPrivate::supportedIn
+ 
+ QVariantMap NetworkManager::NetworkManagerPrivate::retrieveInitialProperties(const QString &interfaceName, const QString &path)
+ {
++    const auto announced = announcedProperties->find(path);
++    if (announced != announcedProperties->end() && announced->contains(interfaceName)) {
++        const QVariantMap result = announced->take(interfaceName);
++        if (announced->isEmpty()) {
++            announcedProperties->erase(announced);
++        }
++        return result;
++    }
++
+     QDBusMessage message = QDBusMessage::createMethodCall(DBUS_SERVICE, path, FDO_DBUS_PROPERTIES, QLatin1String("GetAll"));
+     message << interfaceName;
+ #ifdef NMQT_STATIC
+@@ -270,6 +304,13 @@ QVariantMap NetworkManager::NetworkManagerPrivate::retrieveInitialProperties(con
+     return QVariantMap();
+ }
+ 
++void NetworkManager::NetworkManagerPrivate::setPropertyNoBlock(const QDBusAbstractInterface &iface, const QString &name, const QVariant &value)
++{
++    QDBusMessage message = QDBusMessage::createMethodCall(iface.service(), iface.path(), FDO_DBUS_PROPERTIES, QLatin1String("Set"));
++    message << iface.interface() << name << QVariant::fromValue(QDBusVariant(value));
++    iface.connection().call(message, QDBus::NoBlock);
++}
++
+ NetworkManager::Device::Ptr NetworkManager::NetworkManagerPrivate::findRegisteredNetworkInterface(const QString &uni)
+ {
+     NetworkManager::Device::Ptr networkInterface;
+@@ -497,18 +538,18 @@ void NetworkManager::NetworkManagerPrivate::setNetworkingEnabled(bool enabled)
+ 
+ void NetworkManager::NetworkManagerPrivate::setWirelessEnabled(bool enabled)
+ {
+-    iface.setWirelessEnabled(enabled);
++    setPropertyNoBlock(iface, QStringLiteral("WirelessEnabled"), enabled);
+ }
+ 
+ void NetworkManager::NetworkManagerPrivate::setWwanEnabled(bool enabled)
+ {
+-    iface.setWwanEnabled(enabled);
++    setPropertyNoBlock(iface, QStringLiteral("WwanEnabled"), enabled);
+ }
+ 
+ void NetworkManager::NetworkManagerPrivate::setWimaxEnabled(bool enabled)
+ {
+     if (!checkVersion(1, 2, 0)) {
+-        iface.setWimaxEnabled(enabled);
++        setPropertyNoBlock(iface, QStringLiteral("WimaxEnabled"), enabled);
+     }
+ }
+ 
+@@ -702,7 +743,7 @@ NetworkManager::DnsConfiguration NetworkManager::NetworkManagerPrivate::globalDn
+ void NetworkManager::NetworkManagerPrivate::setGlobalDnsConfiguration(const NetworkManager::DnsConfiguration &configuration)
+ {
+     m_globalDnsConfiguration = configuration;
+-    iface.setGlobalDnsConfiguration(m_globalDnsConfiguration.toMap());
++    setPropertyNoBlock(iface, QStringLiteral("GlobalDnsConfiguration"), m_globalDnsConfiguration.toMap());
+ }
+ 
+ bool NetworkManager::NetworkManagerPrivate::isConnectivityCheckAvailable() const
+@@ -934,6 +975,49 @@ void NetworkManager::NetworkManagerPrivate::dbusInterfacesAdded(const QDBusObjec
+     daemonRegistered();
+ }
+ 
++void NetworkManager::NetworkManagerPrivate::dbusObjectAdded(const QDBusObjectPath &path, const NMVariantMapMap &addedInterfaces)
++{
++    for (auto it = addedInterfaces.constBegin(); it != addedInterfaces.constEnd(); ++it) {
++        if (it.key() == QLatin1String("org.freedesktop.NetworkManager.Connection.Active")
++            || it.key() == QLatin1String("org.freedesktop.NetworkManager.VPN.Connection")) {
++            (*announcedProperties)[path.path()].insert(it.key(), it.value());
++        }
++    }
++}
++
++void NetworkManager::NetworkManagerPrivate::dbusObjectRemoved(const QDBusObjectPath &path, const QStringList &removedInterfaces)
++{
++    const auto announced = announcedProperties->find(path.path());
++    if (announced == announcedProperties->end()) {
++        return;
++    }
++    for (const QString &interfaceName : removedInterfaces) {
++        announced->remove(interfaceName);
++    }
++    if (announced->isEmpty()) {
++        announcedProperties->erase(announced);
++    }
++}
++
++void NetworkManager::NetworkManagerPrivate::dbusObjectPropertiesChanged(const QString &interfaceName,
++                                                                        const QVariantMap &properties,
++                                                                        const QStringList &invalidatedProperties,
++                                                                        const QDBusMessage &message)
++{
++    const auto announced = announcedProperties->find(message.path());
++    if (announced == announcedProperties->end() || !announced->contains(interfaceName)) {
++        return;
++    }
++    if (invalidatedProperties.isEmpty()) {
++        (*announced)[interfaceName].insert(properties);
++    } else {
++        announced->remove(interfaceName);
++        if (announced->isEmpty()) {
++            announcedProperties->erase(announced);
++        }
++    }
++}
++
+ void NetworkManager::NetworkManagerPrivate::daemonRegistered()
+ {
+     if (iface.version().isEmpty()) {
+@@ -962,6 +1046,7 @@ void NetworkManager::NetworkManagerPrivate::daemonUnregistered()
+         ++it;
+     }
+     m_activeConnections.clear();
++    announcedProperties->clear();
+ 
+     qobject_cast<SettingsPrivate *>(settingsNotifier())->daemonUnregistered();
+ 
+diff --git a/src/manager_p.h b/src/manager_p.h
+index 4f8d5ec64d4263ef14e9adc66d649cbcc27b490a..0ba5cf0e5e5a9876e5eca3a2c7d0532ffba1a3a1 100644
+--- a/src/manager_p.h
++++ b/src/manager_p.h
+@@ -35,6 +35,8 @@ public:
+ 
+     // Functions useful also for other classes
+     static QVariantMap retrieveInitialProperties(const QString &interfaceName, const QString &path);
++    // Unlike the generated property setters, doesn't wait for the reply, which can take a long time
++    static void setPropertyNoBlock(const QDBusAbstractInterface &iface, const QString &name, const QVariant &value);
+ 
+     NetworkManagerPrivate();
+     ~NetworkManagerPrivate() override;
+@@ -125,6 +127,12 @@ protected Q_SLOTS:
+     void dbusPropertiesChanged(const QString &interfaceName, const QVariantMap &properties, const QStringList &invalidatedProperties);
+     void propertiesChanged(const QVariantMap &changedProperties);
+     void dbusInterfacesAdded(const QDBusObjectPath &path, const QVariantMap &addedInterfaces);
++    void dbusObjectAdded(const QDBusObjectPath &path, const NMVariantMapMap &addedInterfaces);
++    void dbusObjectRemoved(const QDBusObjectPath &path, const QStringList &removedInterfaces);
++    void dbusObjectPropertiesChanged(const QString &interfaceName,
++                                     const QVariantMap &properties,
++                                     const QStringList &invalidatedProperties,
++                                     const QDBusMessage &message);
+     void daemonRegistered();
+     void daemonUnregistered();
+ 
+diff --git a/src/secretagent.h b/src/secretagent.h
+index 2de82dfc89c5d8311b8590e56cec32ff6175d8d7..1cef531df25cc0b253498ac361aab2cf96aa8fc7 100644
+--- a/src/secretagent.h
++++ b/src/secretagent.h
+@@ -67,12 +67,15 @@ public:
+      * \value UserRequested Set if the request
+      * was initiated by user-requested action via the D-Bus interface, as opposed to automatically initiated by NetworkManager in response to (for example) scan
+      * results or carrier changes.
++     * \value[since 6.34] WpsPbcActive Indicates that WPS enrollment is active with the push-button method,
++     * so the agent may suggest pressing the WPS button on the router instead of asking for the secrets.
+      */
+     enum GetSecretsFlag {
+         None = 0,
+         AllowInteraction = 0x01,
+         RequestNew = 0x02,
+         UserRequested = 0x04,
++        WpsPbcActive = 0x08,
+     };
+     Q_DECLARE_FLAGS(GetSecretsFlags, GetSecretsFlag)
+ 
+diff --git a/src/settings/bluetoothsetting.cpp b/src/settings/bluetoothsetting.cpp
+index ae44884c14e614fd160fb6302d37e2b635163b56..db8267224bcfdc851c8f6c57fa455f93ad3e06e8 100644
+--- a/src/settings/bluetoothsetting.cpp
++++ b/src/settings/bluetoothsetting.cpp
+@@ -7,8 +7,14 @@
+ #include "bluetoothsetting.h"
+ #include "bluetoothsetting_p.h"
+ 
++#include <nm-version.h>
++
+ #include <QDebug>
+ 
++#if !NM_CHECK_VERSION(1, 12, 0)
++#define NM_SETTING_BLUETOOTH_TYPE_NAP "nap"
++#endif
++
+ NetworkManager::BluetoothSettingPrivate::BluetoothSettingPrivate()
+     : name(NM_SETTING_BLUETOOTH_SETTING_NAME)
+     , profileType(BluetoothSetting::Unknown)
+@@ -82,6 +88,8 @@ void NetworkManager::BluetoothSetting::fromMap(const QVariantMap &setting)
+             setProfileType(Dun);
+         } else if (type == QLatin1String(NM_SETTING_BLUETOOTH_TYPE_PANU)) {
+             setProfileType(Panu);
++        } else if (type == QLatin1String(NM_SETTING_BLUETOOTH_TYPE_NAP)) {
++            setProfileType(Nap);
+         }
+     }
+ }
+@@ -101,6 +109,9 @@ QVariantMap NetworkManager::BluetoothSetting::toMap() const
+     case Panu:
+         setting.insert(QLatin1String(NM_SETTING_BLUETOOTH_TYPE), QLatin1String(NM_SETTING_BLUETOOTH_TYPE_PANU));
+         break;
++    case Nap:
++        setting.insert(QLatin1String(NM_SETTING_BLUETOOTH_TYPE), QLatin1String(NM_SETTING_BLUETOOTH_TYPE_NAP));
++        break;
+     case Unknown:
+         break;
+     }
+diff --git a/src/settings/bluetoothsetting.h b/src/settings/bluetoothsetting.h
+index 5936f7904229bb19b942cc246442dbe7a27c86f2..6258327ceb166d5abfc40bb2a51172baa85bfdc8 100644
+--- a/src/settings/bluetoothsetting.h
++++ b/src/settings/bluetoothsetting.h
+@@ -39,11 +39,13 @@ public:
+      * \value Unknown
+      * \value Dun
+      * \value Panu
++     * \value[since 6.34] Nap
+      */
+     enum ProfileType {
+         Unknown = 0,
+         Dun,
+         Panu,
++        Nap,
+     };
+ 
+     /*!
+diff --git a/src/settings/connectionsettings.cpp b/src/settings/connectionsettings.cpp
+index 6227683d1c76097e05d0952ae1e6cd121d2f2cfc..8aef4eada045461e32b5a2cc836dcf3903c2d07a 100644
+--- a/src/settings/connectionsettings.cpp
++++ b/src/settings/connectionsettings.cpp
+@@ -45,6 +45,10 @@
+ #define NM_SETTING_CONNECTION_MDNS "mdns"
+ #endif
+ 
++#if !NM_CHECK_VERSION(1, 14, 0)
++#define NM_SETTING_CONNECTION_MULTI_CONNECT "multi-connect"
++#endif
++
+ #if !NM_CHECK_VERSION(1, 16, 0)
+ #define NM_SETTING_WIREGUARD_SETTING_NAME "wireguard"
+ #endif
+@@ -81,6 +85,7 @@ NetworkManager::ConnectionSettingsPrivate::ConnectionSettingsPrivate(ConnectionS
+     , metered(ConnectionSettings::MeteredUnknown)
+     , mdns(ConnectionSettings::MdnsDefault)
+     , dnsOverTls(ConnectionSettings::DnsOverTlsDefault)
++    , multiConnect(ConnectionSettings::MultiConnectDefault)
+     , q_ptr(q)
+ {
+ }
+@@ -109,6 +114,7 @@ void NetworkManager::ConnectionSettingsPrivate::initSettings(NMBluetoothCapabili
+         addSetting(Setting::Ptr(new BondSetting()));
+         addSetting(Setting::Ptr(new Ipv4Setting()));
+         addSetting(Setting::Ptr(new Ipv6Setting()));
++        addSetting(Setting::Ptr(new WiredSetting()));
+         break;
+     case ConnectionSettings::Bluetooth:
+         addSetting(Setting::Ptr(new BluetoothSetting()));
+@@ -124,6 +130,7 @@ void NetworkManager::ConnectionSettingsPrivate::initSettings(NMBluetoothCapabili
+         addSetting(Setting::Ptr(new BridgeSetting()));
+         addSetting(Setting::Ptr(new Ipv4Setting()));
+         addSetting(Setting::Ptr(new Ipv6Setting()));
++        addSetting(Setting::Ptr(new BluetoothSetting()));
+         break;
+     case ConnectionSettings::Cdma:
+         addSetting(Setting::Ptr(new CdmaSetting()));
+@@ -241,6 +248,7 @@ void NetworkManager::ConnectionSettingsPrivate::initSettings(const NetworkManage
+         addSetting(connectionSettings->setting(Setting::Bond));
+         addSetting(connectionSettings->setting(Setting::Ipv4));
+         addSetting(connectionSettings->setting(Setting::Ipv6));
++        addSetting(connectionSettings->setting(Setting::Wired));
+         break;
+     case ConnectionSettings::Bluetooth:
+         addSetting(connectionSettings->setting(Setting::Bluetooth));
+@@ -258,6 +266,7 @@ void NetworkManager::ConnectionSettingsPrivate::initSettings(const NetworkManage
+         addSetting(connectionSettings->setting(Setting::Bridge));
+         addSetting(connectionSettings->setting(Setting::Ipv4));
+         addSetting(connectionSettings->setting(Setting::Ipv6));
++        addSetting(connectionSettings->setting(Setting::Bluetooth));
+         break;
+     case ConnectionSettings::Cdma:
+         addSetting(connectionSettings->setting(Setting::Cdma));
+@@ -526,6 +535,7 @@ NetworkManager::ConnectionSettings::ConnectionSettings(const NetworkManager::Con
+     setMetered(other->metered());
+     setMdns(other->mdns());
+     setDnsOverTls(other->dnsOverTls());
++    setMultiConnect(other->multiConnect());
+     setStableId(other->stableId());
+ 
+     d->initSettings(other);
+@@ -625,6 +635,10 @@ void NetworkManager::ConnectionSettings::fromMap(const NMVariantMapMap &map)
+         setDnsOverTls((NetworkManager::ConnectionSettings::DnsOverTls)connectionSettings.value(QLatin1String(NM_SETTING_CONNECTION_DNS_OVER_TLS)).toInt());
+     }
+ 
++    if (connectionSettings.contains(QLatin1String(NM_SETTING_CONNECTION_MULTI_CONNECT))) {
++        setMultiConnect((NetworkManager::ConnectionSettings::MultiConnect)connectionSettings.value(QLatin1String(NM_SETTING_CONNECTION_MULTI_CONNECT)).toInt());
++    }
++
+     if (connectionSettings.contains(QLatin1String(NM_SETTING_CONNECTION_STABLE_ID))) {
+         setStableId(connectionSettings.value(QLatin1String(NM_SETTING_CONNECTION_STABLE_ID)).toString());
+     }
+@@ -676,11 +690,14 @@ void NetworkManager::ConnectionSettings::fromMeCard(const QVariantMap &map)
+         wifiSecurity->setInitialized(true);
+     }
+ 
+-    if (securityType == QLatin1String("WPA") || securityType == QLatin1String("WEP")) {
++    // WPA3 spec: R is a hex Transition Disable value, bit 0 set means the network is WPA3-SAE only
++    const bool saeOnly = map.value(QLatin1String("R")).toString().toUInt(nullptr, 16) & 1;
++
++    if ((securityType == QLatin1String("WPA") && !saeOnly) || securityType == QLatin1String("WEP")) {
+         wifiSecurity->setKeyMgmt(NetworkManager::WirelessSecuritySetting::WpaPsk);
+         wifiSecurity->setPsk(map.value(QLatin1String("P")).toString());
+         wifiSecurity->setPskFlags(NetworkManager::Setting::AgentOwned);
+-    } else if (securityType == QLatin1String("SAE")) {
++    } else if (securityType == QLatin1String("SAE") || securityType == QLatin1String("WPA")) {
+         wifiSecurity->setKeyMgmt(NetworkManager::WirelessSecuritySetting::SAE);
+         wifiSecurity->setPsk(map.value(QLatin1String("P")).toString());
+         wifiSecurity->setPskFlags(NetworkManager::Setting::AgentOwned);
+@@ -794,6 +811,10 @@ NMVariantMapMap NetworkManager::ConnectionSettings::toMap() const
+         connectionSetting.insert(QLatin1String(NM_SETTING_CONNECTION_DNS_OVER_TLS), dnsOverTls());
+     }
+ 
++    if (multiConnect() != MultiConnectDefault) {
++        connectionSetting.insert(QLatin1String(NM_SETTING_CONNECTION_MULTI_CONNECT), multiConnect());
++    }
++
+     if (!stableId().isEmpty()) {
+         connectionSetting.insert(QLatin1String(NM_SETTING_CONNECTION_STABLE_ID), stableId());
+     }
+@@ -1110,6 +1131,20 @@ void NetworkManager::ConnectionSettings::setDnsOverTls(NetworkManager::Connectio
+     d->dnsOverTls = dnsOverTls;
+ }
+ 
++NetworkManager::ConnectionSettings::MultiConnect NetworkManager::ConnectionSettings::multiConnect() const
++{
++    Q_D(const ConnectionSettings);
++
++    return d->multiConnect;
++}
++
++void NetworkManager::ConnectionSettings::setMultiConnect(NetworkManager::ConnectionSettings::MultiConnect multiConnect)
++{
++    Q_D(ConnectionSettings);
++
++    d->multiConnect = multiConnect;
++}
++
+ QString NetworkManager::ConnectionSettings::stableId() const
+ {
+     Q_D(const ConnectionSettings);
+@@ -1173,6 +1208,7 @@ QDebug NetworkManager::operator<<(QDebug dbg, const NetworkManager::ConnectionSe
+     dbg.nospace() << NM_SETTING_CONNECTION_METERED << ": " << setting.metered() << '\n';
+     dbg.nospace() << NM_SETTING_CONNECTION_MDNS << ": " << setting.mdns() << '\n';
+     dbg.nospace() << NM_SETTING_CONNECTION_DNS_OVER_TLS << ": " << setting.dnsOverTls() << '\n';
++    dbg.nospace() << NM_SETTING_CONNECTION_MULTI_CONNECT << ": " << setting.multiConnect() << '\n';
+     dbg.nospace() << NM_SETTING_CONNECTION_STABLE_ID << ": " << setting.stableId() << '\n';
+     dbg.nospace() << "===================\n";
+     const auto settingsList = setting.settings();
+diff --git a/src/settings/connectionsettings.h b/src/settings/connectionsettings.h
+index 80d62682a050a62d76bbc8883acde050ed778e4d..b69f663b3ea60557c66551d4b5327d456d42dff0 100644
+--- a/src/settings/connectionsettings.h
++++ b/src/settings/connectionsettings.h
+@@ -161,6 +161,21 @@ public:
+         DnsOverTlsYes = 2
+     };
+ 
++    /*!
++     * \since 6.34
++     *
++     * \value MultiConnectDefault
++     * \value MultiConnectSingle
++     * \value MultiConnectManualMultiple
++     * \value MultiConnectMultiple
++     */
++    enum MultiConnect {
++        MultiConnectDefault = 0,
++        MultiConnectSingle = 1,
++        MultiConnectManualMultiple = 2,
++        MultiConnectMultiple = 3,
++    };
++
+     /*!
+      */
+     static ConnectionType typeFromString(const QString &typeString);
+@@ -342,6 +357,15 @@ public:
+      */
+     Mdns mdns() const;
+ 
++    /*!
++     * \since 6.34
++     */
++    void setMultiConnect(MultiConnect multiConnect);
++    /*!
++     * \since 6.34
++     */
++    MultiConnect multiConnect() const;
++
+     /*!
+      */
+     void setDnsOverTls(DnsOverTls dnsOverTls);
+diff --git a/src/settings/connectionsettings_p.h b/src/settings/connectionsettings_p.h
+index 258d396463ad40592f54a2aaef7d9fd776a8494e..123b10d56a15fe369ced217fb69d7646c0ebad24 100644
+--- a/src/settings/connectionsettings_p.h
++++ b/src/settings/connectionsettings_p.h
+@@ -48,6 +48,7 @@ public:
+     NetworkManager::ConnectionSettings::Metered metered;
+     NetworkManager::ConnectionSettings::Mdns mdns;
+     NetworkManager::ConnectionSettings::DnsOverTls dnsOverTls;
++    NetworkManager::ConnectionSettings::MultiConnect multiConnect;
+     QString stableId;
+     Setting::List settings;
+ 
+diff --git a/src/settings/ipv6setting.cpp b/src/settings/ipv6setting.cpp
+index d0c91b150d0086323aa15a6d4c90ca77300beb78..f4f602c7c3ab64428af935abff5dcdba284c8d5b 100644
+--- a/src/settings/ipv6setting.cpp
++++ b/src/settings/ipv6setting.cpp
+@@ -7,6 +7,7 @@
+ 
+ #include "ipv6setting.h"
+ #include "ipv6setting_p.h"
++#include "manager.h"
+ 
+ #include "../ipconfig.h"
+ #include "generictypes.h"
+@@ -22,7 +23,7 @@ NetworkManager::Ipv6SettingPrivate::Ipv6SettingPrivate()
+     , mayFail(true)
+     , privacy(NetworkManager::Ipv6Setting::Unknown)
+     , dadTimeout(-1)
+-    , addressGenMode(NetworkManager::Ipv6Setting::StablePrivacy)
++    , addressGenMode(NetworkManager::checkVersion(1, 40, 0) ? NetworkManager::Ipv6Setting::Default : NetworkManager::Ipv6Setting::StablePrivacy)
+     , dhcpTimeout(0)
+     , routeTable(0)
+ {
+diff --git a/src/settings/ipv6setting.h b/src/settings/ipv6setting.h
+index 2d32eceb14a5d07c197ef3daf04583fc00e6f374..f344978f330c4dc9a8c9e0c51b9c9a034bd7836c 100644
+--- a/src/settings/ipv6setting.h
++++ b/src/settings/ipv6setting.h
+@@ -117,10 +117,14 @@ public:
+      *
+      * \value Eui64
+      * \value StablePrivacy
++     * \value[since 6.34] DefaultOrEui64 Use the global default, falling back to Eui64. Requires NetworkManager 1.40
++     * \value[since 6.34] Default Use the global default, falling back to StablePrivacy. Requires NetworkManager 1.40
+      */
+     enum IPv6AddressGenMode {
+         Eui64,
+         StablePrivacy,
++        DefaultOrEui64,
++        Default,
+     };
+ 
+     /*!
+diff --git a/src/settings/wifip2psetting.cpp b/src/settings/wifip2psetting.cpp
+index 586905263f7822eb76fb23fedc6c8d6b0623feb0..f1e66d698b8b3efd91989e8ab17dbe053c3fe99d 100644
+--- a/src/settings/wifip2psetting.cpp
++++ b/src/settings/wifip2psetting.cpp
+@@ -18,12 +18,14 @@ public:
+     QString name;
+     QString peer;
+     QByteArray wfdIEs;
++    WifiP2PSetting::WpsMethods wpsMethod;
+ };
+ 
+ }
+ 
+ NetworkManager::WifiP2PSettingPrivate::WifiP2PSettingPrivate()
+     : name(NM_SETTING_WIFI_P2P_SETTING_NAME)
++    , wpsMethod(WifiP2PSetting::WpsMethodDefault)
+ {
+ }
+ 
+@@ -39,6 +41,7 @@ NetworkManager::WifiP2PSetting::WifiP2PSetting(const Ptr &setting)
+ {
+     setPeer(setting->peer());
+     setWfdIEs(setting->wfdIEs());
++    setWpsMethod(setting->wpsMethod());
+ }
+ 
+ NetworkManager::WifiP2PSetting::~WifiP2PSetting() = default;
+@@ -78,6 +81,20 @@ void NetworkManager::WifiP2PSetting::setWfdIEs(const QByteArray &wfdIEs)
+     d->wfdIEs = wfdIEs;
+ }
+ 
++NetworkManager::WifiP2PSetting::WpsMethods NetworkManager::WifiP2PSetting::wpsMethod() const
++{
++    Q_D(const WifiP2PSetting);
++
++    return d->wpsMethod;
++}
++
++void NetworkManager::WifiP2PSetting::setWpsMethod(WpsMethods method)
++{
++    Q_D(WifiP2PSetting);
++
++    d->wpsMethod = method;
++}
++
+ void NetworkManager::WifiP2PSetting::fromMap(const QVariantMap &setting)
+ {
+     if (setting.contains(QLatin1String(NM_SETTING_WIFI_P2P_PEER))) {
+@@ -87,6 +104,10 @@ void NetworkManager::WifiP2PSetting::fromMap(const QVariantMap &setting)
+     if (setting.contains(QLatin1String(NM_SETTING_WIFI_P2P_WFD_IES))) {
+         setWfdIEs(setting.value(QLatin1String(NM_SETTING_WIFI_P2P_WFD_IES)).toByteArray());
+     }
++
++    if (setting.contains(QLatin1String(NM_SETTING_WIFI_P2P_WPS_METHOD))) {
++        setWpsMethod(static_cast<WpsMethods>(setting.value(QLatin1String(NM_SETTING_WIFI_P2P_WPS_METHOD)).toUInt()));
++    }
+ }
+ 
+ QVariantMap NetworkManager::WifiP2PSetting::toMap() const
+@@ -101,6 +122,10 @@ QVariantMap NetworkManager::WifiP2PSetting::toMap() const
+         setting.insert(QLatin1String(NM_SETTING_WIFI_P2P_WFD_IES), wfdIEs());
+     }
+ 
++    if (wpsMethod() != WpsMethodDefault) {
++        setting.insert(QLatin1String(NM_SETTING_WIFI_P2P_WPS_METHOD), static_cast<uint>(wpsMethod()));
++    }
++
+     return setting;
+ }
+ 
+@@ -113,5 +138,7 @@ QDebug NetworkManager::operator<<(QDebug dbg, const NetworkManager::WifiP2PSetti
+ 
+     dbg.nospace() << NM_SETTING_WIFI_P2P_WFD_IES << ": " << setting.wfdIEs() << '\n';
+ 
++    dbg.nospace() << NM_SETTING_WIFI_P2P_WPS_METHOD << ": " << setting.wpsMethod() << '\n';
++
+     return dbg.maybeSpace();
+ }
+diff --git a/src/settings/wifip2psetting.h b/src/settings/wifip2psetting.h
+index 95642e463f8a67b69e7b410e2ac5315decbda981..d71b422f700e86f15062d77ed5c3e5672aa2d9a9 100644
+--- a/src/settings/wifip2psetting.h
++++ b/src/settings/wifip2psetting.h
+@@ -43,6 +43,24 @@ public:
+      */
+     using List = QList<Ptr>;
+ 
++    /*!
++     * \enum NetworkManager::WifiP2PSetting::WpsMethod
++     *
++     * \value WpsMethodDefault
++     * \value WpsMethodDisabled
++     * \value WpsMethodAuto
++     * \value WpsMethodPbc
++     * \value WpsMethodPin
++     */
++    enum WpsMethod {
++        WpsMethodDefault = 0,
++        WpsMethodDisabled = 1 << 0,
++        WpsMethodAuto = 1 << 1,
++        WpsMethodPbc = 1 << 2,
++        WpsMethodPin = 1 << 3,
++    };
++    Q_DECLARE_FLAGS(WpsMethods, WpsMethod)
++
+     /*!
+      */
+     WifiP2PSetting();
+@@ -59,6 +77,15 @@ public:
+     QByteArray wfdIEs() const;
+     void setWfdIEs(const QByteArray &wfdIEs);
+ 
++    /*!
++     * \since 6.34
++     */
++    WpsMethods wpsMethod() const;
++    /*!
++     * \since 6.34
++     */
++    void setWpsMethod(WpsMethods method);
++
+     void fromMap(const QVariantMap &setting) override;
+ 
+     QVariantMap toMap() const override;
+@@ -74,6 +101,8 @@ private:
+     Q_DECLARE_PRIVATE(WifiP2PSetting)
+ };
+ 
++Q_DECLARE_OPERATORS_FOR_FLAGS(WifiP2PSetting::WpsMethods)
++
+ NETWORKMANAGERQT_EXPORT QDebug operator<<(QDebug dbg, const WifiP2PSetting &setting);
+ 
+ }
+diff --git a/src/settings/wirelesssetting.cpp b/src/settings/wirelesssetting.cpp
+index cdce75c4f7931828bed16d48883bfbd3344ae000..00a58223e9943a56020f1e93de7664a8205fc52d 100644
+--- a/src/settings/wirelesssetting.cpp
++++ b/src/settings/wirelesssetting.cpp
+@@ -13,6 +13,10 @@
+ #define NM_SETTING_WIRELESS_SEC "security"
+ #define NM_SETTING_WIRELESS_ASSIGNED_MAC_ADDRESS "assigned-mac-address"
+ 
++#if !NM_CHECK_VERSION(1, 20, 0)
++#define NM_SETTING_WIRELESS_MODE_MESH "mesh"
++#endif
++
+ #include <QDebug>
+ 
+ NetworkManager::WirelessSettingPrivate::WirelessSettingPrivate()
+@@ -337,6 +341,8 @@ void NetworkManager::WirelessSetting::fromMap(const QVariantMap &setting)
+             setMode(Adhoc);
+         } else if (mode == QLatin1String(NM_SETTING_WIRELESS_MODE_AP)) {
+             setMode(Ap);
++        } else if (mode == QLatin1String(NM_SETTING_WIRELESS_MODE_MESH)) {
++            setMode(Mesh);
+         }
+     }
+ 
+@@ -425,6 +431,8 @@ QVariantMap NetworkManager::WirelessSetting::toMap() const
+         setting.insert(QLatin1String(NM_SETTING_WIRELESS_MODE), QLatin1String(NM_SETTING_WIRELESS_MODE_ADHOC));
+     } else if (mode() == Ap) {
+         setting.insert(QLatin1String(NM_SETTING_WIRELESS_MODE), QLatin1String(NM_SETTING_WIRELESS_MODE_AP));
++    } else if (mode() == Mesh) {
++        setting.insert(QLatin1String(NM_SETTING_WIRELESS_MODE), QLatin1String(NM_SETTING_WIRELESS_MODE_MESH));
+     }
+ 
+     if (band() != Automatic) {
+diff --git a/src/settings/wirelesssetting.h b/src/settings/wirelesssetting.h
+index 6ca51bdfd33ccef56e4ddfa1dbc20743de1db347..628392075dd67574eea6a961d07ae6513e335cba 100644
+--- a/src/settings/wirelesssetting.h
++++ b/src/settings/wirelesssetting.h
+@@ -41,11 +41,13 @@ public:
+      * \value Infrastructure
+      * \value Adhoc
+      * \value Ap
++     * \value[since 6.34] Mesh
+      */
+     enum NetworkMode {
+         Infrastructure,
+         Adhoc,
+         Ap,
++        Mesh,
+     };
+ 
+     /*!

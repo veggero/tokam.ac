@@ -1,0 +1,193 @@
+From 1cec3b76c533f4f55eb30af34525a847d08e4b99 Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Thu, 24 Dec 2026 12:37:19 +0000
+Subject: [PATCH] wayland/tablet: send proximity in whenever the tool's surface changes
+
+A tool only sent proximity_in on a surface change if a past proximity
+event had set its tablet, so after one was eaten (screen off) clients
+ignored the pen until it left range. setCurrentSurface() now takes it.
+
+BUG: 529858
+---
+diff --git a/autotests/wayland/server/test_tablet_interface.cpp b/autotests/wayland/server/test_tablet_interface.cpp
+index ce349a03af39b084858d9d78ab5017f43f112c03..172c7b8c01dffb3d3ede0032477ed7180e71a380 100644
+--- a/autotests/wayland/server/test_tablet_interface.cpp
++++ b/autotests/wayland/server/test_tablet_interface.cpp
+@@ -488,14 +488,14 @@ void TestTabletInterface::testAdd()
+     QCOMPARE(m_tabletSeatClient->m_tools.count(), 1);
+ 
+     QVERIFY(!m_tool->isClientSupported()); // There's no surface in it yet
+-    m_tool->setCurrentSurface(nullptr);
++    m_tool->setCurrentSurface(nullptr, m_tablet);
+     QVERIFY(!m_tool->isClientSupported()); // There's no surface in it
+ 
+     QCOMPARE(m_surfaces.count(), 3);
+     for (SurfaceInterface *surface : m_surfaces) {
+-        m_tool->setCurrentSurface(surface);
++        m_tool->setCurrentSurface(surface, m_tablet);
+     }
+-    m_tool->setCurrentSurface(nullptr);
++    m_tool->setCurrentSurface(nullptr, m_tablet);
+ }
+ 
+ void TestTabletInterface::testAddPad()
+@@ -544,9 +544,8 @@ void TestTabletInterface::testInteractSimple()
+     QSignalSpy frameSpy(tabletSeatClient->m_tools[0], &Tool::frame);
+ 
+     QVERIFY(!m_tool->isClientSupported());
+-    m_tool->setCurrentSurface(m_surfaces[0]);
++    m_tool->setCurrentSurface(m_surfaces[0], m_tablet);
+     QVERIFY(m_tool->isClientSupported() && m_tablet->isSurfaceSupported(m_surfaces[0]));
+-    m_tool->sendProximityIn(m_tablet);
+     m_tool->sendPressure(0);
+     m_tool->sendFrame(s_serial++);
+     m_tool->sendMotion({3, 3});
+@@ -574,13 +573,12 @@ void TestTabletInterface::testInteractSurfaceChange()
+     QSignalSpy frameSpy(tabletSeatClient->m_tools[0], &Tool::frame);
+ 
+     QVERIFY(!m_tool->isClientSupported());
+-    m_tool->setCurrentSurface(m_surfaces[0]);
++    m_tool->setCurrentSurface(m_surfaces[0], m_tablet);
+     QVERIFY(m_tool->isClientSupported() && m_tablet->isSurfaceSupported(m_surfaces[0]));
+-    m_tool->sendProximityIn(m_tablet);
+     m_tool->sendPressure(0);
+     m_tool->sendFrame(s_serial++);
+ 
+-    m_tool->setCurrentSurface(m_surfaces[1]);
++    m_tool->setCurrentSurface(m_surfaces[1], m_tablet);
+     QVERIFY(m_tool->isClientSupported());
+ 
+     m_tool->sendMotion({3, 3});
+diff --git a/src/input.cpp b/src/input.cpp
+index ad413627cbf490df2739ecd40f921f57fec0385e..657edf1994d1c13bb26c9018cc981d46e762064a 100644
+--- a/src/input.cpp
++++ b/src/input.cpp
+@@ -2314,14 +2314,13 @@ public:
+         TabletV2Interface *tablet = seat->tablet(event->device);
+ 
+         const auto [surface, surfaceLocalPos] = window->surface()->mapToInputSurface(window->mapToLocal(event->position));
+-        tool->setCurrentSurface(surface);
++        tool->setCurrentSurface(surface, tablet);
+ 
+         if (!tool->isClientSupported() || !tablet->isSurfaceSupported(surface)) {
+             return emulateTabletEvent(event);
+         }
+ 
+         if (event->type == TabletToolProximityEvent::EnterProximity) {
+-            tool->sendProximityIn(tablet);
+             tool->sendMotion(surfaceLocalPos);
+         } else {
+             tool->sendProximityOut();
+@@ -2356,7 +2355,7 @@ public:
+         TabletV2Interface *tablet = seat->tablet(event->device);
+ 
+         const auto [surface, surfaceLocalPos] = window->surface()->mapToInputSurface(window->mapToLocal(event->position));
+-        tool->setCurrentSurface(surface);
++        tool->setCurrentSurface(surface, tablet);
+ 
+         if (!tool->isClientSupported() || !tablet->isSurfaceSupported(surface)) {
+             return emulateTabletEvent(event);
+@@ -2396,7 +2395,7 @@ public:
+         TabletV2Interface *tablet = seat->tablet(event->device);
+ 
+         const auto [surface, surfaceLocalPos] = window->surface()->mapToInputSurface(window->mapToLocal(event->position));
+-        tool->setCurrentSurface(surface);
++        tool->setCurrentSurface(surface, tablet);
+ 
+         if (!tool->isClientSupported() || !tablet->isSurfaceSupported(surface)) {
+             return emulateTabletEvent(event);
+diff --git a/src/wayland/tablet_v2.cpp b/src/wayland/tablet_v2.cpp
+index 9d6936b20b54a80ff65534cf3bd1dabdda5819f3..66d9d43fec7e053a469a8dd5fa71dcedf819dccf 100644
+--- a/src/wayland/tablet_v2.cpp
++++ b/src/wayland/tablet_v2.cpp
+@@ -219,7 +219,6 @@ public:
+     bool m_removed = false;
+     QPointer<InputDeviceTabletTool> m_device;
+     QPointer<SurfaceInterface> m_surface;
+-    QPointer<TabletV2Interface> m_lastTablet;
+     const uint32_t m_type;
+     const uint32_t m_hardwareSerialHigh, m_hardwareSerialLow;
+     const uint32_t m_hardwareIdHigh, m_hardwareIdLow;
+@@ -271,13 +270,12 @@ SurfaceInterface *TabletToolV2Interface::currentSurface() const
+     return d->m_surface;
+ }
+ 
+-void TabletToolV2Interface::setCurrentSurface(SurfaceInterface *surface)
++void TabletToolV2Interface::setCurrentSurface(SurfaceInterface *surface, TabletV2Interface *tablet)
+ {
+     if (d->m_surface == surface) {
+         return;
+     }
+ 
+-    TabletV2Interface *const lastTablet = d->m_lastTablet;
+     if (d->m_surface && d->resourceMap().contains(*d->m_surface->client())) {
+         sendProximityOut();
+         sendFrame(0);
+@@ -285,10 +283,8 @@ void TabletToolV2Interface::setCurrentSurface(SurfaceInterface *surface)
+ 
+     d->m_surface = surface;
+ 
+-    if (lastTablet && lastTablet->d->resourceForSurface(surface)) {
+-        sendProximityIn(lastTablet);
+-    } else {
+-        d->m_lastTablet = lastTablet;
++    if (surface && tablet && tablet->d->resourceForSurface(surface)) {
++        sendProximityIn(tablet);
+     }
+ 
+     if (surface != nullptr) {
+@@ -347,7 +343,6 @@ void TabletToolV2Interface::sendFrame(uint32_t time)
+ 
+     if (d->m_cleanup) {
+         d->m_surface = nullptr;
+-        d->m_lastTablet = nullptr;
+         d->m_cleanup = false;
+     }
+ }
+@@ -395,7 +390,6 @@ void TabletToolV2Interface::sendProximityIn(TabletV2Interface *tablet)
+         d->send_proximity_in(resource->handle, serial, tabletResource, d->m_surface->resource());
+     }
+     d->m_proximitySerial = serial;
+-    d->m_lastTablet = tablet;
+ }
+ 
+ void TabletToolV2Interface::sendProximityOut()
+diff --git a/src/wayland/tablet_v2.h b/src/wayland/tablet_v2.h
+index 442d5aca11ed18553433f3d507661cb67fe3b82e..16a6718975b7d2d6c570b8e4b57e6294a15aabd6 100644
+--- a/src/wayland/tablet_v2.h
++++ b/src/wayland/tablet_v2.h
+@@ -119,13 +119,14 @@ public:
+     bool hasCapability(Capability capability) const;
+ 
+     /**
+-     * Sets the surface the events will be sent to.
++     * Sets the surface the events will be sent to, and sends
++     * proximity in and out events to match the focus change.
+      *
+      * Make sure the surface supports being sent events to.
+      *
+      * @see TabletV2Interface::isSurfaceSupported
+      */
+-    void setCurrentSurface(SurfaceInterface *surface);
++    void setCurrentSurface(SurfaceInterface *surface, TabletV2Interface *tablet);
+     SurfaceInterface *currentSurface() const;
+ 
+     bool isClientSupported() const;
+@@ -133,7 +134,6 @@ public:
+     quint32 proximitySerial() const;
+     std::optional<quint32> downSerial() const;
+ 
+-    void sendProximityIn(TabletV2Interface *tablet);
+     void sendProximityOut();
+     void sendUp();
+     void sendDown();
+@@ -163,6 +163,8 @@ private:
+                                    quint32 hil,
+                                    const QList<Capability> &capability,
+                                    InputDeviceTabletTool *device);
++    void sendProximityIn(TabletV2Interface *tablet);
++
+     std::unique_ptr<TabletToolV2InterfacePrivate> d;
+ };
+ 
+

@@ -1,0 +1,456 @@
+From 9fcab149e2c7dff21b3d7f1cdfbadef691a6ed11 Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Tue, 22 Dec 2026 06:14:35 +0000
+Subject: [PATCH] KWindowShadow: Take the device pixel ratio of the tiles into account
+
+The compositor takes one pixel of a tile as one logical pixel, so shadows
+get scaled up on screens with a higher scale. The part right at the edge of
+the window, which should be the sharpest, is blurred then.
+
+Tell the compositor the device pixel ratio of the images, with version 3 of
+org_kde_kwin_shadow. Older compositors and X11 don't have a way to do that,
+so scale the images down for them. Applications can then always render their
+shadows with the device pixel ratio of the window, whatever the platform.
+---
+diff --git a/autotests/CMakeLists.txt b/autotests/CMakeLists.txt
+index d45d9fad99eabe7f3f8bd491b87e00414582e343..211f907f8753317370061dd85d34f3781a098f43 100644
+--- a/autotests/CMakeLists.txt
++++ b/autotests/CMakeLists.txt
+@@ -89,8 +89,16 @@ if (KWINDOWSYSTEM_WAYLAND)
+         PROTOCOL ${PLASMA_WAYLAND_PROTOCOLS_DIR}/org-kde-plasma-surface-effects-v1.xml
+         BASENAME org-kde-plasma-surface-effects-v1
+     )
++    ecm_add_wayland_server_protocol(kwindoweffects_wayland_test_SRCS
++        PROTOCOL ${PLASMA_WAYLAND_PROTOCOLS_DIR}/shadow.xml
++        BASENAME shadow
++    )
+     ecm_add_test(kwindoweffects_wayland_test.cpp ${kwindoweffects_wayland_test_SRCS}
+         LINK_LIBRARIES KF6::WindowSystem Qt6::Test Qt6::Gui Wayland::Server
+         TEST_NAME kwindoweffectswaylandtest
+     )
++
++    # With a compositor that doesn't know about the scale of shadows
++    add_test(NAME kwindowsystem-kwindoweffectswaylandtest-oldshadow COMMAND kwindoweffectswaylandtest testShadow)
++    set_tests_properties(kwindowsystem-kwindoweffectswaylandtest-oldshadow PROPERTIES ENVIRONMENT KWINDOWSYSTEM_TEST_SHADOW_VERSION=2)
+ endif()
+diff --git a/autotests/kwindoweffects_wayland_test.cpp b/autotests/kwindoweffects_wayland_test.cpp
+index 6d5e2e3d46f82a012d7e3c4d6f24500b09d9633c..944e29ff184fc2620afdc4cb350401a7d6a577d1 100644
+--- a/autotests/kwindoweffects_wayland_test.cpp
++++ b/autotests/kwindoweffects_wayland_test.cpp
+@@ -5,6 +5,7 @@
+ */
+ 
+ #include <kwindoweffects.h>
++#include <kwindowshadow.h>
+ 
+ #include <QGuiApplication>
+ #include <QMutex>
+@@ -22,6 +23,7 @@
+ #include <unistd.h>
+ 
+ #include "wayland-org-kde-plasma-surface-effects-v1-server-protocol.h"
++#include "wayland-shadow-server-protocol.h"
+ #include "wayland-xdg-shell-server-protocol.h"
+ #include <wayland-server.h>
+ 
+@@ -41,6 +43,14 @@ struct Description {
+     bool operator==(const Description &other) const = default;
+ };
+ 
++struct Shadow {
++    QSize topLeftSize;
++    QMarginsF offset;
++    int scale = 120;
++
++    bool operator==(const Shadow &other) const = default;
++};
++
+ /*!
+  * Just enough of a compositor for a Qt client to map windows, and for the test to see how
+  * the popups are described. It runs in its own thread, as Qt blocks waiting for it.
+@@ -56,6 +66,8 @@ public:
+     int surfaceEffectsObjectCount() const;
+     // How often a veil was set or unset, for all surfaces
+     int veilRequestCount() const;
++    // The last committed shadow
++    std::optional<Shadow> shadow() const;
+ 
+ private:
+     struct Surface {
+@@ -83,9 +95,9 @@ private:
+         wl_resource_destroy(resource);
+     }
+     template<int maxVersion, const wl_interface *interface, const auto *implementation>
+-    void addGlobal()
++    void addGlobal(int announcedVersion = maxVersion)
+     {
+-        wl_global_create(m_display, interface, maxVersion, this, [](wl_client *client, void *data, uint32_t version, uint32_t id) {
++        wl_global_create(m_display, interface, announcedVersion, this, [](wl_client *client, void *data, uint32_t version, uint32_t id) {
+             wl_resource_set_implementation(wl_resource_create(client, interface, version, id), implementation, data, nullptr);
+         });
+     }
+@@ -102,12 +114,16 @@ private:
+     static const struct xdg_popup_interface s_popup;
+     static const struct org_kde_plasma_surface_effects_manager_v1_interface s_surfaceEffectsManager;
+     static const struct org_kde_plasma_surface_effects_v1_interface s_surfaceEffects;
++    static const struct org_kde_kwin_shadow_manager_interface s_shadowManager;
++    static const struct org_kde_kwin_shadow_interface s_shadow;
+ 
+     wl_display *m_display;
+     int m_wakeUpPipe[2];
+     std::thread m_thread;
+     mutable QMutex m_mutex;
+     QList<Surface *> m_surfaces;
++    Shadow m_pendingShadow;
++    std::optional<Shadow> m_shadow;
+ };
+ 
+ const struct wl_compositor_interface MockCompositor::s_compositor = {
+@@ -334,6 +350,77 @@ const struct org_kde_plasma_surface_effects_v1_interface MockCompositor::s_surfa
+         },
+ };
+ 
++const struct org_kde_kwin_shadow_manager_interface MockCompositor::s_shadowManager = {
++    .create =
++        [](wl_client *client, wl_resource *resource, uint32_t id, wl_resource *) {
++            auto compositor = get<MockCompositor>(resource);
++            compositor->m_pendingShadow = Shadow{};
++            wl_resource_set_implementation(wl_resource_create(client, &org_kde_kwin_shadow_interface, wl_resource_get_version(resource), id),
++                                           &s_shadow,
++                                           compositor,
++                                           nullptr);
++        },
++    .unset =
++        [](wl_client *, wl_resource *resource, wl_resource *) {
++            auto compositor = get<MockCompositor>(resource);
++            QMutexLocker lock(&compositor->m_mutex);
++            compositor->m_shadow.reset();
++        },
++    .destroy = destroyResource,
++};
++
++static void ignoreShadowTile(wl_client *, wl_resource *, wl_resource *)
++{
++}
++
++const struct org_kde_kwin_shadow_interface MockCompositor::s_shadow = {
++    .commit =
++        [](wl_client *, wl_resource *resource) {
++            auto compositor = get<MockCompositor>(resource);
++            QMutexLocker lock(&compositor->m_mutex);
++            compositor->m_shadow = compositor->m_pendingShadow;
++        },
++    .attach_left = ignoreShadowTile,
++    .attach_top_left =
++        [](wl_client *, wl_resource *resource, wl_resource *buffer) {
++            wl_shm_buffer *shmBuffer = wl_shm_buffer_get(buffer);
++            get<MockCompositor>(resource)->m_pendingShadow.topLeftSize = QSize(wl_shm_buffer_get_width(shmBuffer), wl_shm_buffer_get_height(shmBuffer));
++        },
++    .attach_top = ignoreShadowTile,
++    .attach_top_right = ignoreShadowTile,
++    .attach_right = ignoreShadowTile,
++    .attach_bottom_right = ignoreShadowTile,
++    .attach_bottom = ignoreShadowTile,
++    .attach_bottom_left = ignoreShadowTile,
++    .set_left_offset =
++        [](wl_client *, wl_resource *resource, wl_fixed_t offset) {
++            get<MockCompositor>(resource)->m_pendingShadow.offset.setLeft(wl_fixed_to_double(offset));
++        },
++    .set_top_offset =
++        [](wl_client *, wl_resource *resource, wl_fixed_t offset) {
++            get<MockCompositor>(resource)->m_pendingShadow.offset.setTop(wl_fixed_to_double(offset));
++        },
++    .set_right_offset =
++        [](wl_client *, wl_resource *resource, wl_fixed_t offset) {
++            get<MockCompositor>(resource)->m_pendingShadow.offset.setRight(wl_fixed_to_double(offset));
++        },
++    .set_bottom_offset =
++        [](wl_client *, wl_resource *resource, wl_fixed_t offset) {
++            get<MockCompositor>(resource)->m_pendingShadow.offset.setBottom(wl_fixed_to_double(offset));
++        },
++    .destroy = destroyResource,
++    .set_buffer_scale =
++        [](wl_client *, wl_resource *resource, uint32_t scale) {
++            get<MockCompositor>(resource)->m_pendingShadow.scale = scale;
++        },
++};
++
++// Another run of the test sets an older version
++static int shadowVersion()
++{
++    return qEnvironmentVariableIntegerValue("KWINDOWSYSTEM_TEST_SHADOW_VERSION").value_or(3);
++}
++
+ MockCompositor::MockCompositor()
+     : m_display(wl_display_create())
+ {
+@@ -346,6 +433,8 @@ MockCompositor::MockCompositor()
+     addGlobal<1, &xdg_wm_base_interface, &s_wmBase>();
+     addGlobal<1, &org_kde_plasma_surface_effects_manager_v1_interface, &s_surfaceEffectsManager>();
+ 
++    addGlobal<3, &org_kde_kwin_shadow_manager_interface, &s_shadowManager>(shadowVersion());
++
+     // wl_display_terminate() must be called in the compositor's thread
+     const int ret = pipe(m_wakeUpPipe);
+     Q_ASSERT(ret == 0);
+@@ -422,6 +511,12 @@ int MockCompositor::veilRequestCount() const
+     return ret;
+ }
+ 
++std::optional<Shadow> MockCompositor::shadow() const
++{
++    QMutexLocker lock(&m_mutex);
++    return m_shadow;
++}
++
+ static MockCompositor *s_mockCompositor = nullptr;
+ 
+ class Window : public QRasterWindow
+@@ -447,6 +542,8 @@ private Q_SLOTS:
+     void testInvalidValues();
+     void testUnset();
+     void testUnchanged();
++    void testShadow_data();
++    void testShadow();
+ 
+ private:
+     std::unique_ptr<Window> m_parent;
+@@ -592,6 +689,48 @@ void KWindowEffectsWaylandTest::testUnchanged()
+     QCOMPARE(s_mockCompositor->veilRequestCount(), count + 1);
+ }
+ 
++void KWindowEffectsWaylandTest::testShadow_data()
++{
++    QTest::addColumn<qreal>("devicePixelRatio");
++    QTest::addColumn<QSize>("size");
++    QTest::addColumn<int>("scale");
++
++    QTest::addRow("1") << 1.0 << QSize(10, 12) << 120;
++    if (shadowVersion() >= 3) {
++        QTest::addRow("1.5") << 1.5 << QSize(15, 18) << 180;
++        QTest::addRow("2") << 2.0 << QSize(20, 24) << 240;
++    } else {
++        QTest::addRow("1.5") << 1.5 << QSize(10, 12) << 120;
++        QTest::addRow("2") << 2.0 << QSize(10, 12) << 120;
++    }
++}
++
++void KWindowEffectsWaylandTest::testShadow()
++{
++    // the compositor gets the size of a shadow in logical pixels right, whatever version it has
++    QFETCH(qreal, devicePixelRatio);
++    QImage image((QSizeF(10, 12) * devicePixelRatio).toSize(), QImage::Format_ARGB32_Premultiplied);
++    image.setDevicePixelRatio(devicePixelRatio);
++    image.fill(Qt::black);
++
++    auto tile = KWindowShadowTile::Ptr::create();
++    tile->setImage(image);
++
++    KWindowShadow shadow;
++    shadow.setWindow(m_parent.get());
++    shadow.setTopLeftTile(tile);
++    shadow.setPadding(QMargins(1, 2, 3, 4));
++    QVERIFY(shadow.create());
++
++    QFETCH(QSize, size);
++    QFETCH(int, scale);
++    const Shadow expected{.topLeftSize = size, .offset = QMarginsF(1, 2, 3, 4), .scale = scale};
++    QTRY_COMPARE(s_mockCompositor->shadow(), std::optional(expected));
++
++    shadow.destroy();
++    QTRY_VERIFY(!s_mockCompositor->shadow());
++}
++
+ int main(int argc, char *argv[])
+ {
+     QTemporaryDir runtimeDir;
+diff --git a/src/kwindowshadow.cpp b/src/kwindowshadow.cpp
+index b2f97c24b11a09cc7fef3c2b4fc955b8685d1d7f..94587302b1691415b8692bcb55806a888f919648 100644
+--- a/src/kwindowshadow.cpp
++++ b/src/kwindowshadow.cpp
+@@ -276,6 +276,17 @@ KWindowShadowTilePrivate *KWindowShadowTilePrivate::get(const KWindowShadowTile
+     return tile->d.data();
+ }
+ 
++QImage KWindowShadowTilePrivate::unscaledImage() const
++{
++    if (image.isNull() || image.devicePixelRatio() == 1.0) {
++        return image;
++    }
++    const QSize size = image.deviceIndependentSize().toSize().expandedTo(QSize(1, 1));
++    QImage unscaled = image.convertToFormat(QImage::Format_ARGB32_Premultiplied).scaled(size, Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
++    unscaled.setDevicePixelRatio(1.0);
++    return unscaled;
++}
++
+ KWindowShadowPrivate::~KWindowShadowPrivate()
+ {
+ }
+@@ -317,6 +328,16 @@ bool KWindowShadowPrivate::prepareTiles()
+     return true;
+ }
+ 
++qreal KWindowShadowPrivate::devicePixelRatio() const
++{
++    for (const auto &tile : {leftTile, topLeftTile, topTile, topRightTile, rightTile, bottomRightTile, bottomTile, bottomLeftTile}) {
++        if (tile && !tile->image().isNull()) {
++            return tile->image().devicePixelRatio();
++        }
++    }
++    return 1.0;
++}
++
+ bool KWindowShadowTilePrivateDummy::create()
+ {
+     return false;
+diff --git a/src/kwindowshadow.h b/src/kwindowshadow.h
+index 5c22180ae32637804f0b1d6ae1666de507b83797..bd79308b8dab6da90d1e8acd30eb07ee6bda6a79 100644
+--- a/src/kwindowshadow.h
++++ b/src/kwindowshadow.h
+@@ -44,6 +44,11 @@ public:
+     /*!
+      * Sets the \a image on the KWindowShadowTile.
+      *
++     * To get a sharp shadow on screens with a high resolution, render the image with the device
++     * pixel ratio of the window and call QImage::setDevicePixelRatio(). All tiles of a shadow
++     * must have the same device pixel ratio. If the platform doesn't support this, the image is
++     * scaled down. Before 6.34 the device pixel ratio was ignored and the shadow too big.
++     *
+      * Notice that once the native platform resources have been allocated for the tile, you are
+      * not allowed to change the image. In order to do so, you need to create a new tile.
+      */
+@@ -175,7 +180,7 @@ public:
+     void setBottomLeftTile(KWindowShadowTile::Ptr tile);
+ 
+     /*!
+-     * Returns the padding of the KWindowShadow.
++     * Returns the padding of the KWindowShadow, in logical pixels.
+      *
+      * The padding values specify the visible extents of the shadow. The top left tile is rendered
+      * with an offset of -padding().left() and -padding().top().
+diff --git a/src/kwindowshadow_p.h b/src/kwindowshadow_p.h
+index 9e78709f9391fcf011e6167dd453bb97a84511ed..3586d19827e4f30bab5bfd221d30e9f0225c2717 100644
+--- a/src/kwindowshadow_p.h
++++ b/src/kwindowshadow_p.h
+@@ -32,6 +32,11 @@ public:
+ 
+     static KWindowShadowTilePrivate *get(const KWindowShadowTile *tile);
+ 
++    /*
++     * Returns the image with one pixel per logical pixel, for platforms that don't support others.
++     */
++    QImage unscaledImage() const;
++
+     QImage image;
+     bool isCreated = false;
+ };
+@@ -46,6 +51,11 @@ public:
+ 
+     bool prepareTiles();
+ 
++    /*
++     * Returns the device pixel ratio of the images of the tiles.
++     */
++    qreal devicePixelRatio() const;
++
+     QPointer<QWindow> window;
+     KWindowShadowTile::Ptr leftTile;
+     KWindowShadowTile::Ptr topLeftTile;
+diff --git a/src/platforms/wayland/windowshadow.cpp b/src/platforms/wayland/windowshadow.cpp
+index 830dd0b5aec5ad4361102f616a7e99e21f519d3f..f2ce4a655774eefe08759837466190f0c985efb4 100644
+--- a/src/platforms/wayland/windowshadow.cpp
++++ b/src/platforms/wayland/windowshadow.cpp
+@@ -21,7 +21,7 @@
+ class ShadowManager : public QWaylandClientExtensionTemplate<ShadowManager>, public QtWayland::org_kde_kwin_shadow_manager
+ {
+     Q_OBJECT
+-    static constexpr int version = 2;
++    static constexpr int version = 3;
+     explicit ShadowManager(QObject *parent = nullptr)
+         : QWaylandClientExtensionTemplate(version)
+     {
+@@ -47,8 +47,16 @@ public:
+         static ShadowManager *instance = new ShadowManager(qGuiApp);
+         return instance;
+     }
++
++    bool supportsBufferScale()
++    {
++        return isActive() && wl_proxy_get_version(reinterpret_cast<wl_proxy *>(object())) >= ORG_KDE_KWIN_SHADOW_SET_BUFFER_SCALE_SINCE_VERSION;
++    }
+ };
+ 
++// The unit of org_kde_kwin_shadow.set_buffer_scale
++static constexpr int s_scaleDenominator = 120;
++
+ class Shadow : public QtWayland::org_kde_kwin_shadow
+ {
+ public:
+@@ -74,13 +82,18 @@ WindowShadowTile::~WindowShadowTile()
+ {
+ }
+ 
++void WindowShadowTile::createBuffer()
++{
++    buffer = Shm::instance()->createBuffer(ShadowManager::instance()->supportsBufferScale() ? image : unscaledImage());
++}
++
+ bool WindowShadowTile::create()
+ {
+     if (!Shm::instance()->isActive()) {
+         return false;
+     }
+ 
+-    buffer = Shm::instance()->createBuffer(image);
++    createBuffer();
+     return true;
+ }
+ 
+@@ -103,7 +116,7 @@ static wl_buffer *bufferForTile(const KWindowShadowTile::Ptr &tile)
+     WindowShadowTile *d = WindowShadowTile::get(tile.data());
+     // Our buffer has been deleted in the meantime, try to create it again
+     if (!d->buffer && d->isCreated) {
+-        d->buffer = Shm::instance()->createBuffer(d->image);
++        d->createBuffer();
+     }
+     return d->buffer ? d->buffer.get()->object() : nullptr;
+ }
+@@ -166,6 +179,10 @@ bool WindowShadow::internalCreate()
+     shadow->set_right_offset(wl_fixed_from_double(padding.right()));
+     shadow->set_bottom_offset(wl_fixed_from_double(padding.bottom()));
+ 
++    if (ShadowManager::instance()->supportsBufferScale()) {
++        shadow->set_buffer_scale(qRound(devicePixelRatio() * s_scaleDenominator));
++    }
++
+     shadow->commit();
+ 
+     // Commit wl_surface at the next available time.
+diff --git a/src/platforms/wayland/windowshadow.h b/src/platforms/wayland/windowshadow.h
+index 28c384f615b2fa1bc6c27aabd1dd1727e41229fe..48fa5d65daab121b6b00ed863d5ba78bbead0603 100644
+--- a/src/platforms/wayland/windowshadow.h
++++ b/src/platforms/wayland/windowshadow.h
+@@ -26,6 +26,8 @@ public:
+ 
+     static WindowShadowTile *get(const KWindowShadowTile *tile);
+ 
++    void createBuffer();
++
+     std::unique_ptr<ShmBuffer> buffer;
+ };
+ 
+diff --git a/src/platforms/xcb/kwindowshadow.cpp b/src/platforms/xcb/kwindowshadow.cpp
+index c0650b341c8407d27977273cceafc2b8f36d7f89..ec64c3f6f998ffff5da0d63839dfc4c6e9f583d3 100644
+--- a/src/platforms/xcb/kwindowshadow.cpp
++++ b/src/platforms/xcb/kwindowshadow.cpp
+@@ -15,6 +15,9 @@ bool KWindowShadowTilePrivateX11::create()
+     xcb_connection_t *connection = QX11Info::connection();
+     xcb_window_t rootWindow = QX11Info::appRootWindow();
+ 
++    // There is no way to tell the compositor about the device pixel ratio
++    const QImage image = unscaledImage();
++
+     const uint16_t width = uint16_t(image.width());
+     const uint16_t height = uint16_t(image.height());
+     const uint8_t depth = uint8_t(image.depth());
+

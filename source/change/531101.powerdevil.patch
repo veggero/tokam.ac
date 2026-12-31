@@ -1,0 +1,54 @@
+From 1d8668093a342f4792be04dc6684af9388180415 Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Tue, 29 Dec 2026 22:36:02 +0000
+Subject: [PATCH] daemon: Write charge thresholds in an order the driver accepts
+
+Raising both thresholds wrote the new start before the stop, which the
+kernel rejects while it is above the current stop, and buffered writes hid
+that error. Write the stop first when needed and report failed writes.
+
+BUG: 531101
+---
+diff --git a/daemon/chargethresholdhelper_linux.cpp b/daemon/chargethresholdhelper_linux.cpp
+index cadc42583aa6eaee996cad6bd8aae793eda6aab7..2397f03dc962014f0f8ce41d4bddd72101f11854 100644
+--- a/daemon/chargethresholdhelper_linux.cpp
++++ b/daemon/chargethresholdhelper_linux.cpp
+@@ -112,7 +112,8 @@ static bool setThresholds(const QStringList &batteries, const QString &which, in
+         QFile file(s_powerSupplySysFsPath + QLatin1Char('/') + battery + QLatin1Char('/') + which);
+         // TODO should we check the current value before writing the new one or is it clever
+         // enough not to shred some chip by writing the same thing again?
+-        if (!file.open(QIODevice::WriteOnly)) {
++        // Unbuffered, so that the kernel rejecting the value (e.g. start above stop) is reported by write()
++        if (!file.open(QIODevice::WriteOnly | QIODevice::Unbuffered)) {
+             qWarning() << "Failed to open" << file.fileName() << "for writing";
+             return false;
+         }
+@@ -240,13 +241,26 @@ static ActionReply setBatteryThresholds(const QStringList &batteries, const QVar
+             return reply;
+         }
+ 
++        // Drivers like thinkpad_acpi refuse a start threshold above the current stop threshold,
++        // so when the new start is above it, the stop threshold has to be written first
++        const bool writeStopFirst = hasStartThreshold && hasStopThreshold && std::ranges::any_of(batteries, [startThreshold](const QString &battery) {
++                                        const int current = getThreshold(battery, s_chargeEndThreshold);
++                                        return current != -1 && startThreshold > current;
++                                    });
++
++        if (hasStopThreshold && writeStopFirst && !setThresholds(batteries, s_chargeEndThreshold, stopThreshold)) {
++            auto reply = ActionReply::HelperErrorReply();
++            reply.setErrorDescription(QStringLiteral("Failed to write stop charge threshold"));
++            return reply;
++        }
++
+         if (hasStartThreshold && !setThresholds(batteries, s_chargeStartThreshold, startThreshold)) {
+             auto reply = ActionReply::HelperErrorReply();
+             reply.setErrorDescription(QStringLiteral("Failed to write start charge threshold"));
+             return reply;
+         }
+ 
+-        if (hasStopThreshold && !setThresholds(batteries, s_chargeEndThreshold, stopThreshold)) {
++        if (hasStopThreshold && !writeStopFirst && !setThresholds(batteries, s_chargeEndThreshold, stopThreshold)) {
+             auto reply = ActionReply::HelperErrorReply();
+             reply.setErrorDescription(QStringLiteral("Failed to write stop charge threshold"));
+             return reply;
+

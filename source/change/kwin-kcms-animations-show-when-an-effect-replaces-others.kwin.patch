@@ -1,0 +1,292 @@
+From 5de203d283570e5af81d4a31f302d0d3fc614a02 Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Thu, 24 Dec 2026 22:36:36 +0000
+Subject: [PATCH] kcms/animations: Show when an effect replaces others
+
+
+---
+diff --git a/src/kcms/animations/effectssubsetmodel.cpp b/src/kcms/animations/effectssubsetmodel.cpp
+index 4e39834443d55bf36e5f5fce65f24fdb7f760b26..6f45dffcaddcdabcbb6dad341d00e1ad882dd129 100644
+--- a/src/kcms/animations/effectssubsetmodel.cpp
++++ b/src/kcms/animations/effectssubsetmodel.cpp
+@@ -6,6 +6,8 @@
+ 
+ #include "effectssubsetmodel.h"
+ 
++#include <algorithm>
++
+ namespace KWin
+ {
+ 
+@@ -15,6 +17,10 @@ EffectsSubsetModel::EffectsSubsetModel(EffectsModel *sourceModel, const QString
+     , m_exclusiveGroup(std::move(exclusiveGroup))
+ {
+     setSourceModel(sourceModel);
++
++    connect(this, &QAbstractItemModel::modelReset, this, &EffectsSubsetModel::replacedChanged);
++    connect(this, &QAbstractItemModel::rowsInserted, this, &EffectsSubsetModel::replacedChanged);
++    connect(this, &QAbstractItemModel::rowsRemoved, this, &EffectsSubsetModel::replacedChanged);
+ }
+ 
+ EffectsSubsetModel::EffectsSubsetModel(EffectsModel *sourceModel, const QStringList &whitelistEffects, QObject *parent)
+@@ -26,6 +32,18 @@ EffectsSubsetModel::EffectsSubsetModel(EffectsModel *sourceModel, const QStringL
+     sort(0);
+ }
+ 
++QList<QModelIndex> EffectsSubsetModel::sourceEffects() const
++{
++    QList<QModelIndex> effects;
++    for (int row = 0; row < sourceModel()->rowCount(); ++row) {
++        const QModelIndex index = sourceModel()->index(row, 0);
++        if (contains(index)) {
++            effects.append(index);
++        }
++    }
++    return effects;
++}
++
+ void EffectsSubsetModel::defaults()
+ {
+     auto effectsModel = qobject_cast<EffectsModel *>(sourceModel());
+@@ -33,8 +51,8 @@ void EffectsSubsetModel::defaults()
+         return;
+     }
+ 
+-    for (int row = 0; row < rowCount(); ++row) {
+-        effectsModel->defaults(mapToSource(index(row, 0)));
++    for (const QModelIndex &index : sourceEffects()) {
++        effectsModel->defaults(index);
+     }
+ }
+ 
+@@ -45,32 +63,32 @@ bool EffectsSubsetModel::isDefaults() const
+         return true;
+     }
+ 
+-    for (int row = 0; row < rowCount(); ++row) {
+-        if (!effectsModel->isDefaults(mapToSource(index(row, 0)))) {
+-            return false;
+-        }
++    return std::ranges::all_of(sourceEffects(), [effectsModel](const QModelIndex &index) {
++        return effectsModel->isDefaults(index);
++    });
++}
++
++bool EffectsSubsetModel::isReplaced() const
++{
++    return rowCount() == 0 && !sourceEffects().isEmpty();
++}
++
++bool EffectsSubsetModel::contains(const QModelIndex &sourceIndex) const
++{
++    switch (m_mode) {
++    case Mode::ExclusiveGroupMode:
++        return sourceIndex.data(EffectsModel::ExclusiveRole).toString() == m_exclusiveGroup;
++    case Mode::WhitelistMode:
++        return m_whitelistEffects.contains(sourceIndex.data(EffectsModel::ServiceNameRole).toString());
+     }
+-    return true;
++
++    return false;
+ }
+ 
+ bool EffectsSubsetModel::filterAcceptsRow(int sourceRow, const QModelIndex &sourceParent) const
+ {
+-    const QModelIndex idx = sourceModel()->index(sourceRow, 0, sourceParent);
+-
+-    switch (m_mode) {
+-    case Mode::ExclusiveGroupMode:
+-        if (idx.data(EffectsModel::ExclusiveRole).toString() != m_exclusiveGroup) {
+-            return false;
+-        }
+-        break;
+-    case Mode::WhitelistMode:
+-        if (!m_whitelistEffects.contains(idx.data(EffectsModel::ServiceNameRole).toString())) {
+-            return false;
+-        }
+-        break;
+-    }
+-
+-    return true;
++    const QModelIndex index = sourceModel()->index(sourceRow, 0, sourceParent);
++    return contains(index) && !index.data(EffectsModel::ReplacedRole).toBool();
+ }
+ 
+ bool EffectsSubsetModel::lessThan(const QModelIndex &left, const QModelIndex &right) const
+diff --git a/src/kcms/animations/effectssubsetmodel.h b/src/kcms/animations/effectssubsetmodel.h
+index ad5ecc9a802c35c25b54e346ba7fcaa64601eecd..2b737e6be53f162b2cd2edfc9e3329d18e8efba8 100644
+--- a/src/kcms/animations/effectssubsetmodel.h
++++ b/src/kcms/animations/effectssubsetmodel.h
+@@ -16,6 +16,10 @@ namespace KWin
+ class EffectsSubsetModel : public QSortFilterProxyModel
+ {
+     Q_OBJECT
++    /**
++     * Whether another enabled effect does what all of these are for, so that there is nothing to choose.
++     */
++    Q_PROPERTY(bool replaced READ isReplaced NOTIFY replacedChanged)
+ 
+ public:
+     explicit EffectsSubsetModel(EffectsModel *sourceModel, const QString &exclusiveGroup, QObject *parent = nullptr);
+@@ -28,12 +32,20 @@ public:
+ 
+     void defaults();
+     bool isDefaults() const;
++    bool isReplaced() const;
++
++Q_SIGNALS:
++    void replacedChanged();
+ 
+ protected:
+     bool filterAcceptsRow(int sourceRow, const QModelIndex &sourceParent) const override;
+     bool lessThan(const QModelIndex &left, const QModelIndex &right) const override;
+ 
+ private:
++    // All effects that this is about, also those that are replaced
++    QList<QModelIndex> sourceEffects() const;
++    bool contains(const QModelIndex &sourceIndex) const;
++
+     Mode m_mode;
+     QString m_exclusiveGroup;
+     QStringList m_whitelistEffects;
+diff --git a/src/kcms/animations/ui/AnimationComboBox.qml b/src/kcms/animations/ui/AnimationComboBox.qml
+index c674efe4d5463a1bd4d491db6e037c202f99c1ce..98b9467d03ff318b9b6d6f2af972483b7cf0198d 100644
+--- a/src/kcms/animations/ui/AnimationComboBox.qml
++++ b/src/kcms/animations/ui/AnimationComboBox.qml
+@@ -33,6 +33,8 @@ QQC2.ComboBox {
+     Connections {
+         target: animationsModel
+         function onModelReset() { updateModel(); }
++        function onRowsInserted() { updateModel(); }
++        function onRowsRemoved() { updateModel(); }
+         function onDataChanged() { updateCurrentIndex(); }
+     }
+ 
+diff --git a/src/kcms/animations/ui/main.qml b/src/kcms/animations/ui/main.qml
+index 48d2f6a06ce297b0c79d4702b9606aa37a7e565c..84c58d23fe0bd87c8fa15eab1ee892a5c3464b07 100644
+--- a/src/kcms/animations/ui/main.qml
++++ b/src/kcms/animations/ui/main.qml
+@@ -100,16 +100,21 @@ KCM.SimpleKCM {
+         }
+ 
+         Kirigami.FormGroup {
++            id: windowAnimations
++            readonly property list<var> entries: [
++                {"animationsModel": kcm.windowOpenCloseAnimations,  "label": i18nc("@label:listbox", "Open/close:")        },
++                {"animationsModel": kcm.windowMaximizeAnimations,   "label": i18nc("@label:listbox", "Maximize:")          },
++                {"animationsModel": kcm.windowMinimizeAnimations,   "label": i18nc("@label:listbox", "Minimize:")          },
++                {"animationsModel": kcm.windowFullscreenAnimations, "label": i18nc("@label:listbox", "Full screen:")       }]
+             title: i18nc("@title:group", "Window animations")
++            visible: entries.some(entry => !entry.animationsModel.replaced)
+             Repeater {
+-                model: [{"animationsModel": kcm.windowOpenCloseAnimations,  "label": i18nc("@label:listbox", "Open/close:")        },
+-                        {"animationsModel": kcm.windowMaximizeAnimations,   "label": i18nc("@label:listbox", "Maximize:")          },
+-                        {"animationsModel": kcm.windowMinimizeAnimations,   "label": i18nc("@label:listbox", "Minimize:")          },
+-                        {"animationsModel": kcm.windowFullscreenAnimations, "label": i18nc("@label:listbox", "Full screen:")       }]
++                model: windowAnimations.entries
+                 delegate: Kirigami.FormEntry {
+                     id: delegate
+                     required property var modelData
+                     title: modelData.label
++                    visible: !modelData.animationsModel.replaced
+                     enabled: kcm.globalsSettings.animationDurationFactor != 0
+                     contentItem: AnimationComboBox {
+                         id: animationComboBox
+@@ -180,14 +185,8 @@ KCM.SimpleKCM {
+         }
+ 
+         Kirigami.FormGroup {
+-            Connections {
+-                target: kcm.otherEffects
+-                function onModelReset() { otherEffectsRepeater.model = kcm.otherEffects.rowCount(); }
+-            }
+-
+             Repeater {
+-                id: otherEffectsRepeater
+-                model: kcm.otherEffects.rowCount()
++                model: kcm.otherEffects
+                 delegate: Kirigami.FormEntry {
+                     id: delegate
+                     required property int index
+diff --git a/src/kcms/common/effectsmodel.cpp b/src/kcms/common/effectsmodel.cpp
+index 24bf18ada06ebac72fd24ba5b7dffb0faf72cd6c..e70520f5a1e6ece2ca205a1ac160be5834b5e46f 100644
+--- a/src/kcms/common/effectsmodel.cpp
++++ b/src/kcms/common/effectsmodel.cpp
+@@ -95,6 +95,7 @@ QHash<int, QByteArray> EffectsModel::roleNames() const
+     roleNames[EnabledByDefaultRole] = "EnabledByDefaultRole";
+     roleNames[EnabledByDefaultFunctionRole] = "EnabledByDefaultFunctionRole";
+     roleNames[ConfigModuleRole] = "ConfigModuleRole";
++    roleNames[ReplacedRole] = "ReplacedRole";
+     return roleNames;
+ }
+ 
+@@ -170,6 +171,8 @@ QVariant EffectsModel::data(const QModelIndex &index, int role) const
+         return effect.enabledByDefaultFunction;
+     case ConfigModuleRole:
+         return effect.configModule;
++    case ReplacedRole:
++        return !effect.replacedBy.isEmpty() && findByPluginId(effect.replacedBy).data(StatusRole).toInt() == static_cast<int>(Status::Enabled);
+     default:
+         return {};
+     }
+@@ -205,6 +208,12 @@ bool EffectsModel::setData(const QModelIndex &index, const QVariant &value, int
+             }
+         }
+ 
++        for (int i = 0; i < m_effects.size(); ++i) {
++            if (m_effects.at(i).replacedBy == data.serviceName) {
++                Q_EMIT dataChanged(this->index(i, 0), this->index(i, 0));
++            }
++        }
++
+         return true;
+     }
+ 
+@@ -244,6 +253,7 @@ void EffectsModel::loadBuiltInEffects(const KConfigGroup &kwinConfig)
+         effect.internal = false;
+         effect.configModule = metaData.value(QStringLiteral("X-KDE-ConfigModule"));
+         effect.website = QUrl(metaData.website());
++        effect.replacedBy = metaData.value(QStringLiteral("X-KWin-Replaced-By"));
+ 
+         if (metaData.rawData().contains("org.kde.kwin.effect")) {
+             const QJsonObject d(metaData.rawData().value("org.kde.kwin.effect").toObject());
+@@ -293,6 +303,7 @@ void EffectsModel::loadJavascriptEffects(const KConfigGroup &kwinConfig)
+         effect.website = QUrl(plugin.website());
+         effect.supported = true;
+         effect.exclusiveGroup = plugin.value(QStringLiteral("X-KWin-Exclusive-Category"));
++        effect.replacedBy = plugin.value(QStringLiteral("X-KWin-Replaced-By"));
+         effect.internal = plugin.value(QStringLiteral("X-KWin-Internal"), false);
+ 
+         if (const QString configModule = plugin.value(QStringLiteral("X-KDE-ConfigModule")); !configModule.isEmpty()) {
+@@ -352,6 +363,7 @@ void EffectsModel::loadPluginEffects(const KConfigGroup &kwinConfig)
+         }
+ 
+         effect.website = QUrl(pluginEffect.website());
++        effect.replacedBy = pluginEffect.value(QStringLiteral("X-KWin-Replaced-By"));
+ 
+         const QString enabledKey = QStringLiteral("%1Enabled").arg(effect.serviceName);
+         if (kwinConfig.hasKey(enabledKey)) {
+diff --git a/src/kcms/common/effectsmodel.h b/src/kcms/common/effectsmodel.h
+index 7e8b6e4ba582779cdf0fb36980c20d35da408d26..9e2751dd82f5958bd30f0b02c14f866b56880d85 100644
+--- a/src/kcms/common/effectsmodel.h
++++ b/src/kcms/common/effectsmodel.h
+@@ -105,6 +105,10 @@ public:
+          * Whether the effect has a function to determine if the effect is enabled by default.
+          */
+         EnabledByDefaultFunctionRole,
++        /**
++         * Whether another effect that does the same is enabled, so that this one isn't loaded.
++         */
++        ReplacedRole,
+     };
+     Q_ENUM(AdditionalRoles);
+ 
+@@ -263,6 +267,7 @@ protected:
+         QUrl website;
+         bool supported;
+         QString exclusiveGroup;
++        QString replacedBy;
+         bool internal;
+         bool changed = false;
+         QString configModule;
+

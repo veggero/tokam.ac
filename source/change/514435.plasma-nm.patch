@@ -1,0 +1,395 @@
+From f54464ab6d817aae021f96a3707402cb97180760 Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Sat, 21 Nov 2026 20:28:20 +0000
+Subject: [PATCH] applet: keep a short speed history for the details graph
+
+The applet only measured network speeds while its popup was open, so the
+speed graph was always empty when opening a connection's details. Keep
+sampling activated devices' byte counters and show that recent history.
+
+BUG: 514435
+---
+diff --git a/applet/ConnectionItem.qml b/applet/ConnectionItem.qml
+index fe3409b745fa4ba613d1b39dedb48d73341e4d1c..2bbaaaa251ff917baa7c092f96798309ea7ec296 100644
+--- a/applet/ConnectionItem.qml
++++ b/applet/ConnectionItem.qml
+@@ -40,8 +40,10 @@ PlasmaExtras.ExpandableListItem {
+ 
+     readonly property string connectionKey: model.ConnectionPath || model.Ssid
+ 
+-    property real rxSpeed: 0
+-    property real txSpeed: 0
++    readonly property list<real> downloadHistory: mainWindow.trafficHistory.download[model.StatisticsDevicePath] ?? []
++    readonly property list<real> uploadHistory: mainWindow.trafficHistory.upload[model.StatisticsDevicePath] ?? []
++    readonly property real rxSpeed: downloadHistory[0] ?? 0
++    readonly property real txSpeed: uploadHistory[0] ?? 0
+ 
+     // Data received and sent this month, -1 when unknown
+     property real monthlyReceived: -1
+@@ -222,8 +224,8 @@ PlasmaExtras.ExpandableListItem {
+                 PlasmaNM.TrafficMonitor {
+                     id: trafficMonitorGraph
+                     width: parent.width
+-                    downloadSpeed: connectionItem.rxSpeed
+-                    uploadSpeed: connectionItem.txSpeed
++                    downloadHistory: connectionItem.downloadHistory
++                    uploadHistory: connectionItem.uploadHistory
+                     downloadTotal: connectionItem.model.RxBytes
+                     uploadTotal: connectionItem.model.TxBytes
+                 }
+@@ -319,21 +321,7 @@ PlasmaExtras.ExpandableListItem {
+         interval: 2000
+         running: connectionItem.showSpeed
+         triggeredOnStart: true
+-        // property int can overflow with the amount of bytes.
+-        property double prevRxBytes: 0
+-        property double prevTxBytes: 0
+-        onRunningChanged: {
+-            if (!running) {
+-                prevRxBytes = 0
+-                prevTxBytes = 0
+-            }
+-        }
+         onTriggered: {
+-            // The counters start over when the interface is recreated (e.g. a VPN reconnecting).
+-            connectionItem.rxSpeed = prevRxBytes === 0 ? 0 : Math.max(0, connectionItem.model.RxBytes - prevRxBytes) * 1000 / interval
+-            connectionItem.txSpeed = prevTxBytes === 0 ? 0 : Math.max(0, connectionItem.model.TxBytes - prevTxBytes) * 1000 / interval
+-            prevRxBytes = connectionItem.model.RxBytes
+-            prevTxBytes = connectionItem.model.TxBytes
+             if (connectionItem.expanded && connectionItem.model.Uuid) {
+                 handler.requestMonthlyDataUsage(connectionItem.model.Uuid)
+             }
+diff --git a/applet/main.qml b/applet/main.qml
+index e0c7836db0516cb1a27eb5f6e6b4b5abc4a60c80..114716992bf99f53c1e6e7c99f3cfe7086079348 100644
+--- a/applet/main.qml
++++ b/applet/main.qml
+@@ -28,6 +28,9 @@ PlasmoidItem {
+         || Plasmoid.location === PlasmaCore.Types.BottomEdge
+         || Plasmoid.location === PlasmaCore.Types.LeftEdge)
+     property alias planeModeSwitchAction: planeAction
++    readonly property PlasmaNM.TrafficHistory trafficHistory: PlasmaNM.TrafficHistory {
++        active: mainWindow.expanded
++    }
+ 
+     // BUG 520144
+     // QTBUG-146886
+diff --git a/libs/CMakeLists.txt b/libs/CMakeLists.txt
+index 7b806a5ac6525e191425a94d74520142ea9efc05..bb7cca5ecf8ea7115a448228eb2b2ef3db3083a6 100644
+--- a/libs/CMakeLists.txt
++++ b/libs/CMakeLists.txt
+@@ -36,6 +36,7 @@ target_sources(plasmanm_internal PRIVATE
+     enums.cpp
+     networkstatus.cpp
+     qrcahandler.cpp
++    traffichistory.cpp
+     wirelessstatus.cpp
+     availabledevices.h
+     connectionicon.h
+@@ -43,6 +44,7 @@ target_sources(plasmanm_internal PRIVATE
+     enums.h
+     networkstatus.h
+     qrcahandler.h
++    traffichistory.h
+     wirelessstatus.h
+ )
+ 
+diff --git a/libs/qml/TrafficMonitor.qml b/libs/qml/TrafficMonitor.qml
+index e4a119e81c5bd499568a0d3d92e433be2a324990..c30304b3697884ade841f43ec76fa7231361db21 100644
+--- a/libs/qml/TrafficMonitor.qml
++++ b/libs/qml/TrafficMonitor.qml
+@@ -13,11 +13,16 @@ import org.kde.plasma.components as PlasmaComponents3
+ import org.kde.kirigami as Kirigami
+ 
+ ColumnLayout {
++    id: root
++
+     property alias downloadSpeed: download.value
+     property alias uploadSpeed: upload.value
+     // Total bytes transferred, shown in the legend when not negative.
+     property real downloadTotal: -1
+     property real uploadTotal: -1
++    // Speeds in bytes per second, newest first; when set, they are shown instead of downloadSpeed and uploadSpeed
++    property list<real> downloadHistory
++    property list<real> uploadHistory
+ 
+     spacing: Kirigami.Units.largeSpacing
+ 
+@@ -73,22 +78,31 @@ ColumnLayout {
+                 minimum: 100 * 1024
+                 increment: 100 * 1024
+             }
+-            valueSources: [
+-                QuickCharts.HistoryProxySource {
+-                    source: QuickCharts.SingleValueSource {
+-                        id: upload
+-                    }
+-                    maximumHistory: 40
+-                    fillMode: QuickCharts.HistoryProxySource.FillFromStart
+-                },
+-                QuickCharts.HistoryProxySource {
+-                    source: QuickCharts.SingleValueSource {
+-                        id: download
+-                    }
+-                    maximumHistory: 40
+-                    fillMode: QuickCharts.HistoryProxySource.FillFromStart
++            valueSources: root.downloadHistory.length > 0 ? [uploadHistorySource, downloadHistorySource] : [uploadProxySource, downloadProxySource]
++            QuickCharts.HistoryProxySource {
++                id: uploadProxySource
++                source: QuickCharts.SingleValueSource {
++                    id: upload
+                 }
+-            ]
++                maximumHistory: 40
++                fillMode: QuickCharts.HistoryProxySource.FillFromStart
++            }
++            QuickCharts.HistoryProxySource {
++                id: downloadProxySource
++                source: QuickCharts.SingleValueSource {
++                    id: download
++                }
++                maximumHistory: 40
++                fillMode: QuickCharts.HistoryProxySource.FillFromStart
++            }
++            QuickCharts.ArraySource {
++                id: uploadHistorySource
++                array: root.uploadHistory
++            }
++            QuickCharts.ArraySource {
++                id: downloadHistorySource
++                array: root.downloadHistory
++            }
+             nameSource: QuickCharts.ArraySource {
+                 array: [i18n("Upload"), i18n("Download")]
+             }
+diff --git a/libs/traffichistory.cpp b/libs/traffichistory.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..5dd030ef31e7365fc150a44706faaa405a7fc5d8
+--- /dev/null
++++ b/libs/traffichistory.cpp
+@@ -0,0 +1,144 @@
++/*
++    SPDX-FileCopyrightText: 2026 Niccolò Venerandi <niccolo@venerandi.com>
++
++    SPDX-License-Identifier: LGPL-2.1-only OR LGPL-3.0-only OR LicenseRef-KDE-Accepted-LGPL
++*/
++
++#include "traffichistory.h"
++
++#include <QFile>
++#include <QSet>
++
++#include <NetworkManagerQt/Manager>
++
++using namespace Qt::StringLiterals;
++
++static constexpr int s_interval = 2000;
++static constexpr int s_historyLength = 40;
++
++static bool readCounter(const QString &path, quint64 *value)
++{
++    QFile file(path);
++    if (!file.open(QIODevice::ReadOnly)) {
++        return false;
++    }
++    bool ok = false;
++    *value = file.readAll().trimmed().toULongLong(&ok);
++    return ok;
++}
++
++TrafficHistory::TrafficHistory(QObject *parent)
++    : QObject(parent)
++{
++    m_timer.setInterval(s_interval);
++    m_timer.setTimerType(Qt::VeryCoarseTimer);
++    connect(&m_timer, &QTimer::timeout, this, &TrafficHistory::sample);
++    connect(NetworkManager::notifier(), &NetworkManager::Notifier::statusChanged, this, &TrafficHistory::updateTimer);
++    updateTimer();
++}
++
++bool TrafficHistory::isActive() const
++{
++    return m_active;
++}
++
++void TrafficHistory::setActive(bool active)
++{
++    if (m_active == active) {
++        return;
++    }
++    m_active = active;
++    Q_EMIT activeChanged();
++    if (m_active) {
++        publish();
++    }
++}
++
++QVariantMap TrafficHistory::download() const
++{
++    return m_download;
++}
++
++QVariantMap TrafficHistory::upload() const
++{
++    return m_upload;
++}
++
++void TrafficHistory::updateTimer()
++{
++    const auto status = NetworkManager::status();
++    const bool connected = status == NetworkManager::ConnectedLinkLocal || status == NetworkManager::ConnectedSiteOnly || status == NetworkManager::Connected;
++
++    if (connected && !m_timer.isActive()) {
++        m_timer.start();
++        sample();
++    } else if (!connected && m_timer.isActive()) {
++        m_timer.stop();
++        m_elapsed.invalidate();
++        m_devices.clear();
++        if (m_active) {
++            publish();
++        }
++    }
++}
++
++void TrafficHistory::sample()
++{
++    const qreal seconds = m_elapsed.isValid() ? m_elapsed.restart() / 1000.0 : 0;
++    if (!m_elapsed.isValid()) {
++        m_elapsed.start();
++    }
++
++    QSet<QString> sampled;
++    for (const auto &device : NetworkManager::networkInterfaces()) {
++        if (device->state() != NetworkManager::Device::Activated) {
++            continue;
++        }
++
++        const QString statistics = u"/sys/class/net/%1/statistics/"_s.arg(device->ipInterfaceName());
++        quint64 rxBytes = 0;
++        quint64 txBytes = 0;
++        if (!readCounter(statistics + u"rx_bytes"_s, &rxBytes) || !readCounter(statistics + u"tx_bytes"_s, &txBytes)) {
++            continue;
++        }
++
++        const QString uni = device->uni();
++        auto it = m_devices.find(uni);
++        if (it == m_devices.end()) {
++            it = m_devices.insert(uni, {});
++            it->download.fill(0, s_historyLength);
++            it->upload.fill(0, s_historyLength);
++        } else {
++            const qreal download = seconds > 0 && rxBytes >= it->rxBytes ? (rxBytes - it->rxBytes) / seconds : 0;
++            const qreal upload = seconds > 0 && txBytes >= it->txBytes ? (txBytes - it->txBytes) / seconds : 0;
++            it->download.removeLast();
++            it->download.prepend(download);
++            it->upload.removeLast();
++            it->upload.prepend(upload);
++        }
++        it->rxBytes = rxBytes;
++        it->txBytes = txBytes;
++        sampled.insert(uni);
++    }
++
++    m_devices.removeIf([&sampled](const auto &it) {
++        return !sampled.contains(it.key());
++    });
++
++    if (m_active) {
++        publish();
++    }
++}
++
++void TrafficHistory::publish()
++{
++    m_download.clear();
++    m_upload.clear();
++    for (const auto &[devicePath, history] : m_devices.asKeyValueRange()) {
++        m_download.insert(devicePath, QVariant::fromValue(history.download));
++        m_upload.insert(devicePath, QVariant::fromValue(history.upload));
++    }
++    Q_EMIT updated();
++}
++
++#include "moc_traffichistory.cpp"
+diff --git a/libs/traffichistory.h b/libs/traffichistory.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..e6913e375af6c7686436f7b8181144b55d9734e9
+--- /dev/null
++++ b/libs/traffichistory.h
+@@ -0,0 +1,75 @@
++/*
++    SPDX-FileCopyrightText: 2026 Niccolò Venerandi <niccolo@venerandi.com>
++
++    SPDX-License-Identifier: LGPL-2.1-only OR LGPL-3.0-only OR LicenseRef-KDE-Accepted-LGPL
++*/
++
++#ifndef PLASMA_NM_TRAFFIC_HISTORY_H
++#define PLASMA_NM_TRAFFIC_HISTORY_H
++
++#include <QElapsedTimer>
++#include <QHash>
++#include <QObject>
++#include <QTimer>
++#include <QVariantMap>
++
++#include <qqmlregistration.h>
++
++/**
++ * Keeps the recent download and upload speeds of every activated device,
++ * so that a speed graph can show them as soon as it is opened.
++ */
++class TrafficHistory : public QObject
++{
++    Q_OBJECT
++    QML_ELEMENT
++
++    /**
++     * Whether the speeds are shown; download and upload only change while it is set
++     */
++    Q_PROPERTY(bool active READ isActive WRITE setActive NOTIFY activeChanged)
++
++    /**
++     * Download speeds in bytes per second by device path, newest first
++     */
++    Q_PROPERTY(QVariantMap download READ download NOTIFY updated)
++
++    /**
++     * Upload speeds in bytes per second by device path, newest first
++     */
++    Q_PROPERTY(QVariantMap upload READ upload NOTIFY updated)
++
++public:
++    explicit TrafficHistory(QObject *parent = nullptr);
++
++    bool isActive() const;
++    void setActive(bool active);
++
++    QVariantMap download() const;
++    QVariantMap upload() const;
++
++Q_SIGNALS:
++    void activeChanged();
++    void updated();
++
++private:
++    struct DeviceHistory {
++        quint64 rxBytes = 0;
++        quint64 txBytes = 0;
++        QList<qreal> download;
++        QList<qreal> upload;
++    };
++
++    void updateTimer();
++    void sample();
++    void publish();
++
++    bool m_active = false;
++    QHash<QString, DeviceHistory> m_devices;
++    QVariantMap m_download;
++    QVariantMap m_upload;
++    QTimer m_timer;
++    QElapsedTimer m_elapsed;
++};
++
++#endif // PLASMA_NM_TRAFFIC_HISTORY_H
+

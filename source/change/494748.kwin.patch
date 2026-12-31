@@ -1,0 +1,120 @@
+From 3bcef010efe90ea95ae63237720c3058ab5faac4 Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Fri, 25 Dec 2026 11:00:48 +0000
+Subject: [PATCH] layershellv1window: hide auto-hide surfaces after a touch elsewhere
+
+A surface revealed by swiping in from its auto-hide screen edge stayed
+visible until a pointer moved over it, as touch gives the client no
+leave event to hide it again. Now a touch outside of it hides it again.
+
+BUG: 494748
+---
+diff --git a/src/layershellv1window.cpp b/src/layershellv1window.cpp
+index b891049417cbd0d30730be2e486ee74300407f9f..afad997e4f7f03d41be80bb32a09d948fa859fd5 100644
+--- a/src/layershellv1window.cpp
++++ b/src/layershellv1window.cpp
+@@ -7,6 +7,8 @@
+ #include "layershellv1window.h"
+ #include "core/output.h"
+ #include "core/pixelgrid.h"
++#include "input.h"
++#include "input_event.h"
+ #include "layershellv1integration.h"
+ #include "screenedge.h"
+ #include "virtualdesktops.h"
+@@ -21,6 +23,24 @@
+ namespace KWin
+ {
+ 
++class TouchDownSpy : public InputEventSpy
++{
++public:
++    explicit TouchDownSpy(std::function<void(const QPointF &)> callback)
++        : m_callback(std::move(callback))
++    {
++        input()->installInputEventSpy(this);
++    }
++
++    void touchDown(TouchDownEvent *event) override
++    {
++        m_callback(event->pos);
++    }
++
++private:
++    std::function<void(const QPointF &)> m_callback;
++};
++
+ static WindowType scopeToType(const QString &scope)
+ {
+     static const QHash<QString, WindowType> scopeToType{
+@@ -204,6 +224,7 @@ void LayerShellV1Window::installPlasmaShellSurface(PlasmaShellSurfaceInterface *
+ 
+ void LayerShellV1Window::destroyWindow()
+ {
++    m_screenEdgeTouchSpy.reset();
+     if (m_screenEdge) {
+         m_screenEdge->disconnect(this);
+     }
+@@ -377,7 +398,25 @@ void LayerShellV1Window::showOnScreenEdge()
+ {
+     // ShowOnScreenEdge can be called by an Edge, and setHidden could destroy the Edge
+     // Use the singleshot to avoid use-after-free
+-    QTimer::singleShot(0, this, &LayerShellV1Window::deactivateScreenEdge);
++    QTimer::singleShot(0, this, [this]() {
++        deactivateScreenEdge();
++
++        // Touch input gives the client no enter or leave events to know when to hide the surface
++        // again, so hide it when a touch lands outside of it, as if the pointer had left it.
++        m_screenEdgeTouchSpy = std::make_unique<TouchDownSpy>([this](const QPointF &pos) {
++            Window *window = input()->findToplevel(pos);
++            while (window && window != this) {
++                window = window->transientFor();
++            }
++            if (!window) {
++                QTimer::singleShot(0, this, [this]() {
++                    if (m_screenEdgeTouchSpy) {
++                        activateScreenEdge();
++                    }
++                });
++            }
++        });
++    });
+ }
+ 
+ void LayerShellV1Window::installAutoHideScreenEdgeV1(AutoHideScreenEdgeV1Interface *edge)
+@@ -416,12 +455,14 @@ void LayerShellV1Window::unreserveScreenEdge()
+ 
+ void LayerShellV1Window::activateScreenEdge()
+ {
++    m_screenEdgeTouchSpy.reset();
+     m_screenEdgeActive = true;
+     reserveScreenEdge();
+ }
+ 
+ void LayerShellV1Window::deactivateScreenEdge()
+ {
++    m_screenEdgeTouchSpy.reset();
+     m_screenEdgeActive = false;
+     unreserveScreenEdge();
+ }
+diff --git a/src/layershellv1window.h b/src/layershellv1window.h
+index 111ef79746c48d1c404c0465efb7d7525feacb70..9f97f4e7ba6fde35a199641ffa707b963efe995f 100644
+--- a/src/layershellv1window.h
++++ b/src/layershellv1window.h
+@@ -6,6 +6,7 @@
+ 
+ #pragma once
+ 
++#include "input_event_spy.h"
+ #include "waylandwindow.h"
+ 
+ namespace KWin
+@@ -80,6 +81,7 @@ private:
+     LayerSurfaceV1Interface *m_shellSurface;
+     QPointer<AutoHideScreenEdgeV1Interface> m_screenEdge;
+     bool m_screenEdgeActive = false;
++    std::unique_ptr<InputEventSpy> m_screenEdgeTouchSpy;
+     WindowType m_windowType;
+     QList<LayerShellV1ConfigureEvent> m_configureEvents;
+     QTimer m_rescalingTimer;
+

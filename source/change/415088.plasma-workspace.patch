@@ -1,0 +1,203 @@
+From 28e0c87b52a49110b99fa3112115334b16ebef5b Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Fri, 25 Dec 2026 22:41:28 +0000
+Subject: [PATCH] applets/clipboard: add actions for the current item to the context menu
+
+The widget's context menu only had Clear History, though Klipper can
+invoke an action on, edit or show a QR code for the current item. The
+menu now offers these, and their popup closes only after it had focus.
+
+BUG: 415088
+---
+diff --git a/applets/clipboard/qml/main.qml b/applets/clipboard/qml/main.qml
+index 2e673b5457a81c30cee92db85407a9fb8e810284..a588a4336e54ea121797e0cfef750677e24da145 100644
+--- a/applets/clipboard/qml/main.qml
++++ b/applets/clipboard/qml/main.qml
+@@ -26,6 +26,8 @@ PlasmoidItem {
+     readonly property bool clipboardHasPassword: historyModel.sourceModel.clipboardHasPassword
+     readonly property bool selectionHasPassword: historyModel.sourceModel.selectionHasPassword
+     readonly property bool hasNothingToShow: isClipboardEmpty && !clipboardHasPassword && !selectionHasPassword
++    // HistoryItemType::Text from historyitem.h
++    readonly property int textItemType: 2
+ 
+     switchWidth: Kirigami.Units.gridUnit * 12
+     switchHeight: Kirigami.Units.gridUnit * 12
+@@ -80,6 +82,27 @@ PlasmoidItem {
+     }
+ 
+     Plasmoid.contextualActions: [
++        PlasmaCore.Action {
++            text: i18n("Invoke Action")
++            icon.name: "system-run"
++            priority: PlasmaCore.Action.LowPriority
++            visible: historyModel.currentHasAction && !main.clipboardHasPassword
++            onTriggered: klipper.invokeActionOnCurrent()
++        },
++        PlasmaCore.Action {
++            text: i18n("Show QR Code")
++            icon.name: "view-barcode-qr"
++            priority: PlasmaCore.Action.LowPriority
++            visible: historyModel.currentType === main.textItemType && !main.clipboardHasPassword
++            onTriggered: klipper.showCurrentBarcode()
++        },
++        PlasmaCore.Action {
++            text: i18n("Edit Contents…")
++            icon.name: "document-edit"
++            priority: PlasmaCore.Action.LowPriority
++            visible: historyModel.currentType === main.textItemType && !main.clipboardHasPassword
++            onTriggered: klipper.editCurrent()
++        },
+         PlasmaCore.Action {
+             id: clearAction
+             text: i18n("Clear History")
+diff --git a/klipper/declarative/declarativehistorymodel.cpp b/klipper/declarative/declarativehistorymodel.cpp
+index c2c52f916e836d10b1616b096a86a431696f5cc6..a6639c980c33153f91d640dfe41c49cb539f899c 100644
+--- a/klipper/declarative/declarativehistorymodel.cpp
++++ b/klipper/declarative/declarativehistorymodel.cpp
+@@ -41,6 +41,11 @@ DeclarativeHistoryModel::DeclarativeHistoryModel(QObject *parent)
+     });
+ 
+     connect(m_model.get(), &HistoryModel::changed, this, &DeclarativeHistoryModel::currentTextChanged);
++    connect(m_model.get(), &HistoryModel::dataChanged, this, [this](const QModelIndex &topLeft) {
++        if (topLeft.row() == 0) {
++            Q_EMIT currentTextChanged();
++        }
++    });
+ }
+ 
+ DeclarativeHistoryModel::~DeclarativeHistoryModel() = default;
+@@ -50,6 +55,16 @@ QString DeclarativeHistoryModel::currentText() const
+     return m_model->rowCount() == 0 ? QString() : m_model->index(0).data(Qt::DisplayRole).toString();
+ }
+ 
++int DeclarativeHistoryModel::currentType() const
++{
++    return m_model->rowCount() == 0 ? 0 : m_model->index(0).data(HistoryModel::TypeIntRole).toInt();
++}
++
++bool DeclarativeHistoryModel::currentHasAction() const
++{
++    return m_model->rowCount() != 0 && m_model->index(0).data(HistoryModel::HasActionRole).toBool();
++}
++
+ int DeclarativeHistoryModel::sourceCount() const
+ {
+     return m_model->rowCount();
+diff --git a/klipper/declarative/declarativehistorymodel.h b/klipper/declarative/declarativehistorymodel.h
+index 04694237393f75b87830eb40c8ec1d433100358b..33e766b48a2625dfb79e5cd13e779306a8e80680 100644
+--- a/klipper/declarative/declarativehistorymodel.h
++++ b/klipper/declarative/declarativehistorymodel.h
+@@ -28,6 +28,8 @@ class DeclarativeHistoryModel : public QSortFilterProxyModel
+     Q_PROPERTY(int sourceCount READ sourceCount NOTIFY sourceCountChanged)
+     Q_PROPERTY(int starredCount READ starredCount NOTIFY starredCountChanged)
+     Q_PROPERTY(QString currentText READ currentText NOTIFY currentTextChanged)
++    Q_PROPERTY(int currentType READ currentType NOTIFY currentTextChanged)
++    Q_PROPERTY(bool currentHasAction READ currentHasAction NOTIFY currentTextChanged)
+ 
+     Q_PROPERTY(bool starredOnly READ starredOnly WRITE setStarredOnly NOTIFY starredOnlyChanged)
+ 
+@@ -36,6 +38,8 @@ public:
+     ~DeclarativeHistoryModel() override;
+ 
+     QString currentText() const;
++    int currentType() const;
++    bool currentHasAction() const;
+     int sourceCount() const;
+     int starredCount() const;
+ 
+diff --git a/klipper/declarative/klipperinterface.cpp b/klipper/declarative/klipperinterface.cpp
+index 15146b8cdfc87cd7f88e9da954d4b3754161a8fc..2fa433d57fa45707a1b41568c2f623c54264faf5 100644
+--- a/klipper/declarative/klipperinterface.cpp
++++ b/klipper/declarative/klipperinterface.cpp
+@@ -6,6 +6,7 @@
+ 
+ #include "klipperinterface.h"
+ #include "klipper.h"
++#include "klipperpopup.h"
+ #include "urlgrabber.h"
+ 
+ KlipperInterface::KlipperInterface(QObject *parent)
+@@ -38,4 +39,19 @@ void KlipperInterface::toggleAutomaticActionMenu()
+     m_klipper->toggleURLGrabberEnabled();
+ }
+ 
++void KlipperInterface::invokeActionOnCurrent()
++{
++    m_klipper->slotRepeatAction();
++}
++
++void KlipperInterface::editCurrent()
++{
++    m_klipper->popup()->editCurrentClipboard();
++}
++
++void KlipperInterface::showCurrentBarcode()
++{
++    m_klipper->popup()->showCurrentBarcode();
++}
++
+ #include "moc_klipperinterface.cpp"
+diff --git a/klipper/declarative/klipperinterface.h b/klipper/declarative/klipperinterface.h
+index faa8e5cab5dd3f4aaca49a9a6ab7dd93ddcb7a1f..96bbf3af3dd50b11f9a893e2484fb89920d619bb 100644
+--- a/klipper/declarative/klipperinterface.h
++++ b/klipper/declarative/klipperinterface.h
+@@ -28,6 +28,9 @@ public:
+     ~KlipperInterface() override;
+ 
+     Q_INVOKABLE void configure();
++    Q_INVOKABLE void invokeActionOnCurrent();
++    Q_INVOKABLE void editCurrent();
++    Q_INVOKABLE void showCurrentBarcode();
+ 
+     bool automaticActionMenu() const;
+     bool actionsOffered() const;
+diff --git a/klipper/klipperpopup.cpp b/klipper/klipperpopup.cpp
+index 6ebc0171e9b240d12e18978a1b82c5586e27b771..b1a1808dee341f8ef37f790550100581bf4a91a7 100644
+--- a/klipper/klipperpopup.cpp
++++ b/klipper/klipperpopup.cpp
+@@ -82,6 +82,7 @@ void KlipperPopup::showCurrentBarcode()
+ 
+ void KlipperPopup::hide()
+ {
++    m_hadFocus = false;
+     QWindow::hide();
+     destroy(); // Required to recreate wl_surface
+ }
+@@ -122,7 +123,9 @@ void KlipperPopup::positionOnScreen()
+ 
+ void KlipperPopup::onFocusWindowChanged(QWindow *focusWindow)
+ {
+-    if (focusWindow != this && (!focusWindow || focusWindow->objectName() != u"klipperActionPopupWindow")) {
++    if (focusWindow == this) {
++        m_hadFocus = true;
++    } else if (m_hadFocus && (!focusWindow || focusWindow->objectName() != u"klipperActionPopupWindow")) {
+         hide();
+     }
+ }
+diff --git a/klipper/klipperpopup.h b/klipper/klipperpopup.h
+index f668ccc1ebc5361e554164045137b31f8c930d9a..ab3a37465cedd815bfc1c3d4cbfe257d43dabe71 100644
+--- a/klipper/klipperpopup.h
++++ b/klipper/klipperpopup.h
+@@ -8,11 +8,13 @@
+ 
+ #include <PlasmaQuick/PlasmaWindow>
+ 
++#include "klipper_export.h"
++
+ class QWindow;
+ 
+ class HistoryModel;
+ 
+-class KlipperPopup : public PlasmaQuick::PlasmaWindow
++class KLIPPER_EXPORT KlipperPopup : public PlasmaQuick::PlasmaWindow
+ {
+     Q_OBJECT
+ 
+@@ -42,4 +44,6 @@ private:
+     std::shared_ptr<HistoryModel> m_model;
+ 
+     std::shared_ptr<QQmlEngine> m_engine;
++
++    bool m_hadFocus = false;
+ };
+

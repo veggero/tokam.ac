@@ -1,0 +1,3139 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 61c5f35fc098344d04c4a1463d2502038f66bbee..df2525b19b9cf51de14b7c632fc7136736aa80c1 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -59,6 +59,8 @@ find_package(KF6 ${KF6_MIN_VERSION} REQUIRED COMPONENTS
+     I18n
+     ItemModels
+     KIO
++    Notifications
++    Pty
+     Service
+ )
+ 
+@@ -107,6 +109,7 @@ add_subdirectory(kded)
+ add_subdirectory(plasma)
+ add_subdirectory(icons)
+ add_subdirectory(fileitemplugin)
++add_subdirectory(cli)
+ 
+ # add clang-format target for all our real source files
+ file(GLOB_RECURSE ALL_CLANG_FORMAT_SOURCE_FILES *.cpp *.h)
+diff --git a/README.md b/README.md
+index 5e50bbd190a077b580882965684f7e26758c73f2..9593fea83081ba6d19a5fa5904b8c665a9712221 100644
+--- a/README.md
++++ b/README.md
+@@ -12,19 +12,16 @@ Plasma Vault ships with a Dolphin plugin which allows locking and unlocking vaul
+ 
+ ### CLI Usage
+ 
+-Mounting / unlocking a vault:
++The `plasma-vault` command lists, unlocks and locks vaults. A vault can be given by its name, its mount point or its encrypted folder.
+ 
+ ```sh
+-qdbus org.kde.kded6 /modules/plasmavault org.kde.plasmavault.openVault "<absolute path of encrypted backing folder>"
++plasma-vault list
++plasma-vault open <vault>
++plasma-vault close <vault>
++plasma-vault close --all
+ ```
+ 
+-Unmounting / re-locking a vault:
+-
+-```sh
+-qdbus org.kde.kded6 /modules/plasmavault org.kde.plasmavault.closeVault "<absolute path of encrypted backing folder>"
+-```
+-
+-Note: depending on your distro, `qdbus` may be named `qdbus6` or `qdbus-qt6`.
++Unlocking asks for the password in the usual Plasma Vault dialog, so the password is never passed on the command line. `close --force` closes the applications that are using the vault before locking it.
+ 
+ ### Migrating old mountpoints
+ 
+diff --git a/cli/CMakeLists.txt b/cli/CMakeLists.txt
+new file mode 100644
+index 0000000000000000000000000000000000000000..0ea2f3553bb88abd2c74e78c3c458f7b5e7c40c8
+--- /dev/null
++++ b/cli/CMakeLists.txt
+@@ -0,0 +1,27 @@
++set(plasmavaultcli_SRCS
++    main.cpp
++
++    ../common/vaultinfo.cpp
++    ../common/vaultinfo.h
++)
++
++set_source_files_properties(
++    ../common/org.kde.plasmavault.xml
++    PROPERTIES
++        INCLUDE ../common/vaultinfo.h
++)
++
++qt_add_dbus_interface(plasmavaultcli_SRCS
++    ../common/org.kde.plasmavault.xml
++    plasmavault_interface
++)
++
++add_executable(plasma-vault ${plasmavaultcli_SRCS})
++
++target_link_libraries(plasma-vault
++    Qt::DBus
++
++    KF6::I18n
++)
++
++install(TARGETS plasma-vault ${KDE_INSTALL_TARGETS_DEFAULT_ARGS})
+diff --git a/cli/main.cpp b/cli/main.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..2fa0e968ca3d3f17527424f57d27274862c9208d
+--- /dev/null
++++ b/cli/main.cpp
+@@ -0,0 +1,216 @@
++/*
++ *   SPDX-FileCopyrightText: 2026 Niccolò Venerandi <niccolo@venerandi.com>
++ *
++ *   SPDX-License-Identifier: GPL-2.0-only OR GPL-3.0-only OR LicenseRef-KDE-Accepted-GPL
++ */
++
++#include <QCommandLineParser>
++#include <QCoreApplication>
++#include <QDir>
++#include <QFileInfo>
++#include <QSet>
++#include <QTextStream>
++#include <QTimer>
++
++#include <KLocalizedString>
++
++#include "plasmavault_interface.h"
++#include <common/vaultinfo.h>
++
++using namespace PlasmaVault;
++
++namespace
++{
++QTextStream out(stdout);
++QTextStream err(stderr);
++
++QString statusText(const VaultInfo &vault)
++{
++    switch (vault.status) {
++    case VaultInfo::Opened:
++        return i18nc("@info:status vault state", "unlocked");
++    case VaultInfo::Closed:
++        return i18nc("@info:status vault state", "locked");
++    case VaultInfo::Opening:
++        return i18nc("@info:status vault state", "unlocking");
++    case VaultInfo::Closing:
++        return i18nc("@info:status vault state", "locking");
++    case VaultInfo::DeviceMissing:
++        return i18nc("@info:status vault state", "missing");
++    default:
++        return i18nc("@info:status vault state", "unavailable");
++    }
++}
++
++// A vault can be referred to by its name, its mount point or its encrypted folder
++QList<VaultInfo> findVaults(const VaultInfoList &vaults, const QString &argument)
++{
++    QList<VaultInfo> result;
++    for (const auto &vault : vaults) {
++        if (vault.name == argument) {
++            result << vault;
++        }
++    }
++    if (!result.isEmpty()) {
++        return result;
++    }
++
++    // The service reports paths with symlinks resolved
++    const QFileInfo fileInfo(QDir::current().absoluteFilePath(argument));
++    const QString path = fileInfo.exists() ? fileInfo.canonicalFilePath() : QDir::cleanPath(fileInfo.absoluteFilePath());
++    for (const auto &vault : vaults) {
++        if (QDir::cleanPath(vault.mountPoint) == path || QDir::cleanPath(vault.device) == path) {
++            result << vault;
++        }
++    }
++    return result;
++}
++}
++
++int main(int argc, char *argv[])
++{
++    QCoreApplication app(argc, argv);
++    KLocalizedString::setApplicationDomain(TRANSLATION_DOMAIN);
++    app.setApplicationName(QStringLiteral("plasma-vault"));
++
++    QCommandLineParser parser;
++    parser.setApplicationDescription(i18n("Lock and unlock Plasma Vaults"));
++    parser.addHelpOption();
++    parser.addPositionalArgument(QStringLiteral("command"),
++                                 i18n("list: show all vaults\n"
++                                      "open <vault>: unlock a vault, asking for its password\n"
++                                      "close <vault>: lock a vault"));
++    parser.addPositionalArgument(QStringLiteral("vault"), i18n("The vault's name, mount point or encrypted folder"), QStringLiteral("[vault]"));
++    const QCommandLineOption allOption(QStringLiteral("all"), i18n("Lock all unlocked vaults"));
++    const QCommandLineOption forceOption(QStringLiteral("force"), i18n("Close applications using the vault before locking it"));
++    parser.addOption(allOption);
++    parser.addOption(forceOption);
++    parser.process(app);
++
++    const QStringList arguments = parser.positionalArguments();
++    const QString command = arguments.value(0);
++    const bool all = parser.isSet(allOption);
++    const bool force = parser.isSet(forceOption);
++
++    if ((command == QLatin1String("list") && arguments.size() != 1) || (command == QLatin1String("open") && arguments.size() != 2)
++        || (command == QLatin1String("close") && arguments.size() != (all ? 1 : 2))) {
++        parser.showHelp(1);
++    }
++    if (command != QLatin1String("list") && command != QLatin1String("open") && command != QLatin1String("close")) {
++        err << i18n("Unknown command: %1", command) << Qt::endl;
++        parser.showHelp(1);
++    }
++
++    org::kde::plasmavault service(QStringLiteral("org.kde.kded6"), QStringLiteral("/modules/plasmavault"), QDBusConnection::sessionBus());
++
++    QDBusReply<VaultInfoList> reply = service.availableDevices();
++    if (!reply.isValid()) {
++        err << i18n("Could not reach the Plasma Vault service: %1", reply.error().message()) << Qt::endl;
++        return 1;
++    }
++    const VaultInfoList vaults = reply.value();
++
++    if (command == QLatin1String("list")) {
++        for (const auto &vault : vaults) {
++            out << vault.name << '\t' << statusText(vault) << '\t' << vault.mountPoint << '\t' << vault.device << Qt::endl;
++        }
++        return 0;
++    }
++
++    QList<VaultInfo> targets;
++    if (all) {
++        for (const auto &vault : vaults) {
++            if (vault.isOpened()) {
++                targets << vault;
++            }
++        }
++    } else {
++        targets = findVaults(vaults, arguments.at(1));
++        if (targets.isEmpty()) {
++            err << i18n("No vault named or located at \"%1\"", arguments.at(1)) << Qt::endl;
++            return 1;
++        }
++        if (targets.size() > 1) {
++            err << i18n("More than one vault is named \"%1\"; use its mount point instead", arguments.at(1)) << Qt::endl;
++            return 1;
++        }
++    }
++
++    if (command == QLatin1String("open")) {
++        const auto &vault = targets.first();
++        if (vault.isOpened()) {
++            return 0;
++        }
++        if (vault.status != VaultInfo::Closed) {
++            err << i18n("Cannot unlock %1: the vault is %2", vault.name, statusText(vault)) << Qt::endl;
++            return 1;
++        }
++        // The password is never handled here: the service asks for it in its own dialog
++        service.openVault(vault.device).waitForFinished();
++        return 0;
++    }
++
++    // Locking happens in the background; wait for every vault to report the result
++    QSet<QString> pending;
++    QHash<QString, QString> failures;
++    int exitCode = 0;
++
++    QTimer failureTimer;
++    failureTimer.setSingleShot(true);
++    failureTimer.setInterval(2000);
++
++    const auto finish = [&] {
++        if (!pending.isEmpty() || failureTimer.isActive()) {
++            return;
++        }
++        app.exit(exitCode);
++    };
++
++    QObject::connect(&failureTimer, &QTimer::timeout, &app, [&] {
++        for (auto it = failures.cbegin(); it != failures.cend(); ++it) {
++            err << (it.value().isEmpty() ? i18n("Could not lock %1", it.key()) : i18n("Could not lock %1: %2", it.key(), it.value())) << Qt::endl;
++        }
++        failures.clear();
++        finish();
++    });
++
++    QObject::connect(&service, &org::kde::plasmavault::vaultChanged, &app, [&](const VaultInfo &vault) {
++        if (vault.status == VaultInfo::Closed) {
++            pending.remove(vault.device);
++            failures.remove(vault.name);
++        } else if (vault.status == VaultInfo::Opened && (pending.contains(vault.device) || failures.contains(vault.name))) {
++            // The reason for the failure can arrive shortly after the status
++            pending.remove(vault.device);
++            failures[vault.name] = vault.message;
++            exitCode = 1;
++            failureTimer.start();
++        }
++        finish();
++    });
++
++    for (const auto &vault : targets) {
++        if (vault.isOpened()) {
++            pending << vault.device;
++        }
++    }
++
++    const QSet<QString> devices = pending;
++    for (const auto &device : devices) {
++        if (force) {
++            service.forceCloseVault(device).waitForFinished();
++        } else {
++            service.closeVault(device).waitForFinished();
++        }
++    }
++
++    if (pending.isEmpty()) {
++        return 0;
++    }
++
++    QTimer::singleShot(60000, &app, [&] {
++        err << i18n("Timed out waiting for the vault to lock") << Qt::endl;
++        app.exit(1);
++    });
++
++    return app.exec();
++}
+diff --git a/kded/CMakeLists.txt b/kded/CMakeLists.txt
+index aa9c702804b11f069b91ec2020e2f2c8da81bd7f..1c66fbb8e126d5c628bbbc6cb6954c213e20fddb 100644
+--- a/kded/CMakeLists.txt
++++ b/kded/CMakeLists.txt
+@@ -29,6 +29,8 @@ target_sources(kded_plasmavault PRIVATE
+     service.h
+     ui/activitieslinkingwidget.cpp
+     ui/activitieslinkingwidget.h
++    ui/autolockwidget.cpp
++    ui/autolockwidget.h
+     ui/backendchooserwidget.cpp
+     ui/backendchooserwidget.h
+     ui/cryfscypherchooserwidget.cpp
+@@ -47,6 +49,8 @@ target_sources(kded_plasmavault PRIVATE
+     ui/noticewidget.h
+     ui/offlineonlywidget.cpp
+     ui/offlineonlywidget.h
++    ui/passwordchangewidget.cpp
++    ui/passwordchangewidget.h
+     ui/passwordchooserwidget.cpp
+     ui/passwordchooserwidget.h
+     ui/vaultconfigurationdialog.cpp
+@@ -65,6 +69,7 @@ target_sources(kded_plasmavault PRIVATE
+ 
+ ki18n_wrap_ui(kded_plasmavault
+     ui/activitieslinkingwidget.ui
++    ui/autolockwidget.ui
+     ui/backendchooserwidget.ui
+     ui/cryfscypherchooserwidget.ui
+     ui/directorychooserwidget.ui
+@@ -73,6 +78,7 @@ ki18n_wrap_ui(kded_plasmavault
+     ui/namechooserwidget.ui
+     ui/noticewidget.ui
+     ui/offlineonlywidget.ui
++    ui/passwordchangewidget.ui
+     ui/passwordchooserwidget.ui
+     ui/vaultconfigurationdialog.ui
+     ui/vaultcreationwizard.ui
+@@ -97,6 +103,8 @@ target_link_libraries(kded_plasmavault
+     KF6::I18n
+     KF6::KIOCore
+     KF6::KIOWidgets
++    KF6::Notifications
++    KF6::Pty
+     KF6::Service
+     KSysGuard::ProcessCore
+ )
+@@ -107,3 +115,5 @@ if (HAVE_NETWORKMANAGER)
+ endif()
+ 
+ install(TARGETS kded_plasmavault DESTINATION ${KDE_INSTALL_PLUGINDIR}/kf6/kded)
++install(FILES org.kde.plasmavault.desktop DESTINATION ${KDE_INSTALL_APPDIR})
++install(FILES plasmavault.notifyrc DESTINATION ${KDE_INSTALL_KNOTIFYRCDIR})
+diff --git a/kded/engine/backend_p.cpp b/kded/engine/backend_p.cpp
+index e9ab5c0935cc9c8977442dfc6022f0f9511dc7d7..ce65285f161a55bf3c05e3362a33054df6a388cd 100644
+--- a/kded/engine/backend_p.cpp
++++ b/kded/engine/backend_p.cpp
+@@ -22,6 +22,18 @@ Backend::~Backend()
+ {
+ }
+ 
++bool Backend::usesSecurityKey(const Device &device) const
++{
++    Q_UNUSED(device);
++    return false;
++}
++
++bool Backend::securityKeyNeedsPin(const Device &device) const
++{
++    Q_UNUSED(device);
++    return false;
++}
++
+ QStringList Backend::availableBackends()
+ {
+     return {QStringLiteral("encfs"), QStringLiteral("cryfs"), QStringLiteral("gocryptfs")};
+@@ -36,6 +48,14 @@ Backend::Ptr Backend::instance(const QString &backend)
+                                                 /* unknown backend */ nullptr;
+ }
+ 
++FutureResult<> Backend::changePassword(const Device &device, const Vault::Payload &payload)
++{
++    Q_UNUSED(device);
++    Q_UNUSED(payload);
++
++    return errorResult(Error::BackendError, i18n("This vault does not support changing its password"));
++}
++
+ QString Backend::formatMessageLine(const QString &command, const std::pair<bool, QString> &result) const
+ {
+     const auto valid = result.first;
+diff --git a/kded/engine/backend_p.h b/kded/engine/backend_p.h
+index 0842c3cb7ff89f99f023f7bc6039cbf7dc767f20..3743d16c9b24909c92b6874604cd5f8604915a3b 100644
+--- a/kded/engine/backend_p.h
++++ b/kded/engine/backend_p.h
+@@ -31,6 +31,11 @@ public:
+     virtual bool isOpened(const MountPoint &mountPoint) const = 0;
+     virtual void lockMountPoint(const MountPoint &mountPoint, bool lock) const = 0;
+ 
++    // Whether the vault is unlocked with a FIDO2 security key instead of a
++    // password, and whether the key then also needs its PIN
++    virtual bool usesSecurityKey(const Device &device) const;
++    virtual bool securityKeyNeedsPin(const Device &device) const;
++
+     virtual FutureResult<> initialize(const QString &name, const Device &device, const MountPoint &mountPoint, const Vault::Payload &payload) = 0;
+ 
+     virtual FutureResult<> import(const QString &name, const Device &device, const MountPoint &mountPoint, const Vault::Payload &payload) = 0;
+@@ -41,6 +46,8 @@ public:
+ 
+     virtual FutureResult<> dismantle(const Device &device, const MountPoint &mountPoint, const Vault::Payload &payload) = 0;
+ 
++    virtual FutureResult<> changePassword(const Device &device, const Vault::Payload &payload);
++
+     virtual FutureResult<> validateBackend() = 0;
+ 
+     virtual QString name() const = 0;
+diff --git a/kded/engine/backends/cryfs/cryfsbackend.cpp b/kded/engine/backends/cryfs/cryfsbackend.cpp
+index 65dc77344fecffb7602d23bf4bd47222e71e15d3..eef3777593b09f1f7831b07c6902835515528588 100644
+--- a/kded/engine/backends/cryfs/cryfsbackend.cpp
++++ b/kded/engine/backends/cryfs/cryfsbackend.cpp
+@@ -87,33 +87,40 @@ FutureResult<> CryFsBackend::mount(const Device &device, const MountPoint &mount
+     const auto password = payload[KEY_PASSWORD].toString();
+     const auto cypher = payload["cryfs-cipher"].toString();
+     const auto shouldUpgrade = payload["cryfs-fs-upgrade"].toBool();
++    const auto autoLockTimeout = payload[KEY_AUTOLOCKTIMEOUT].toInt();
+ 
+     if (!dir.mkpath(device.data()) || !dir.mkpath(mountPoint.data())) {
+         return errorResult(Error::BackendError, i18n("Failed to create directories, check your permissions"));
+     }
+     removeDotDirectory(mountPoint);
+ 
+-    auto process =
++    auto arguments =
+         // Cypher is specified, use it to create the device
+-        (!cypher.isEmpty()) ? cryfs({
++        (!cypher.isEmpty()) ? QStringList{
+             "--cipher",
+             cypher,
+             device.data(), // source directory to initialize cryfs in
+             mountPoint.data() // where to mount the file system
+-        })
++        }
+ 
+         // Cypher is not specified, use the default, whatever it is
+-        : shouldUpgrade ? cryfs({device.data(), // source directory to initialize cryfs in
+-                                 mountPoint.data(), // where to mount the file system
+-                                 "--allow-filesystem-upgrade"})
++        : shouldUpgrade ? QStringList{device.data(), // source directory to initialize cryfs in
++                                      mountPoint.data(), // where to mount the file system
++                                      "--allow-filesystem-upgrade"}
+ 
+-                        : cryfs({
++                        : QStringList{
+                             device.data(), // source directory to initialize cryfs in
+                             mountPoint.data() // where to mount the file system
+-                        })
++                        }
+ 
+         ;
+ 
++    if (autoLockTimeout > 0) {
++        arguments << "--unmount-idle" << QString::number(autoLockTimeout);
++    }
++
++    auto process = cryfs(arguments);
++
+     auto result = makeFuture(process, [this, device, mountPoint, payload](QProcess *process) {
+         const auto out = process->readAllStandardOutput();
+         const auto err = process->readAllStandardError();
+diff --git a/kded/engine/backends/encfs/encfsbackend.cpp b/kded/engine/backends/encfs/encfsbackend.cpp
+index ac50aa220d1fe5a4e84b24d3b0662fb40f762963..e6ceddc7edccd9e96a7917c51904471088e44c6d 100644
+--- a/kded/engine/backends/encfs/encfsbackend.cpp
++++ b/kded/engine/backends/encfs/encfsbackend.cpp
+@@ -46,18 +46,25 @@ FutureResult<> EncFsBackend::mount(const Device &device, const MountPoint &mount
+     QDir dir;
+ 
+     const auto password = payload[KEY_PASSWORD].toString();
++    const auto autoLockTimeout = payload[KEY_AUTOLOCKTIMEOUT].toInt();
+ 
+     if (!dir.mkpath(device.data()) || !dir.mkpath(mountPoint.data())) {
+         return errorResult(Error::BackendError, i18n("Failed to create directories, check your permissions"));
+     }
+     removeDotDirectory(mountPoint);
+ 
+-    auto process = encfs({
++    QStringList arguments{
+         "-S", // read password from stdin
+         "--standard", // If creating a file system, use the default options
+         device.data(), // source directory to initialize encfs in
+         mountPoint.data() // where to mount the file system
+-    });
++    };
++
++    if (autoLockTimeout > 0) {
++        arguments << "--idle=" + QString::number(autoLockTimeout);
++    }
++
++    auto process = encfs(arguments);
+ 
+     auto result = makeFuture(process, hasProcessFinishedSuccessfully);
+ 
+@@ -68,6 +75,31 @@ FutureResult<> EncFsBackend::mount(const Device &device, const MountPoint &mount
+     return result;
+ }
+ 
++FutureResult<> EncFsBackend::changePassword(const Device &device, const Vault::Payload &payload)
++{
++    auto process = encfsctl({
++        "autopasswd", // read the current and the new password from stdin
++        device.data(),
++    });
++
++    auto result = makeFuture(process, [](QProcess *process) {
++        if (process->exitStatus() == QProcess::NormalExit && process->exitCode() == 0) {
++            return Result<>::success();
++        }
++
++        // encfsctl uses the same exit code for every failure, a wrong current password being the usual one
++        return Result<>::error(Error::CommandError,
++                               i18n("The current password may be incorrect."),
++                               process->readAllStandardOutput(),
++                               process->readAllStandardError());
++    });
++
++    process->write(payload[KEY_PASSWORD].toString().toUtf8() + "\n");
++    process->write(payload[KEY_NEW_PASSWORD].toString().toUtf8() + "\n");
++
++    return result;
++}
++
+ FutureResult<> EncFsBackend::validateBackend()
+ {
+     using namespace AsynQt::operators;
+diff --git a/kded/engine/backends/encfs/encfsbackend.h b/kded/engine/backends/encfs/encfsbackend.h
+index 04054a309fe13f14aa0f5793de835417197078e1..456e2b9cf5aa6957e92c1a3c02b8044db8a35280 100644
+--- a/kded/engine/backends/encfs/encfsbackend.h
++++ b/kded/engine/backends/encfs/encfsbackend.h
+@@ -23,6 +23,8 @@ public:
+ 
+     FutureResult<> validateBackend() override;
+ 
++    FutureResult<> changePassword(const Device &device, const Vault::Payload &payload) override;
++
+     QString name() const override
+     {
+         return QStringLiteral("encfs");
+diff --git a/kded/engine/backends/gocryptfs/gocryptfsbackend.cpp b/kded/engine/backends/gocryptfs/gocryptfsbackend.cpp
+index 7ed9c93adf30fa5e90762056c888e3f474e1943c..fd4b3e29eb51e9726573bad810ace50168c27fcb 100644
+--- a/kded/engine/backends/gocryptfs/gocryptfsbackend.cpp
++++ b/kded/engine/backends/gocryptfs/gocryptfsbackend.cpp
+@@ -7,11 +7,17 @@
+ #include "gocryptfsbackend.h"
+ 
+ #include <QDir>
++#include <QJsonArray>
++#include <QJsonDocument>
++#include <QJsonObject>
+ #include <QProcess>
++#include <QStandardPaths>
+ 
+ #include <KConfigGroup>
+ #include <KLocalizedString>
+ #include <KMountPoint>
++#include <KPtyDevice>
++#include <KPtyProcess>
+ #include <KSharedConfig>
+ 
+ #include <algorithm>
+@@ -52,8 +58,44 @@ enum class ExitCode : int {
+ 
+     // fsck found errors
+     FsckError = 26,
++
++    // Talking to the FIDO2 security key failed
++    SecurityKeyError = 31,
+ };
+ 
++static QJsonObject readConfig(const QString &path)
++{
++    QFile config(path);
++    if (!config.open(QIODevice::ReadOnly)) {
++        return {};
++    }
++    return QJsonDocument::fromJson(config.readAll()).object();
++}
++
++static Result<> securityKeyResult(QProcess *process, Result<> (*otherwise)(QProcess *))
++{
++    const auto exitCode = static_cast<ExitCode>(process->exitCode());
++
++    if (process->exitStatus() != QProcess::NormalExit) {
++        return otherwise(process);
++    }
++
++    switch (exitCode) {
++    case ExitCode::WrongPassword:
++        return Result<>::error(Error::BackendError, i18n("This security key cannot unlock the vault."));
++
++    case ExitCode::SecurityKeyError:
++        return Result<>::error(Error::CommandError,
++                               process->property("pinRequested").toBool() ? i18n("Check the PIN and touch the security key when it blinks.")
++                                                                          : i18n("Touch the security key when it blinks, and check that it is the right key."),
++                               process->readAllStandardOutput(),
++                               process->readAllStandardError());
++
++    default:
++        return otherwise(process);
++    }
++}
++
+ GocryptfsBackend::GocryptfsBackend()
+ {
+ }
+@@ -68,21 +110,64 @@ Backend::Ptr GocryptfsBackend::instance()
+ }
+ 
+ FutureResult<> GocryptfsBackend::mount(const Device &device, const MountPoint &mountPoint, const Vault::Payload &payload)
++{
++    const bool useSecurityKey = isInitialized(device) ? usesSecurityKey(device) : payload[KEY_SECURITY_KEY].toBool();
++
++    if (!useSecurityKey) {
++        return mount(device, mountPoint, payload, QString());
++    }
++
++    if (QStandardPaths::findExecutable(QStringLiteral("fido2-token")).isEmpty()) {
++        return errorResult(Error::BackendError, i18n("Using a security key requires the FIDO2 command line tools (fido2-tools) to be installed."));
++    }
++
++    // Use the first security key that is plugged in
++    return makeFuture(process(QStringLiteral("fido2-token"), {QStringLiteral("-L")}, {}), [this, device, mountPoint, payload](QProcess *process) {
++        const auto firstKey = process->readAllStandardOutput().split('\n').constFirst();
++        const auto securityKey = QString::fromLocal8Bit(firstKey.left(firstKey.indexOf(':')));
++
++        if (securityKey.isEmpty()) {
++            return Result<>::error(Error::BackendError, i18n("No security key found. Plug in your security key and try again."));
++        }
++
++        return AsynQt::await(mount(device, mountPoint, payload, securityKey));
++    });
++}
++
++FutureResult<> GocryptfsBackend::mount(const Device &device, const MountPoint &mountPoint, const Vault::Payload &payload, const QString &securityKey)
+ {
+     QDir dir;
+ 
+     const auto password = payload[KEY_PASSWORD].toString();
++    const auto autoLockTimeout = payload[KEY_AUTOLOCKTIMEOUT].toInt();
++    const auto pin = payload[KEY_SECURITY_KEY_PIN].toString();
+ 
+     if (!dir.mkpath(device.data()) || !dir.mkpath(mountPoint.data())) {
+         return errorResult(Error::BackendError, i18n("Failed to create directories, check your permissions"));
+     }
+ 
+     if (isInitialized(device)) {
+-        auto mountProcess = gocryptfs({
+-            "-nonempty",
+-            device.data(), // cypher data directory
+-            mountPoint.data() // mount point
+-        });
++        QStringList arguments{"-nonempty"};
++
++        // Lets services running as other users, like Samba, access the vault
++        if (isAllowOtherPermitted()) {
++            arguments << "-allow_other";
++        }
++
++        if (autoLockTimeout > 0) {
++            arguments << "-idle" << QString::number(autoLockTimeout) + "m";
++        }
++
++        arguments << device.data() // cypher data directory
++                  << mountPoint.data(); // mount point
++
++        auto mountProcess = gocryptfs(arguments, securityKey, pin);
++
++        if (!securityKey.isEmpty()) {
++            return makeFuture(mountProcess, [](QProcess *process) {
++                return securityKeyResult(process, hasProcessFinishedSuccessfully);
++            });
++        }
+ 
+         auto mountResult = makeFuture(mountProcess, hasProcessFinishedSuccessfully);
+ 
+@@ -94,10 +179,13 @@ FutureResult<> GocryptfsBackend::mount(const Device &device, const MountPoint &m
+         // Initialise cipherdir
+         setupMountPoint(mountPoint);
+ 
+-        auto initProcess = gocryptfs({
+-            "-init",
+-            device.data(),
+-        });
++        auto initProcess = gocryptfs(
++            {
++                "-init",
++                device.data(),
++            },
++            securityKey,
++            pin);
+ 
+         auto initResult = makeFuture(initProcess, [this, device, mountPoint, payload](QProcess *process) {
+             auto const exitCode = static_cast<ExitCode>(process->exitCode());
+@@ -115,6 +203,9 @@ FutureResult<> GocryptfsBackend::mount(const Device &device, const MountPoint &m
+             case ExitCode::CannotWriteConfig:
+                 return Result<>::error(Error::BackendError, i18n("Cannot write gocryptfs.conf inside cipher directory, check your permissions."));
+ 
++            case ExitCode::SecurityKeyError:
++                return securityKeyResult(process, hasProcessFinishedSuccessfully);
++
+             default:
+                 return Result<>::error(Error::CommandError,
+                                        i18n("Unable to perform the operation (error code %1).", QString::number((int)exitCode)),
+@@ -124,7 +215,7 @@ FutureResult<> GocryptfsBackend::mount(const Device &device, const MountPoint &m
+         });
+ 
+         // Write password twice (insert and confirm)
+-        for (int i = 0; i < 2; ++i) {
++        for (int i = 0; securityKey.isEmpty() && i < 2; ++i) {
+             initProcess->write(password.toUtf8() + "\n");
+         }
+ 
+@@ -132,6 +223,40 @@ FutureResult<> GocryptfsBackend::mount(const Device &device, const MountPoint &m
+     }
+ }
+ 
++FutureResult<> GocryptfsBackend::changePassword(const Device &device, const Vault::Payload &payload)
++{
++    auto passwdProcess = process("gocryptfs", {"-passwd", device.data()}, {});
++
++    auto result = makeFuture(passwdProcess, [](QProcess *process) {
++        auto const exitCode = static_cast<ExitCode>(process->exitCode());
++
++        switch (exitCode) {
++        case ExitCode::Success:
++            return Result<>::success();
++
++        case ExitCode::WrongPassword:
++            return Result<>::error(Error::BackendError, i18n("The current password is incorrect."));
++
++        case ExitCode::CannotWriteConfig:
++            return Result<>::error(Error::BackendError, i18n("Cannot write gocryptfs.conf inside cipher directory, check your permissions."));
++
++        default:
++            return Result<>::error(Error::CommandError,
++                                   i18n("Unable to perform the operation (error code %1).", QString::number((int)exitCode)),
++                                   process->readAllStandardOutput(),
++                                   process->readAllStandardError());
++        }
++    });
++
++    // Write the current password, then the new one twice (insert and confirm)
++    passwdProcess->write(payload[KEY_PASSWORD].toString().toUtf8() + "\n");
++    for (int i = 0; i < 2; ++i) {
++        passwdProcess->write(payload[KEY_NEW_PASSWORD].toString().toUtf8() + "\n");
++    }
++
++    return result;
++}
++
+ FutureResult<> GocryptfsBackend::validateBackend()
+ {
+     using namespace AsynQt::operators;
+@@ -200,6 +325,17 @@ bool GocryptfsBackend::isInitialized(const Device &device) const
+     return gocryptfsConfig.exists();
+ }
+ 
++bool GocryptfsBackend::usesSecurityKey(const Device &device) const
++{
++    return readConfig(getConfigFilePath(device)).value(QLatin1String("FeatureFlags")).toArray().contains(QLatin1String("FIDO2"));
++}
++
++bool GocryptfsBackend::securityKeyNeedsPin(const Device &device) const
++{
++    const auto fido2 = readConfig(getConfigFilePath(device)).value(QLatin1String("FIDO2")).toObject();
++    return fido2.value(QLatin1String("AssertOptions")).toArray().contains(QLatin1String("pin=true"));
++}
++
+ QProcess *GocryptfsBackend::gocryptfs(const QStringList &arguments) const
+ {
+     auto config = KSharedConfig::openConfig(PLASMAVAULT_CONFIG_FILE);
+@@ -208,6 +344,49 @@ QProcess *GocryptfsBackend::gocryptfs(const QStringList &arguments) const
+     return process("gocryptfs", arguments + backendConfig.readEntry("extraMountOptions", QStringList{}), {});
+ }
+ 
++bool GocryptfsBackend::isAllowOtherPermitted() const
++{
++    QFile fuseConfig(QStringLiteral("/etc/fuse.conf"));
++    if (!fuseConfig.open(QIODevice::ReadOnly | QIODevice::Text)) {
++        return false;
++    }
++
++    while (!fuseConfig.atEnd()) {
++        if (fuseConfig.readLine().trimmed() == "user_allow_other") {
++            return true;
++        }
++    }
++
++    return false;
++}
++
++QProcess *GocryptfsBackend::gocryptfs(const QStringList &arguments, const QString &securityKey, const QString &pin) const
++{
++    if (securityKey.isEmpty()) {
++        return gocryptfs(arguments);
++    }
++
++    auto config = KSharedConfig::openConfig(PLASMAVAULT_CONFIG_FILE);
++    KConfigGroup backendConfig(config, "GocryptfsBackend");
++
++    // fido2-cred and fido2-assert ask for the PIN of the key on the
++    // terminal, so give them one
++    auto result = new KPtyProcess();
++    result->setPtyChannels(KPtyProcess::NoChannels);
++    result->setOutputChannelMode(KProcess::SeparateChannels);
++    result->setProgram(QStringLiteral("gocryptfs"));
++    result->setArguments(QStringList{QStringLiteral("-fido2"), securityKey} + arguments + backendConfig.readEntry("extraMountOptions", QStringList{}));
++
++    QObject::connect(result->pty(), &QIODevice::readyRead, result, [result, pin] {
++        if (result->pty()->readAll().contains("PIN")) {
++            result->setProperty("pinRequested", true);
++            result->pty()->write(pin.toUtf8() + "\n");
++        }
++    });
++
++    return result;
++}
++
+ QString GocryptfsBackend::getConfigFilePath(const Device &device) const
+ {
+     return device.data() + QStringLiteral("/gocryptfs.conf");
+diff --git a/kded/engine/backends/gocryptfs/gocryptfsbackend.h b/kded/engine/backends/gocryptfs/gocryptfsbackend.h
+index e14e796708e3c0a531b6d58d1b74d106480908b2..a45976f91fafe60865097709458c5fc4a751aed9 100644
+--- a/kded/engine/backends/gocryptfs/gocryptfsbackend.h
++++ b/kded/engine/backends/gocryptfs/gocryptfsbackend.h
+@@ -23,17 +23,25 @@ public:
+ 
+     FutureResult<> validateBackend() override;
+ 
++    FutureResult<> changePassword(const Device &device, const Vault::Payload &payload) override;
++
+     QString name() const override
+     {
+         return QStringLiteral("gocryptfs");
+     }
+ 
++    bool usesSecurityKey(const Device &device) const override;
++    bool securityKeyNeedsPin(const Device &device) const override;
++
+ protected:
+     FutureResult<> mount(const Device &device, const MountPoint &mountPoint, const Vault::Payload &payload) override;
+ 
+ private:
++    FutureResult<> mount(const Device &device, const MountPoint &mountPoint, const Vault::Payload &payload, const QString &securityKey);
+     QProcess *gocryptfs(const QStringList &arguments) const;
++    QProcess *gocryptfs(const QStringList &arguments, const QString &securityKey, const QString &pin) const;
+     QString getConfigFilePath(const Device &device) const;
++    bool isAllowOtherPermitted() const;
+ };
+ 
+ } // namespace PlasmaVault
+diff --git a/kded/engine/fusebackend_p.cpp b/kded/engine/fusebackend_p.cpp
+index 77f0ec79306d63eea4eecf398690869ce44e8995..5fb4c0bf62a3fca9584a8f831b9917e7de6caca7 100644
+--- a/kded/engine/fusebackend_p.cpp
++++ b/kded/engine/fusebackend_p.cpp
+@@ -7,6 +7,7 @@
+ #include "fusebackend_p.h"
+ 
+ #include <QDir>
++#include <QFileInfo>
+ #include <QRegularExpression>
+ #include <QStandardPaths>
+ #include <QUrl>
+@@ -93,7 +94,7 @@ QProcess *FuseBackend::process(const QString &executable, const QStringList &arg
+     result->setArguments(arguments);
+ 
+     if (!environment.isEmpty()) {
+-        auto env = result->processEnvironment();
++        auto env = QProcessEnvironment::systemEnvironment();
+         for (const auto &key : environment.keys()) {
+             env.insert(key, environment[key]);
+         }
+@@ -176,8 +177,19 @@ FutureResult<> FuseBackend::dismantle(const Device &device, const MountPoint &mo
+ 
+     lockMountPoint(mountPoint, false);
+ 
+-    // Removing the data and the mount point
+-    return transform(makeFuture<KJob *>(KIO::del({QUrl::fromLocalFile(device.data()), QUrl::fromLocalFile(mountPoint.data())})), [](KJob *job) {
++    // Removing the data and the mount point, if they still exist
++    QList<QUrl> urls;
++    for (const auto &path : {device.data(), mountPoint.data()}) {
++        if (QFileInfo::exists(path)) {
++            urls << QUrl::fromLocalFile(path);
++        }
++    }
++
++    if (urls.isEmpty()) {
++        return makeReadyFuture(Result<>::success());
++    }
++
++    return transform(makeFuture<KJob *>(KIO::del(urls)), [](KJob *job) {
+         job->deleteLater();
+         return job->error() == 0 ? Result<>::success() : Result<>::error(Error::DeletionError, job->errorString());
+     });
+diff --git a/kded/engine/types.cpp b/kded/engine/types.cpp
+index 3c9e226a3b8bc7dc43d06847497b021d1f9cd51e..e64a36ea1593f34ac78e3c7ca96a853ca00e9592 100644
+--- a/kded/engine/types.cpp
++++ b/kded/engine/types.cpp
+@@ -6,6 +6,7 @@
+ 
+ #include "types.h"
+ 
++#include <QDir>
+ #include <QFileInfo>
+ 
+ namespace PlasmaVault
+@@ -16,8 +17,19 @@ static QString normalizePath(const QString &path)
+ 
+     auto result = fileInfo.canonicalFilePath();
+ 
+-    if (result.isEmpty()) {
+-        result = path;
++    if (result.isEmpty() && !path.isEmpty()) {
++        // The path does not exist (yet), so resolve its closest existing
++        // parent, otherwise symlinks like /home -> /var/home stay unresolved
++        QString existing = QDir::cleanPath(fileInfo.absoluteFilePath());
++        QStringList missing;
++        while (existing.length() > 1 && !QFileInfo::exists(existing)) {
++            const int slash = existing.lastIndexOf(QLatin1Char('/'));
++            missing.prepend(existing.mid(slash + 1));
++            existing = slash > 0 ? existing.left(slash) : QStringLiteral("/");
++        }
++
++        const auto canonicalParent = QFileInfo(existing).canonicalFilePath();
++        result = canonicalParent.isEmpty() ? path : QDir(canonicalParent).filePath(missing.join(QLatin1Char('/')));
+     }
+ 
+     if (result.endsWith('/')) {
+@@ -49,4 +61,22 @@ QString MountPoint::data() const
+     return normalizePath(m_mountPoint);
+ }
+ 
++QString relocateFromOldHome(const QString &path)
++{
++    const QString home = QDir::homePath();
++    const QString homesDir = QFileInfo(home).path() + QLatin1Char('/');
++
++    if (!path.startsWith(homesDir)) {
++        return path;
++    }
++
++    const QString oldHome = path.left(path.indexOf(QLatin1Char('/'), homesDir.length()));
++
++    if (oldHome == home || QFileInfo::exists(oldHome)) {
++        return path;
++    }
++
++    return home + path.mid(oldHome.length());
++}
++
+ } // namespace PlasmaVault
+diff --git a/kded/engine/types.h b/kded/engine/types.h
+index 15e519d0789d9b8e29ee5ef0eaf359da3739518c..81f7d39fe7276d168cff90aa0ebf33a523a58f27 100644
+--- a/kded/engine/types.h
++++ b/kded/engine/types.h
+@@ -49,6 +49,10 @@ private:
+     QString m_mountPoint;
+ };
+ 
++// Maps a path under a home directory that no longer exists, like the one
++// of a renamed user, to the same path under the current home directory
++QString relocateFromOldHome(const QString &path);
++
+ } // namespace PlasmaVault
+ 
+ #endif // include guard
+diff --git a/kded/engine/vault.cpp b/kded/engine/vault.cpp
+index f488d00fc7d746dadf92b0c71698459d03c57002..c95351139be8efa3ff0eec895a3d248d4dac998a 100644
+--- a/kded/engine/vault.cpp
++++ b/kded/engine/vault.cpp
+@@ -6,18 +6,25 @@
+ 
+ #include "vault.h"
+ 
++#include <QDBusConnection>
++#include <QDBusMessage>
++#include <QDBusMetaType>
++#include <QDeadlineTimer>
+ #include <QDir>
+ #include <QFutureWatcher>
+-#include <QDBusMetaType>
+ #include <QMessageBox>
+-#include <QUrl>
+ #include <QPointer>
++#include <QThread>
++#include <QUrl>
+ 
+ #include <KConfig>
+ #include <KConfigGroup>
+ #include <KSharedConfig>
+ #include <QRegularExpression>
+ 
++#include <KRecentDocument>
++#include <kio_version.h>
++
+ #include <processcore/process.h>
+ #include <processcore/processes.h>
+ 
+@@ -40,6 +47,8 @@
+ #define CFG_BACKEND "backend"
+ #define CFG_ACTIVITIES "activities"
+ #define CFG_OFFLINEONLY "offlineOnly"
++#define CFG_FIREWALLPANICMODE "firewallPanicMode"
++#define CFG_AUTOLOCKTIMEOUT "autoLockTimeout"
+ 
+ namespace PlasmaVault {
+ 
+@@ -87,6 +96,8 @@ public:
+ 
+         QStringList activities;
+         bool isOfflineOnly;
++        bool usesFirewallPanicMode;
++        int autoLockTimeout;
+ 
+         QString backendName;
+         Backend::Ptr backend;
+@@ -104,6 +115,19 @@ public:
+         Q_EMIT q->messageChanged(message);
+     }
+ 
++    void forgetRecentFiles() const
++    {
++#if KIO_VERSION >= QT_VERSION_CHECK(6, 33, 0)
++        KRecentDocument::removeFilesInDirectory(QUrl::fromLocalFile(data->mountPoint.data()));
++#endif
++
++        auto message = QDBusMessage::createMethodCall(QStringLiteral("org.kde.ActivityManager"),
++                                                      QStringLiteral("/ActivityManager/Resources/Scoring"),
++                                                      QStringLiteral("org.kde.ActivityManager.ResourcesScoring"),
++                                                      QStringLiteral("DeleteStatsForResource"));
++        message << QStringLiteral(":any") << QStringLiteral(":any") << data->mountPoint.data() + QStringLiteral("/*");
++        QDBusConnection::sessionBus().asyncCall(message);
++    }
+ 
+     void writeConfiguration()
+     {
+@@ -126,6 +150,8 @@ public:
+ 
+             vaultConfig.writeEntry(CFG_ACTIVITIES,  data->activities);
+             vaultConfig.writeEntry(CFG_OFFLINEONLY, data->isOfflineOnly);
++            vaultConfig.writeEntry(CFG_FIREWALLPANICMODE, data->usesFirewallPanicMode);
++            vaultConfig.writeEntry(CFG_AUTOLOCKTIMEOUT, data->autoLockTimeout);
+ 
+         } else {
+ 
+@@ -157,11 +183,16 @@ public:
+ 
+             if (oldStatus == VaultInfo::Dismantling) {
+                 // This means that the vault should be forgotten
++                // Also forget the entries that were saved under another path
++                // to the same device, for example through a symlink
+                 KConfigGroup generalConfig(config, "EncryptedDevices");
+-                generalConfig.deleteEntry(device.data());
+-
+-                KConfigGroup vaultConfig(config, device.data());
+-                vaultConfig.deleteGroup();
++                const auto keys = generalConfig.keyList();
++                for (const auto &key : keys) {
++                    if (Device(key) == device) {
++                        generalConfig.deleteEntry(key);
++                        KConfigGroup(config, key).deleteGroup();
++                    }
++                }
+ 
+                 Q_EMIT q->statusChanged(data->status = VaultInfo::Dismantled);
+ 
+@@ -185,8 +216,10 @@ public:
+                     Q_EMIT q->isOpenedChanged(newStatus == VaultInfo::Opened);
+ 
+                     // lock the mountpoint when the vault is closed
+-                    if (newStatus == VaultInfo::Closed)
++                    if (newStatus == VaultInfo::Closed) {
+                         data->backend->lockMountPoint(data->mountPoint, true);
++                        forgetRecentFiles();
++                    }
+                 }
+ 
+                 if (oldStatus == VaultInfo::NotInitialized //
+@@ -247,6 +280,8 @@ public:
+         const QString backendName    = payload[KEY_BACKEND].toString();
+         const QStringList activities = payload[KEY_ACTIVITIES].toStringList();
+         const bool isOfflineOnly     = payload[KEY_OFFLINEONLY].toBool();
++        const bool usesFirewallPanicMode = payload[KEY_FIREWALLPANICMODE].toBool();
++        const int autoLockTimeout = payload[KEY_AUTOLOCKTIMEOUT].toInt();
+ 
+         // status should never be in this state, if we got an error,
+         // d->data should not be valid
+@@ -254,13 +289,20 @@ public:
+ 
+         // Reading the mount data from the config
+         KConfigGroup vaultConfig(config, device.data());
+-        vaultData.name          = vaultConfig.readEntry(CFG_NAME, name);
+-        vaultData.backendName   = vaultConfig.readEntry(CFG_BACKEND, backendName);
+-        vaultData.activities    = vaultConfig.readEntry(CFG_ACTIVITIES, activities);
+-        vaultData.isOfflineOnly = vaultConfig.readEntry(CFG_OFFLINEONLY, isOfflineOnly);
++        // When creating or importing, the payload replaces whatever
++        // an earlier failed attempt left in the config
++        const auto readEntry = [&](const char *key, const auto &value) {
++            return payload.isEmpty() ? vaultConfig.readEntry(key, value) : value;
++        };
++        vaultData.name = readEntry(CFG_NAME, name);
++        vaultData.backendName = readEntry(CFG_BACKEND, backendName);
++        vaultData.activities = readEntry(CFG_ACTIVITIES, activities);
++        vaultData.isOfflineOnly = readEntry(CFG_OFFLINEONLY, isOfflineOnly);
++        vaultData.usesFirewallPanicMode = readEntry(CFG_FIREWALLPANICMODE, usesFirewallPanicMode);
++        vaultData.autoLockTimeout = readEntry(CFG_AUTOLOCKTIMEOUT, autoLockTimeout);
+ 
+-        const QString configuredMountPoint = vaultConfig.readEntry(CFG_MOUNT_POINT, mountPoint.data());
+-        vaultData.mountPoint = MountPoint(configuredMountPoint);
++        const QString configuredMountPoint = readEntry(CFG_MOUNT_POINT, mountPoint.data());
++        vaultData.mountPoint = MountPoint(relocateFromOldHome(configuredMountPoint));
+         const QString actualMountPoint = vaultData.mountPoint.data();
+         vaultConfig.writeEntry(CFG_MOUNT_POINT, actualMountPoint);
+ 
+@@ -431,11 +473,21 @@ FutureResult<> Vault::import(const QString &name, const MountPoint &mountPoint,
+         return errorResult(Error::DeviceError, i18n("This device is not initialized. Cannot import it."));
+     }
+ 
++    const bool isNewVault = !d->data;
++
+     if (!(d->data = d->loadVault(d->device, name, mountPoint, payload))) {
+         return errorResult(Error::BackendError, i18n("Unknown error; unable to create the backend."));
+     }
+ 
+-    return d->followFuture(VaultInfo::Creating, d->data->backend->import(name, d->device, mountPoint, payload)) | onSuccess([mountPoint](Result<> result) {
++    return d->followFuture(VaultInfo::Creating, d->data->backend->import(name, d->device, mountPoint, payload))
++        | onSuccess([this, isNewVault, mountPoint](Result<> result) {
++               // Do not keep a vault that failed to be imported
++               if (!result && isNewVault) {
++                   KConfigGroup(d->config, "EncryptedDevices").deleteEntry(d->device.data());
++                   d->config->deleteGroup(d->device.data());
++                   d->config->sync();
++               }
++
+                // If we have successfully created the vault,
+                // lets try to set its icon
+                QFile dotDir(mountPoint.data() + QStringLiteral("/.directory"));
+@@ -452,13 +504,18 @@ FutureResult<> Vault::import(const QString &name, const MountPoint &mountPoint,
+ 
+ FutureResult<> Vault::open(const Payload &payload)
+ {
++    auto mountPayload = payload;
++    if (d->data) {
++        mountPayload[KEY_AUTOLOCKTIMEOUT] = d->data->autoLockTimeout;
++    }
++
+     return
+         // We can not mount something that has not been registered
+         // with us before
+         !d->data ? errorResult(Error::BackendError, i18n("Cannot unlock an unknown vault.")) :
+ 
+                  // otherwise
+-        d->followFuture(VaultInfo::Opening, d->data->backend->open(d->device, d->data->mountPoint, payload));
++        d->followFuture(VaultInfo::Opening, d->data->backend->open(d->device, d->data->mountPoint, mountPayload));
+ }
+ 
+ 
+@@ -533,28 +590,41 @@ FutureResult<> Vault::forceClose()
+ {
+     using namespace AsynQt::operators;
+ 
+-    AsynQt::await(
+-        AsynQt::Process::getOutput(QStringLiteral("lsof"), { QStringLiteral("-t"), mountPoint().data() })
+-            | cast<QString>()
+-            | onError([this] {
+-                d->updateMessage(i18n("Failed to fetch the list of applications using this vault"));
+-            })
+-            | onSuccess([] (const QString &result) {
+-                // based on ksolidnotify.cpp
++    // Kill the applications here, an onSuccess handler would only run after close()
++    const auto applications = AsynQt::Process::getOutput(QStringLiteral("lsof"), {QStringLiteral("-t"), mountPoint().data()}) | cast<QString>();
+ 
+-                const auto &pidList = result.split(QRegularExpression(QStringLiteral("\\s+")), Qt::SkipEmptyParts);
++    AsynQt::await(applications);
+ 
+-                KSysGuard::Processes procs;
++    if (applications.isCanceled()) {
++        d->updateMessage(i18n("Failed to fetch the list of applications using this vault"));
+ 
+-                for (const QString &pidStr: pidList) {
+-                    int pid = pidStr.toInt();
+-                    if (!pid) {
+-                        continue;
+-                    }
++    } else if (applications.resultCount()) {
++        // based on ksolidnotify.cpp
+ 
+-                    procs.sendSignal(pid, SIGKILL);
+-                }
+-            }));
++        const auto &pidList = applications.result().split(QRegularExpression(QStringLiteral("\\s+")), Qt::SkipEmptyParts);
++
++        KSysGuard::Processes procs;
++        QList<int> killedPids;
++
++        for (const QString &pidStr : pidList) {
++            int pid = pidStr.toInt();
++            if (!pid) {
++                continue;
++            }
++
++            if (procs.sendSignal(pid, SIGKILL)) {
++                killedPids << pid;
++            }
++        }
++
++        // The mount point stays busy until the killed processes are gone
++        QDeadlineTimer deadline(2000);
++        for (const int pid : killedPids) {
++            while (::kill(pid, 0) == 0 && !deadline.hasExpired()) {
++                QThread::msleep(20);
++            }
++        }
++    }
+ 
+     return close();
+ }
+@@ -565,6 +635,9 @@ FutureResult<> Vault::dismantle(const Payload &payload)
+ {
+     const auto resolvedPath = [] (const QString& path) {
+         auto result = QDir(path).canonicalPath();
++        if (result.isEmpty()) {
++            result = QDir::cleanPath(path);
++        }
+         if (!result.endsWith(QLatin1Char('/'))) {
+             result += QLatin1Char('/');
+         }
+@@ -572,7 +645,6 @@ FutureResult<> Vault::dismantle(const Payload &payload)
+     };
+ 
+     const auto resolvedDevice = resolvedPath(d->device.data());
+-    const auto resolvedMount  = resolvedPath(d->data->mountPoint.data());
+ 
+     const auto devices = availableDevices();
+     const int matches = std::count_if(devices.cbegin(), devices.cend(),
+@@ -607,7 +679,20 @@ FutureResult<> Vault::dismantle(const Payload &payload)
+                         d->data->backend->dismantle(d->device, d->data->mountPoint, payload));
+ }
+ 
++FutureResult<> Vault::changePassword(const Payload &payload)
++{
++    // We can not change the password of something that has not been
++    // registered with us before
++    if (!d->data) {
++        return errorResult(Error::BackendError, i18n("The vault is unknown; cannot change its password."));
++    }
+ 
++    if (isOpened()) {
++        return errorResult(Error::BackendError, i18n("The vault needs to be locked to change its password."));
++    }
++
++    return d->data->backend->changePassword(d->device, payload);
++}
+ 
+ VaultInfo::Status Vault::status() const
+ {
+@@ -633,11 +718,27 @@ Device Vault::device() const
+ QList<Device> Vault::availableDevices()
+ {
+     const auto config = KSharedConfig::openConfig(PLASMAVAULT_CONFIG_FILE);
+-    const KConfigGroup general(config, "EncryptedDevices");
++    KConfigGroup general(config, "EncryptedDevices");
+ 
+     QList<Device> results;
+     for (const auto& item: general.keyList()) {
+-        results << Device(item);
++        const QString path = relocateFromOldHome(item);
++
++        if (path != item) {
++            KConfigGroup oldVaultConfig(config, item);
++            KConfigGroup vaultConfig(config, path);
++            oldVaultConfig.copyTo(&vaultConfig);
++            oldVaultConfig.deleteGroup();
++
++            general.writeEntry(path, general.readEntry(item, false));
++            general.deleteEntry(item);
++            config->sync();
++        }
++
++        const Device device(path);
++        if (!results.contains(device)) {
++            results << device;
++        }
+     }
+     return results;
+ }
+@@ -726,7 +827,28 @@ void Vault::setIsOfflineOnly(bool isOfflineOnly)
+     saveConfiguration();
+ }
+ 
++bool Vault::usesFirewallPanicMode() const
++{
++    return d->data->usesFirewallPanicMode;
++}
+ 
++void Vault::setUsesFirewallPanicMode(bool usesFirewallPanicMode)
++{
++    d->data->usesFirewallPanicMode = usesFirewallPanicMode;
++    Q_EMIT usesFirewallPanicModeChanged(usesFirewallPanicMode);
++    saveConfiguration();
++}
++
++int Vault::autoLockTimeout() const
++{
++    return d->data->autoLockTimeout;
++}
++
++void Vault::setAutoLockTimeout(int minutes)
++{
++    d->data->autoLockTimeout = minutes;
++    saveConfiguration();
++}
+ 
+ QString Vault::name() const
+ {
+@@ -747,7 +869,15 @@ QString Vault::backend() const
+     return d->data->backendName;
+ }
+ 
++bool Vault::usesSecurityKey() const
++{
++    return d->data && d->data->backend->usesSecurityKey(d->device);
++}
+ 
++bool Vault::securityKeyNeedsPin() const
++{
++    return d->data && d->data->backend->securityKeyNeedsPin(d->device);
++}
+ 
+ bool Vault::isBusy() const
+ {
+@@ -775,6 +905,7 @@ VaultInfo Vault::info() const
+ 
+     vaultInfo.device        = device().data();
+     vaultInfo.name          = name();
++    vaultInfo.mountPoint = mountPoint().data();
+ 
+     vaultInfo.status        = status();
+     vaultInfo.message       = message();
+@@ -789,6 +920,12 @@ VaultInfo Vault::info() const
+ 
+ void Vault::updateStatus()
+ {
++    // A busy vault updates its status when the operation finishes, until
++    // then the mount point must not be locked under it
++    if (isBusy()) {
++        return;
++    }
++
+     d->updateStatus();
+ }
+ 
+diff --git a/kded/engine/vault.h b/kded/engine/vault.h
+index 6c7a746bac8eb4070599aac1b24fd1c3013f3786..1482a9bc4793e63fd7af4aab951c41918ca42df5 100644
+--- a/kded/engine/vault.h
++++ b/kded/engine/vault.h
+@@ -24,12 +24,17 @@ namespace PlasmaVault
+ #define KEY_NAME "vault-name"
+ #define KEY_BACKEND "vault-backend"
+ #define KEY_PASSWORD "vault-password"
++#define KEY_NEW_PASSWORD "vault-new-password"
+ #define KEY_DEVICE "vault-device"
+ #define KEY_MOUNT_POINT "vault-mount-point"
+ 
+ // Additional options
+ #define KEY_ACTIVITIES "vault-activities"
+ #define KEY_OFFLINEONLY "vault-offline-only"
++#define KEY_FIREWALLPANICMODE "vault-firewall-panic-mode"
++#define KEY_AUTOLOCKTIMEOUT "vault-auto-lock-timeout"
++#define KEY_SECURITY_KEY "vault-security-key"
++#define KEY_SECURITY_KEY_PIN "vault-security-key-pin"
+ 
+ class Vault : public QObject
+ {
+@@ -49,6 +54,7 @@ class Vault : public QObject
+ 
+     Q_PROPERTY(QStringList activities READ activities NOTIFY activitiesChanged)
+     Q_PROPERTY(bool isOfflineOnly READ isOfflineOnly NOTIFY isOfflineOnlyChanged)
++    Q_PROPERTY(bool usesFirewallPanicMode READ usesFirewallPanicMode NOTIFY usesFirewallPanicModeChanged)
+ 
+ public:
+     Vault(const Device &device, QObject *parent = nullptr);
+@@ -69,6 +75,8 @@ public:
+ 
+     FutureResult<> dismantle(const Payload &payload);
+ 
++    FutureResult<> changePassword(const Payload &payload);
++
+     VaultInfo info() const;
+ 
+     // TODO: Replace this with shared_ptr and enable_shared_from_this?
+@@ -87,6 +95,9 @@ public Q_SLOTS:
+     Device device() const;
+     QString backend() const;
+ 
++    bool usesSecurityKey() const;
++    bool securityKeyNeedsPin() const;
++
+     MountPoint mountPoint() const;
+     void setMountPoint(const MountPoint &mountPoint);
+ 
+@@ -99,6 +110,11 @@ public Q_SLOTS:
+     bool isOfflineOnly() const;
+     void setIsOfflineOnly(bool isOfflineOnly);
+ 
++    bool usesFirewallPanicMode() const;
++    void setUsesFirewallPanicMode(bool usesFirewallPanicMode);
++    int autoLockTimeout() const;
++    void setAutoLockTimeout(int minutes);
++
+     void saveConfiguration();
+ 
+ Q_SIGNALS:
+@@ -111,6 +127,7 @@ Q_SIGNALS:
+     void messageChanged(const QString &message);
+     void nameChanged(const QString &name);
+     void isOfflineOnlyChanged(bool isOfflineOnly);
++    void usesFirewallPanicModeChanged(bool usesFirewallPanicMode);
+ 
+     void infoChanged();
+ 
+diff --git a/kded/org.kde.plasmavault.desktop b/kded/org.kde.plasmavault.desktop
+new file mode 100644
+index 0000000000000000000000000000000000000000..0c9f80fb9659ef7d4ec35c75acbb59461a55e4f2
+--- /dev/null
++++ b/kded/org.kde.plasmavault.desktop
+@@ -0,0 +1,8 @@
++[Desktop Entry]
++# Never shown in a menu, hence no Exec: it gives the vault dialogs,
++# which live in kded, their own name and icon on Wayland
++Name=Vaults
++Type=Application
++Icon=plasmavault
++NoDisplay=true
++StartupNotify=false
+diff --git a/kded/plasmavault.notifyrc b/kded/plasmavault.notifyrc
+new file mode 100644
+index 0000000000000000000000000000000000000000..6495c4b47c29239dc6b66614bcecf7908432b5b3
+--- /dev/null
++++ b/kded/plasmavault.notifyrc
+@@ -0,0 +1,9 @@
++[Global]
++IconName=plasmavault
++Name=Plasma Vault
++Comment=Plasma Vault
++
++[Event/networkingDisabled]
++Name=Networking disabled
++Comment=Networking was turned off because a vault that has to be used offline was opened
++Action=Popup
+diff --git a/kded/service.cpp b/kded/service.cpp
+index ea4460608316a2cf7c2a4f3bdf239cb381c7fd25..b2d06920ba51c9a7dd06cfe998b0261dfd24d5d7 100644
+--- a/kded/service.cpp
++++ b/kded/service.cpp
+@@ -6,16 +6,23 @@
+ 
+ #include "service.h"
+ 
++#include <QDBusConnection>
+ #include <QDBusObjectPath>
++#include <QDBusPendingCallWatcher>
++#include <QDBusPendingReply>
+ #include <QFile>
++#include <QGuiApplication>
+ #include <QMessageBox>
++#include <QPointer>
+ #include <QProcess>
+ #include <QSocketNotifier>
++#include <QTimer>
+ 
+ #include <KApplicationTrader>
+ #include <KConfigGroup>
+ #include <KIO/ApplicationLauncherJob>
+ #include <KLocalizedString>
++#include <KNotification>
+ #include <KPasswordDialog>
+ #include <KPluginFactory>
+ #include <KService>
+@@ -32,6 +39,7 @@
+ #include "ui/vaultimportingwizard.h"
+ 
+ #include <functional>
++#include <limits>
+ 
+ #include <asynqt/operations/listen.h>
+ 
+@@ -65,6 +73,8 @@ class PlasmaVaultService::Private
+ public:
+     QHash<Device, Vault *> knownVaults;
+     QSet<Device> openVaults;
++    QHash<Device, QTimer *> activityCloseTimers;
++    QSet<Device> unavailableDevices;
+     KActivities::Consumer kamd;
+ 
+     QFile mountsFile;
+@@ -76,6 +86,7 @@ public:
+     };
+     // Ideally, this would be std::optional... lovely C++17
+     Expected<NetworkingState, int> savedNetworkingState = Expected<NetworkingState, int>::error(0);
++    QHash<Device, QPointer<KNotification>> networkingNotifications;
+ 
+     void saveNetworkingState()
+     {
+@@ -102,6 +113,88 @@ public:
+         configGroup.deleteEntry("is-networking-inhibited");    
+     }
+ 
++    // Vaults (and vaults being opened) that want firewalld's panic mode on
++    QSet<QString> devicesRequestingFirewallPanicMode;
++    // Whether we have already tried to turn the panic mode on for the vaults that are open,
++    // so that the user is not asked to authenticate again if they refused
++    bool isFirewallPanicModeRequested = false;
++    // Whether we have turned the panic mode on, so we never turn off
++    // a panic mode that the user enabled by themselves
++    bool isFirewallPanicModeEnabled = false;
++    bool isFirewallPanicModeChanging = false;
++    QPointer<KNotification> firewallPanicModeNotification;
++
++    void updateFirewallPanicMode(QObject *context)
++    {
++        if (isFirewallPanicModeChanging) {
++            return;
++        }
++
++        const bool shouldBeEnabled = !devicesRequestingFirewallPanicMode.isEmpty();
++
++        if (shouldBeEnabled) {
++            if (isFirewallPanicModeRequested) {
++                return;
++            }
++            isFirewallPanicModeRequested = true;
++
++        } else {
++            isFirewallPanicModeRequested = false;
++            if (!isFirewallPanicModeEnabled) {
++                return;
++            }
++        }
++
++        auto message = QDBusMessage::createMethodCall(QStringLiteral("org.fedoraproject.FirewallD1"),
++                                                      QStringLiteral("/org/fedoraproject/FirewallD1"),
++                                                      QStringLiteral("org.fedoraproject.FirewallD1"),
++                                                      shouldBeEnabled ? QStringLiteral("enablePanicMode") : QStringLiteral("disablePanicMode"));
++        message.setInteractiveAuthorizationAllowed(true);
++
++        isFirewallPanicModeChanging = true;
++
++        // No timeout, the user might need to authenticate first
++        auto watcher = new QDBusPendingCallWatcher(QDBusConnection::systemBus().asyncCall(message, std::numeric_limits<int>::max()), context);
++
++        QObject::connect(watcher, &QDBusPendingCallWatcher::finished, context, [this, context, shouldBeEnabled](QDBusPendingCallWatcher *watcher) {
++            watcher->deleteLater();
++            isFirewallPanicModeChanging = false;
++
++            const QDBusPendingReply<> reply = *watcher;
++            if (reply.isError()) {
++                // When enabling, either the panic mode was already on, or the user did not allow it
++                qWarning() << "Failed to change the firewall panic mode:" << reply.error().message();
++                if (!shouldBeEnabled) {
++                    isFirewallPanicModeEnabled = false;
++                }
++
++            } else {
++                isFirewallPanicModeEnabled = shouldBeEnabled;
++
++                if (isFirewallPanicModeEnabled) {
++                    firewallPanicModeNotification = KNotification::event(KNotification::Notification,
++                                                                         i18n("Networking disabled"),
++                                                                         i18n("The firewall blocks all network traffic while the vault is open."),
++                                                                         QStringLiteral("plasmavault"));
++                } else if (firewallPanicModeNotification) {
++                    firewallPanicModeNotification->close();
++                }
++
++                auto config = KSharedConfig::openStateConfig(PLASMAVAULT_CONFIG_FILE);
++                KConfigGroup configGroup(config, "NetworkingConfig");
++                if (isFirewallPanicModeEnabled) {
++                    configGroup.writeEntry("is-firewall-panic-mode-enabled", true);
++                } else {
++                    configGroup.deleteEntry("is-firewall-panic-mode-enabled");
++                }
++                configGroup.sync();
++            }
++
++            // Vaults might have been opened or closed in the meantime
++            updateFirewallPanicMode(context);
++        });
++    }
++
+     Vault *vaultFor(const QString &device_) const
+     {
+         const Device device(device_);
+@@ -144,7 +237,7 @@ PlasmaVaultService::PlasmaVaultService(QObject *parent, const QVariantList &)
+     }
+ 
+     for (const Device &device : Vault::availableDevices()) {
+-        registerVault(new Vault(device, this));
++        loadVault(device);
+     }
+ 
+     onActivitiesChanged(d->kamd.activities());
+@@ -164,6 +257,19 @@ PlasmaVaultService::PlasmaVaultService(QObject *parent, const QVariantList &)
+             configGroup.deleteEntry("is-networking-inhibited");
+         }
+     }
++
++    // Turn off the firewall panic mode that we left on, unless its vault is still open
++    for (const auto *vault : d->knownVaults.values()) {
++        if (vault->status() == VaultInfo::Opened && vault->usesFirewallPanicMode()) {
++            d->devicesRequestingFirewallPanicMode << vault->device().data();
++        }
++    }
++
++    auto config = KSharedConfig::openStateConfig(PLASMAVAULT_CONFIG_FILE);
++    KConfigGroup configGroup(config, "NetworkingConfig");
++    d->isFirewallPanicModeEnabled = configGroup.readEntry("is-firewall-panic-mode-enabled", false);
++    d->isFirewallPanicModeRequested = d->isFirewallPanicModeEnabled;
++    d->updateFirewallPanicMode(this);
+ }
+ 
+ PlasmaVaultService::~PlasmaVaultService()
+@@ -179,13 +285,22 @@ PlasmaVault::VaultInfoList PlasmaVaultService::availableDevices() const
+     return result;
+ }
+ 
++static void showVaultDialog(QDialog *dialog, void (QDialog::*show)() = &QDialog::show)
++{
++    // The dialogs live in kded, so give them our own app id instead of kded's
++    const auto desktopFileName = QGuiApplication::desktopFileName();
++    QGuiApplication::setDesktopFileName(QStringLiteral("org.kde.plasmavault"));
++    (dialog->*show)();
++    QGuiApplication::setDesktopFileName(desktopFileName);
++}
++
+ void PlasmaVaultService::requestNewVault()
+ {
+     const auto dialog = new VaultCreationWizard();
+ 
+     connect(dialog, &VaultCreationWizard::createdVault, this, &PlasmaVaultService::registerVault);
+ 
+-    dialog->show();
++    showVaultDialog(dialog);
+ }
+ 
+ void PlasmaVaultService::requestImportVault()
+@@ -194,7 +309,7 @@ void PlasmaVaultService::requestImportVault()
+ 
+     connect(dialog, &VaultImportingWizard::importedVault, this, &PlasmaVaultService::registerVault);
+ 
+-    dialog->show();
++    showVaultDialog(dialog);
+ }
+ 
+ void PlasmaVaultService::slotRegistered(const QDBusObjectPath &path)
+@@ -204,6 +319,22 @@ void PlasmaVaultService::slotRegistered(const QDBusObjectPath &path)
+     }
+ }
+ 
++void PlasmaVaultService::loadVault(const Device &device)
++{
++    auto vault = new Vault(device, this);
++
++    if (!vault->isValid()) {
++        // The vault location might become available later, for example
++        // when the partition it is on gets mounted
++        d->unavailableDevices << device;
++        delete vault;
++        return;
++    }
++
++    d->unavailableDevices.remove(device);
++    registerVault(vault);
++}
++
+ void PlasmaVaultService::registerVault(Vault *vault)
+ {
+     if (!vault->isValid()) {
+@@ -277,10 +408,21 @@ void PlasmaVaultService::onVaultStatusChanged(VaultInfo::Status status)
+             auto deviceOpeningHandle = "{opening}" + vault->device().data();
+             devicesInhibittingNetworking.removeAll(deviceOpeningHandle);
+             devicesInhibittingNetworking << vault->device().data();
++
++            auto notification = new KNotification(QStringLiteral("networkingDisabled"));
++            notification->setComponentName(QStringLiteral("plasmavault"));
++            notification->setTitle(i18n("Networking disabled"));
++            notification->setText(i18n("Networking has been turned off while the vault “%1” is open.", vault->name()));
++            notification->sendEvent();
++            d->networkingNotifications[vault->device()] = notification;
+         }
+ 
+         if (status != VaultInfo::Opened && alreadyInhibiting) {
+             devicesInhibittingNetworking.removeAll(vault->device().data());
++
++            if (auto notification = d->networkingNotifications.take(vault->device())) {
++                notification->close();
++            }
+         }
+ 
+         // Now, let's handle the networking part
+@@ -296,6 +438,13 @@ void PlasmaVaultService::onVaultStatusChanged(VaultInfo::Status status)
+         d->restoreNetworkingState();
+     }
+ 
++    if (status == VaultInfo::Opened && vault->usesFirewallPanicMode()) {
++        d->devicesRequestingFirewallPanicMode << vault->device().data();
++    } else if (status != VaultInfo::Opened) {
++        d->devicesRequestingFirewallPanicMode.remove(vault->device().data());
++    }
++    d->updateFirewallPanicMode(this);
++
+     Q_EMIT vaultChanged(vault->info());
+ }
+ 
+@@ -320,7 +469,7 @@ void showPasswordMountDialog(Vault *vault, OnAccepted onAccepted, OnRejected onR
+     QObject::connect(dialog, &QDialog::accepted, vault, onAccepted);
+     QObject::connect(dialog, &QDialog::rejected, vault, onRejected);
+ 
+-    dialog->open();
++    showVaultDialog(dialog, &QDialog::open);
+ }
+ //^
+ 
+@@ -348,12 +497,19 @@ void PlasmaVaultService::openVault(const QString &device)
+             NetworkManager::setNetworkingEnabled(false);
+         }
+ 
++        if (vault->usesFirewallPanicMode()) {
++            d->devicesRequestingFirewallPanicMode << "{opening}" + vault->device().data();
++            d->updateFirewallPanicMode(this);
++        }
++
+         auto stopInhibiting = [this, vault] {
++            auto deviceOpeningHandle = "{opening}" + vault->device().data();
+             if (d->savedNetworkingState) {
+                 auto &devicesInhibittingNetworking = d->savedNetworkingState->devicesInhibittingNetworking;
+-                auto deviceOpeningHandle = "{opening}" + vault->device().data();
+                 devicesInhibittingNetworking.removeAll(deviceOpeningHandle);
+             }
++            d->devicesRequestingFirewallPanicMode.remove(deviceOpeningHandle);
++            d->updateFirewallPanicMode(this);
+         };
+ 
+         showPasswordMountDialog(
+@@ -386,7 +542,7 @@ void PlasmaVaultService::configureVault(const QString &device)
+     if (auto vault = d->vaultFor(device)) {
+         const auto dialog = new VaultConfigurationDialog(vault);
+ 
+-        dialog->show();
++        showVaultDialog(dialog);
+     }
+ }
+ 
+@@ -495,6 +651,11 @@ void PlasmaVaultService::deleteVault(const QString &device, const QString &name)
+ 
+ void PlasmaVaultService::updateStatus()
+ {
++    const auto unavailableDevices = d->unavailableDevices;
++    for (const auto &device : unavailableDevices) {
++        loadVault(device);
++    }
++
+     for (const auto &device : d->knownVaults.keys()) {
+         auto vault = d->knownVaults[device];
+         vault->updateStatus();
+@@ -521,11 +682,45 @@ void PlasmaVaultService::onActivitiesChanged(const QStringList &knownActivities)
+ 
+ void PlasmaVaultService::onCurrentActivityChanged(const QString &currentActivity)
+ {
++    const auto config = KSharedConfig::openConfig(PLASMAVAULT_CONFIG_FILE);
++    const int closeDelay = KConfigGroup(config, "General").readEntry("ActivityCloseDelay", 120);
++
+     for (auto *vault : d->knownVaults.values()) {
++        const auto device = vault->device();
+         const auto vaultActivities = vault->activities();
+-        if (!vaultActivities.isEmpty() && !vaultActivities.contains(currentActivity)) {
+-            vault->close();
++
++        if (vaultActivities.isEmpty() || vaultActivities.contains(currentActivity)) {
++            delete d->activityCloseTimers.take(device);
++            continue;
+         }
++
++        if (closeDelay <= 0) {
++            vault->close();
++            continue;
++        }
++
++        if (!vault->isOpened() || d->activityCloseTimers.contains(device)) {
++            continue;
++        }
++
++        auto timer = new QTimer(this);
++        timer->setSingleShot(true);
++        timer->setInterval(closeDelay * 1000);
++        connect(timer, &QTimer::timeout, this, [this, device] {
++            d->activityCloseTimers.take(device)->deleteLater();
++
++            auto vault = d->vaultFor(device.data());
++            if (!vault || !vault->isOpened()) {
++                return;
++            }
++
++            const auto vaultActivities = vault->activities();
++            if (!vaultActivities.isEmpty() && !vaultActivities.contains(d->kamd.currentActivity())) {
++                vault->close();
++            }
++        });
++        d->activityCloseTimers.insert(device, timer);
++        timer->start();
+     }
+ }
+ 
+diff --git a/kded/service.h b/kded/service.h
+index e8e0f2a917e721be942928ee9622688011e9a48a..3632bf05c872b5bd980ba74efcc6e03d978fc0ea 100644
+--- a/kded/service.h
++++ b/kded/service.h
+@@ -55,6 +55,7 @@ Q_SIGNALS:
+ private Q_SLOTS:
+     void slotRegistered(const QDBusObjectPath &path);
+ 
++    void loadVault(const PlasmaVault::Device &device);
+     void registerVault(PlasmaVault::Vault *vault);
+     void forgetVault(PlasmaVault::Vault *vault);
+ 
+diff --git a/kded/ui/activitieslinkingwidget.cpp b/kded/ui/activitieslinkingwidget.cpp
+index 21247aa535b3046ac5962afb3b538b7bef71d02f..4af1044589dc0900c7ccf0afc7074052a4beefa1 100644
+--- a/kded/ui/activitieslinkingwidget.cpp
++++ b/kded/ui/activitieslinkingwidget.cpp
+@@ -68,8 +68,12 @@ ActivitiesLinkingWidget::~ActivitiesLinkingWidget()
+ 
+ PlasmaVault::Vault::Payload ActivitiesLinkingWidget::fields() const
+ {
+-    const auto selection = d->ui.listActivities->selectionModel();
+     QStringList selectedActivities;
++    if (!d->ui.checkLimitActivities->isChecked()) {
++        return {{KEY_ACTIVITIES, selectedActivities}};
++    }
++
++    const auto selection = d->ui.listActivities->selectionModel();
+     for (const auto &selectedIndex : selection->selectedIndexes()) {
+         selectedActivities << selectedIndex.data(KActivities::ActivitiesModel::ActivityId).toString();
+     }
+diff --git a/kded/ui/autolockwidget.cpp b/kded/ui/autolockwidget.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..4c67cef8198a3c6ebbfba911e1fee3d61f366932
+--- /dev/null
++++ b/kded/ui/autolockwidget.cpp
+@@ -0,0 +1,53 @@
++/*
++ *   SPDX-FileCopyrightText: 2026 Niccolò Venerandi <niccolo@venerandi.com>
++ *
++ *   SPDX-License-Identifier: GPL-2.0-only OR GPL-3.0-only OR LicenseRef-KDE-Accepted-GPL
++ */
++
++#include "autolockwidget.h"
++
++#include "ui_autolockwidget.h"
++
++#include <KLocalization>
++#include <KLocalizedString>
++
++class AutoLockChooserWidget::Private
++{
++public:
++    Ui::AutoLockChooserWidget ui;
++};
++
++AutoLockChooserWidget::AutoLockChooserWidget()
++    : DialogDsl::DialogModule(true)
++    , d(new Private())
++{
++    d->ui.setupUi(this);
++
++    KLocalization::setupSpinBoxFormatString(d->ui.spinTimeout, ki18ncp("@item:valuesuffix", "%v minute", "%v minutes"));
++
++    connect(d->ui.checkAutoLock, &QCheckBox::toggled, d->ui.spinTimeout, &QWidget::setEnabled);
++}
++
++AutoLockChooserWidget::~AutoLockChooserWidget()
++{
++}
++
++PlasmaVault::Vault::Payload AutoLockChooserWidget::fields() const
++{
++    return {
++        {KEY_AUTOLOCKTIMEOUT, d->ui.checkAutoLock->isChecked() ? d->ui.spinTimeout->value() : 0},
++    };
++}
++
++void AutoLockChooserWidget::init(const PlasmaVault::Vault::Payload &payload)
++{
++    const int timeout = payload[KEY_AUTOLOCKTIMEOUT].toInt();
++
++    d->ui.checkAutoLock->setChecked(timeout > 0);
++    d->ui.spinTimeout->setEnabled(timeout > 0);
++    if (timeout > 0) {
++        d->ui.spinTimeout->setValue(timeout);
++    }
++}
++
++#include "moc_autolockwidget.cpp"
+diff --git a/kded/ui/autolockwidget.h b/kded/ui/autolockwidget.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..4a9967d86e8de17c1dd47a3909c3ca1bb4920dd5
+--- /dev/null
++++ b/kded/ui/autolockwidget.h
+@@ -0,0 +1,37 @@
++/*
++ *   SPDX-FileCopyrightText: 2026 Niccolò Venerandi <niccolo@venerandi.com>
++ *
++ *   SPDX-License-Identifier: GPL-2.0-only OR GPL-3.0-only OR LicenseRef-KDE-Accepted-GPL
++ */
++
++#ifndef PLASMAVAULT_KDED_UI_AUTOLOCK_WIDGET_H
++#define PLASMAVAULT_KDED_UI_AUTOLOCK_WIDGET_H
++
++#include "dialogdsl.h"
++
++class AutoLockChooserWidget : public DialogDsl::DialogModule
++{
++    Q_OBJECT
++
++public:
++    AutoLockChooserWidget();
++
++    ~AutoLockChooserWidget() override;
++
++    PlasmaVault::Vault::Payload fields() const override;
++
++    void init(const PlasmaVault::Vault::Payload &payload) override;
++
++private:
++    class Private;
++    QScopedPointer<Private> d;
++};
++
++inline DialogDsl::ModuleFactory autoLockChooser()
++{
++    return [=] {
++        return new AutoLockChooserWidget();
++    };
++}
++
++#endif // include guard
+diff --git a/kded/ui/autolockwidget.ui b/kded/ui/autolockwidget.ui
+new file mode 100644
+index 0000000000000000000000000000000000000000..94aa2decb006ff56337de29ce720544884b683a1
+--- /dev/null
++++ b/kded/ui/autolockwidget.ui
+@@ -0,0 +1,71 @@
++<?xml version="1.0" encoding="UTF-8"?>
++<!--
++SPDX-FileCopyrightText: 2026 Niccolò Venerandi <niccolo@venerandi.com>
++
++SPDX-License-Identifier: GPL-2.0-only OR GPL-3.0-only OR LicenseRef-KDE-Accepted-GPL
++-->
++<ui version="4.0">
++ <class>AutoLockChooserWidget</class>
++ <widget class="QWidget" name="AutoLockChooserWidget">
++  <property name="geometry">
++   <rect>
++    <x>0</x>
++    <y>0</y>
++    <width>652</width>
++    <height>30</height>
++   </rect>
++  </property>
++  <layout class="QHBoxLayout" name="horizontalLayout">
++   <property name="leftMargin">
++    <number>0</number>
++   </property>
++   <property name="topMargin">
++    <number>0</number>
++   </property>
++   <property name="rightMargin">
++    <number>0</number>
++   </property>
++   <property name="bottomMargin">
++    <number>0</number>
++   </property>
++   <item>
++    <widget class="QCheckBox" name="checkAutoLock">
++     <property name="text">
++      <string>Lock automatically when no application has used it for:</string>
++     </property>
++    </widget>
++   </item>
++   <item>
++    <widget class="QSpinBox" name="spinTimeout">
++     <property name="enabled">
++      <bool>false</bool>
++     </property>
++     <property name="minimum">
++      <number>1</number>
++     </property>
++     <property name="maximum">
++      <number>1440</number>
++     </property>
++     <property name="value">
++      <number>10</number>
++     </property>
++    </widget>
++   </item>
++   <item>
++    <spacer name="horizontalSpacer">
++     <property name="orientation">
++      <enum>Qt::Horizontal</enum>
++     </property>
++     <property name="sizeHint" stdset="0">
++      <size>
++       <width>0</width>
++       <height>20</height>
++      </size>
++     </property>
++    </spacer>
++   </item>
++  </layout>
++ </widget>
++ <resources/>
++ <connections/>
++</ui>
+diff --git a/kded/ui/directorypairchooserwidget.cpp b/kded/ui/directorypairchooserwidget.cpp
+index accff483a26878b175cda5c05ee2b32c37755e58..2a2808375de221c0db95be3ace97e0db60f6f5f8 100644
+--- a/kded/ui/directorypairchooserwidget.cpp
++++ b/kded/ui/directorypairchooserwidget.cpp
+@@ -150,6 +150,14 @@ DirectoryPairChooserWidget::DirectoryPairChooserWidget(DirectoryPairChooserWidge
+     connect(d->ui.editMountPoint, &KUrlRequester::textChanged, this, [&]() {
+         d->mountPointValidator.updateFor(d->ui.editMountPoint->url());
+     });
++
++    connect(d->ui.editDevice, &KUrlRequester::urlSelected, this, [&](const QUrl &url) {
++        d->deviceValidator.updateFor(url);
++    });
++
++    connect(d->ui.editMountPoint, &KUrlRequester::urlSelected, this, [&](const QUrl &url) {
++        d->mountPointValidator.updateFor(url);
++    });
+ }
+ 
+ DirectoryPairChooserWidget::~DirectoryPairChooserWidget()
+diff --git a/kded/ui/mountdialog.cpp b/kded/ui/mountdialog.cpp
+index 05a2f4e68988a797167ab91ffb3843683b2c7ddf..942ed468a366fe5a982b8d2100dd3e87b69fd204 100644
+--- a/kded/ui/mountdialog.cpp
++++ b/kded/ui/mountdialog.cpp
+@@ -52,6 +52,16 @@ MountDialog::MountDialog(PlasmaVault::Vault *vault)
+     m_ui.formLayout->addRow(QString(), m_errorLabel);
+     m_ui.vaultName->setText(vault->name());
+ 
++    if (vault->usesSecurityKey()) {
++        m_usesSecurityKey = true;
++        m_ui.label->setText(i18n("Plug in your security key to unlock this vault:"));
++        m_ui.pwdLabel->setText(i18n("Key PIN:"));
++
++        const bool needsPin = vault->securityKeyNeedsPin();
++        m_ui.pwdLabel->setVisible(needsPin);
++        m_ui.password->setVisible(needsPin);
++    }
++
+     QStyleOption option;
+     option.initFrom(this);
+     const int iconSize = style()->pixelMetric(QStyle::PM_MessageBoxIconSize, &option, this);
+@@ -67,7 +77,16 @@ void MountDialog::accept()
+     m_ui.password->lineEdit()->setEchoMode(QLineEdit::Password);
+     m_ui.password->lineEdit()->setCursor(Qt::WaitCursor);
+     QString pwd = m_ui.password->password();
+-    auto future = m_vault->open({{KEY_PASSWORD, pwd}});
++
++    if (m_usesSecurityKey) {
++        m_errorLabel->setMessageType(KMessageWidget::Information);
++        m_errorLabel->setIcon(QIcon::fromTheme(QStringLiteral("dialog-information")));
++        m_errorLabel->setText(i18n("Touch your security key when it blinks."));
++        m_errorLabel->removeAction(m_detailsAction);
++        m_errorLabel->setVisible(true);
++    }
++
++    auto future = m_vault->open({{m_usesSecurityKey ? KEY_SECURITY_KEY_PIN : KEY_PASSWORD, pwd}});
+     const auto result = AsynQt::await(future);
+ 
+     unsetCursor();
+@@ -81,6 +100,8 @@ void MountDialog::accept()
+         m_ui.password->lineEdit()->setText({});
+         m_ui.password->lineEdit()->setFocus();
+ 
++        m_errorLabel->setMessageType(KMessageWidget::Error);
++        m_errorLabel->setIcon(QIcon::fromTheme("dialog-error"));
+         m_errorLabel->setText(i18n("Failed to unlock: %1", m_lastError.message()));
+         m_errorLabel->setVisible(true);
+ 
+diff --git a/kded/ui/mountdialog.h b/kded/ui/mountdialog.h
+index 3e6b383f8ec789740c5ec590b3d8a127ff84a8f6..2d734ff7110c5ec93eec042713e03bea1c25fab9 100644
+--- a/kded/ui/mountdialog.h
++++ b/kded/ui/mountdialog.h
+@@ -35,6 +35,7 @@ private:
+     KMessageWidget *m_errorLabel;
+     QAction *m_detailsAction;
+     PlasmaVault::Error m_lastError;
++    bool m_usesSecurityKey = false;
+ };
+ 
+ #endif
+diff --git a/kded/ui/offlineonlywidget.cpp b/kded/ui/offlineonlywidget.cpp
+index a24ffe99ab6d4ac7aa07bd9550a2b034051f79fa..9b7e9f9dd0c076746447f2dfbdbc0a6219ecc4ba 100644
+--- a/kded/ui/offlineonlywidget.cpp
++++ b/kded/ui/offlineonlywidget.cpp
+@@ -8,6 +8,9 @@
+ 
+ #include "ui_offlineonlywidget.h"
+ 
++#include <QDBusConnection>
++#include <QDBusConnectionInterface>
++
+ #include <KConfigGroup>
+ #include <KSharedConfig>
+ 
+@@ -23,6 +26,10 @@ OfflineOnlyChooserWidget::OfflineOnlyChooserWidget()
+     , d(new Private())
+ {
+     d->ui.setupUi(this);
++
++    // Only offer the panic mode when firewalld is running
++    const auto busInterface = QDBusConnection::systemBus().interface();
++    d->ui.checkFirewallPanicMode->setVisible(busInterface && busInterface->isServiceRegistered(QStringLiteral("org.fedoraproject.FirewallD1")));
+ }
+ 
+ OfflineOnlyChooserWidget::~OfflineOnlyChooserWidget()
+@@ -33,12 +40,17 @@ PlasmaVault::Vault::Payload OfflineOnlyChooserWidget::fields() const
+ {
+     return {
+         {KEY_OFFLINEONLY, d->ui.checkShouldBeOffline->isChecked()},
++        {KEY_FIREWALLPANICMODE, d->ui.checkFirewallPanicMode->isChecked()},
+     };
+ }
+ 
+ void OfflineOnlyChooserWidget::init(const PlasmaVault::Vault::Payload &payload)
+ {
+     d->ui.checkShouldBeOffline->setChecked(payload[KEY_OFFLINEONLY].toBool());
++    d->ui.checkFirewallPanicMode->setChecked(payload[KEY_FIREWALLPANICMODE].toBool());
++    if (d->ui.checkFirewallPanicMode->isChecked()) {
++        d->ui.checkFirewallPanicMode->setVisible(true);
++    }
+ }
+ 
+ #include "moc_offlineonlywidget.cpp"
+diff --git a/kded/ui/offlineonlywidget.ui b/kded/ui/offlineonlywidget.ui
+index adfd9d9cad255ca48b20056bf72e5c9b517bae64..db5c50d3ccda494da32786539df03831e3297b17 100644
+--- a/kded/ui/offlineonlywidget.ui
++++ b/kded/ui/offlineonlywidget.ui
+@@ -12,7 +12,7 @@ SPDX-License-Identifier: GPL-2.0-only OR GPL-3.0-only OR LicenseRef-KDE-Accepted
+     <x>0</x>
+     <y>0</y>
+     <width>652</width>
+-    <height>20</height>
++    <height>44</height>
+    </rect>
+   </property>
+   <layout class="QVBoxLayout" name="verticalLayout">
+@@ -35,6 +35,13 @@ SPDX-License-Identifier: GPL-2.0-only OR GPL-3.0-only OR LicenseRef-KDE-Accepted
+      </property>
+     </widget>
+    </item>
++   <item>
++    <widget class="QCheckBox" name="checkFirewallPanicMode">
++     <property name="text">
++      <string>Block all network traffic while this vault is open (turn on the firewall's panic mode)</string>
++     </property>
++    </widget>
++   </item>
+   </layout>
+  </widget>
+  <resources/>
+diff --git a/kded/ui/passwordchangewidget.cpp b/kded/ui/passwordchangewidget.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..ab5e58a235ec2b5c82b60adb0be2eddd664c9fce
+--- /dev/null
++++ b/kded/ui/passwordchangewidget.cpp
+@@ -0,0 +1,63 @@
++/*
++ *   SPDX-FileCopyrightText: 2026 Niccolò Venerandi <niccolo@venerandi.com>
++ *
++ *   SPDX-License-Identifier: GPL-2.0-only OR GPL-3.0-only OR LicenseRef-KDE-Accepted-GPL
++ */
++
++#include "passwordchangewidget.h"
++
++#include "ui_passwordchangewidget.h"
++
++#include <QFormLayout>
++
++class PasswordChangeWidget::Private
++{
++public:
++    Ui::PasswordChangeWidget ui;
++};
++
++PasswordChangeWidget::PasswordChangeWidget()
++    : DialogDsl::DialogModule(true)
++    , d(new Private())
++{
++    d->ui.setupUi(this);
++
++    // Share KNewPasswordWidget's form so all three password fields line up
++    d->ui.editNewPassword->layout()->setContentsMargins({});
++    if (auto form = d->ui.editNewPassword->findChild<QFormLayout *>()) {
++        form->insertRow(0, d->ui.labelCurrentPassword, d->ui.editCurrentPassword);
++    }
++
++    const auto updateIsValid = [this] {
++        const bool hasCurrentPassword = !d->ui.editCurrentPassword->password().isEmpty();
++        const bool hasNewPassword = !d->ui.editNewPassword->password().isEmpty();
++        const auto status = d->ui.editNewPassword->passwordStatus();
++
++        if (hasNewPassword) {
++            setIsValid(hasCurrentPassword && (status == KNewPasswordWidget::StrongPassword || status == KNewPasswordWidget::WeakPassword));
++        } else {
++            // Leaving everything empty keeps the current password
++            setIsValid(!hasCurrentPassword && status != KNewPasswordWidget::PasswordNotVerified);
++        }
++    };
++
++    connect(d->ui.editCurrentPassword, &KPasswordLineEdit::passwordChanged, this, updateIsValid);
++    connect(d->ui.editNewPassword, &KNewPasswordWidget::passwordStatusChanged, this, updateIsValid);
++}
++
++PasswordChangeWidget::~PasswordChangeWidget()
++{
++}
++
++PlasmaVault::Vault::Payload PasswordChangeWidget::fields() const
++{
++    const auto newPassword = d->ui.editNewPassword->password();
++
++    if (newPassword.isEmpty()) {
++        return {};
++    }
++
++    return {{KEY_PASSWORD, d->ui.editCurrentPassword->password()}, {KEY_NEW_PASSWORD, newPassword}};
++}
++
++#include "moc_passwordchangewidget.cpp"
+diff --git a/kded/ui/passwordchangewidget.h b/kded/ui/passwordchangewidget.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..ae825f6620eeb7a85491aca23616b81aef4b2797
+--- /dev/null
++++ b/kded/ui/passwordchangewidget.h
+@@ -0,0 +1,34 @@
++/*
++ *   SPDX-FileCopyrightText: 2026 Niccolò Venerandi <niccolo@venerandi.com>
++ *
++ *   SPDX-License-Identifier: GPL-2.0-only OR GPL-3.0-only OR LicenseRef-KDE-Accepted-GPL
++ */
++
++#ifndef PLASMAVAULT_KDED_UI_PASSWORD_CHANGE_WIDGET_H
++#define PLASMAVAULT_KDED_UI_PASSWORD_CHANGE_WIDGET_H
++
++#include "dialogdsl.h"
++
++class PasswordChangeWidget : public DialogDsl::DialogModule
++{
++    Q_OBJECT
++
++public:
++    PasswordChangeWidget();
++    ~PasswordChangeWidget() override;
++
++    PlasmaVault::Vault::Payload fields() const override;
++
++private:
++    class Private;
++    QScopedPointer<Private> d;
++};
++
++inline DialogDsl::ModuleFactory passwordChange()
++{
++    return [=] {
++        return new PasswordChangeWidget();
++    };
++}
++
++#endif // include guard
+diff --git a/kded/ui/passwordchangewidget.ui b/kded/ui/passwordchangewidget.ui
+new file mode 100644
+index 0000000000000000000000000000000000000000..ef2f9ba133892c2b438ef3fd857c70a20177ff0e
+--- /dev/null
++++ b/kded/ui/passwordchangewidget.ui
+@@ -0,0 +1,74 @@
++<?xml version="1.0" encoding="UTF-8"?>
++<!--
++SPDX-FileCopyrightText: 2026 Niccolò Venerandi <niccolo@venerandi.com>
++
++SPDX-License-Identifier: GPL-2.0-only OR GPL-3.0-only OR LicenseRef-KDE-Accepted-GPL
++-->
++<ui version="4.0">
++ <class>PasswordChangeWidget</class>
++ <widget class="QWidget" name="PasswordChangeWidget">
++  <property name="geometry">
++   <rect>
++    <x>0</x>
++    <y>0</y>
++    <width>653</width>
++    <height>300</height>
++   </rect>
++  </property>
++  <layout class="QVBoxLayout" name="verticalLayout">
++   <item>
++    <widget class="QLabel" name="labelNotice">
++     <property name="text">
++      <string>Changing the password does not re-encrypt the data in the vault. Anyone who has a copy of its encrypted files from before the change and knows the old password can still unlock them, as well as any files added later if they get hold of those too. If the old password has been compromised, create a new vault and move your files into it instead.</string>
++     </property>
++     <property name="wordWrap">
++      <bool>true</bool>
++     </property>
++    </widget>
++   </item>
++   <item>
++    <widget class="QLabel" name="labelCurrentPassword">
++     <property name="text">
++      <string>Current password:</string>
++     </property>
++     <property name="buddy">
++      <cstring>editCurrentPassword</cstring>
++     </property>
++    </widget>
++   </item>
++   <item>
++    <widget class="KPasswordLineEdit" name="editCurrentPassword"/>
++   </item>
++   <item>
++    <widget class="KNewPasswordWidget" name="editNewPassword"/>
++   </item>
++   <item>
++    <spacer name="verticalSpacer">
++     <property name="orientation">
++      <enum>Qt::Vertical</enum>
++     </property>
++     <property name="sizeHint" stdset="0">
++      <size>
++       <width>20</width>
++       <height>40</height>
++      </size>
++     </property>
++    </spacer>
++   </item>
++  </layout>
++ </widget>
++ <customwidgets>
++  <customwidget>
++   <class>KPasswordLineEdit</class>
++   <extends>QWidget</extends>
++   <header>kpasswordlineedit.h</header>
++  </customwidget>
++  <customwidget>
++   <class>KNewPasswordWidget</class>
++   <extends>QWidget</extends>
++   <header>knewpasswordwidget.h</header>
++  </customwidget>
++ </customwidgets>
++ <resources/>
++ <connections/>
++</ui>
+diff --git a/kded/ui/passwordchooserwidget.cpp b/kded/ui/passwordchooserwidget.cpp
+index a89f8d928fcae2e5e38a5b4fe53614df361de753..72726731a139bd99eccc8c254dd31d7e8bc354ba 100644
+--- a/kded/ui/passwordchooserwidget.cpp
++++ b/kded/ui/passwordchooserwidget.cpp
+@@ -8,22 +8,46 @@
+ 
+ #include "ui_passwordchooserwidget.h"
+ 
++#include <KLocalizedString>
++
+ class PasswordChooserWidget::Private
+ {
+ public:
+     Ui::PasswordChooserWidget ui;
+ };
+ 
+-PasswordChooserWidget::PasswordChooserWidget()
++PasswordChooserWidget::PasswordChooserWidget(bool allowSecurityKey)
+     : DialogDsl::DialogModule(false)
+     , d(new Private())
+ {
+     d->ui.setupUi(this);
+ 
+-    connect(d->ui.editPassword, &KNewPasswordWidget::passwordStatusChanged, this, [&] {
++    d->ui.unlockMethod->setVisible(allowSecurityKey);
++    d->ui.editPin->lineEdit()->setPlaceholderText(i18n("Only if the key has a PIN"));
++
++    auto updateValidity = [this] {
++        if (d->ui.radioSecurityKey->isChecked()) {
++            setIsValid(true);
++            return;
++        }
++
+         const auto status = d->ui.editPassword->passwordStatus();
+-        setIsValid(status == KNewPasswordWidget::StrongPassword || status == KNewPasswordWidget::WeakPassword);
+-    });
++        setIsValid(!d->ui.editPassword->password().isEmpty() && (status == KNewPasswordWidget::StrongPassword || status == KNewPasswordWidget::WeakPassword));
++    };
++
++    auto updateUnlockMethod = [this, updateValidity] {
++        const bool useSecurityKey = d->ui.radioSecurityKey->isChecked();
++        d->ui.label->setVisible(!useSecurityKey);
++        d->ui.editPassword->setVisible(!useSecurityKey);
++        d->ui.securityKeyLabel->setVisible(useSecurityKey);
++        d->ui.securityKeyPin->setVisible(useSecurityKey);
++        updateValidity();
++    };
++
++    connect(d->ui.editPassword, &KNewPasswordWidget::passwordStatusChanged, this, updateValidity);
++    connect(d->ui.radioSecurityKey, &QRadioButton::toggled, this, updateUnlockMethod);
++
++    updateUnlockMethod();
+ }
+ 
+ PasswordChooserWidget::~PasswordChooserWidget()
+@@ -32,6 +56,10 @@ PasswordChooserWidget::~PasswordChooserWidget()
+ 
+ PlasmaVault::Vault::Payload PasswordChooserWidget::fields() const
+ {
++    if (d->ui.radioSecurityKey->isChecked()) {
++        return {{KEY_SECURITY_KEY, true}, {KEY_SECURITY_KEY_PIN, d->ui.editPin->password()}};
++    }
++
+     return {{KEY_PASSWORD, d->ui.editPassword->password()}};
+ }
+ 
+diff --git a/kded/ui/passwordchooserwidget.h b/kded/ui/passwordchooserwidget.h
+index cd9969de28db05cf6c9396302b2ae626ef29c987..ebe3dc8381f33b8169bfb661eb9a8918b9ca57cd 100644
+--- a/kded/ui/passwordchooserwidget.h
++++ b/kded/ui/passwordchooserwidget.h
+@@ -14,7 +14,7 @@ class PasswordChooserWidget : public DialogDsl::DialogModule
+     Q_OBJECT
+ 
+ public:
+-    PasswordChooserWidget();
++    explicit PasswordChooserWidget(bool allowSecurityKey = false);
+     ~PasswordChooserWidget() override;
+ 
+     PlasmaVault::Vault::Payload fields() const override;
+@@ -24,10 +24,10 @@ private:
+     QScopedPointer<Private> d;
+ };
+ 
+-inline DialogDsl::ModuleFactory passwordChooser()
++inline DialogDsl::ModuleFactory passwordChooser(bool allowSecurityKey = false)
+ {
+     return [=] {
+-        return new PasswordChooserWidget();
++        return new PasswordChooserWidget(allowSecurityKey);
+     };
+ }
+ 
+diff --git a/kded/ui/passwordchooserwidget.ui b/kded/ui/passwordchooserwidget.ui
+index 5b0f25c177c258b6e8cdfb1793ec2292e01322a2..8bc114ad10645bcce3db49be925d4838dc8ea1ab 100644
+--- a/kded/ui/passwordchooserwidget.ui
++++ b/kded/ui/passwordchooserwidget.ui
+@@ -16,6 +16,55 @@ SPDX-License-Identifier: GPL-2.0-only OR GPL-3.0-only OR LicenseRef-KDE-Accepted
+    </rect>
+   </property>
+   <layout class="QVBoxLayout" name="verticalLayout">
++   <item>
++    <widget class="QWidget" name="unlockMethod" native="true">
++     <layout class="QHBoxLayout" name="unlockMethodLayout">
++      <property name="leftMargin">
++       <number>0</number>
++      </property>
++      <property name="topMargin">
++       <number>0</number>
++      </property>
++      <property name="rightMargin">
++       <number>0</number>
++      </property>
++      <property name="bottomMargin">
++       <number>0</number>
++      </property>
++      <item>
++       <widget class="QLabel" name="unlockMethodLabel">
++        <property name="text">
++         <string>Unlock with:</string>
++        </property>
++       </widget>
++      </item>
++      <item>
++       <widget class="QRadioButton" name="radioPassword">
++        <property name="text">
++         <string>Password</string>
++        </property>
++        <property name="checked">
++         <bool>true</bool>
++        </property>
++       </widget>
++      </item>
++      <item>
++       <widget class="QRadioButton" name="radioSecurityKey">
++        <property name="text">
++         <string>FIDO2 security key</string>
++        </property>
++       </widget>
++      </item>
++      <item>
++       <spacer name="unlockMethodSpacer">
++        <property name="orientation">
++         <enum>Qt::Horizontal</enum>
++        </property>
++       </spacer>
++      </item>
++     </layout>
++    </widget>
++   </item>
+    <item>
+     <widget class="QLabel" name="label">
+      <property name="text">
+@@ -29,6 +78,54 @@ SPDX-License-Identifier: GPL-2.0-only OR GPL-3.0-only OR LicenseRef-KDE-Accepted
+    <item>
+     <widget class="KNewPasswordWidget" name="editPassword"/>
+    </item>
++   <item>
++    <widget class="QLabel" name="securityKeyLabel">
++     <property name="text">
++      <string>Plug in your security key. You will need to touch it a few times while the vault is created, and every time you unlock it. If you lose the key, there is no way to unlock the vault and your data is as good as gone.</string>
++     </property>
++     <property name="wordWrap">
++      <bool>true</bool>
++     </property>
++    </widget>
++   </item>
++   <item>
++    <widget class="QWidget" name="securityKeyPin" native="true">
++     <layout class="QFormLayout" name="securityKeyPinLayout">
++      <property name="leftMargin">
++       <number>0</number>
++      </property>
++      <property name="topMargin">
++       <number>0</number>
++      </property>
++      <property name="rightMargin">
++       <number>0</number>
++      </property>
++      <property name="bottomMargin">
++       <number>0</number>
++      </property>
++      <item row="0" column="0">
++       <widget class="QLabel" name="pinLabel">
++        <property name="text">
++         <string>Key PIN:</string>
++        </property>
++        <property name="buddy">
++         <cstring>editPin</cstring>
++        </property>
++       </widget>
++      </item>
++      <item row="0" column="1">
++       <widget class="KPasswordLineEdit" name="editPin"/>
++      </item>
++     </layout>
++    </widget>
++   </item>
++   <item>
++    <spacer name="verticalSpacer">
++     <property name="orientation">
++      <enum>Qt::Vertical</enum>
++     </property>
++    </spacer>
++   </item>
+   </layout>
+  </widget>
+  <customwidgets>
+@@ -37,6 +134,11 @@ SPDX-License-Identifier: GPL-2.0-only OR GPL-3.0-only OR LicenseRef-KDE-Accepted
+    <extends>QWidget</extends>
+    <header>knewpasswordwidget.h</header>
+   </customwidget>
++  <customwidget>
++   <class>KPasswordLineEdit</class>
++   <extends>QWidget</extends>
++   <header>kpasswordlineedit.h</header>
++  </customwidget>
+  </customwidgets>
+  <resources/>
+  <connections/>
+diff --git a/kded/ui/vaultconfigurationdialog.cpp b/kded/ui/vaultconfigurationdialog.cpp
+index 7f22112c91ae5ed066ad802d397c6961b6a37b83..4931c8d5d573bfa7bd6b44704fcdc2d52b4fe240 100644
+--- a/kded/ui/vaultconfigurationdialog.cpp
++++ b/kded/ui/vaultconfigurationdialog.cpp
+@@ -20,12 +20,14 @@ using namespace DialogDsl;
+ using namespace DialogDsl::operators;
+ 
+ #include "activitieslinkingwidget.h"
++#include "autolockwidget.h"
+ #include "backendchooserwidget.h"
+ #include "cryfscypherchooserwidget.h"
+ #include "directorychooserwidget.h"
+ #include "namechooserwidget.h"
+ #include "noticewidget.h"
+ #include "offlineonlywidget.h"
++#include "passwordchangewidget.h"
+ #include "passwordchooserwidget.h"
+ #include "vaultdeletionwidget.h"
+ 
+@@ -46,7 +48,7 @@ public:
+ 
+     steps defaultSteps{i18n("General") / step{nameChooser(), directoryChooser(DirectoryChooserWidget::RequireEmptyMountPoint)},
+ 
+-                       i18n("Advanced") / step{activitiesChooser(), offlineOnlyChooser()},
++                       i18n("Advanced") / step{activitiesChooser(), offlineOnlyChooser(), autoLockChooser()},
+ 
+                        i18n("Delete") / step{vaultDeletion()}};
+ 
+@@ -72,6 +74,9 @@ public:
+ 
+         // Loading the backends
+         auto modules = logic[Key(vault->backend().toLatin1())];
++        if (vault->backend() == QLatin1String("encfs") || vault->backend() == QLatin1String("gocryptfs")) {
++            modules.insert(1, i18n("Password") / step{passwordChange()});
++        }
+ 
+         Vault::Payload payload{
+             {KEY_DEVICE, QVariant(vault->device().data())},
+@@ -79,6 +84,8 @@ public:
+             {KEY_MOUNT_POINT, QVariant(vault->mountPoint().data())},
+             {KEY_ACTIVITIES, QVariant(vault->activities())},
+             {KEY_OFFLINEONLY, QVariant(vault->isOfflineOnly())},
++            {KEY_FIREWALLPANICMODE, QVariant(vault->usesFirewallPanicMode())},
++            {KEY_AUTOLOCKTIMEOUT, QVariant(vault->autoLockTimeout())},
+         };
+ 
+         for (const auto &module : modules) {
+@@ -111,27 +118,49 @@ public:
+         ui.container->setEnabled(configurationEnabled);
+     }
+ 
+-    void saveConfiguration()
++    bool saveConfiguration()
+     {
+         Vault::Payload collectedPayload;
+-        qDebug() << "Getting the data";
+         for (const auto *module : currentModuleDialogs) {
+-            qDebug() << "Data: " << module->fields();
+             collectedPayload.insert(module->fields());
+         }
+ 
++        if (collectedPayload.contains(KEY_NEW_PASSWORD)) {
++            q->setCursor(Qt::WaitCursor);
++            q->setEnabled(false);
++            ui.message->hide();
++
++            const auto result = AsynQt::await(vault->changePassword(collectedPayload));
++
++            q->unsetCursor();
++            q->setEnabled(true);
++
++            if (!result) {
++                ui.message->setMessageType(KMessageWidget::Error);
++                ui.message->setText(i18n("Failed to change the password: %1", result.error().message()));
++                ui.message->animatedShow();
++                return false;
++            }
++        }
++
+         const auto name = collectedPayload[KEY_NAME].toString();
+         const PlasmaVault::MountPoint mountPoint(collectedPayload[KEY_MOUNT_POINT].toString());
+         const auto activities = collectedPayload[KEY_ACTIVITIES].toStringList();
+         const auto isOfflineOnly = collectedPayload[KEY_OFFLINEONLY].toBool();
++        const auto usesFirewallPanicMode = collectedPayload[KEY_FIREWALLPANICMODE].toBool();
++        const auto autoLockTimeout = collectedPayload[KEY_AUTOLOCKTIMEOUT].toInt();
+ 
+         if (name.isEmpty() || mountPoint.isEmpty())
+-            return;
++            return true;
+ 
+         vault->setName(name);
+         vault->setMountPoint(mountPoint);
+         vault->setActivities(activities);
+         vault->setIsOfflineOnly(isOfflineOnly);
++        vault->setUsesFirewallPanicMode(usesFirewallPanicMode);
++        vault->setAutoLockTimeout(autoLockTimeout);
++
++        return true;
+     }
+ };
+ 
+@@ -150,10 +179,13 @@ VaultConfigurationDialog::VaultConfigurationDialog(Vault *vault, QWidget *parent
+     connect(vault, &Vault::isOpenedChanged, this, [this](bool isOpened) {
+         d->setVaultOpened(isOpened);
+     });
++}
+ 
+-    connect(d->ui.buttons, &QDialogButtonBox::accepted, this, [this]() {
+-        d->saveConfiguration();
+-    });
++void VaultConfigurationDialog::accept()
++{
++    if (d->saveConfiguration()) {
++        QDialog::accept();
++    }
+ }
+ 
+ VaultConfigurationDialog::~VaultConfigurationDialog()
+diff --git a/kded/ui/vaultconfigurationdialog.h b/kded/ui/vaultconfigurationdialog.h
+index dcf7fb08b65b884e5b5397731824791f220a7ed8..b82165858f39ab642de0c6bf158e6513e1a5bc18 100644
+--- a/kded/ui/vaultconfigurationdialog.h
++++ b/kded/ui/vaultconfigurationdialog.h
+@@ -22,6 +22,8 @@ public:
+     VaultConfigurationDialog(PlasmaVault::Vault *vault, QWidget *parent = nullptr);
+     ~VaultConfigurationDialog() override;
+ 
++    void accept() override;
++
+ Q_SIGNALS:
+     void configurationChanged(PlasmaVault::Vault *vault);
+ 
+diff --git a/kded/ui/vaultcreationwizard.cpp b/kded/ui/vaultcreationwizard.cpp
+index a8865ba482176c8dbd9aaf46bbf4a2215cdeb36b..4eeb3244b48327e2b8bec5b2a888e8ce126d5e04 100644
+--- a/kded/ui/vaultcreationwizard.cpp
++++ b/kded/ui/vaultcreationwizard.cpp
+@@ -19,6 +19,7 @@ using namespace DialogDsl;
+ using namespace DialogDsl::operators;
+ 
+ #include "activitieslinkingwidget.h"
++#include "autolockwidget.h"
+ #include "backendchooserwidget.h"
+ #include "cryfscypherchooserwidget.h"
+ #include "directorypairchooserwidget.h"
+@@ -32,11 +33,11 @@ class VaultCreationWizard::Private : public WBASE(VaultCreationWizard)
+ {
+ public:
+     Logic logic{{"gocryptfs" / i18n("gocryptfs"),
+-                 {step{passwordChooser()},
++                 {step{passwordChooser(true)},
+                   step{directoryPairChooser(DirectoryPairChooserWidget::AutoFillPaths | DirectoryPairChooserWidget::ShowDevicePicker
+                                             | DirectoryPairChooserWidget::ShowMountPointPicker | DirectoryPairChooserWidget::RequireEmptyDevice
+                                             | DirectoryPairChooserWidget::RequireEmptyMountPoint)},
+-                  step{activitiesChooser(), offlineOnlyChooser()}}}};
++                  step{activitiesChooser(), offlineOnlyChooser(), autoLockChooser()}}}};
+ 
+     Private(VaultCreationWizard *parent)
+         : WBASE(VaultCreationWizard)(parent)
+diff --git a/kded/ui/vaultimportingwizard.cpp b/kded/ui/vaultimportingwizard.cpp
+index e3695d857f5e601b8812c82f1a98e8579ee3167b..119c560f3f009dbec265fba9026f0ed7930520aa 100644
+--- a/kded/ui/vaultimportingwizard.cpp
++++ b/kded/ui/vaultimportingwizard.cpp
+@@ -13,12 +13,14 @@
+ #include <QStackedLayout>
+ 
+ #include "dialogdsl.h"
++#include "engine/backend_p.h"
+ #include "vault.h"
+ 
+ using namespace DialogDsl;
+ using namespace DialogDsl::operators;
+ 
+ #include "activitieslinkingwidget.h"
++#include "autolockwidget.h"
+ #include "backendchooserwidget.h"
+ #include "cryfscypherchooserwidget.h"
+ #include "directorypairchooserwidget.h"
+@@ -35,19 +37,19 @@ public:
+                  {step{directoryPairChooser(DirectoryPairChooserWidget::ShowDevicePicker | DirectoryPairChooserWidget::ShowMountPointPicker
+                                             | DirectoryPairChooserWidget::RequireExistingDevice | DirectoryPairChooserWidget::RequireEmptyMountPoint)},
+                   step{passwordChooser()},
+-                  step{activitiesChooser(), offlineOnlyChooser()}}},
++                  step{activitiesChooser(), offlineOnlyChooser(), autoLockChooser()}}},
+ 
+                 {"cryfs" / i18n("CryFS"),
+                  {step{directoryPairChooser(DirectoryPairChooserWidget::ShowDevicePicker | DirectoryPairChooserWidget::ShowMountPointPicker
+                                             | DirectoryPairChooserWidget::RequireExistingDevice | DirectoryPairChooserWidget::RequireEmptyMountPoint)},
+                   step{passwordChooser()},
+-                  step{activitiesChooser(), offlineOnlyChooser()}}},
++                  step{activitiesChooser(), offlineOnlyChooser(), autoLockChooser()}}},
+ 
+                 {"gocryptfs" / i18n("gocryptfs"),
+                  {step{directoryPairChooser(DirectoryPairChooserWidget::ShowDevicePicker | DirectoryPairChooserWidget::ShowMountPointPicker
+                                             | DirectoryPairChooserWidget::RequireExistingDevice | DirectoryPairChooserWidget::RequireEmptyMountPoint)},
+-                  step{passwordChooser()},
+-                  step{activitiesChooser(), offlineOnlyChooser()}}}};
++                  step{passwordChooser(true)},
++                  step{activitiesChooser(), offlineOnlyChooser(), autoLockChooser()}}}};
+ 
+     Private(VaultImportingWizard *parent)
+         : WBASE(VaultImportingWizard)(parent)
+@@ -67,6 +69,14 @@ public:
+         const PlasmaVault::Device device(collectedPayload[KEY_DEVICE].toString());
+         const PlasmaVault::MountPoint mountPoint(collectedPayload[KEY_MOUNT_POINT].toString());
+ 
++        for (const auto &backendName : PlasmaVault::Backend::availableBackends()) {
++            const auto backend = PlasmaVault::Backend::instance(backendName);
++            if (AsynQt::await(backend->validateBackend()) && backend->isInitialized(device)) {
++                collectedPayload[KEY_BACKEND] = backendName;
++                break;
++            }
++        }
++
+         auto vault = new PlasmaVault::Vault(device, q);
+ 
+         auto future = vault->import(name, mountPoint, collectedPayload);
+diff --git a/plasma/package/contents/ui/VaultItem.qml b/plasma/package/contents/ui/VaultItem.qml
+index a67ff86d510fd6ae77486d2dfc2e7bdbeccb50b3..cdff97546f9c0be922a483dbd1bcbfaa7fa5af67 100644
+--- a/plasma/package/contents/ui/VaultItem.qml
++++ b/plasma/package/contents/ui/VaultItem.qml
+@@ -35,9 +35,15 @@ PlasmaExtras.ExpandableListItem {
+     }
+ 
+     title: model.name
+-    subtitle: model.message
++    subtitle: {
++        if (model.message.length !== 0) {
++            return model.message;
++        }
++        return model.isOpened ? i18ndc("plasmavault-kde", "@info:status of a vault", "Open") : i18ndc("plasmavault-kde", "@info:status of a vault", "Locked");
++    }
+     subtitleCanWrap: true
+     defaultActionButtonAction: QQC2.Action {
++        enabled: root.model.isEnabled
+         icon.name: root.model.isOpened ? "lock-symbolic" : "unlock-symbolic"
+         text: root.model.isOpened ? i18nd("plasmavault-kde", "Lock Vault") : i18nd("plasmavault-kde", "Unlock and Open")
+         onTriggered: source => {
+@@ -49,17 +55,15 @@ PlasmaExtras.ExpandableListItem {
+         }
+     }
+     isBusy: Plasmoid.busy
+-    enabled: model.isEnabled
++    secondaryAction: QQC2.Action {
++        enabled: root.model.isOpened
++        icon.name: "document-open-folder-symbolic"
++        text: i18nd("plasmavault-kde", "Show in File Manager")
++        onTriggered: source => root.vaultsModelActions.openInFileManager(root.model.device)
++    }
+     contextualActions: [
+         QQC2.Action {
+-            enabled: root.model.isOpened
+-            icon.name: "document-open-folder-symbolic"
+-            text: i18nd("plasmavault-kde", "Show in File Manager")
+-            onTriggered: source => {
+-                root.vaultsModelActions.openInFileManager(root.model.device);
+-            }
+-        },
+-        QQC2.Action {
++            enabled: root.model.isEnabled
+             icon.name: root.model.isOpened ? "window-close-symbolic" : "unlock-symbolic"
+             text: root.model.isOpened ? i18nd("plasmavault-kde", "Forcefully Lock Vault") : i18nd("plasmavault-kde", "Unlock Vault")
+             onTriggered: source => {
+diff --git a/plasma/package/contents/ui/main.qml b/plasma/package/contents/ui/main.qml
+index e505271ef3c7594dc27d7b64560b109f1e49eb5c..487fbf553097dba220346c02871b38a5bd955328 100644
+--- a/plasma/package/contents/ui/main.qml
++++ b/plasma/package/contents/ui/main.qml
+@@ -32,7 +32,7 @@ PlasmoidItem {
+     Plasmoid.busy: vaultsModelActions.isBusy
+ 
+     Plasmoid.icon: {
+-        let iconName = (vaultsModelActions.hasError ? "plasmavault_error" : "plasmavault");
++        let iconName = (vaultsModelActions.hasError || !vaultsModelActions.isServiceAvailable ? "plasmavault_error" : "plasmavault");
+ 
+         if (inPanel) {
+             return iconName += "-symbolic"
+@@ -53,74 +53,93 @@ PlasmoidItem {
+             text: i18nd("plasmavault-kde", "Create a New Vault…")
+             icon.name: "list-add-symbolic"
+             onTriggered: checked => root.vaultsModelActions.requestNewVault()
++        },
++        PlasmaCore.Action {
++            text: i18nd("plasmavault-kde", "Import an Existing Vault…")
++            icon.name: "document-import-symbolic"
++            onTriggered: checked => root.vaultsModelActions.requestImportVault()
+         }
+     ]
+ 
+-    fullRepresentation: PlasmaExtras.Representation {
++    switchWidth: Kirigami.Units.gridUnit * 10
++    switchHeight: Kirigami.Units.gridUnit * 5
+ 
+-        Layout.minimumWidth: Kirigami.Units.gridUnit * 18
+-        Layout.minimumHeight: Kirigami.Units.gridUnit * 12
++    fullRepresentation: PlasmaExtras.Representation {
++        id: representation
++
++        readonly property bool onDesktop: Plasmoid.formFactor === PlasmaCore.Types.Planar
++
++        Layout.minimumWidth: Kirigami.Units.gridUnit * 13
++        Layout.preferredWidth: Kirigami.Units.gridUnit * (onDesktop ? 14 : 19)
++        Layout.maximumWidth: Kirigami.Units.gridUnit * 80
++        Layout.minimumHeight: Kirigami.Units.gridUnit * 4
++        Layout.preferredHeight: implicitHeight
++        Layout.maximumHeight: Kirigami.Units.gridUnit * 40
+ 
+         collapseMarginsHint: true
+ 
+-        PlasmaComponents3.ScrollView {
+-            anchors.fill: parent
++        header: PlasmaExtras.BasicPlasmoidHeading {
++            PlasmaComponents3.ToolButton {
++                visible: representation.onDesktop
++                display: PlasmaComponents3.AbstractButton.IconOnly
++                text: createAction.text
++                icon.name: createAction.icon.name
++                onClicked: createAction.trigger()
+ 
+-            // HACK: workaround for https://bugreports.qt.io/browse/QTBUG-83890
+-            PlasmaComponents3.ScrollBar.horizontal.policy: PlasmaComponents3.ScrollBar.AlwaysOff
++                PlasmaComponents3.ToolTip {
++                    text: createAction.text
++                }
++            }
++        }
+ 
+-            contentWidth: availableWidth - vaultsList.leftMargin - vaultsList.rightMargin
++        contentItem: PlasmaExtras.ExpandableListView {
++            id: vaultsList
+ 
+-            contentItem: ListView {
+-                id: vaultsList
++            margins: representation.listMargins
+ 
+-                model: KItemModels.KSortFilterProxyModel {
+-                    sortRoleName: "name"
+-                    sourceModel: Plasmoid.vaultsModel
++            model: KItemModels.KSortFilterProxyModel {
++                sortRoleName: "name"
++                sourceModel: Plasmoid.vaultsModel
++            }
++
++            delegate: VaultItem {
++                compact: representation.onDesktop
++            }
++
++            placeholder: PlasmaExtras.PlaceholderMessage {
++                iconName: root.vaultsModelActions.isServiceAvailable ? "plasmavault-symbolic" : "plasmavault_error"
++                text: root.vaultsModelActions.isServiceAvailable
++                    ? i18nd("plasmavault-kde", "No Vaults have been set up")
++                    : i18nd("plasmavault-kde", "Vaults are unavailable")
++                explanation: root.vaultsModelActions.isServiceAvailable
++                    ? ""
++                    : i18nd("plasmavault-kde", "The Plasma Vault background service is not running.")
++
++                helpfulAction: root.vaultsModelActions.isServiceAvailable ? createVaultAction : retryAction
++
++                QQC2.Action {
++                    id: createVaultAction
++                    text: createAction.text
++                    icon.name: createAction.icon.name
++
++                    onTriggered: source => createAction.trigger()
+                 }
+ 
+-                clip: true
+-                currentIndex: -1
+-                spacing: Kirigami.Units.smallSpacing
+-                topMargin: Kirigami.Units.largeSpacing
+-                leftMargin: Kirigami.Units.largeSpacing
+-                rightMargin: Kirigami.Units.largeSpacing
+-                bottomMargin: Kirigami.Units.largeSpacing
++                QQC2.Action {
++                    id: retryAction
++                    text: i18nd("plasmavault-kde", "Try Again")
++                    icon.name: "view-refresh-symbolic"
+ 
+-                highlight: PlasmaExtras.Highlight {}
+-                highlightMoveDuration: Kirigami.Units.shortDuration
+-                highlightResizeDuration: Kirigami.Units.shortDuration
+-                delegate: VaultItem {}
+-
+-                PlasmaExtras.PlaceholderMessage {
+-                    id: noVaultsMessage
+-
+-                    anchors.centerIn: parent
+-                    width: parent.width - (Kirigami.Units.gridUnit * 4)
+-
+-                    visible: vaultsList.count === 0
+-
+-                    iconName: "plasmavault"
+-                    text: i18nd("plasmavault-kde", "No Vaults have been set up")
+-
+-                    helpfulAction: QQC2.Action {
+-                        text: createAction.text
+-                        icon.name: createAction.icon.name
+-
+-                        onTriggered: source => createAction.trigger()
+-                    }
++                    onTriggered: source => root.vaultsModelActions.refresh()
+                 }
+             }
+         }
+ 
+         footer: PlasmaExtras.PlasmoidHeading {
+-            visible: vaultsList.count > 0 && !(Plasmoid.containmentDisplayHints & PlasmaCore.Types.ContainmentDrawsPlasmoidHeading)
++            visible: vaultsList.count > 0 && !representation.onDesktop && !(Plasmoid.containmentDisplayHints & PlasmaCore.Types.ContainmentDrawsPlasmoidHeading)
+ 
+             contentItem: RowLayout {
+-                spacing: Kirigami.Units.smallSpacing
+-
+                 PlasmaComponents3.ToolButton {
+-
+                     text: createAction.text
+                     icon.name: createAction.icon.name
+ 
+diff --git a/plasma/vaultsmodel.cpp b/plasma/vaultsmodel.cpp
+index ba651e9353f0f5c58e24ca53a71e5b66515d9f7d..e5ee4de0d7686b78d98b3ac1ba1979f6a863054a 100644
+--- a/plasma/vaultsmodel.cpp
++++ b/plasma/vaultsmodel.cpp
+@@ -30,6 +30,7 @@ VaultsModel::Private::Private(VaultsModel *parent)
+         // otherwise load the data
+         if (newOwner.isEmpty()) {
+             clearData();
++            setServiceAvailable(false);
+         } else {
+             loadData();
+         }
+@@ -51,8 +52,10 @@ void VaultsModel::Private::loadData()
+     connect(watcher, &QDBusPendingCallWatcher::finished, q, [this, reply, watcher] {
+         watcher->deleteLater();
+         if (reply.isError()) {
++            setServiceAvailable(false);
+             return;
+         }
++        setServiceAvailable(true);
+         const VaultInfoList &vaultList = reply.value();
+         const int oldSize = vaultKeys.size();
+         q->beginResetModel();
+@@ -100,6 +103,16 @@ void VaultsModel::Private::clearData()
+     q->endResetModel();
+ }
+ 
++void VaultsModel::Private::setServiceAvailable(bool available)
++{
++    if (serviceAvailable == available) {
++        return;
++    }
++
++    serviceAvailable = available;
++    Q_EMIT q->isServiceAvailableChanged(available);
++}
++
+ void VaultsModel::Private::onVaultAdded(const PlasmaVault::VaultInfo &vaultInfo)
+ {
+     const auto device = vaultInfo.device;
+@@ -294,6 +307,11 @@ void VaultsModel::refresh()
+ 
+ void VaultsModel::reloadDevices()
+ {
++    if (!d->serviceAvailable) {
++        refresh();
++        return;
++    }
++
+     d->service.updateStatus();
+ }
+ 
+@@ -355,6 +373,11 @@ void VaultsModel::requestNewVault()
+     d->service.requestNewVault();
+ }
+ 
++void VaultsModel::requestImportVault()
++{
++    d->service.requestImportVault();
++}
++
+ bool VaultsModel::isBusy() const
+ {
+     return !d->busyVaults.isEmpty();
+@@ -370,6 +393,11 @@ bool VaultsModel::hasOpenVaults() const
+     return !d->openVaults.isEmpty();
+ }
+ 
++bool VaultsModel::isServiceAvailable() const
++{
++    return d->serviceAvailable;
++}
++
+ SortedVaultsModelProxy::SortedVaultsModelProxy(QObject *parent)
+     : QSortFilterProxyModel(parent)
+     , m_source(new VaultsModel(this))
+diff --git a/plasma/vaultsmodel.h b/plasma/vaultsmodel.h
+index 9d609c0086a944ed8a3bce3da24f9b8028b3a61d..e7af37e0c462d4ddc41fee57f85931cc13d835f0 100644
+--- a/plasma/vaultsmodel.h
++++ b/plasma/vaultsmodel.h
+@@ -21,6 +21,7 @@ class VaultsModel : public QAbstractListModel
+     Q_PROPERTY(bool isBusy READ isBusy NOTIFY isBusyChanged)
+     Q_PROPERTY(bool hasError READ hasError NOTIFY hasErrorChanged)
+     Q_PROPERTY(bool hasOpenVaults READ hasOpenVaults NOTIFY hasOpenVaultsChanged)
++    Q_PROPERTY(bool isServiceAvailable READ isServiceAvailable NOTIFY isServiceAvailableChanged)
+     Q_PROPERTY(int count READ rowCount NOTIFY rowCountChanged)
+ 
+ public:
+@@ -65,6 +66,9 @@ public Q_SLOTS:
+     // Opens the new-vault wizard
+     void requestNewVault();
+ 
++    // Opens the vault importing wizard
++    void requestImportVault();
++
+     // Kills all applications using the vault and closes it
+     void forceClose(const QString &device);
+ 
+@@ -77,11 +81,13 @@ public Q_SLOTS:
+     bool isBusy() const;
+     bool hasError() const;
+     bool hasOpenVaults() const;
++    bool isServiceAvailable() const;
+ 
+ Q_SIGNALS:
+     void isBusyChanged(bool isBusy);
+     void hasErrorChanged(bool hasError);
+     void hasOpenVaultsChanged(bool hasOpenVaults);
++    void isServiceAvailableChanged(bool isServiceAvailable);
+     void rowCountChanged(int count);
+ 
+ private:
+diff --git a/plasma/vaultsmodel_p.h b/plasma/vaultsmodel_p.h
+index 335f8e0cf3d73a61928ed957eb0ed49baf51ffd9..c3652f79824e88e1172d9183cf2a4536ead11a71 100644
+--- a/plasma/vaultsmodel_p.h
++++ b/plasma/vaultsmodel_p.h
+@@ -30,6 +30,7 @@ public Q_SLOTS:
+ 
+     void loadData();
+     void clearData();
++    void setServiceAvailable(bool available);
+ 
+ public:
+     org::kde::plasmavault service;
+@@ -39,6 +40,8 @@ public:
+     QSet<QString> errorVaults;
+     QSet<QString> openVaults;
+ 
++    bool serviceAvailable = true;
++
+     VaultsModel *const q;
+ };
+ 

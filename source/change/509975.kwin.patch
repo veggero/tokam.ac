@@ -1,0 +1,179 @@
+From 588690a2232e8cd1ca650ba3dfe6ac8d0f7da84c Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Tue, 15 Dec 2026 18:30:25 +0000
+Subject: [PATCH] xwayland: Keep a selection empty when its X11 owner cleared it
+
+Typing over an inline completion makes GTK clear the primary selection.
+On Xwayland Klipper refilled it, so GTK lost it and accepted the
+completion. Treat a running X11 client clearing it like a Wayland one.
+
+BUG: 509975
+---
+diff --git a/src/wayland/seat.cpp b/src/wayland/seat.cpp
+index b55c527e7f1b1ddd7c25282224461c2549101afd..df1c910f0ea6a92bc51d609cb64351b6e8e9942b 100644
+--- a/src/wayland/seat.cpp
++++ b/src/wayland/seat.cpp
+@@ -1284,6 +1284,18 @@ void SeatInterface::setPrimarySelection(AbstractDataSource *selection, UInt32Ser
+     Q_EMIT primarySelectionChanged(selection);
+ }
+ 
++void SeatInterface::clearSelection(ClientConnection *owner, UInt32Serial serial)
++{
++    setSelection(nullptr, serial);
++    d->lastSelectionOwner = owner;
++}
++
++void SeatInterface::clearPrimarySelection(ClientConnection *owner, UInt32Serial serial)
++{
++    setPrimarySelection(nullptr, serial);
++    d->lastPrimarySelectionOwner = owner;
++}
++
+ void SeatInterface::setFocusedDataDeviceSurface(SurfaceInterface *surface)
+ {
+     ClientConnection *client = surface ? surface->client() : nullptr;
+diff --git a/src/wayland/seat.h b/src/wayland/seat.h
+index 25b70b4a43a9b43b8ca4644f94603f6f0f19cf3c..d8a58a7268ee7a5ca244756f215d94515a50019b 100644
+--- a/src/wayland/seat.h
++++ b/src/wayland/seat.h
+@@ -624,6 +624,14 @@ public:
+     AbstractDataSource *primarySelection() const;
+     void setPrimarySelection(AbstractDataSource *selection, UInt32Serial serial);
+ 
++    /**
++     * Clears the clipboard or primary selection that @p owner dropped on purpose. Like when a Wayland
++     * client clears its own selection, a clipboard manager can't refill it while @p owner is connected.
++     * Used for Xwayland, whose data sources have no Wayland client.
++     */
++    void clearSelection(ClientConnection *owner, UInt32Serial serial);
++    void clearPrimarySelection(ClientConnection *owner, UInt32Serial serial);
++
+     void setFocusedDataDeviceSurface(SurfaceInterface *surface);
+ 
+     /**
+diff --git a/src/xwayland/clipboard.cpp b/src/xwayland/clipboard.cpp
+index ea9a2dfb785a8de5b06aedd7068ad939383c112c..9293d76daa4ac56798e020ab78c743ed367acd81 100644
+--- a/src/xwayland/clipboard.cpp
++++ b/src/xwayland/clipboard.cpp
+@@ -92,8 +92,13 @@ void Clipboard::onActiveWindowChanged()
+     }
+ }
+ 
+-void Clipboard::selectionDisowned()
++void Clipboard::selectionDisowned(xcb_xfixes_selection_notify_event_t *event)
+ {
++    auto seat = waylandServer()->seat();
++    if (event->subtype == XCB_XFIXES_SELECTION_EVENT_SET_SELECTION_OWNER && seat->selection() == m_xSource.get()) {
++        // The X11 client cleared the clipboard itself and is still running, so keep it empty
++        seat->clearSelection(waylandServer()->xWaylandConnection(), waylandServer()->display()->nextSerial());
++    }
+     m_xSource.reset();
+ }
+ 
+diff --git a/src/xwayland/clipboard.h b/src/xwayland/clipboard.h
+index 5c2069c4facdf91581d3825186360dd43bbf2fb7..275c9e63997eaf518a358fa1dc6dfd3ad22cfefa 100644
+--- a/src/xwayland/clipboard.h
++++ b/src/xwayland/clipboard.h
+@@ -27,7 +27,7 @@ public:
+     ~Clipboard() override;
+ 
+ private:
+-    void selectionDisowned() override;
++    void selectionDisowned(xcb_xfixes_selection_notify_event_t *event) override;
+     void selectionClaimed(xcb_xfixes_selection_notify_event_t *event) override;
+     void targetsReceived(const QStringList &mimeTypes) override;
+ 
+diff --git a/src/xwayland/dnd.cpp b/src/xwayland/dnd.cpp
+index 9852d40434116e01e7d7ce2cf88f07cec241b9e1..2a6d3082275c9e97e94919b5f04f82a422a7557e 100644
+--- a/src/xwayland/dnd.cpp
++++ b/src/xwayland/dnd.cpp
+@@ -82,7 +82,7 @@ Dnd::~Dnd()
+     m_xSource.reset();
+ }
+ 
+-void Dnd::selectionDisowned()
++void Dnd::selectionDisowned(xcb_xfixes_selection_notify_event_t *event)
+ {
+ }
+ 
+diff --git a/src/xwayland/dnd.h b/src/xwayland/dnd.h
+index d6a3bfce59821ab745e2eb865830de5c2c6a0ac4..1404bc09ef5a8f76498f81a624c79b3db5ee1fee 100644
+--- a/src/xwayland/dnd.h
++++ b/src/xwayland/dnd.h
+@@ -41,7 +41,7 @@ public:
+     static uint32_t version();
+     XwlDropHandler *dropHandler() const;
+ 
+-    void selectionDisowned() override;
++    void selectionDisowned(xcb_xfixes_selection_notify_event_t *event) override;
+     void selectionClaimed(xcb_xfixes_selection_notify_event_t *event) override;
+     bool handleClientMessage(xcb_client_message_event_t *event) override;
+ 
+diff --git a/src/xwayland/primary.cpp b/src/xwayland/primary.cpp
+index 55708d40157e4d2c9307f2ca553c6be57897aade..39de9f2d0549bec28c1f7d36a8b5f1afa84f75d6 100644
+--- a/src/xwayland/primary.cpp
++++ b/src/xwayland/primary.cpp
+@@ -92,8 +92,13 @@ void Primary::onActiveWindowChanged()
+     }
+ }
+ 
+-void Primary::selectionDisowned()
++void Primary::selectionDisowned(xcb_xfixes_selection_notify_event_t *event)
+ {
++    auto seat = waylandServer()->seat();
++    if (event->subtype == XCB_XFIXES_SELECTION_EVENT_SET_SELECTION_OWNER && seat->primarySelection() == m_xSource.get()) {
++        // The X11 client cleared the selection itself and is still running, so keep it empty
++        seat->clearPrimarySelection(waylandServer()->xWaylandConnection(), waylandServer()->display()->nextSerial());
++    }
+     m_xSource.reset();
+ }
+ 
+diff --git a/src/xwayland/primary.h b/src/xwayland/primary.h
+index 1b6545855a0faecd31498780fba60ef83eff22cd..0765e219718475a84f70f0522ab38ff26e225cba 100644
+--- a/src/xwayland/primary.h
++++ b/src/xwayland/primary.h
+@@ -28,7 +28,7 @@ public:
+     ~Primary() override;
+ 
+ private:
+-    void selectionDisowned() override;
++    void selectionDisowned(xcb_xfixes_selection_notify_event_t *event) override;
+     void selectionClaimed(xcb_xfixes_selection_notify_event_t *event) override;
+     void targetsReceived(const QStringList &mimeTypes) override;
+ 
+diff --git a/src/xwayland/selection.cpp b/src/xwayland/selection.cpp
+index b3f54af4b55260194463ccedb30b881205ba1ab3..9a918f7527cfbffb67a57c2905cd68aecab02bf2 100644
+--- a/src/xwayland/selection.cpp
++++ b/src/xwayland/selection.cpp
+@@ -54,7 +54,7 @@ bool Selection::handleXfixesNotify(xcb_xfixes_selection_notify_event_t *event)
+ 
+     if (m_owner == XCB_WINDOW_NONE) {
+         if (previousOwner != m_window) {
+-            selectionDisowned();
++            selectionDisowned(event);
+         }
+         return true;
+     }
+@@ -67,7 +67,7 @@ bool Selection::handleXfixesNotify(xcb_xfixes_selection_notify_event_t *event)
+     return true;
+ }
+ 
+-void Selection::selectionDisowned()
++void Selection::selectionDisowned(xcb_xfixes_selection_notify_event_t *event)
+ {
+ }
+ 
+diff --git a/src/xwayland/selection.h b/src/xwayland/selection.h
+index 3fb404262600a14861b92ed6e5bb4eec2b122b50..2e3f84b0fde3c8ef2595cac260d379310ed5b8b1 100644
+--- a/src/xwayland/selection.h
++++ b/src/xwayland/selection.h
+@@ -83,7 +83,7 @@ protected:
+ 
+     // Called when the selection is claimed or disowned by somebody else, not us.
+     virtual void selectionClaimed(xcb_xfixes_selection_notify_event_t *event);
+-    virtual void selectionDisowned();
++    virtual void selectionDisowned(xcb_xfixes_selection_notify_event_t *event);
+ 
+     void requestTargets();
+     virtual void targetsReceived(const QStringList &mimeTypes);
+

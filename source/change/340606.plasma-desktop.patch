@@ -1,0 +1,184 @@
+From baadcbda7b5d8cdfe71b9c480a593a67d7e18082 Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Fri, 25 Dec 2026 22:21:28 +0000
+Subject: [PATCH] applets/kimpanel: switch input method with the mouse wheel
+
+The kimpanel protocol had no way to ask for another input method, so the
+widget ignored the wheel. Add a SwitchInputMethod signal that the widget
+emits on scroll, and handle it in the IBus backend in configured order.
+
+BUG: 340606
+---
+diff --git a/applets/kimpanel/backend/ibus/ibus15/panel.cpp b/applets/kimpanel/backend/ibus/ibus15/panel.cpp
+index f4f89b9def1880f0e384cb93ba63479ce5a42005..adbd26a259a642ebf456e3272db631d858396a40 100644
+--- a/applets/kimpanel/backend/ibus/ibus15/panel.cpp
++++ b/applets/kimpanel/backend/ibus/ibus15/panel.cpp
+@@ -675,6 +675,43 @@ static void impanel_trigger_property_callback(GDBusConnection *connection,
+     g_free(s0);
+ }
+ 
++static void impanel_switch_input_method_callback(GDBusConnection *connection,
++                                                 const gchar *sender_name,
++                                                 const gchar *object_path,
++                                                 const gchar *interface_name,
++                                                 const gchar *signal_name,
++                                                 GVariant *parameters,
++                                                 gpointer user_data)
++{
++    Q_UNUSED(connection);
++    Q_UNUSED(sender_name);
++    Q_UNUSED(object_path);
++    Q_UNUSED(interface_name);
++    Q_UNUSED(signal_name);
++    IBusPanelImpanel *impanel = IBUS_PANEL_IMPANEL(user_data);
++    gboolean forward = TRUE;
++    g_variant_get(parameters, "(b)", &forward);
++
++    // engineManager keeps the engines in most recently used order, follow the configured one instead
++    gchar **engine_names = g_settings_get_strv(impanel->settings_general, "preload-engines");
++    const guint len = g_strv_length(engine_names);
++    guint current = 0;
++    if (IBusEngineDesc *engine_desc = ibus_bus_get_global_engine(impanel->bus)) {
++        while (current < len && g_strcmp0(engine_names[current], ibus_engine_desc_get_name(engine_desc)) != 0) {
++            current++;
++        }
++        g_object_unref(engine_desc);
++    }
++    for (guint step = 1; step < len; step++) {
++        const gchar *name = engine_names[(current + (forward ? step : len - step)) % len];
++        if (impanel->engineManager->getIndexByName(name) < impanel->engineManager->length()) {
++            impanel_set_engine(impanel, name);
++            break;
++        }
++    }
++    g_strfreev(engine_names);
++}
++
+ static void impanel_select_candidate_callback(GDBusConnection *connection,
+                                               const gchar *sender_name,
+                                               const gchar *object_path,
+@@ -779,6 +816,16 @@ static void on_bus_acquired(GDBusConnection *connection, const gchar *name, gpoi
+                                        impanel_trigger_property_callback,
+                                        user_data,
+                                        nullptr);
++    g_dbus_connection_signal_subscribe(connection,
++                                       "org.kde.impanel",
++                                       "org.kde.impanel",
++                                       "SwitchInputMethod",
++                                       "/org/kde/impanel",
++                                       nullptr,
++                                       G_DBUS_SIGNAL_FLAGS_NONE,
++                                       impanel_switch_input_method_callback,
++                                       user_data,
++                                       nullptr);
+     g_dbus_connection_signal_subscribe(connection,
+                                        "org.kde.impanel",
+                                        "org.kde.impanel",
+diff --git a/applets/kimpanel/kimpanel.cpp b/applets/kimpanel/kimpanel.cpp
+index 59543ab92179eb2919483d7e6d8890e65c816470..80934d28eeea50e86f39fbe70e13ce41926ee173 100644
+--- a/applets/kimpanel/kimpanel.cpp
++++ b/applets/kimpanel/kimpanel.cpp
+@@ -198,4 +198,9 @@ void Kimpanel::triggerProperty(const QString &key)
+     m_panelAgent->triggerProperty(key);
+ }
+ 
++void Kimpanel::switchInputMethod(bool forward)
++{
++    m_panelAgent->switchInputMethod(forward);
++}
++
+ #include "moc_kimpanel.cpp"
+diff --git a/applets/kimpanel/kimpanel.h b/applets/kimpanel/kimpanel.h
+index fb1257045209384eeccec199a3bd4f9287a3e75f..bececb73ba3e3eb93c1ae16b00f22763b536c03e 100644
+--- a/applets/kimpanel/kimpanel.h
++++ b/applets/kimpanel/kimpanel.h
+@@ -43,6 +43,7 @@ public:
+     Q_INVOKABLE void movePreeditCaret(int position);
+     Q_INVOKABLE void selectCandidate(int candidate);
+     Q_INVOKABLE void triggerProperty(const QString &key);
++    Q_INVOKABLE void switchInputMethod(bool forward);
+     Q_INVOKABLE void reloadConfig();
+     Q_INVOKABLE void configure();
+     Q_INVOKABLE void exit();
+diff --git a/applets/kimpanel/kimpanelagent.cpp b/applets/kimpanel/kimpanelagent.cpp
+index 9be43a7ca1fa07fda7e6bba1e0b97f2889c8606c..d7f4ad62468bd6b1f7dbeace114fcdfcc8614350 100644
+--- a/applets/kimpanel/kimpanelagent.cpp
++++ b/applets/kimpanel/kimpanelagent.cpp
+@@ -102,6 +102,11 @@ void PanelAgent::triggerProperty(const QString &key)
+     Q_EMIT TriggerProperty(key);
+ }
+ 
++void PanelAgent::switchInputMethod(bool forward)
++{
++    Q_EMIT SwitchInputMethod(forward);
++}
++
+ void PanelAgent::selectCandidate(int idx)
+ {
+     Q_EMIT SelectCandidate(idx);
+diff --git a/applets/kimpanel/kimpanelagent.h b/applets/kimpanel/kimpanelagent.h
+index 83163a14b124470b4668b92f19259b5545b67428..da80c9b3ae31fe452c9bafbda390080afd84c9f9 100644
+--- a/applets/kimpanel/kimpanelagent.h
++++ b/applets/kimpanel/kimpanelagent.h
+@@ -35,6 +35,7 @@ public:
+     void lookupTablePageDown();
+     void movePreeditCaret(int pos);
+     void triggerProperty(const QString &key);
++    void switchInputMethod(bool forward);
+ 
+ public Q_SLOTS: // METHODS
+     void UpdateLookupTable(const QStringList &labels, const QStringList &candis, const QStringList &attrlists, bool has_prev, bool has_next);
+@@ -57,6 +58,7 @@ Q_SIGNALS:
+     void LookupTablePageUp();
+     void LookupTablePageDown();
+     void TriggerProperty(const QString &key);
++    void SwitchInputMethod(bool forward);
+     void PanelCreated();
+     void PanelCreated2();
+     void PanelRegistered();
+diff --git a/applets/kimpanel/org.kde.impanel.xml b/applets/kimpanel/org.kde.impanel.xml
+index 63a75dbc717e5718fc7258eccc93e4c06d47c0fb..aec86fb68ae20597bb9e326f9b076af98d1a1b27 100644
+--- a/applets/kimpanel/org.kde.impanel.xml
++++ b/applets/kimpanel/org.kde.impanel.xml
+@@ -12,6 +12,9 @@
+                 <signal name="TriggerProperty">
+                         <arg type="s" name="key" />
+                 </signal>
++                <signal name="SwitchInputMethod">
++                        <arg type="b" name="forward" />
++                </signal>
+                 <signal name="PanelCreated"> </signal>
+                 <signal name="Exit"> </signal>
+                 <signal name="ReloadConfig"> </signal>
+diff --git a/applets/kimpanel/qml/main.qml b/applets/kimpanel/qml/main.qml
+index c947fb404cf9fe20864f1766d54f31de8e7c186a..ee0389917db0ef5b7a57b6070a43276e07da2cbc 100644
+--- a/applets/kimpanel/qml/main.qml
++++ b/applets/kimpanel/qml/main.qml
+@@ -41,6 +41,26 @@ PlasmoidItem {
+         columnSpacing: 0
+         anchors.fill: parent
+ 
++        WheelHandler {
++            acceptedDevices: PointerDevice.Mouse | PointerDevice.TouchPad
++
++            property int wheelDelta: 0
++
++            onWheel: event => {
++                // Magic number 120 for common "one click", see:
++                // https://doc.qt.io/qt-6/qml-qtquick-wheelevent.html#angleDelta-prop
++                wheelDelta += event.angleDelta.y || event.angleDelta.x;
++                while (wheelDelta >= 120) {
++                    wheelDelta -= 120;
++                    helper.switchInputMethod(false);
++                }
++                while (wheelDelta <= -120) {
++                    wheelDelta += 120;
++                    helper.switchInputMethod(true);
++                }
++            }
++        }
++
+         GridView {
+             id: items
+ 
+

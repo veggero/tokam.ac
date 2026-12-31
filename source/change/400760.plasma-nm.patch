@@ -1,0 +1,184 @@
+From c101fac12f7cbc5fda00b7b8786bb6be715f80fe Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Sat, 21 Nov 2026 14:04:22 +0000
+Subject: [PATCH] kded/secretagent: show a password dialog for every pending request
+
+The agent kept a single dialog and queued every other secrets request
+until it was closed, so an idle VPN dialog kept the Wi-Fi password
+dialog from appearing. Each request now owns its dialog instead.
+
+BUG: 400760
+---
+diff --git a/kded/secretagent.cpp b/kded/secretagent.cpp
+index 3e9aa6c575d69b4379159b4d919c74e817b53893..c90164776eaad129b506677f0cd05e027e39a2ae 100644
+--- a/kded/secretagent.cpp
++++ b/kded/secretagent.cpp
+@@ -56,7 +56,6 @@ QString storageKey(const NetworkManager::ConnectionSettings &settings, const QSt
+ 
+ SecretAgent::SecretAgent(QObject *parent)
+     : NetworkManager::SecretAgent(QStringLiteral("org.kde.plasma.networkmanagement"), NetworkManager::SecretAgent::Capability::VpnHints, parent)
+-    , m_dialog(nullptr)
+ {
+     connect(NetworkManager::notifier(), &NetworkManager::Notifier::serviceDisappeared, this, &SecretAgent::killDialogs);
+ 
+@@ -155,11 +154,7 @@ void SecretAgent::CancelGetSecrets(const QDBusObjectPath &connection_path, const
+     for (int i = 0; i < m_calls.size(); ++i) {
+         auto request = m_calls.at(i);
+         if (request->type == SecretsRequest::GetSecrets && callId == request->callId) {
+-            if (m_dialog == request->dialog) {
+-                closePrompt();
+-            } else {
+-                delete request->dialog;
+-            }
++            closePrompt(request->dialog);
+             sendError(SecretAgent::AgentCanceled, QStringLiteral("Agent canceled the password dialog"), request->message);
+             m_calls.removeAt(i);
+             break;
+@@ -171,9 +166,10 @@ void SecretAgent::CancelGetSecrets(const QDBusObjectPath &connection_path, const
+ 
+ void SecretAgent::dialogAccepted()
+ {
++    auto dialog = qobject_cast<SecretsPrompt *>(sender());
+     for (int i = 0; i < m_calls.size(); ++i) {
+         auto request = m_calls[i];
+-        if (request->type == SecretsRequest::GetSecrets && request->dialog == m_dialog) {
++        if (request->type == SecretsRequest::GetSecrets && request->dialog == dialog) {
+             NMStringMap tmpOpenconnectSecrets;
+             NMVariantMapMap connection = request->dialog->secrets();
+             if (connection.contains(QStringLiteral("vpn"))) {
+@@ -279,37 +275,39 @@ void SecretAgent::dialogAccepted()
+         }
+     }
+ 
+-    closePrompt();
++    closePrompt(dialog);
+ 
+     processNext();
+ }
+ 
+-void SecretAgent::closePrompt()
++void SecretAgent::closePrompt(SecretsPrompt *dialog)
+ {
++    if (!dialog) {
++        return;
++    }
++
+ #ifdef HAVE_KDEDQML
+-    if (m_promptWindow) {
+-        m_promptWindow->close();
++    if (auto promptWindow = dialog->findChild<PromptWindow *>()) {
++        promptWindow->close();
+     }
+ #endif
+ 
+-    if (m_dialog) {
+-        m_dialog->deleteLater();
+-    }
+-    m_dialog = nullptr;
++    dialog->deleteLater();
+ }
+ 
+ void SecretAgent::dialogRejected()
+ {
++    auto dialog = qobject_cast<SecretsPrompt *>(sender());
+     for (int i = 0; i < m_calls.size(); ++i) {
+         auto request = m_calls[i];
+-        if (request->type == SecretsRequest::GetSecrets && request->dialog == m_dialog) {
++        if (request->type == SecretsRequest::GetSecrets && request->dialog == dialog) {
+             sendError(SecretAgent::UserCanceled, QStringLiteral("User canceled the password dialog"), request->message);
+             m_calls.removeAt(i);
+             break;
+         }
+     }
+ 
+-    closePrompt();
++    closePrompt(dialog);
+ 
+     processNext();
+ }
+@@ -320,11 +318,7 @@ void SecretAgent::killDialogs()
+     while (i < m_calls.size()) {
+         auto request = m_calls[i];
+         if (request->type == SecretsRequest::GetSecrets) {
+-            if (m_dialog == request->dialog) {
+-                closePrompt();
+-            } else {
+-                delete request->dialog;
+-            }
++            closePrompt(request->dialog);
+             m_calls.removeAt(i);
+             continue;
+         }
+@@ -364,7 +358,7 @@ void SecretAgent::processNext()
+ 
+ bool SecretAgent::processGetSecrets(QSharedPointer<SecretsRequest> request)
+ {
+-    if (m_dialog) {
++    if (request->dialog) {
+         return false;
+     }
+ 
+@@ -483,27 +477,24 @@ bool SecretAgent::processGetSecrets(QSharedPointer<SecretsRequest> request)
+         return true;
+     } else if (requestNew || (allowInteraction && !setting->needSecrets(requestNew).isEmpty()) || (allowInteraction && userRequested)
+                || (isVpn && allowInteraction)) {
+-        m_dialog = new SecretsPrompt(connectionSettings, request->flags, request->setting_name, request->hints);
+-        connect(m_dialog, &SecretsPrompt::accepted, this, &SecretAgent::dialogAccepted);
+-        connect(m_dialog, &SecretsPrompt::rejected, this, &SecretAgent::dialogRejected);
++        auto dialog = new SecretsPrompt(connectionSettings, request->flags, request->setting_name, request->hints);
++        connect(dialog, &SecretsPrompt::accepted, this, &SecretAgent::dialogAccepted);
++        connect(dialog, &SecretsPrompt::rejected, this, &SecretAgent::dialogRejected);
+ 
+-        if (m_dialog->hasError()) {
+-            sendError(m_dialog->error(), m_dialog->errorMessage(), request->message);
+-            delete m_dialog;
+-            m_dialog = nullptr;
++        if (dialog->hasError()) {
++            sendError(dialog->error(), dialog->errorMessage(), request->message);
++            delete dialog;
+             return true;
+         } else {
+-            request->dialog = m_dialog;
++            request->dialog = dialog;
+             request->saveSecretsWithoutReply = !connectionSettings->permissions().isEmpty();
+ #ifdef HAVE_KDEDQML
+-            if (!m_promptWindow) {
+-                m_promptWindow = new PromptWindow(this);
+-            }
+-            m_promptWindow->show(QUrl(QStringLiteral("qrc:/plasma-nm/kdedqml/qml/PasswordPrompt.qml")), m_dialog);
++            auto promptWindow = new PromptWindow(dialog);
++            promptWindow->show(QUrl(QStringLiteral("qrc:/plasma-nm/kdedqml/qml/PasswordPrompt.qml")), dialog);
+ #else
+-            m_dialog->show();
++            dialog->show();
+             if (KWindowSystem::isPlatformX11()) {
+-                KX11Extras::setState(m_dialog->winId(), NET::KeepAbove);
++                KX11Extras::setState(dialog->winId(), NET::KeepAbove);
+             }
+ #endif
+             return false;
+diff --git a/kded/secretagent.h b/kded/secretagent.h
+index 6d6422089d31b99d5099839f17bc24783cb5bfce..e9a1a80a1c11f1b03a1da3e1113b9e2a1b364871 100644
+--- a/kded/secretagent.h
++++ b/kded/secretagent.h
+@@ -87,7 +87,7 @@ private Q_SLOTS:
+     void killDialogs();
+ 
+ private:
+-    void closePrompt();
++    void closePrompt(SecretsPrompt *dialog);
+     void processNext();
+     /**
+      * @brief processGetSecrets requests
+@@ -111,10 +111,6 @@ private:
+     bool hasSecrets(const NMVariantMapMap &connection) const;
+     void sendSecrets(const NMVariantMapMap &secrets, const QDBusMessage &message) const;
+ 
+-    mutable SecretsPrompt *m_dialog;
+-#ifdef HAVE_KDEDQML
+-    PromptWindow *m_promptWindow = nullptr;
+-#endif
+     QList<QSharedPointer<SecretsRequest>> m_calls;
+ 
+     void importSecretsFromPlainTextFiles();
+

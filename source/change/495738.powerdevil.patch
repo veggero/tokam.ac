@@ -1,0 +1,113 @@
+From 9eb0132dc2a98842779aaa099b9bb03519a03594 Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Thu, 24 Dec 2026 17:27:13 +0000
+Subject: [PATCH] daemon: Keep screens on while they are mirrored
+
+Screens dimmed, turned off and locked on idle even while mirrored, which
+usually means a presentation is going on. Like notifications, hold a
+screen power management inhibition while an output replicates another.
+
+BUG: 495738
+---
+diff --git a/daemon/powerdevilcore.cpp b/daemon/powerdevilcore.cpp
+index 6d5f20df3d5ce7e75b4dd10ea21dc3a83dc186fc..e96d90c11e8a58e202a336f75cf0a94ecf8f6287 100644
+--- a/daemon/powerdevilcore.cpp
++++ b/daemon/powerdevilcore.cpp
+@@ -33,6 +33,11 @@
+ 
+ #include <PlasmaActivities/Consumer>
+ 
++#include <KScreen/Config>
++#include <KScreen/ConfigMonitor>
++#include <KScreen/GetConfigOperation>
++#include <KScreen/Output>
++
+ #include <QDBusConnection>
+ #include <QDBusConnectionInterface>
+ #include <QDBusServiceWatcher>
+@@ -191,6 +196,18 @@ void Core::onControllersReady()
+                          QStringLiteral("system-suspend-hibernate"));
+     });
+ 
++    // Like notifications, keep the screens on while they're mirrored, as it usually means a presentation is ongoing
++    connect(new KScreen::GetConfigOperation(KScreen::GetConfigOperation::NoEDID),
++            &KScreen::ConfigOperation::finished,
++            this,
++            [this](KScreen::ConfigOperation *op) {
++                m_screenConfiguration = qobject_cast<KScreen::GetConfigOperation *>(op)->config();
++                checkScreensMirrored();
++
++                KScreen::ConfigMonitor::instance()->addConfig(m_screenConfiguration);
++                connect(KScreen::ConfigMonitor::instance(), &KScreen::ConfigMonitor::configurationChanged, this, &Core::checkScreensMirrored);
++            });
++
+     // Initialize the action pool, which may also initialize profile-independent functionality
+     refreshActions();
+ 
+@@ -1595,6 +1612,25 @@ ScreenBrightnessController *Core::screenBrightnessController()
+ {
+     return m_screenBrightnessController.get();
+ }
++
++void Core::checkScreensMirrored()
++{
++    const auto outputs = m_screenConfiguration->outputs();
++    const bool mirrored = std::any_of(outputs.begin(), outputs.end(), [this](const KScreen::OutputPtr &output) {
++        const auto source = m_screenConfiguration->output(output->replicationSource());
++        return output->isEnabled() && source && source->isEnabled();
++    });
++
++    if (mirrored && !m_screensMirroredInhibit) {
++        qCDebug(POWERDEVIL) << "Screens are mirrored, inhibiting screen power management";
++        m_screensMirroredInhibit =
++            PolicyAgent::instance()->AddInhibition(PolicyAgent::ChangeScreenSettings, i18n("Display Configuration"), i18n("Screens are mirrored"));
++    } else if (!mirrored && m_screensMirroredInhibit) {
++        qCDebug(POWERDEVIL) << "Screens are no longer mirrored, releasing screen power management inhibition";
++        PolicyAgent::instance()->ReleaseInhibition(*m_screensMirroredInhibit);
++        m_screensMirroredInhibit.reset();
++    }
++}
+ }
+ 
+ #include "moc_powerdevilcore.cpp"
+diff --git a/daemon/powerdevilcore.h b/daemon/powerdevilcore.h
+index 59b7f116e1a02ac11db8a07b70908d09cec66950..993d68c44a6884f63a40ce5f7458e90269f86942 100644
+--- a/daemon/powerdevilcore.h
++++ b/daemon/powerdevilcore.h
+@@ -18,6 +18,7 @@
+ 
+ #include <QSocketNotifier>
+ 
++#include <KScreen/Types>
+ #include <KSharedConfig>
+ 
+ #include "controllers/batterycontroller.h"
+@@ -28,6 +29,8 @@
+ #include "controllers/thermalcontroller.h"
+ #include "powerdevilcore_export.h"
+ 
++#include <optional>
++
+ namespace KActivities
+ {
+ class Consumer;
+@@ -222,6 +225,10 @@ private:
+     QHash<QString, int> m_sessionActivityInhibit;
+     QHash<QString, int> m_screenActivityInhibit;
+ 
++    // Screen management inhibition while screens are mirrored, e.g. during a presentation
++    KScreen::ConfigPtr m_screenConfiguration;
++    std::optional<uint> m_screensMirroredInhibit;
++
+     std::unordered_map<QString, std::unique_ptr<Action>> m_actionPool;
+     QSet<QString> m_activeActions;
+ 
+@@ -247,6 +254,7 @@ private Q_SLOTS:
+     void timerfdEventHandler();
+     void onScreenLockerActiveChanged(bool active);
+     void onResumeFromSuspend();
++    void checkScreensMirrored();
+ };
+ 
+ }
+

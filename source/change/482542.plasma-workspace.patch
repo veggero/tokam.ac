@@ -1,0 +1,363 @@
+From 1f9c61c3e2feebf5f0db62585f50692629921394 Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Tue, 24 Nov 2026 20:00:25 +0000
+Subject: [PATCH] wallpapers/image: Add option to sync random slideshows across screens
+
+Each screen shuffled its random slideshow on its own, so screens showed
+different images even with the same settings. The new option picks the
+image from the current time slot, so screens using it change together.
+
+BUG: 482542
+---
+diff --git a/wallpapers/image/imagepackage/contents/config/main.xml b/wallpapers/image/imagepackage/contents/config/main.xml
+index 4ae24edd7e80bb6b88f762e269ef97b378686b85..f7e44d0196a6e5a52637179d9ed4c8076914f8e3 100644
+--- a/wallpapers/image/imagepackage/contents/config/main.xml
++++ b/wallpapers/image/imagepackage/contents/config/main.xml
+@@ -68,6 +68,10 @@
+         <label>Ordering mode for the slideshow</label>
+         <default>0</default>
+     </entry>
++    <entry name="SlideshowSynchronized" type="bool">
++        <label>Show the same image at the same time on all screens in a random slideshow</label>
++        <default>false</default>
++    </entry>
+     <entry name="DynamicMode" type="UInt">
+         <label>Preferred dynamic wallpaper mode</label>
+         <tooltip>
+diff --git a/wallpapers/image/imagepackage/contents/ui/config.qml b/wallpapers/image/imagepackage/contents/ui/config.qml
+index 8cd3b5f983cec466b8bf92dc2c0bc74a03f14f6c..1e96a4e7ae6ae9ab6a4fb26c9c618e9370b87a32 100644
+--- a/wallpapers/image/imagepackage/contents/ui/config.qml
++++ b/wallpapers/image/imagepackage/contents/ui/config.qml
+@@ -41,6 +41,8 @@ ColumnLayout {
+     property int cfg_SlideshowModeDefault
+     property bool cfg_SlideshowFoldersFirst
+     property bool cfg_SlideshowFoldersFirstDefault: false
++    property bool cfg_SlideshowSynchronized
++    property bool cfg_SlideshowSynchronizedDefault: false
+     property alias cfg_Blur: blurRadioButton.checked
+     property bool cfg_BlurDefault
+     property alias cfg_MatchingColor: matchingColorRadioButton.checked
+@@ -390,6 +392,24 @@ ColumnLayout {
+                     }
+                 ]
+             }
++            Kirigami.FormEntry {
++                visible: root.configDialog.currentWallpaper === "org.kde.slideshow" && root.cfg_SlideshowMode === PlasmaWallpaper.SortingMode.Random
++                contentItem: QtControls2.CheckBox {
++                    id: slideshowSynchronizedCheckBox
++                    text: i18nd("plasma_wallpaper_org.kde.image", "Show the same image on all screens")
++                    checked: root.cfg_SlideshowSynchronized
++                    onToggled: root.cfg_SlideshowSynchronized = slideshowSynchronizedCheckBox.checked
++
++                    KCM.SettingHighlighter {
++                        highlight: root.cfg_SlideshowSynchronized !== root.cfg_SlideshowSynchronizedDefault
++                    }
++                }
++                trailingItems: [
++                    Kirigami.ContextualHelpButton {
++                        toolTipText: i18nd("plasma_wallpaper_org.kde.image", "Screens that have this option turned on and use the same images and interval change to the same image at the same time.")
++                    }
++                ]
++            }
+             Kirigami.FormEntry {
+                 visible: root.configDialog.currentWallpaper === "org.kde.slideshow"
+                 title: i18nd("plasma_wallpaper_org.kde.image", "Change every:")
+diff --git a/wallpapers/image/imagepackage/contents/ui/main.qml b/wallpapers/image/imagepackage/contents/ui/main.qml
+index 561b238f305bcf53fa883872157bf58d0079c562..001a47830734bf0a4d069b15d642bf0893bd6e8b 100644
+--- a/wallpapers/image/imagepackage/contents/ui/main.qml
++++ b/wallpapers/image/imagepackage/contents/ui/main.qml
+@@ -126,6 +126,7 @@ WallpaperItem {
+             slideTimer: root.configuration.SlideInterval
+             slideshowMode: root.configuration.SlideshowMode
+             slideshowFoldersFirst: root.configuration.SlideshowFoldersFirst
++            slideshowSynchronized: root.configuration.SlideshowSynchronized
+             uncheckedSlides: root.configuration.UncheckedSlides
+ 
+             // Invoked from C++
+diff --git a/wallpapers/image/plugin/imagebackend.cpp b/wallpapers/image/plugin/imagebackend.cpp
+index 0fe90335ae20af4b736c9e0bad9c16ae93a4fef9..e51b3962bcddbd1548680e0cac17f738a3c9648e 100644
+--- a/wallpapers/image/plugin/imagebackend.cpp
++++ b/wallpapers/image/plugin/imagebackend.cpp
+@@ -38,6 +38,13 @@
+ 
+ using namespace Qt::StringLiterals;
+ 
++namespace
++{
++Q_GLOBAL_STATIC(QList<ImageBackend *>, s_backends)
++// How many slides the user skipped with "Next Wallpaper Image" in synchronized slideshows
++qint64 s_synchronizedSkip = 0;
++}
++
+ ImageBackend::ImageBackend(QObject *parent)
+     : QObject(parent)
+     , m_targetSize(qGuiApp->primaryScreen()->size() * qGuiApp->primaryScreen()->devicePixelRatio())
+@@ -50,14 +57,32 @@ ImageBackend::ImageBackend(QObject *parent)
+     m_nextSlideAction->setEnabled(m_mode == SlideShow);
+     KGlobalAccel::self()->setGlobalShortcut(m_nextSlideAction, QKeySequence());
+     m_nextSlideAction->setShortcut(KGlobalAccel::self()->globalShortcut(QStringLiteral("plasmashell"), slideActionId).value(0));
+-    connect(m_nextSlideAction, &QAction::triggered, this, &ImageBackend::nextSlide);
++    connect(m_nextSlideAction, &QAction::triggered, this, [this] {
++        if (!isSynchronizedSlideshow()) {
++            nextSlide();
++            return;
++        }
++        ++s_synchronizedSkip;
++        for (ImageBackend *backend : std::as_const(*s_backends)) {
++            if (backend->isSynchronizedSlideshow()) {
++                backend->nextSlide();
++            }
++        }
++    });
+ 
+     m_timer.setSingleShot(true);
+     m_timer.setTimerType(Qt::PreciseTimer);
+     connect(&m_timer, &QTimer::timeout, this, &ImageBackend::nextSlide);
++
++    s_backends->append(this);
+ }
+ 
+-ImageBackend::~ImageBackend() = default;
++ImageBackend::~ImageBackend()
++{
++    if (!s_backends.isDestroyed()) {
++        s_backends->removeOne(this);
++    }
++}
+ 
+ void ImageBackend::classBegin()
+ {
+@@ -178,6 +203,29 @@ void ImageBackend::setSlideshowFoldersFirst(bool slideshowFoldersFirst)
+     startSlideshow();
+ }
+ 
++bool ImageBackend::slideshowSynchronized() const
++{
++    return m_slideshowSynchronized;
++}
++
++void ImageBackend::setSlideshowSynchronized(bool slideshowSynchronized)
++{
++    if (slideshowSynchronized == m_slideshowSynchronized) {
++        return;
++    }
++
++    m_slideshowSynchronized = slideshowSynchronized;
++
++    Q_EMIT slideshowSynchronizedChanged();
++
++    startSlideshow();
++}
++
++bool ImageBackend::isSynchronizedSlideshow() const
++{
++    return m_slideshowSynchronized && m_slideshowMode == SortingMode::Random && !m_usedInConfig && m_mode == SlideShow;
++}
++
+ QSize ImageBackend::targetSize() const
+ {
+     return m_targetSize.value();
+@@ -587,18 +635,24 @@ void ImageBackend::nextSlide()
+     if (previousSlide >= 0) {
+         previousUrl = m_slideFilterModel->index(m_currentSlide, 0).data(ImageRoles::SourceRole).toUrl();
+     }
+-    if (m_currentSlide >= rowCount - 1 /* ">" in case the last wallpaper is deleted before */ || m_currentSlide < 0) {
++    const bool synchronized = isSynchronizedSlideshow();
++    if (synchronized) {
++        // Every synchronized slideshow derives its image from the current time slot, so all screens show the same one
++        const qint64 slot = (m_delay > 0 ? QDateTime::currentMSecsSinceEpoch() / (qint64(m_delay) * 1000) : 0) + s_synchronizedSkip;
++        m_slideFilterModel->setRandomSeed(slot / rowCount);
++        m_currentSlide = slot % rowCount;
++    } else if (m_currentSlide >= rowCount - 1 /* ">" in case the last wallpaper is deleted before */ || m_currentSlide < 0) {
+         m_currentSlide = 0;
+     } else {
+         m_currentSlide += 1;
+     }
+     // We are starting again - avoid having the same random order when we restart the slideshow
+-    if (m_slideshowMode == SortingMode::Random && m_currentSlide == 0) {
++    if (!synchronized && m_slideshowMode == SortingMode::Random && m_currentSlide == 0) {
+         m_slideFilterModel->invalidate();
+     }
+     QUrl next = m_slideFilterModel->index(m_currentSlide, 0).data(ImageRoles::SourceRole).toUrl();
+     // And  avoid showing the same picture twice
+-    if (previousSlide == rowCount - 1 && previousUrl == next && rowCount > 1) {
++    if (!synchronized && previousSlide == rowCount - 1 && previousUrl == next && rowCount > 1) {
+         m_slideFilterModel->swapFirstWithRandom();
+         next = m_slideFilterModel->index(m_currentSlide, 0).data(ImageRoles::SourceRole).toUrl();
+     }
+diff --git a/wallpapers/image/plugin/imagebackend.h b/wallpapers/image/plugin/imagebackend.h
+index 888b45d64bed1aed1eed0384159233be2e96ed81..f45f92161e500effb193e473d3b8805909e69f4a 100644
+--- a/wallpapers/image/plugin/imagebackend.h
++++ b/wallpapers/image/plugin/imagebackend.h
+@@ -64,6 +64,11 @@ class ImageBackend : public QObject, public QQmlParserStatus
+     Q_PROPERTY(SortingMode::Mode slideshowMode READ slideshowMode WRITE setSlideshowMode NOTIFY slideshowModeChanged)
+     Q_PROPERTY(bool slideshowFoldersFirst READ slideshowFoldersFirst WRITE setSlideshowFoldersFirst NOTIFY slideshowFoldersFirstChanged)
+ 
++    /**
++     * Shows the same image at the same time on every screen whose random slideshow uses the same images and interval
++     */
++    Q_PROPERTY(bool slideshowSynchronized READ slideshowSynchronized WRITE setSlideshowSynchronized NOTIFY slideshowSynchronizedChanged)
++
+     /**
+      * Provides source url for \MediaProxy
+      */
+@@ -138,6 +143,9 @@ public:
+     bool slideshowFoldersFirst() const;
+     void setSlideshowFoldersFirst(bool slideshowFoldersFirst);
+ 
++    bool slideshowSynchronized() const;
++    void setSlideshowSynchronized(bool slideshowSynchronized);
++
+     QSize targetSize() const;
+     void setTargetSize(const QSize &size);
+ 
+@@ -176,6 +184,7 @@ Q_SIGNALS:
+     void renderingModeChanged();
+     void slideshowModeChanged();
+     void slideshowFoldersFirstChanged();
++    void slideshowSynchronizedChanged();
+     void targetSizeChanged();
+     void slideTimerChanged();
+     void slidePathsChanged();
+@@ -197,6 +206,7 @@ private:
+ 
+     void saveCurrentWallpaper();
+     void scheduleNextSlide();
++    bool isSynchronizedSlideshow() const;
+ 
+     bool m_ready = false;
+     int m_delay = 10;
+@@ -211,6 +221,7 @@ private:
+     RenderingMode m_mode = SingleImage;
+     Q_OBJECT_BINDABLE_PROPERTY_WITH_ARGS(ImageBackend, SortingMode::Mode, m_slideshowMode, SortingMode::Random, &ImageBackend::slideshowModeChanged)
+     Q_OBJECT_BINDABLE_PROPERTY_WITH_ARGS(ImageBackend, bool, m_slideshowFoldersFirst, false, &ImageBackend::slideshowFoldersFirstChanged)
++    bool m_slideshowSynchronized = false;
+ 
+     QTimer m_timer;
+     static constexpr int m_timer_duration_min = 1000;
+diff --git a/wallpapers/image/plugin/slidefiltermodel.cpp b/wallpapers/image/plugin/slidefiltermodel.cpp
+index 56e42cae3331845f86df1722c2887123cd235628..74bb243fc3e66f4d8110c2b873108f49c933a9a9 100644
+--- a/wallpapers/image/plugin/slidefiltermodel.cpp
++++ b/wallpapers/image/plugin/slidefiltermodel.cpp
+@@ -89,6 +89,7 @@ void SlideFilterModel::setSourceModel(QAbstractItemModel *sourceModel)
+     if (sourceModel) {
+         connect(sourceModel, &QAbstractItemModel::modelReset, this, &SlideFilterModel::buildRandomOrder);
+         connect(sourceModel, &QAbstractItemModel::rowsInserted, this, [this](const QModelIndex &, int first, int last) {
++            m_randomSeed.reset();
+             if (m_SortingMode != SortingMode::Random || m_usedInConfig) {
+                 return;
+             }
+@@ -107,6 +108,7 @@ void SlideFilterModel::setSourceModel(QAbstractItemModel *sourceModel)
+             std::shuffle(std::next(m_randomOrder.begin(), old_count), m_randomOrder.end(), m_random);
+         });
+         connect(sourceModel, &QAbstractItemModel::rowsRemoved, this, [this](const QModelIndex &, int first, int last) {
++            m_randomSeed.reset();
+             if (m_SortingMode != SortingMode::Random || m_usedInConfig) {
+                 return;
+             }
+@@ -241,6 +243,31 @@ void SlideFilterModel::swapFirstWithRandom()
+     sort(0);
+ }
+ 
++void SlideFilterModel::setRandomSeed(qint64 seed)
++{
++    if (!sourceModel() || m_randomSeed == seed) {
++        return;
++    }
++    m_randomSeed = seed;
++    m_randomOrder = seededRandomOrder(seed);
++
++    // Avoid showing the same picture twice when one round ends and the next one starts
++    const auto visibleRows = [this](const QList<int> &order) {
++        QList<int> rows;
++        std::copy_if(order.cbegin(), order.cend(), std::back_inserter(rows), [this](int row) {
++            return filterAcceptsRow(row, {});
++        });
++        return rows;
++    };
++    const QList<int> current = visibleRows(m_randomOrder);
++    if (seed > 0 && current.size() > 1 && visibleRows(seededRandomOrder(seed - 1)).constLast() == current.constFirst()) {
++        m_randomOrder.swapItemsAt(m_randomOrder.indexOf(current.at(0)), m_randomOrder.indexOf(current.at(1)));
++    }
++
++    QSortFilterProxyModel::invalidate();
++    sort(0);
++}
++
+ int SlideFilterModel::indexOf(const QString &path)
+ {
+     if (!sourceModel())
+@@ -272,6 +299,7 @@ void SlideFilterModel::deselectAllSlides()
+ 
+ void SlideFilterModel::buildRandomOrder()
+ {
++    m_randomSeed.reset();
+     if (sourceModel()) {
+         m_randomOrder.resize(sourceModel()->rowCount());
+         std::iota(m_randomOrder.begin(), m_randomOrder.end(), 0);
+@@ -279,4 +307,18 @@ void SlideFilterModel::buildRandomOrder()
+     }
+ }
+ 
++QList<int> SlideFilterModel::seededRandomOrder(qint64 seed) const
++{
++    // Start from an order that doesn't depend on how the images were found, so every wallpaper
++    // with the same images and the same seed gets the same order
++    QList<int> order(sourceModel()->rowCount());
++    std::iota(order.begin(), order.end(), 0);
++    std::sort(order.begin(), order.end(), [this](int left, int right) {
++        return sourceModel()->index(left, 0).data(ImageRoles::SourceRole).toUrl() < sourceModel()->index(right, 0).data(ImageRoles::SourceRole).toUrl();
++    });
++    std::mt19937 random(static_cast<std::mt19937::result_type>(seed));
++    std::shuffle(order.begin(), order.end(), random);
++    return order;
++}
++
+ #include "moc_slidefiltermodel.cpp"
+diff --git a/wallpapers/image/plugin/slidefiltermodel.h b/wallpapers/image/plugin/slidefiltermodel.h
+index abe98aaf5255111a450f121add3014ea3ae81325..441169d50476d6c3ee11e158c575ca2f188f1b86 100644
+--- a/wallpapers/image/plugin/slidefiltermodel.h
++++ b/wallpapers/image/plugin/slidefiltermodel.h
+@@ -6,6 +6,7 @@
+ 
+ #pragma once
+ 
++#include <optional>
+ #include <random>
+ 
+ #include <QBindable>
+@@ -34,6 +35,7 @@ public:
+     void invalidate();
+     void invalidateFilter();
+     void swapFirstWithRandom();
++    void setRandomSeed(qint64 seed);
+ 
+     Q_INVOKABLE int indexOf(const QString &path);
+     Q_INVOKABLE void openContainingFolder(int rowIndex);
+@@ -42,8 +44,10 @@ public:
+ 
+ private:
+     void buildRandomOrder();
++    QList<int> seededRandomOrder(qint64 seed) const;
+ 
+     QList<int> m_randomOrder;
++    std::optional<qint64> m_randomSeed;
+     Q_OBJECT_BINDABLE_PROPERTY_WITH_ARGS(SlideFilterModel, SortingMode::Mode, m_SortingMode, SortingMode::Random)
+     QPropertyNotifier m_SortingModeNotifier;
+     Q_OBJECT_BINDABLE_PROPERTY_WITH_ARGS(SlideFilterModel, bool, m_SortingFoldersFirst, false)
+diff --git a/wallpapers/image/slideshowpackage/contents/config/main.xml b/wallpapers/image/slideshowpackage/contents/config/main.xml
+index 2bf75f4b529ece31a9ca9f2bc06799c37ba9a9e1..5dcd3773fdc284e13619fef49273b6083cce16fa 100644
+--- a/wallpapers/image/slideshowpackage/contents/config/main.xml
++++ b/wallpapers/image/slideshowpackage/contents/config/main.xml
+@@ -54,6 +54,10 @@
+         <label>Processing folders first for the slideshow</label>
+         <default>false</default>
+     </entry>
++    <entry name="SlideshowSynchronized" type="bool">
++        <label>Show the same image at the same time on all screens in a random slideshow</label>
++        <default>false</default>
++    </entry>
+     <entry name="DynamicMode" type="UInt">
+         <label>Preferred dynamic wallpaper mode</label>
+         <tooltip>
+
