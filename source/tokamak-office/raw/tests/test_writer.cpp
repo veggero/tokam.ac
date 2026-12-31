@@ -4,7 +4,9 @@
 #include "Bench.h"
 
 #include <QImage>
+#include <QProcess>
 #include <QRegularExpression>
+#include <QTemporaryDir>
 
 using namespace Bench;
 
@@ -164,6 +166,24 @@ private Q_SLOTS:
         call("insertContents", {{QStringLiteral("title"), QStringLiteral("In here")}});
         QCOMPARE(found("In here"), 1);
         QCOMPARE(found("Heading"), 2);
+    }
+
+    // LibreOffice writes tabs of 20 cm once some of its styles have been looked at.
+    void tabsInWordFiles()
+    {
+        write(QStringLiteral("Words"));
+        call("outline");
+        call("styles", {{QStringLiteral("family"), QStringLiteral("ParagraphStyles")}, {QStringLiteral("all"), true}});
+        QTemporaryDir folder;
+        const QString saved = folder.filePath(QStringLiteral("tabs.docx"));
+        QCOMPARE(script(*m_document, "files.store", {{QStringLiteral("file"), QUrl::fromLocalFile(saved).toString()}, {QStringLiteral("format"), QStringLiteral("docx")}}).toString(), QString());
+        QProcess unzip;
+        unzip.start(QStringLiteral("unzip"), {QStringLiteral("-p"), saved, QStringLiteral("word/settings.xml")});
+        QVERIFY(unzip.waitForFinished());
+        static const QRegularExpression distance(QStringLiteral("defaultTabStop w:val=\"(\\d+)\""));
+        const auto found = distance.match(QString::fromUtf8(unzip.readAllStandardOutput()));
+        QVERIFY(found.hasMatch());
+        QVERIFY(found.captured(1).toInt() < 1000);
     }
 
     void page()

@@ -83,16 +83,18 @@ export function styles({ family, all }) {
         const name = style.Name
         const place = usual[family]?.indexOf(name) ?? -1
         const own = read(style, "isUserDefined") ? style.isUserDefined() : false
-        if (read(style, "Hidden", false)) continue
         if (!all && place < 0 && !own && !style.isInUse()) continue
+        // Asked for its looks, a style that is not there yet is made; with these LibreOffice then writes tabs of 20 cm into Word's files.
+        const looks = (name === "Hanging indent" || name === "List Indent") && !style.isInUse() ? families.getByName(family).getByName("Text body") : style
+        if (read(looks, "Hidden", false)) continue
         const entry = { name: name, text: read(style, "DisplayName", name), own: own, place: place < 0 ? 100 : place }
         if (family === "ParagraphStyles" || family === "CharacterStyles") {
-            entry.font = read(style, "CharFontName", "")
-            entry.height = read(style, "CharHeight", 0)
-            entry.weight = read(style, "CharWeight", 100)
-            entry.italic = read(style, "CharPosture", "NONE") !== "NONE"
-            entry.color = read(style, "CharColor", -1)
-            entry.level = read(style, "OutlineLevel", 0)
+            entry.font = read(looks, "CharFontName", "")
+            entry.height = read(looks, "CharHeight", 0)
+            entry.weight = read(looks, "CharWeight", 100)
+            entry.italic = read(looks, "CharPosture", "NONE") !== "NONE"
+            entry.color = read(looks, "CharColor", -1)
+            entry.level = read(looks, "OutlineLevel", 0)
         }
         out.push(entry)
     }
@@ -121,7 +123,8 @@ export function outline() {
 function headingRanges() {
     const ranges = []
     for (const style of document().StyleFamilies.getByName("ParagraphStyles")) {
-        if (!(read(style, "OutlineLevel", 0) > 0) || !style.isInUse()) continue
+        // In this order, as in styles(): asked for its level, a style that is not there yet is made.
+        if (!style.isInUse() || !(read(style, "OutlineLevel", 0) > 0)) continue
         const search = document().createSearchDescriptor()
         search.SearchStyles = true
         search.SearchString = style.Name
