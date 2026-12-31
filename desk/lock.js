@@ -1,0 +1,97 @@
+// The lock screen as Tokamak has it: LockScreenUi.qml, MainBlock.qml, PatternPad.qml and SessionManagementScreen.qml. Until something moves there is
+// only the wallpaper with the clock; then the wallpaper goes out of focus and the ways to unlock come.
+import { h, icon, act, keys } from "./kit.js";
+import { on, wallOf, wallUrl, calm, prepare, state, css } from "./state.js";
+import { USER } from "./data.js";
+import { clockText } from "./panel.js";
+import { base } from "./app.js";
+import { SPRING } from "./motion.js";
+import { film } from "./film.js";
+import { bake } from "./frost.js";
+import { dial } from "./clock.js";
+
+// what can be put on it, chosen next to the lock screen
+export const OPT = { widgets: true, analog: false, zones: false, notes: false, message: false, video: false };
+const heard = new Set(), locks = new Set(), FILTER = "blur(18px) brightness(65.12%) contrast(86%) saturate(150%)";   // plasma.css: lockscreen. The same as its saturate(150%) contrast(80%) brightness(70%), but nothing gets lighter than white in between
+export const setOpt = c => { Object.assign(OPT, c); heard.forEach(f => f(c)); };
+prepare.add(next => { const was = { ...state }; Object.assign(state, next); const u = wallUrl(wallOf()); Object.assign(state, was); return Promise.all([...locks].map(l => l.blur(u))); });
+const ZONES = [["New York", "America/New_York"], ["Nairobi", "Africa/Nairobi"], ["Tokyo", "Asia/Tokyo"]], WAYS = [["password", "input-keyboard-symbolic", "Password"], ["pin", "input-dialpad-symbolic", "PIN"], ["pattern", "view-app-grid-symbolic", "Pattern"]], SHOWN = 1e4, OUT = "cubic-bezier(.215,.61,.355,1)";
+const button = (i, n, f, cls = "") => { const b = act(h(`<span class="k-button ${cls}">${icon(i)}${cls.includes("icon-only") ? "" : n}</span>`), n, f); if (cls.includes("icon-only") && !cls.includes("go")) b.dataset.says = n; return b; };
+const action = (i, n, f) => act(h(`<span class="action"><span class="circ"></span><span class="what">${icon(i, 48)}<span>${n}</span></span></span>`), n, f);
+const ring = (n, rows) => { const w = h(`<div class="mon"><h4>${n}</h4><div class="pie"><svg viewBox="0 0 116 116"><circle cx="58" cy="58" r="54"/><circle cx="58" cy="58" r="54" pathLength="100"/></svg><b></b></div>${rows.map((r, i) => `<p>${i ? "" : "<i></i>"}<span>${r}</span><span></span></p>`).join("")}</div>`); w.put = (v, texts) => { w.querySelector("circle + circle").style.strokeDasharray = `${v} 100`; w.querySelector("b").textContent = v.toFixed(1) + "%"; w.querySelectorAll("p span:last-child").forEach((s, i) => s.textContent = texts[i]); }; return w; };
+
+export class Lock {
+  constructor(host, { way = "password", unlocked, restart } = {}) {
+    this.host = host; this.unlocked = unlocked; this.again = restart; this.shows = host.lockShows ?? {}; const el = this.el = h(`<div class="lock tk-lock" data-scheme="dark" tabindex="-1" role="group" aria-label="Lock screen"><div class="paper"></div><div class="soft"></div><div class="content"><div class="clock"><div class="face-a"></div><div class="t"></div><div class="d"></div><div class="zones">${ZONES.map(([n]) => `<span><b></b>${n}</span>`).join("")}</div></div><div class="mons" aria-hidden="true"></div>
+      <div class="ui"><div class="stack"></div><p class="message">If found, please call +39 011 555 0142</p><div class="foot"></div></div><p class="message shade" aria-hidden="true">If found, please call +39 011 555 0142</p></div><div class="tips"></div></div>`), q = this.q = s => el.querySelector(s);
+    this.block = this.main(); q(".stack").append(this.block); q(".foot").append(act(h(`<span class="kbd lit">${icon("input-keyboard-virtual-show", 22)}Show On-Screen Keyboard</span>`), "", () => (this.way === "pattern" ? this.pad : this.input).focus({ preventScroll: true })), h(`<span class="bat">${icon("battery-100-charging", 32)}99%</span>`));
+    this.mons = [ring("Total CPU Use", ["Total Usage", "Number of CPUs", "Number of Logical Cores"]), ring("Memory Usage", ["Used", "Total Physical Memory"])]; q(".mons").append(...this.mons); this.load = 12; this.used = 5.4; this.work();
+    q(".face-a").append(dial()); this.tick = () => { const d = new Date(), ap = /[ap]m/i.test(clockText(d)[0]); q(".t").textContent = clockText(d)[0]; q(".d").textContent = d.toLocaleDateString("en-US", { weekday: "long", month: "long", day: "numeric", year: "numeric" }); el.querySelectorAll(".zones b").forEach((b, i) => b.textContent = d.toLocaleTimeString("en-US", { hour: "numeric", minute: "2-digit", hour12: ap, timeZone: ZONES[i][1] }).replace(" ", " ")); }; this.tick(); this.iv = setInterval(() => this.tick(), 2000);
+    const colours = () => { const w = wallOf(), from = state.accent == null ? w[state.scheme] : [state.accent, .8]; el.style.cssText = css("dark", ...from) + `;--card:${css("light", ...from).match(/--window-background-normal:([^;]*)/)[1]};--window-foreground-normal:#fff;--face:${state.scheme === "dark" ? "#2c1a19" : "#3f292a"}`; q(".tips").dataset.scheme = state.scheme; this.paper(); this.fit(); }, opt = () => { for (const k in OPT) el.classList.toggle("o-" + k, !!this.shows[k]); if (this.shows.video && !this.film) this.film = film(q(".paper"), q(".soft")); if (!this.shows.video && this.film) { this.film.gone(); this.film = null; } if (this.film) this.film.soft = this.lit; this.fit(); };
+    keys(el); base({ box: el, set gone(f) { el.untip = f; } }, { root: host, over: q(".tips"), get W() { return host.clientWidth; }, get H() { return host.clientHeight; }, scale(e) { const r = host.getBoundingClientRect(), k = r.width / host.offsetWidth || 1; return { x: (e.clientX - r.x) / k, y: (e.clientY - r.y) / k }; } }); this.use(way); host.append(el); locks.add(this); this.off = on(colours); colours(); opt(); heard.add(opt); this.off2 = () => heard.delete(opt);
+    this.ro = new ResizeObserver(() => { this.fit(); this.paper(); }); this.ro.observe(el); document.fonts.ready.then(() => this.fit()); this.io = new IntersectionObserver(([e]) => { this.seen = e.isIntersecting; this.live(this.runs); }); this.io.observe(el);
+    // the first move only says where the pointer is, the second one is a move
+    let last; el.addEventListener("pointermove", e => { if (e.pointerType === "touch") return; const p = e.clientX + "," + e.clientY; if (last && p !== last) this.wake(); last = p; }); el.addEventListener("pointerleave", () => last = null); el.addEventListener("contextmenu", e => e.preventDefault());
+    el.addEventListener("pointerdown", e => { const was = this.lit; this.wake(); if (!was) { e.preventDefault(); e.stopPropagation(); this.home(); } else if (!e.target.closest("[tabindex='0'],input")) { e.preventDefault(); this.home(); } }, true);
+    el.addEventListener("mousedown", e => { if (e.target.closest(".ways > *, .kbd, .eye")) e.preventDefault(); });   // they don't take the keyboard away from the password
+    el.addEventListener("keydown", e => { if (/^(Shift|Control|Alt|Meta)$/.test(e.key)) return; if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); this.clear(); return this.rest(); } const was = this.lit; this.wake(); if (e.key === "Tab") this.asks?.classList.add("keyed"); if (!was && (e.key === " " || this.asleep)) return e.preventDefault(); if (e.target === el && !/^Tab$/.test(e.key)) this.home(); }, true);
+    el.addEventListener("focus", () => this.home()); el.addEventListener("focusin", () => el.classList.remove("alone")); el.addEventListener("focusout", e => el.classList.toggle("alone", !el.contains(e.relatedTarget))); el.classList.add("alone");
+  }
+  home() { (this.asks ? this.asks.querySelector(".k-button") : this.way === "pattern" ? this.pad : this.input).focus({ preventScroll: true }); }
+
+  // who it is, how to unlock, and what else can be done
+  main() {
+    const b = h(`<div class="page"><div class="user"><span class="face">${USER.initials}</span><span class="name">${USER.name}</span></div><div class="prompts"><div class="ways" role="radiogroup" aria-label="Unlock with"></div><p class="says" role="status"></p><div class="in"><form class="pw"><label class="field"><input class="secret" type="text" autocomplete="off" autocapitalize="off" data-1p-ignore data-lpignore="true" spellcheck="false"></label></form><div class="pattern" tabindex="0" role="group" aria-label="Pattern: draw a line through the dots, or type their numbers"><svg><polyline/>${"<circle/>".repeat(9)}</svg></div><div class="arrived">${[[3, "Mail"], [1, "Messages"]].map(([n, a]) => `<span>${icon("preferences-desktop-notification-bell", 22)}${n} notification${n > 1 ? "s" : ""} from ${a}</span>`).join("")}</div></div><div class="actions"></div></div></div>`), q = s => b.querySelector(s);
+    for (const [k, i, n] of WAYS) { const w = button(i, n, () => { this.say(""); this.use(k); this.home(); }, "icon-only"); w.k = k; w.setAttribute("role", "radio"); q(".ways").append(w); }
+    this.input = q("input"); const eye = act(h(`<span class="eye lit" data-says="Show Password">${icon("password-show-on")}</span>`), "Show Password", () => { const y = this.input.classList.toggle("secret"), n = y ? "Show Password" : "Hide Password"; eye.firstElementChild.replaceWith(h(icon(y ? "password-show-on" : "password-show-off"))); eye.dataset.says = n; eye.setAttribute("aria-label", n); this.input.focus({ preventScroll: true }); }); this.eye = eye;
+    q(".field").append(h(`<i class="caret"></i>`), eye); q("form").append(button("go-next", "Unlock", () => this.answer(this.input.value), "icon-only default go")); q("form").addEventListener("submit", e => { e.preventDefault(); this.answer(this.input.value); }); this.input.addEventListener("keydown", e => { if (e.key === "Enter") { e.preventDefault(); this.answer(this.input.value); } }); this.input.addEventListener("input", () => { this.say(""); this.count(); });
+    this.draws(q(".pattern")); q(".actions").append(action("monitor-symbolic", "Turn Off Screens", () => this.sleep(true)), action("system-switch-user", "Switch User", () => this.dark(900)), ...[["system-reboot", "Restart", "Restart"], ["system-shutdown", "Shut Down", "Shut down"]].map(([i, n, t]) => action(i, n, () => this.ask(i, n, t)))); return b;
+  }
+  draws(pad) {
+    const svg = pad.firstElementChild, line = svg.firstElementChild, dots = [...svg.querySelectorAll("circle")], at = i => [(i % 3 + .5) * this.gap, (Math.floor(i / 3) + .5) * this.gap], where = e => { const r = pad.getBoundingClientRect(), s = 3 * this.gap / r.width; return [(e.clientX - r.left) * s, (e.clientY - r.top) * s]; }; let p, down = false; this.pad = pad; this.drawn = "";
+    const show = this.redraw = () => { line.setAttribute("points", [...[...this.drawn].map(at), ...(down && this.drawn ? [p] : [])].map(p => p.join()).join(" ")); dots.forEach((d, i) => { const [x, y] = at(i); d.setAttribute("cx", x); d.setAttribute("cy", y); d.classList.toggle("on", this.drawn.includes(i)); }); };
+    // going straight over a dot takes it along, as in other pattern locks
+    const add = i => { if (this.drawn.includes(i)) return; const l = +this.drawn.at(-1), m = (l + i) / 2; if (this.drawn && (l % 3 + i % 3) % 2 === 0 && (Math.floor(l / 3) + Math.floor(i / 3)) % 2 === 0 && !this.drawn.includes(m)) this.drawn += m; this.drawn += i; };
+    // a fast stroke skips pixels, so every point between two events is looked at
+    const to = n => { const a = p ?? n, m = Math.ceil(Math.hypot(n[0] - a[0], n[1] - a[1]) / 8) || 1; for (let j = 1; j <= m; j++) { const x = a[0] + (n[0] - a[0]) * j / m, y = a[1] + (n[1] - a[1]) * j / m, i = dots.findIndex((_, i) => Math.hypot(at(i)[0] - x, at(i)[1] - y) < this.gap * .35); if (i >= 0) add(i); } p = n; show(); };
+    // as much of a line through these dots as the page has scrolled
+    this.trace = (list, t) => { const n = t * (list.length - 1), i = Math.floor(n), k = n - i, a = at(list[i]), b = at(list[Math.min(i + 1, list.length - 1)]); this.drawn = t > 0 ? list.slice(0, i + 1).join("") : ""; p = [a[0] + (b[0] - a[0]) * k, a[1] + (b[1] - a[1]) * k]; down = t > 0 && t < 1; show(); down = false; return p; };
+    pad.addEventListener("pointerdown", e => { if (this.busy) return; e.preventDefault(); pad.focus({ preventScroll: true }); pad.setPointerCapture(e.pointerId); this.say(""); this.drawn = ""; p = null; down = true; to(where(e)); }); pad.addEventListener("pointermove", e => { if (down) to(where(e)); });
+    pad.addEventListener("pointerup", () => { if (!down) return; down = false; show(); this.drawn && this.answer(this.drawn); }); pad.addEventListener("pointercancel", () => { down = false; this.drawn = ""; show(); });
+    pad.addEventListener("keydown", e => { if (/^[1-9]$/.test(e.key)) add(e.key - 1); else if (e.key === "Backspace") this.drawn = this.drawn.slice(0, -1); else if (e.key === "Enter" && this.drawn) return this.answer(this.drawn); else return; e.preventDefault(); show(); });
+  }
+  use(k) { this.way = k; for (const b of this.el.querySelectorAll(".ways > *")) { b.classList.toggle("default", b.k === k); b.setAttribute("aria-checked", b.k === k); } this.el.dataset.way = k; const n = k === "pin" ? "PIN" : "Password"; this.input.placeholder = n; this.input.setAttribute("aria-label", n); this.input.inputMode = k === "pin" ? "numeric" : "text"; this.drawn = ""; this.fit(); }
+  count() { this.q(".field").classList.toggle("full", !!this.input.value); this.wake(); }
+  clear() { this.input.value = ""; this.count(); if (!this.input.classList.contains("secret")) this.eye.click(); this.drawn = ""; this.redraw(); }
+  // whatever is typed or drawn is right here, unless there is nothing of it
+  answer(v) { if (this.busy) return; const pat = this.way === "pattern", ok = v.length >= (pat ? 4 : 1); if (ok) return this.open(); this.busy = setTimeout(() => { this.busy = 0; this.clear(); this.say("Unlocking failed", 3000); this.home(); if (!calm()) { const t = pat ? this.pad : this.q(".pw"); t.classList.add("off"); t.animate([0, -15, 15, -15, 15, -15, 15, 0].map((x, i) => ({ transform: `translateX(${x}px)`, offset: [0, .0833, .25, .4167, .5833, .75, .9167, 1][i] })), { duration: 600, easing: OUT }).finished.catch(() => {}).then(() => t.classList.remove("off")); } }, pat ? 250 : 400); }
+  say(t, ms) { clearTimeout(this.st); this.q(".says").textContent = t; if (ms) this.st = setTimeout(() => this.say(""), ms); }
+
+  // Restart and Shut Down ask first, on a page of their own that comes from the side
+  ask(i, n, t) {
+    const back = () => { this.turn(this.asks, this.block, -1); this.asks = null; this.home(); }, p = this.asks = h(`<div class="page asks">${this.block.firstElementChild.outerHTML}<div class="prompts"><p>${t} the computer? Unsaved work in open applications may be lost.</p><div class="actions"></div></div></div>`);
+    p.querySelector("p").after(button(i, n, () => { this.dark(1400, () => { back(); this.again?.(); }); })); p.querySelector(".actions").append(action("dialog-cancel", "Cancel", back)); this.q(".stack").append(p); this.turn(this.block, p, 1); this.home();
+  }
+  // what goes is gone before what comes is half there, both within 72px (Tokamak's states.css: stackview)
+  turn(a, b, side) { const o = { duration: calm() ? 0 : 240, easing: SPRING, fill: "backwards" }, x = v => `${v * side * 72}px`; a.inert = true; b.inert = false; b.hidden = false; b.animate({ opacity: [0, 0, 1], offset: [0, 1 / 3, 1] }, o); b.animate({ translate: [x(1), "0"] }, o); a.animate({ opacity: [1, 0, 0], offset: [0, 2 / 3, 1] }, o); a.animate({ translate: ["0", x(-1)] }, o).finished.catch(() => {}).then(() => { if (a === this.block) { if (a.inert) a.hidden = true; } else a.remove(); }); }
+
+  // the ways to unlock are there while they are used: 10 seconds, or as long as something is typed
+  wake() { if (this.asleep) { this.sleep(false); return; } clearTimeout(this.wt); this.wt = setTimeout(() => { if (!this.input.value && !this.drawn && !this.asks) this.rest(); }, SHOWN); if (!this.lit) { this.lit = true; this.el.classList.add("lit-up"); if (this.film) this.film.soft = true; } }
+  rest() { clearTimeout(this.wt); this.lit = false; this.say(""); this.el.classList.remove("lit-up"); this.el.untip?.(); if (this.film) this.film.soft = false; if (this.asks) { this.asks.remove(); this.asks = null; this.block.hidden = this.block.inert = false; } }
+  // the screens are off until something moves
+  sleep(yes) { if (this.asleep === yes) return; this.asleep = yes; if (yes) this.rest(); this.el.classList.toggle("asleep", yes); this.slept?.(yes); }
+  dark(ms, f) { this.el.classList.add("asleep"); this.el.inert = true; setTimeout(() => { this.el.inert = false; f?.(); this.rest(); this.el.classList.remove("asleep"); this.home(); }, calm() ? 0 : ms); }
+
+  // the wallpaper, and the same out of focus, made once for the size it has here
+  async blur(u) { const { clientWidth: W, clientHeight: H } = this.el, k = u + W + "x" + H; if (this.soft?.k === k || !W) return this.soft; const r = await bake(this.q(".paper"), u, W, H, FILTER).catch(() => null); return this.soft = { k, url: r }; }
+  paper() { const u = wallUrl(wallOf()), p = this.q(".paper"), n = (this.turnNo = (this.turnNo ?? 0) + 1); this.blur(u).then(s => { if (n !== this.turnNo || !s?.url) return; p.style.backgroundImage = `url(${u})`; this.q(".soft").style.backgroundImage = `url(${s.url})`; }); if (!p.style.backgroundImage) p.style.backgroundImage = `url(${u})`; }
+  // what there is no room for gets smaller, or stays away: first the dots of the pattern, then the notifications under them; the clock between the top and the picture of the user
+  fit() {
+    const el = this.el, p = this.q(".prompts"), a = this.q(".in"), c = this.q(".clock"); el.classList.remove("tight", "cramped", "bare"); this.gap = 54; el.style.setProperty("--gap", "54px"); if (!el.clientHeight || !p) return; const over = () => p.scrollHeight - p.clientHeight;
+    if (this.way === "pattern") { let o = over(); if (o > 54) { el.classList.add("tight"); o = over(); } if (o > 66) { el.classList.add("cramped"); o = over(); } if (o > 66) { el.classList.add("bare"); o = over(); } if (o > 0) this.gap = Math.max(32, Math.floor(54 - o / 3)); el.style.setProperty("--gap", this.gap + "px"); } this.redraw(); c.style.scale = ""; c.style.marginLeft = c.offsetWidth > el.clientWidth ? (el.clientWidth - c.offsetWidth) / 2 + "px" : ""; const r = el.getBoundingClientRect(), s = r.width / el.offsetWidth || 1, top = (this.q(".user").getBoundingClientRect().top - r.top) / s, mid = c.offsetTop, k = Math.min(1, (el.clientWidth - 24) / c.offsetWidth, 2 * Math.min(mid - 6, top - mid - 8) / c.offsetHeight); if (k < 1) c.style.scale = k;
+  }
+  work() { this.load = Math.max(3, Math.min(60, this.load + (Math.random() - .5) * 14)); this.used = Math.max(4.6, Math.min(6.4, this.used + (Math.random() - .5) * .12)); this.mons[0].put(this.load, [this.load.toFixed(1) + "%", "1", "8"]); this.mons[1].put(this.used / 15.3 * 100, [this.used.toFixed(1) + " GiB", "15.3 GiB"]); }
+  live(yes) { this.runs = yes; clearInterval(this.gi); if (yes && this.seen) this.gi = setInterval(() => this.shows.widgets && this.work(), 2000); }
+  open() { if (this.el.inert) return; this.asleep = false; this.el.untip?.(); this.el.classList.remove("asleep"); this.el.classList.add("open"); this.el.inert = true; this.unlocked?.(this); }
+  gone() { clearInterval(this.iv); clearTimeout(this.wt); clearTimeout(this.st); clearTimeout(this.busy); this.live(false); this.off(); this.off2(); this.film?.gone(); this.ro.disconnect(); this.io.disconnect(); locks.delete(this); this.el.remove(); }
+}

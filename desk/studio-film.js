@@ -1,0 +1,99 @@
+// Northern Shores, the film: footage on lanes, titles over it and the effects of each, as the video projects of Plasma Studio are.
+import { h, icon, act, enable, boxIn } from "./kit.js";
+import { on, calm } from "./state.js";
+import { tool, button, whole } from "./app.js";
+import { follow } from "./hand.js";
+import { clamp } from "./motion.js";
+import { KINDS } from "./studio-doc.js";
+import { Film, FPS, MODES, EFFECTS, fresh } from "./studio-film-doc.js";
+import { Screen, sizeOf } from "./studio-film-gl.js";
+import { Time } from "./studio-film-time.js";
+import { FilmSide } from "./studio-film-side.js";
+import { View, Bin } from "./studio-film-view.js";
+import { BLANK } from "./studio.js";
+
+export default class FilmEditor {
+  constructor(body, studio) {
+    const { win, desk } = studio; Object.assign(this, { studio, win, desk, body, box: win.box, loop: true, speed: 1, way: 1, playing: !calm(), t: calm() ? 224 : 138, part: "0", dress() {}, graph: { about: () => this.clip ? this.about(this.clip) : [] } }); const doc = this.doc = new Film(); body.classList.add("f-doc"); this.screen = new Screen(); this.screen.again = () => this.dirty();
+    const bar = h(`<div class="x-bar s-bar"></div>`), foot = h(`<div class="x-bar s-bar s-low"></div>`), sep = () => h(`<i class="x-sep"></i>`), file = (...a) => { const b = tool(...a, true); b.classList.add("wide"); return b; };
+    this.undo = tool("edit-undo", "Undo", () => this.step(false), true); this.redo = tool("edit-redo", "Redo", () => this.step(true), true); this.plus = button("Add node", "list-add", () => this.drop(this.plus, this.nodes())); this.plus.append(h(icon("arrow-down", 12))); this.plus.classList.add("s-plus"); this.quick = h(`<span class="s-more"></span>`);
+    bar.append(file("document-new", "New", () => studio.show(studio.add(BLANK))), file("document-open", "Open", e => this.drop(e.currentTarget, studio.files())), sep(), this.undo, this.redo, sep(), this.plus, this.quick, h(`<span class="grow"></span>`)); this.quick.append(sep(), tool("draw-text", "Text", () => this.title(), true), ...["film.curves", "saturation", "vignette"].map(k => { const b = tool(KINDS[k].icon, KINDS[k].name, () => this.effect(k), true); b.kind = k; return b; }));
+    this.view = new View(this); this.bin = new Bin(this); this.time = new Time(this); this.side = new FilmSide(this); const main = this.main = h(`<div class="s-main f-main"></div>`), mid = h(`<div class="f-mid"></div>`), rule = c => h(`<i class="x-rule ${c}"></i>`), grip = act(h(`<div class="f-grip"></div>`), "Height of the timeline", null, "separator"); mid.append(this.view.el, grip, this.time.el); main.append(this.bin.el, rule("one"), mid, rule("two"), this.side.el);
+    grip.addEventListener("pointerdown", e => { if (e.button) return; e.preventDefault(); const y0 = e.clientY, was = this.time.el.offsetHeight, z = body.getBoundingClientRect().width / body.offsetWidth || 1, put = v => this.time.el.style.setProperty("--tall", clamp(v, 130, mid.offsetHeight - 110) + "px"); follow(ev => put(was - (ev.clientY - y0) / z), ev => { if (!ev) put(was); }); }); grip.addEventListener("keydown", e => { const d = { ArrowUp: 20, ArrowDown: -20 }[e.key]; if (!d) return; e.preventDefault(); e.stopPropagation(); this.time.el.style.setProperty("--tall", clamp(this.time.el.offsetHeight + d, 130, mid.offsetHeight - 110) + "px"); }); grip.addEventListener("dblclick", () => this.time.el.style.removeProperty("--tall"));
+    // the panes it can do without
+    const pane = (label, name, cls, el) => { const t = act(h(`<span class="tab on">${icon(name, 22)}<span class="x-w">${label}</span></span>`), "", () => { const o = main.classList.toggle(cls); t.classList.toggle("on", !o); t.setAttribute("aria-pressed", !o); el.inert = o; this.scopes(); }), b = h(`<div class="tabs low"></div>`); t.setAttribute("aria-pressed", true); b.append(t); return b; }; this.state = h(`<span class="s-state"></span>`); foot.append(pane("Project Bin", "view-media-playlist", "nobin", this.bin.el), pane("Timeline", "chronometer", "notime", this.time.el), this.state, pane("Effects", "configure", "alone", this.side.el));
+    this.toast = h(`<div class="f-toast" role="status"></div>`); this.view.el.append(this.toast); body.append(bar, main, foot); whole(bar); whole(foot); doc.heard.add(w => this.heard(w));
+    this.off = on(() => this.colors()); this.see0 = new IntersectionObserver(([e]) => { this.seen = e.isIntersecting; this.last = 0; this.wake(); }); this.see0.observe(body); const wake = () => { this.last = 0; this.wake(); }; document.addEventListener("visibilitychange", wake);
+    this.shape = new ResizeObserver(() => { const w = body.offsetWidth; if (!w) return; for (const [c, n] of [["s-tight", 1130], ["s-tighter", 980], ["s-narrow", 820], ["s-phone", 600]]) body.classList.toggle(c, w < n); const phone = w < 600; this.narrow = w < 820; if (phone !== this.phone) { this.phone = phone; this.side.at = null; this.side.draw(); } this.time.layout(); this.view.fit(); this.scopes(); this.wake(); }); this.shape.observe(body);
+    const tab = e => { this.tabbed = e.key === "Tab"; }; win.box.addEventListener("keydown", tab, true); win.box.addEventListener("pointerdown", tab, true);
+    this.gone = () => { if (this.over) return; win.box.removeEventListener("keydown", tab, true); win.box.removeEventListener("pointerdown", tab, true); this.over = true; this.off(); this.see0.disconnect(); this.shape.disconnect(); document.removeEventListener("visibilitychange", wake); cancelAnimationFrame(this.raf); this.view.gone(); this.bin.gone(); this.time.gone(); this.screen.close(); };
+    this.time.picked = new Set([doc.clips.find(c => c.file === "harbor").id]); this.part = this.clip.fx[0].id; this.colors(); this.chosen(true); this.time.tell(); this.steps(); setTimeout(() => this.over || this.screen.open(), 60);
+  }
+  focus() { this.time.canvas.focus({ preventScroll: true }); }
+  get clip() { return this.time.picked.size === 1 ? this.doc.clip([...this.time.picked][0]) : null; }
+  get one() { return this.clip; }
+
+  // (they count only while somebody can see it)
+  scopes() { const on = this.side.scopes.offsetWidth > 0; if (on === !!this.screen.scoped) return; this.screen.scoped = on ? (...a) => this.side.show(...a) : null; this.dirty(); }
+
+  // ---- what changed
+  heard(what) {
+    if (what === "steps") return this.steps(); const { time, doc } = this; if (what === "place") return time.draw(true);
+    if (what === "graph") { doc.dress(); for (const i of time.picked) if (!doc.clip(i)) time.picked.delete(i); const c = this.clip; if (c && !["clip", "place"].includes(this.part) && !c.fx.some(e => e.id === this.part)) this.part = "clip"; time.layout(); this.side.draw(); this.bin.sift(); this.t = Math.min(this.t, doc.end - 1); this.fits(); }
+    else { this.side.refresh(); if (time.fitted && !time.busy) time.fit(); time.draw(true); } this.view.frame(); this.dirty();
+  }
+  steps() { this.studio.mark(this, this.doc.back.length > 0); enable(this.undo, this.doc.back.length); enable(this.redo, this.doc.ahead.length); }
+  step(ahead) { ahead ? this.doc.redo() : this.doc.undo(); this.steps(); }
+  chosen(same) { const c = this.clip; if (!same && c?.id !== this.was) this.part = c?.fx[0] && c.kind !== "text" ? c.fx[0].id : "clip"; this.was = c?.id; this.side.draw(); this.fits(); this.view.frame(); if (!same) this.bin.now(c?.file); this.wake(); }
+  fits() { for (const b of this.quick.children) if (b.kind) enable(b, !!this.clip && this.kinds(this.clip).includes(b.kind)); }
+  see(part) { this.part = part; this.side.draw(); this.wake(); }
+  colors() { this.time.colors(); this.wake(); }
+  refuse(title, text) { clearTimeout(this.tell); this.toast.innerHTML = `<b>${title}</b><span>${text}</span>`; this.toast.classList.add("on"); this.tell = setTimeout(() => this.toast.classList.remove("on"), 4000); }
+
+  // ---- what the buttons and the menus do
+  menu(items, at) { this.desk.menu(items.filter(Boolean), at, { cls: "x-menu" }); }
+  drop(b, items) { const r = boxIn(b, this.desk.root), W = this.desk.W, right = r.x > W * .7; this.desk.menu(items.filter(Boolean), { x: right ? -(r.x + r.w) : r.x, y: r.y + r.h + 2 }, { from: r, hole: r, on: b, cls: "x-menu" }); }
+  kinds(c) { return this.doc.lane(c.lane)?.lock ? [] : c.kind === "audio" ? c.fx.some(e => e.kind === "film.volume") ? [] : ["film.volume"] : c.kind === "text" ? ["film.shadow", ...EFFECTS] : EFFECTS; }
+  item(k) { return { label: KINDS[k].name, icon: KINDS[k].icon, do: () => this.effect(k) }; }
+  nodes() { return [{ label: "Text", icon: "draw-text", do: () => this.title() }, ...this.clip && this.kinds(this.clip).length ? [{ sep: 1 }, ...this.kinds(this.clip).map(k => this.item(k))] : []]; }
+  askEffect(b) { if (!this.clip) return; const items = this.kinds(this.clip).map(k => this.item(k)), r = boxIn(b, this.desk.root); if (items.length) this.desk.menu(items, { x: r.x, y: Math.max(8, r.y - items.length * 30 - 18) }, { from: r, hole: r, cls: "x-menu" }); }
+  effect(kind) { const c = this.clip; if (!c) return; let id; this.doc.edit(`Add ${KINDS[kind].name}`, () => { const o = this.doc.clip(c.id); let n = 0; while (o.fx.some(e => e.id === `${o.id}.${n}`)) n++; id = `${o.id}.${n}`; o.fx.push({ id, kind, p: fresh(kind) }); }); this.see(id); this.reveal(); }
+  // where it can be seen: a transition where it goes over, an animation from its start
+  reveal(what) { const c = this.clip; if (!c) return; const { t } = this, a = what === "mode" ? c.t + c.a.d - c.p.over : c.t, b = what === "mode" ? c.t + c.a.d : c.t + c.d; if (what === "anim" && this.playing || t < a || t >= b) this.go(what === "mode" && !this.playing ? a + b >> 1 : what === "anim" && !this.playing ? a + (c.p.long / 2 | 0) : a); }
+  title() { const { doc, time } = this, t = Math.floor(this.t), d = 3 * FPS; let id; doc.edit("Add Text", () => { const l = doc.lanes.find(l => l.kind === "graphics" && !l.lock && !l.hide && doc.free(l.id, t, d)) ?? Object.assign(time.lane(0, "video"), { kind: "graphics", name: "Text" }), c = { id: id = doc.id(), kind: "text", lane: l.id, t, d, s: 0, p: { ...fresh("film.text"), font: 96, weight: 600 }, fx: [] }, [w, hh] = sizeOf(c); c.place = { pos: [Math.round((1920 - w) / 2), Math.round((1080 - hh) / 2)], turn: 0, scale: [1, 1] }; doc.clips.push(c); }); time.pick([id]); this.words(); }
+  words() { this.see("clip"); if (!this.phone) this.side.list.querySelector(".s-text input")?.select(); }
+  modes(id) { return MODES.map(label => ({ label, radio: this.doc.clip(id).p.mode === label, do: () => { this.doc.edit("Change Transition", () => { this.doc.clip(id).p.mode = label; }); this.reveal("mode"); } })); }
+  about(c) { const lock = !!this.doc.lane(c.lane).lock; return [{ label: c.off ? "Enable Clip" : "Disable Clip", icon: c.off ? "view-visible" : "view-hidden", off: lock, do: () => this.able() }, c.kind === "pair" && { label: "Transition Kind", icon: "auto-transition", off: lock, sub: this.modes(c.id) }, { label: "Duplicate", icon: "edit-duplicate", off: lock, do: () => this.twice() }, { sep: 1 }, { label: "Delete", icon: "edit-delete", off: lock, do: () => this.remove() }]; }
+  aboutEffect(c, f) { const { doc } = this, name = KINDS[f.kind].name, at = () => doc.clip(c.id).fx.findIndex(e => e.id === f.id), i = at(), n = c.fx.length, move = d => () => doc.edit(`Move ${name}`, () => { const l = doc.clip(c.id).fx, k = at(); l.splice(k + d, 0, l.splice(k, 1)[0]); }); return [{ label: f.off ? "Turn Back On" : "Bypass", icon: f.off ? "view-visible" : "view-hidden", do: () => doc.edit(f.off ? "Turn Back On" : "Bypass", () => { const o = doc.clip(c.id).fx[at()]; o.off = !o.off; }) }, { label: "Reset", icon: "edit-undo", do: () => doc.edit(`Reset ${name}`, () => { doc.clip(c.id).fx[at()].p = fresh(f.kind); }) }, { sep: 1 }, { label: "Move Up", icon: "arrow-up", off: !i, do: move(-1) }, { label: "Move Down", icon: "arrow-down", off: i === n - 1, do: move(1) }, { sep: 1 }, { label: "Delete", icon: "edit-delete", do: () => doc.edit(`Delete ${name}`, () => { doc.clip(c.id).fx.splice(at(), 1); }) }]; }
+  get open() { return [...this.time.picked].map(i => this.doc.clip(i)).filter(c => c && !this.doc.lane(c.lane).lock); }
+  shut() { if (!this.time.picked.size || this.open.length) return false; this.refuse("A locked lane keeps its clips", "Unlock the lane to change them."); return true; }
+  remove(ripple) { const all = this.open, { doc, time } = this; if (this.shut() || !all.length) return; const cuts = all.map(c => [c.t, c.d]).sort((a, b) => b[0] - a[0]); doc.edit(all.length > 1 ? "Delete Clips" : "Delete Clip", () => { doc.clips = doc.clips.filter(c => !all.some(a => a.id === c.id)); if (ripple) for (const [t, d] of cuts) { const later = doc.clips.filter(c => c.t >= t && !doc.lane(c.lane).lock); let by = d; for (const c of later) { const before = Math.max(0, ...doc.on(c.lane).filter(o => o.t < t).map(o => o.t + o.d)); by = Math.min(by, c.t - before); } for (const c of later) c.t -= Math.max(0, by); } }); time.pick([]); }
+  split() { const { doc, time } = this, t = Math.floor(this.t), on = doc.clips.filter(c => doc.cuts(c, t)), all = on.filter(c => time.picked.has(c.id)), cut = all.length ? all : on; if (!cut.length) return; const ids = []; doc.edit("Split", () => { for (const c of cut) ids.push(doc.split(c, t).id); }); time.pick(ids); }
+  twice() { const { doc, time } = this, all = this.open; if (this.shut() || !all.length) return; const a = Math.min(...all.map(c => c.t)), b = Math.max(...all.map(c => c.t + c.d)), ids = []; doc.edit("Duplicate", () => { let by = b - a; const fits = n => all.every(c => doc.free(c.lane, c.t + n, c.d)); for (const n of [by, ...doc.clips.flatMap(o => all.map(c => o.t + o.d - c.t)).filter(n => n > by).sort((x, y) => x - y)]) if (fits(n)) { by = n; break; } for (const c of all) { const n = doc.copy(c); n.t += by; ids.push(n.id); } }); time.pick(ids); }
+  paste() { const { doc, time, held } = this; if (!held?.length) return; const a = Math.min(...held.map(c => c.t)), t = Math.floor(this.t), put = held.map(c => ({ ...c, t: c.t - a + t })); if (!put.every(c => doc.lane(c.lane) && !doc.lane(c.lane).lock && doc.free(c.lane, c.t, c.d))) return this.refuse("Clips on a lane cannot overlap", "Move the playhead to a gap first."); const ids = []; doc.edit("Paste", () => { for (const c of put) ids.push(doc.copy(c).id); }); time.pick(ids); }
+  able() { const all = this.open; if (this.shut() || !all.length) return; const off = all.some(c => !c.off); this.doc.edit(off ? "Disable Clip" : "Enable Clip", () => { for (const c of all) this.doc.clip(c.id).off = off; }); }
+  nudge(n) { const { doc } = this, all = this.open, ids = all.map(c => c.id); if (this.shut() || !all.length) return; if (all.every(c => c.t + n >= 0 && doc.free(c.lane, c.t + n, c.d, ids))) doc.edit("Nudge", () => { for (const c of all) doc.clip(c.id).t += n; }); }
+  // the edge comes to the playhead; ripple: what follows comes along
+  edge(side, ripple) { const { doc, time } = this, t = Math.floor(this.t), c = this.clip && doc.cuts(this.clip, t) ? this.clip : [...doc.clips].reverse().find(c => doc.lane(c.lane).kind === "video" && doc.cuts(c, t)); if (!c) return; const from = c.t, end = c.t + c.d, n = side < 0 ? t - c.t : t - end, [lo, hi] = doc.reach(c, side); if (n < lo || n > hi) return; doc.edit(ripple ? "Ripple Trim" : "Trim", () => { doc.trim(c, side, n); if (ripple) { if (side < 0) { c.t = from; time.after(end, -n, [c.id]); } else time.after(end, n, [c.id]); } }); if (ripple && side < 0) this.go(from); time.pick([c.id]); }
+  jump(list, d) { const t = Math.floor(this.t), l = [...new Set(list)].sort((a, b) => a - b), n = d > 0 ? l.find(v => v > t) : l.reverse().find(v => v < t); if (n !== undefined) this.go(Math.min(n, this.doc.end - 1)); }
+
+  key(e) {
+    if (e.defaultPrevented || e.target.matches("input") || this.desk.menus?.length) return; const { doc, time } = this, ctrl = e.ctrlKey || e.metaKey, k = e.key.length === 1 ? e.key.toLowerCase() : e.key, sh = e.shiftKey, press = e.target.matches("[role=button],[role=tab],[role=checkbox],[role=radio],[role=option]"), edges = () => doc.clips.flatMap(c => [c.t, c.t + c.d]);
+    const f = ctrl ? { z: () => this.step(sh), y: () => this.step(true), a: () => time.pick(doc.clips.map(c => c.id)), d: () => this.twice(), c: () => { this.held = structuredClone([...time.picked].map(i => doc.clip(i))); }, x: () => { this.held = structuredClone(this.open); this.remove(); }, v: () => this.paste(), t: () => { const c = this.clip && doc.meets(this.clip) ? this.clip : doc.clips.find(c => doc.meets(c) && Math.abs(c.t + c.d - this.t) < FPS); if (c) doc.edit("Add Transition", () => doc.join(c)); } }[k]
+      : e.altKey ? { ArrowLeft: () => this.nudge(sh ? -10 : -1), ArrowRight: () => this.nudge(sh ? 10 : 1) }[k]
+      : { " ": !press && (() => this.run(!this.playing)), j: () => { this.way = -1; this.run(true); }, k: () => this.run(false), l: () => { this.way = 1; this.run(true); }, ArrowLeft: () => this.go(Math.floor(this.t) - (sh ? FPS : 1)), ArrowRight: () => this.go(Math.floor(this.t) + (sh ? FPS : 1)), Home: () => this.go(0), End: () => this.go(doc.end - 1), ArrowUp: () => this.jump(sh ? doc.marks.map(m => m.t) : edges(), -1), ArrowDown: () => this.jump(sh ? doc.marks.map(m => m.t) : edges(), 1), s: () => this.split(), v: () => time.use("select"), x: () => time.use("razor"), t: () => time.use("trim"), r: () => time.use("ripple"), g: () => time.use("spacer"), n: () => time.magnet(), m: () => time.mark(Math.floor(this.t)), "+": () => time.zoom(1.5), "=": () => time.zoom(1.5), "-": () => time.zoom(1 / 1.5), 0: () => time.fit(), c: () => { const c = [...doc.clips].find(c => c.t <= this.t && c.t + c.d > this.t && doc.lane(c.lane).kind !== "audio"); if (c) time.pick([c.id]); }, Delete: () => this.remove(sh), Backspace: () => this.remove(sh), q: () => this.edge(-1, !sh), w: () => this.edge(1, !sh), e: () => sh ? this.able() : this.askEffect(this.side.add), Escape: () => time.tool !== "select" ? time.use("select") : time.pick([]) }[k]; if (f) { e.preventDefault(); e.stopPropagation(); f(); }
+  }
+
+  // ---- time
+  go(t, held) { this.t = clamp(t, 0, this.doc.end - 1); if (!held) { this.last = 0; const x = this.time.xOf(this.t); if (this.time.W && (x < 0 || x > this.time.W)) { this.time.x = this.t * this.time.z - this.time.W / 2; this.time.pan(0); } } this.view.frame(); this.dirty(); }
+  run(on) { if (on && !this.loop && this.way > 0 && this.t >= this.doc.end - 1.01) this.t = 0; if (!on) { this.way = 1; this.t = Math.floor(this.t); } this.playing = on; this.last = 0; this.time.tell(); this.dirty(); }
+  pace(s) { this.speed = s; this.time.tell(); }
+  dirty() { this.stale = true; this.wake(); }
+  wake() { this.raf ||= requestAnimationFrame(t => this.frame(t)); }
+  frame(now) {
+    this.raf = 0; if (this.over || !this.seen || document.hidden || this.win.min || !this.body.offsetWidth || !this.box.isConnected) return; const go = this.playing && !this.hold;
+    if (go) { const end = this.doc.end; this.t += Math.min(.1, (now - (this.last || now)) / 1000) * FPS * this.speed * this.way; this.last = now; if (this.t >= end || this.t < 0) { if (this.loop) this.t = ((this.t % end) + end) % end; else { this.t = this.t < 0 ? 0 : end - 1; this.run(false); } } } else this.last = 0;
+    const f = Math.floor(this.t); if (this.stale || f !== this.f) { this.stale = false; if (f !== this.f) this.view.frame(); this.f = f; this.screen.render(this.doc, f, this.view.at); } const late = this.screen.gl && this.screen.read(); if (late && !this.playing && !this.screen.wait) this.stale = true; this.time.tick(); this.time.paint(); this.states(); if (this.playing || late || this.time.dirty) this.wake();
+  }
+  states() { const s = this.screen.gl ? "gl" : "2d"; if (s === this.said) return; this.said = s; this.state.innerHTML = `<span>1920×1080 · 30 fps</span>${s === "gl" ? `<span><i></i>GPU · OpenGL</span>` : ""}`; }
+}

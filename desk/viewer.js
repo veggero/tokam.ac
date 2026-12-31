@@ -1,0 +1,29 @@
+// Example Image Viewer: the pictures of a folder, one at a time.
+import { h, act, enable } from "./kit.js";
+import { run, clamp } from "./motion.js";
+import { calm, WALLS, thumbUrl } from "./state.js";
+import { base, tool } from "./app.js";
+import * as fs from "./files.js";
+const ease = t => 1 - (1 - t) ** 3;
+
+export default { name: "Example Image Viewer", about: "Pictures", icon: "example.viewer", cat: "Graphics", cls: "x-app viewer", w: 720, h: 500, minW: 400, minH: 300, words: "pictures photos images",
+  build(win, node, desk) {
+    const bar = h(`<div class="x-bar"></div>`), view = h(`<div class="x-view" tabindex="0" aria-label="Picture"><div class="page"><img alt="" draggable="false"></div><div class="x-none" hidden>No pictures</div></div>`), strip = h(`<div class="x-bar foot"><div class="x-strip"></div></div>`), page = view.firstElementChild, img = page.firstElementChild, none = view.lastElementChild, thumbs = strip.firstElementChild, count = h(`<span class="x-says"></span>`);
+    let dir = node?.up ?? fs.node("/Pictures"), zoom = 1, turned = 0, angle = 0, all = [], drawn; const wall = n => WALLS.find(w => w.id === n.wall), at = () => all.indexOf(node);
+    const step = d => { const n = all[at() + d]; if (n) go(n); }, go = n => { node = n; zoom = 1; turned = angle = 0; stop?.(); show(); };
+    const scale = k => { const z = clamp(zoom * k, 1, 8), r = z / zoom, x = view.clientWidth / 2, y = view.clientHeight / 2, l = (view.scrollLeft + x) * r - x, t = (view.scrollTop + y) * r - y; zoom = z; show(); view.scrollLeft = l; view.scrollTop = t; };
+    let stop; const turnIt = () => { turned += 90; const from = angle, to = turned; let t = 0; stop?.(); if (calm()) { angle = to; return fit(); } stop = run(dt => { t += dt; angle = from + (to - from) * ease(Math.min(1, t / 200)); fit(); if (t >= 200) stop = null; return t < 200; }); fit(); };
+    const prev = tool("go-previous", "Previous", () => step(-1)), next = tool("go-next", "Next", () => step(1)), out = tool("zoom-out", "Zoom Out", () => scale(.8)), into = tool("zoom-in", "Zoom In", () => scale(1.25)), whole = tool("zoom-fit-best", "Fit to Window", () => scale(0)), turn = tool("object-rotate-right", "Rotate", turnIt);
+    bar.append(prev, next, count, h(`<span class="grow"></span>`), out, into, whole, h(`<i class="x-sep"></i>`), turn); win.body.append(bar, view, strip);
+    // it fits into the page, which is as large as the view, or larger; in whole pixels, as Qt puts it
+    const fit = () => { const W = view.clientWidth * zoom, H = view.clientHeight * zoom, w = img.naturalWidth, hh = img.naturalHeight; page.style.width = W + "px"; page.style.height = H + "px"; if (!w || !W) return; const aside = turned % 180, k = Math.min(1, (W - 24) / (aside ? hh : w), (H - 24) / (aside ? w : hh)), a = Math.round(w * k), b = Math.round(hh * k); Object.assign(img.style, { width: a + "px", height: b + "px", left: Math.floor((W - a) / 2) + "px", top: Math.floor((H - b) / 2) + "px", transform: angle % 360 ? `rotate(${angle}deg)` : "" }); };
+    const list = () => { all = fs.sorted(dir?.kids ?? []).filter(k => k.wall); if (!all.includes(node)) node = all[0]; const key = all.map(n => n.name + n.wall).join(); if (key !== drawn) { drawn = key; thumbs.replaceChildren(...all.map(n => { const t = act(h(`<span class="x-thumb"><img alt="" draggable="false" src="${thumbUrl(wall(n), "light")}"></span>`), n.name, () => go(n)); t.tabIndex = -1; t.node = n; return t; })); } show(); };
+    const show = () => { const i = at(); enable(prev, i > 0); enable(next, i >= 0 && i < all.length - 1); enable(out, zoom > 1); enable(whole, zoom > 1); enable(into, node && zoom < 8); enable(turn, node); count.textContent = node ? `${i + 1} of ${all.length}` : ""; img.hidden = !node; none.hidden = !!node; strip.hidden = all.length < 2; win.box.classList.toggle("alone", all.length < 2);
+      win.title((node ? node.name + " — " : "") + "Example Image Viewer"); for (const t of thumbs.children) { const o = t.node === node; t.classList.toggle("picked", o); t.setAttribute("aria-current", o); if (o) t.scrollIntoView({ block: "nearest", inline: "nearest" }); }
+      if (node) { const u = `walls/${node.wall}-light.webp`; if (img.getAttribute("src") !== u) { img.src = u; img.alt = node.name; for (const d of [1, -1]) if (all[i + d]) new Image().src = `walls/${all[i + d].wall}-light.webp`; } } fit(); };
+    img.addEventListener("load", fit); new ResizeObserver(fit).observe(view); view.addEventListener("dblclick", () => scale(zoom > 1 ? 0 : 2));
+    view.addEventListener("wheel", e => { if (!e.ctrlKey) return; e.preventDefault(); scale(e.deltaY < 0 ? 1.25 : .8); }, { passive: false }); strip.addEventListener("wheel", e => { if (e.deltaY) { e.preventDefault(); thumbs.scrollLeft += e.deltaY; } }, { passive: false });
+    let p; view.addEventListener("pointerdown", e => { view.focus({ preventScroll: true }); if (zoom === 1 || e.button || e.pointerType === "touch") return; p = [e.clientX + view.scrollLeft, e.clientY + view.scrollTop]; view.setPointerCapture(e.pointerId); }); view.addEventListener("pointermove", e => { if (p) { view.scrollLeft = p[0] - e.clientX; view.scrollTop = p[1] - e.clientY; } }); for (const n of ["pointerup", "pointercancel"]) view.addEventListener(n, () => p = null);
+    win.box.addEventListener("keydown", e => { if (e.ctrlKey || e.altKey || e.metaKey) return; const f = { ArrowRight: () => step(1), ArrowLeft: () => step(-1), "+": () => scale(1.25), "=": () => scale(1.25), "-": () => scale(.8), 0: () => scale(0), r: turnIt }[e.key]; if (f) { e.preventDefault(); if (node) f(); } });
+    win.take = n => { if (!n) return; dir = n.up; node = n; zoom = 1; turned = angle = 0; list(); }; win.gone = fs.listen(list); win.node = () => node; win.focus = () => view.focus({ preventScroll: true }); list(); base(win, desk);
+  } };
