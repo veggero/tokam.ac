@@ -1,0 +1,299 @@
+From 35e30c63654046ca66cdb3316c75f2681c41eb08 Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Sat, 26 Dec 2026 19:08:10 +0000
+Subject: [PATCH] Load the fonts of a fontconfig family when the family is used
+
+The font database created the foundries, styles and sizes of every font on
+the system when the first font was requested. That is 2 MB in every
+process with the usual set of Noto fonts, of which a handful is used. Only
+register the names of the families, and let the families load their fonts
+when they are populated, like on Windows and macOS.
+---
+diff --git a/src/gui/text/qfontdatabase.cpp b/src/gui/text/qfontdatabase.cpp
+index d78ac4f9251e974a151f8e7f80d08e378a2497d4..fdea1809ae0964d75858090350a83f89daecde92 100644
+--- a/src/gui/text/qfontdatabase.cpp
++++ b/src/gui/text/qfontdatabase.cpp
+@@ -273,7 +273,10 @@ bool QtFontFamily::ensurePopulated()
+     if (populated)
+         return true;
+ 
+-    QGuiApplicationPrivate::platformIntegration()->fontDatabase()->populateFamily(name);
++    if (auto populateLazyFamily = QFontDatabasePrivate::instance()->populateLazyFamily)
++        populateLazyFamily(name);
++    else
++        QGuiApplicationPrivate::platformIntegration()->fontDatabase()->populateFamily(name);
+     return populated;
+ }
+ 
+diff --git a/src/gui/text/qfontdatabase_p.h b/src/gui/text/qfontdatabase_p.h
+index 27fb34aecddfb11f4207f5c1da4c15bb1321d7aa..aa255517c2c14056563406b009578d4a01aa7207 100644
+--- a/src/gui/text/qfontdatabase_p.h
++++ b/src/gui/text/qfontdatabase_p.h
+@@ -273,6 +273,9 @@ public:
+ 
+     void invalidate();
+ 
++    // Adds the fonts of a family that only has a name so far. Without it that is QPlatformFontDatabase::populateFamily()
++    void (*populateLazyFamily)(const QString &familyName) = nullptr;
++
+ private:
+     static int match(int script,
+                      const QFontDef &request,
+diff --git a/src/gui/text/unix/qfontconfigdatabase.cpp b/src/gui/text/unix/qfontconfigdatabase.cpp
+index fe86a53de00710eab2510f4559433a651fbe6f02..feff037f786f2e89dc01d92773e8d607333c72e6 100644
+--- a/src/gui/text/unix/qfontconfigdatabase.cpp
++++ b/src/gui/text/unix/qfontconfigdatabase.cpp
+@@ -20,6 +20,7 @@
+ #include <QtGui/qguiapplication.h>
+ 
+ #include <QtCore/private/qduplicatetracker_p.h>
++#include <QtCore/qxpfunctional.h>
+ 
+ #include <fontconfig/fontconfig.h>
+ #if FC_VERSION >= 20402
+@@ -378,7 +379,9 @@ static inline bool requiresOpenType(int writingSystem)
+             || writingSystem == QFontDatabase::Khmer || writingSystem == QFontDatabase::Nko);
+ }
+ 
++// Registers the font for those of its families that are wanted
+ static void populateFromPattern(FcPattern *pattern,
++                                qxp::function_ref<bool(const QString &)> wantFamily,
+                                 QFontDatabasePrivate::ApplicationFont *applicationFont = nullptr,
+                                 FT_Face face = nullptr,
+                                 QFontconfigDatabase *db = nullptr)
+@@ -514,7 +517,7 @@ static void populateFromPattern(FcPattern *pattern,
+         applicationFont->properties.append(properties);
+     }
+ 
+-    {
++    if (wantFamily(familyName)) {
+         FontFile *fontFile = new FontFile;
+         fontFile->fileName = fileName;
+         fontFile->indexValue = indexValue;
+@@ -578,7 +581,7 @@ static void populateFromPattern(FcPattern *pattern,
+                 applicationFont->properties.append(properties);
+             }
+ 
+-            {
++            if (wantFamily(altFamilyName)) {
+                 FontFile *altFontFile = new FontFile;
+                 altFontFile->fileName = fileName;
+                 altFontFile->indexValue = indexValue;
+@@ -596,13 +599,144 @@ static void populateFromPattern(FcPattern *pattern,
+                                                     writingSystems,
+                                                     altFontFile);
+             }
+-        } else {
++        } else if (wantFamily(familyName)) {
+             QPlatformFontDatabase::registerAliasToFontFamily(familyName, altFamilyName);
+         }
+     }
+ 
+ }
+ 
++static FcFontSet *listFonts(const QByteArray &family, std::initializer_list<const char *> properties)
++{
++    FcObjectSet *os = FcObjectSetCreate();
++    FcPattern *pattern = FcPatternCreate();
++    for (const char *property : properties)
++        FcObjectSetAdd(os, property);
++
++#ifdef FC_VARIABLE
++    /* Support the named instance of Variable Fonts. */
++    FcPatternAddBool(pattern, FC_VARIABLE, FcFalse);
++#endif
++    if (!family.isEmpty())
++        FcPatternAddString(pattern, FC_FAMILY, reinterpret_cast<const FcChar8 *>(family.constData()));
++
++    FcFontSet *fonts = FcFontList(nullptr, pattern, os);
++    FcObjectSetDestroy(os);
++    FcPatternDestroy(pattern);
++    return fonts;
++}
++
++static void populateFonts(const QByteArray &family, qxp::function_ref<bool(const QString &)> wantFamily)
++{
++    FcFontSet *fonts = listFonts(family, {
++        FC_FAMILY, FC_STYLE, FC_WEIGHT, FC_SLANT,
++        FC_SPACING, FC_FILE, FC_INDEX,
++        FC_LANG, FC_CHARSET, FC_FOUNDRY, FC_SCALABLE, FC_PIXEL_SIZE,
++        FC_WIDTH, FC_FAMILYLANG,
++#if FC_VERSION >= 20297
++        FC_CAPABILITY,
++#endif
++#if defined(FC_COLOR)
++        FC_COLOR,
++#endif
++    });
++    if (!fonts)
++        return;
++
++    for (int i = 0; i < fonts->nfont; i++)
++        populateFromPattern(fonts->fonts[i], wantFamily);
++
++    FcFontSetDestroy(fonts);
++}
++
++static int lazilyPopulatedFamilies = 0;
++
++static void populateLazyFamily(const QString &familyName)
++{
++    // Listing the fonts of one family has to look at all fonts, so do them all at
++    // once when it turns out that many families are needed.
++    if (++lazilyPopulatedFamilies <= 50) {
++        populateFonts(familyName.toUtf8(), [&](const QString &name) {
++            return name.compare(familyName, Qt::CaseInsensitive) == 0;
++        });
++        return;
++    }
++
++    auto *db = QFontDatabasePrivate::instance();
++    QSet<QtFontFamily *> unpopulated;
++    for (int i = 0; i < db->count; ++i) {
++        if (!db->families[i]->populated)
++            unpopulated.insert(db->families[i]);
++    }
++    populateFonts(QByteArray(), [&](const QString &name) {
++        return unpopulated.contains(db->family(name, QFontDatabasePrivate::RequestFamily));
++    });
++}
++
++static QString patternString(FcPattern *pattern, const char *object, int n, const QString &defaultValue = QString())
++{
++    FcChar8 *value = nullptr;
++    if (FcPatternGetString(pattern, object, n, &value) != FcResultMatch)
++        return defaultValue;
++    return QString::fromUtf8(reinterpret_cast<const char *>(value));
++}
++
++// Registers the names of all families. Their fonts follow in populateLazyFamily() when they are needed.
++static void registerFamilies()
++{
++    FcFontSet *fonts = listFonts(QByteArray(), { FC_FAMILY, FC_FAMILYLANG, FC_STYLE, FC_FOUNDRY });
++    if (!fonts)
++        return;
++
++    auto *db = QFontDatabasePrivate::instance();
++    QHash<QtFontFamily *, QString> foundries;
++    QSet<QtFontFamily *> neededNow;
++    const auto registerFamily = [&](const QString &name, const QString &foundry) {
++        const bool hasFonts = QPlatformFontDatabase::isFamilyPopulated(name);
++        QPlatformFontDatabase::registerFontFamily(name);
++        QtFontFamily *family = db->family(name, QFontDatabasePrivate::RequestFamily);
++        const auto it = foundries.constFind(family);
++        if (it == foundries.cend()) {
++            foundries.insert(family, foundry);
++            // It has application fonts, and will not be populated later
++            if (hasFonts)
++                neededNow.insert(family);
++        } else if (it->compare(foundry, Qt::CaseInsensitive) != 0) {
++            // The foundries are part of the name that is shown to the user
++            neededNow.insert(family);
++        }
++    };
++
++    for (int i = 0; i < fonts->nfont; i++) {
++        FcPattern *pattern = fonts->fonts[i];
++        const QString familyName = patternString(pattern, FC_FAMILY, 0);
++        if (familyName.isNull())
++            continue;
++        const QString familyNameLang = patternString(pattern, FC_FAMILYLANG, 0);
++        const QString styleName = patternString(pattern, FC_STYLE, 0);
++        const QString foundry = patternString(pattern, FC_FOUNDRY, 0);
++        registerFamily(familyName, foundry);
++
++        // See populateFromPattern() for the difference between subfamilies and aliases
++        QString altFamilyName;
++        for (int k = 1; !(altFamilyName = patternString(pattern, FC_FAMILY, k)).isNull(); ++k) {
++            if (familyNameLang == patternString(pattern, FC_FAMILYLANG, k, familyNameLang)
++                && styleName != patternString(pattern, FC_STYLE, k, styleName)) {
++                registerFamily(altFamilyName, foundry);
++            } else {
++                QPlatformFontDatabase::registerAliasToFontFamily(familyName, altFamilyName);
++            }
++        }
++    }
++    FcFontSetDestroy(fonts);
++
++    if (!neededNow.isEmpty()) {
++        populateFonts(QByteArray(), [&](const QString &name) {
++            return neededNow.contains(db->family(name, QFontDatabasePrivate::RequestFamily));
++        });
++    }
++}
++
+ static bool isDprScaling()
+ {
+     return !qFuzzyCompare(qApp->devicePixelRatio(), qreal(1.0));
+@@ -616,46 +750,10 @@ QFontconfigDatabase::~QFontconfigDatabase()
+ void QFontconfigDatabase::populateFontDatabase()
+ {
+     FcInit();
+-    FcFontSet  *fonts;
+ 
+-    {
+-        FcObjectSet *os = FcObjectSetCreate();
+-        FcPattern *pattern = FcPatternCreate();
+-        const char *properties [] = {
+-            FC_FAMILY, FC_STYLE, FC_WEIGHT, FC_SLANT,
+-            FC_SPACING, FC_FILE, FC_INDEX,
+-            FC_LANG, FC_CHARSET, FC_FOUNDRY, FC_SCALABLE, FC_PIXEL_SIZE,
+-            FC_WIDTH, FC_FAMILYLANG,
+-#if FC_VERSION >= 20297
+-            FC_CAPABILITY,
+-#endif
+-#if defined(FC_COLOR)
+-            FC_COLOR,
+-#endif
+-            (const char *)nullptr
+-        };
+-        const char **p = properties;
+-        while (*p) {
+-            FcObjectSetAdd(os, *p);
+-            ++p;
+-        }
+-
+-#ifdef FC_VARIABLE
+-        /* Support the named instance of Variable Fonts. */
+-        FcPatternAddBool(pattern, FC_VARIABLE, FcFalse);
+-#endif
+-
+-        fonts = FcFontList(nullptr, pattern, os);
+-        FcObjectSetDestroy(os);
+-        FcPatternDestroy(pattern);
+-        if (!fonts)
+-            return;
+-    }
+-
+-    for (int i = 0; i < fonts->nfont; i++)
+-        populateFromPattern(fonts->fonts[i]);
+-
+-    FcFontSetDestroy (fonts);
++    lazilyPopulatedFamilies = 0;
++    QFontDatabasePrivate::instance()->populateLazyFamily = populateLazyFamily;
++    registerFamilies();
+ 
+     struct FcDefaultFont {
+         const char *qtname;
+@@ -675,6 +773,7 @@ void QFontconfigDatabase::populateFontDatabase()
+ 
+     while (f->qtname) {
+         QString familyQtName = QString::fromLatin1(f->qtname);
++        QFontDatabasePrivate::instance()->family(familyQtName, QFontDatabasePrivate::EnsurePopulated);
+         registerFont(familyQtName,QString(),QString(),QFont::Normal,QFont::StyleNormal,QFont::Unstretched,true,true,0,f->fixed,false,ws,nullptr);
+         registerFont(familyQtName,QString(),QString(),QFont::Normal,QFont::StyleItalic,QFont::Unstretched,true,true,0,f->fixed,false,ws,nullptr);
+         registerFont(familyQtName,QString(),QString(),QFont::Normal,QFont::StyleOblique,QFont::Unstretched,true,true,0,f->fixed,false,ws,nullptr);
+@@ -966,7 +1065,11 @@ QStringList QFontconfigDatabase::addApplicationFont(const QByteArray &fontData,
+             QString family = QString::fromUtf8(reinterpret_cast<const char *>(fam));
+             families << family;
+         }
+-        populateFromPattern(pattern, applicationFont, face, this);
++        // Fonts of the system in the same families come first
++        auto *db = QFontDatabasePrivate::instance();
++        for (int k = 0; FcPatternGetString(pattern, FC_FAMILY, k, &fam) == FcResultMatch; ++k)
++            db->family(QString::fromUtf8(reinterpret_cast<const char *>(fam)), QFontDatabasePrivate::EnsurePopulated);
++        populateFromPattern(pattern, [](const QString &) { return true; }, applicationFont, face, this);
+ 
+         if (face)
+             FT_Done_Face(face);
+

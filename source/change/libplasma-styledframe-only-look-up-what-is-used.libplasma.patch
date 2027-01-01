@@ -1,0 +1,1744 @@
+From 52cc8a7555ab57dbd31d8452069eb73f6ecf6fa7 Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Mon, 28 Dec 2026 00:47:01 +0000
+Subject: [PATCH] StyledFrame: Only look up what is used
+
+There are about 300 StyledFrames in plasmashell, and each of them had 45
+bindings for all of the values that a style can have, most of which nothing
+reads. Union also had to create objects for each of the property groups.
+
+Do that in C++ instead, and only look up and watch the values that something
+has read. The margins, the states of the element, and the repeater for the
+parts are also created only if they are needed.
+
+Pictures are no longer loaded for elements that turn out to have style rules.
+---
+diff --git a/src/declarativeimports/core/CMakeLists.txt b/src/declarativeimports/core/CMakeLists.txt
+index 761020e61490885f57d230b10107b96ff2a80428..02d01bfd6a57cd07f8538d2f0570a6030fad8b5b 100644
+--- a/src/declarativeimports/core/CMakeLists.txt
++++ b/src/declarativeimports/core/CMakeLists.txt
+@@ -38,7 +38,7 @@ ecm_finalize_qml_module(corebindingsplugin DESTINATION ${KDE_INSTALL_QMLDIR})
+ 
+ # The types of org.kde.plasma.core that depend on what kind of Plasma Style is
+ # used. CoreBindingsPlugin decides which of these it imports.
+-set_source_files_properties(styles/ElementPictures.qml PROPERTIES QT_QML_SINGLETON_TYPE TRUE)
++set_source_files_properties(styles/ElementPictures.qml styles/union/StyledFrameParts.qml PROPERTIES QT_QML_SINGLETON_TYPE TRUE)
+ 
+ ecm_add_qml_module(plasmacore_svg URI "org.kde.plasma.core.private.svg" VERSION 2.0 GENERATE_PLUGIN_SOURCE
+     DEPENDENCIES org.kde.kirigami org.kde.ksvg)
+@@ -49,10 +49,10 @@ ecm_target_qml_sources(plasmacore_svg VERSION 2.0 SOURCES
+     styles/svg/DialogBackground.qml
+     styles/svg/StyledFrame.qml
+ )
+-ecm_target_qml_sources(plasmacore_svg PRIVATE SOURCES
+-    styles/StyledFrameBase.qml
+-    styles/WindowPreviewShadow.qml
+-)
++ecm_target_qml_sources(plasmacore_svg PRIVATE SOURCES styles/WindowPreviewShadow.qml)
++target_sources(plasmacore_svg PRIVATE styles/styledframebase.cpp styles/styledframebase.h)
++target_include_directories(plasmacore_svg PRIVATE styles)
++target_link_libraries(plasmacore_svg PRIVATE Qt6::Quick KF6::Svg)
+ ecm_finalize_qml_module(plasmacore_svg DESTINATION ${KDE_INSTALL_QMLDIR})
+ 
+ ecm_add_qml_module(plasmacore_union URI "org.kde.plasma.core.private.union" VERSION 2.0 GENERATE_PLUGIN_SOURCE
+@@ -63,11 +63,12 @@ ecm_target_qml_sources(plasmacore_union VERSION 2.0 SOURCES
+     styles/union/Backdrop.qml
+     styles/union/DialogBackground.qml
+     styles/union/StyledFrame.qml
++    styles/union/StyledFrameParts.qml
+ )
+-ecm_target_qml_sources(plasmacore_union PRIVATE SOURCES
+-    styles/StyledFrameBase.qml
+-    styles/WindowPreviewShadow.qml
+-)
++ecm_target_qml_sources(plasmacore_union PRIVATE SOURCES styles/WindowPreviewShadow.qml)
++target_sources(plasmacore_union PRIVATE styles/styledframebase.cpp styles/styledframebase.h)
++target_include_directories(plasmacore_union PRIVATE styles)
++target_link_libraries(plasmacore_union PRIVATE Qt6::Quick KF6::Svg)
+ ecm_finalize_qml_module(plasmacore_union DESTINATION ${KDE_INSTALL_QMLDIR})
+ 
+ ecm_generate_qdoc(corebindingsplugin plasmacore.qdocconf)
+diff --git a/src/declarativeimports/core/styles/ElementPictures.qml b/src/declarativeimports/core/styles/ElementPictures.qml
+index 71c4ce7d52405620320b282816e4f8487fcbe951..10a2ce83e364df078b0e519eafd3dba45a2a4107 100644
+--- a/src/declarativeimports/core/styles/ElementPictures.qml
++++ b/src/declarativeimports/core/styles/ElementPictures.qml
+@@ -29,6 +29,14 @@ QtObject {
+      * - drawing: a component, for everything that is not only one picture
+      */
+     function picture(frame: Item): var {
++        const result = findPicture(frame);
++        if (result && !result.drawing) {
++            result.drawing = result.elementId ? svgItem : frameSvgItem;
++        }
++        return result;
++    }
++
++    function findPicture(frame: Item): var {
+         const has = hint => frame.hints.includes(hint);
+ 
+         switch (name(frame)) {
+@@ -103,6 +111,14 @@ QtObject {
+      * different from the defaults of StyledFrame.
+      */
+     function defaults(frame: Item): var {
++        const result = findDefaults(frame);
++        if (result.spacing === undefined) {
++            result.spacing = Kirigami.Units.smallSpacing;
++        }
++        return result;
++    }
++
++    function findDefaults(frame: Item): var {
+         const has = hint => frame.hints.includes(hint);
+         const units = Kirigami.Units;
+ 
+@@ -213,6 +229,33 @@ QtObject {
+         font: Kirigami.Theme.defaultFont
+     }
+ 
++    readonly property Component frameSvgItem: KSvg.FrameSvgItem {
++        readonly property Item frame: parent?.styledFrame ?? null
++        readonly property var image: frame?.__image ?? null
++
++        imagePath: image?.path ?? ""
++        prefix: image?.prefix ?? ""
++        status: image?.status ?? KSvg.Svg.Normal
++        enabledBorders: frame?.enabledBorders ?? KSvg.FrameSvg.AllBorders
++        opacity: image?.opacity ?? 1
++        visible: opacity > 0
++
++        Behavior on opacity {
++            enabled: (image?.fade ?? 0) > 0
++            NumberAnimation {
++                duration: image?.fade ?? 0
++                easing.type: image?.easing ?? Easing.OutQuad
++            }
++        }
++    }
++
++    readonly property Component svgItem: KSvg.SvgItem {
++        readonly property var image: parent?.styledFrame.__image ?? null
++
++        imagePath: image?.path ?? ""
++        elementId: image?.elementId ?? ""
++    }
++
+     // SVGs can't blend from one into the other, so an opaque background covers the translucent one gradually
+     readonly property Component panel: Item {
+         id: panelPicture
+diff --git a/src/declarativeimports/core/styles/StyledFrameBase.qml b/src/declarativeimports/core/styles/StyledFrameBase.qml
+deleted file mode 100644
+index 0e8d2e99b9d4b8e249fbf9b2cb07f0c2b6dffd79..0000000000000000000000000000000000000000
+--- a/src/declarativeimports/core/styles/StyledFrameBase.qml
++++ /dev/null
+@@ -1,189 +0,0 @@
+-/*
+-    SPDX-FileCopyrightText: 2026 Niccolò Venerandi <niccolo@venerandi.com>
+-
+-    SPDX-License-Identifier: LGPL-2.0-or-later
+-*/
+-
+-import QtQuick
+-import org.kde.kirigami as Kirigami
+-import org.kde.ksvg as KSvg
+-
+-/*
+- * What both implementations of StyledFrame have in common: all of its
+- * properties, and the pictures of ElementPictures for everything that the style
+- * has no rules for. Without Union, there never are any rules.
+- */
+-Item {
+-    id: frame
+-
+-    /*
+-     * What the frame is, like "panel" or "highlight".
+-     */
+-    property string element
+-    /*
+-     * What kind of element it is, and where. ElementPictures lists those that
+-     * make a difference for SVGs.
+-     */
+-    property list<string> hints
+-    /*
+-     * If this is set, the values below are those of this part of the element,
+-     * and nothing is drawn: only the applet knows how to do that. The exception
+-     * are parts that Plasma Styles have a separate SVG for. Those that
+-     * draw nothing are invisible by default.
+-     */
+-    property string part
+-    /*
+-     * Parts that are drawn on top of the frame, at the place that the style wants
+-     * them to be. SVGs contain everything that they need.
+-     */
+-    property list<string> parts
+-
+-    property bool hovered: false
+-    property bool pressed: false
+-    property bool checked: false
+-    property bool highlighted: false
+-    property bool focused: false
+-    /*
+-     * Whether to show that it has the focus. A click gives it to an element
+-     * without a need to show that.
+-     */
+-    property bool visualFocus: focused
+-
+-    property int enabledBorders: KSvg.FrameSvg.AllBorders
+-    /*
+-     * Whether this is the background of its window. Style rules then also decide
+-     * about the shape, the shadow and the backdrop of the window.
+-     */
+-    property bool windowFrame: false
+-
+-    /*
+-     * What the style says about the element. These have left, top, right, bottom,
+-     * horizontal and vertical. Applets lay out their contents with the padding.
+-     */
+-    readonly property QtObject padding: Margins {
+-        style: frame.__style?.layout.padding
+-        fallback: frame.__defaults.padding ?? frame.__picture?.fixedMargins
+-    }
+-    readonly property QtObject margin: Margins {
+-        style: frame.__style?.layout.margins
+-        fallback: frame.__defaults.margin
+-    }
+-    readonly property QtObject inset: Margins {
+-        style: frame.__style?.layout.inset
+-        fallback: frame.__picture?.inset
+-    }
+-    readonly property real spacing: __style?.layout.spacing ?? __defaults.spacing ?? Kirigami.Units.smallSpacing
+-    // A style that has a color for something doesn't need the opacity to make it stand back
+-    readonly property real elementOpacity: __style?.display.opacity
+-        ?? (__style?.display.color === undefined ? __defaults.opacity : undefined) ?? 1
+-
+-    /*
+-     * These are undefined if the style does not mention them, to be able to keep
+-     * what the contents have anyway:
+-     *
+-     * \code
+-     * color: titleStyle.color ?? Kirigami.Theme.textColor
+-     * font.weight: titleStyle.font.weight ?? Font.Bold
+-     * \endcode
+-     */
+-    readonly property var color: __style?.display.color ?? (__styled ? undefined : __defaults.color)
+-    readonly property var font: __style?.text.font ?? ({hasAnyValue: false})
+-    readonly property var radius: {
+-        const corners = __styled ? __style?.corners : undefined;
+-        return corners ? Math.max(corners.topLeft.radius ?? 0, corners.topRight.radius ?? 0,
+-                                  corners.bottomLeft.radius ?? 0, corners.bottomRight.radius ?? 0) : undefined;
+-    }
+-    readonly property var elementWidth: __style?.layout.width ?? __defaults.width
+-    readonly property var elementHeight: __style?.layout.height ?? __defaults.height
+-
+-    /*
+-     * The shape and the smallest possible size of the picture. The mask is
+-     * undefined if the style draws the frame without a picture.
+-     */
+-    readonly property var mask: __picture?.mask
+-    readonly property int minimumDrawingWidth: __picture?.minimumDrawingWidth ?? 0
+-    readonly property int minimumDrawingHeight: __picture?.minimumDrawingHeight ?? 0
+-
+-    /*
+-     * Whether the Plasma Style has rules for this type of element. Only needed
+-     * for elements that have no picture, by what draws them itself otherwise.
+-     */
+-    readonly property bool styled: __styled
+-
+-    // Set by the implementation that uses Union
+-    property bool __styled: false
+-    property var __style
+-    property bool __containsPointer: false
+-
+-    readonly property var __defaults: ElementPictures.defaults(frame)
+-    readonly property var __image: __styled ? null : ElementPictures.picture(frame)
+-    readonly property Item __picture: pictureLoader.item
+-
+-    component Margins: QtObject {
+-        id: margins
+-
+-        property var style
+-        property var fallback
+-
+-        // SVGs that don't have an inset say that it is -1
+-        readonly property real left: style?.left ?? Math.max(0, fallback?.left ?? 0)
+-        readonly property real top: style?.top ?? Math.max(0, fallback?.top ?? 0)
+-        readonly property real right: style?.right ?? Math.max(0, fallback?.right ?? 0)
+-        readonly property real bottom: style?.bottom ?? Math.max(0, fallback?.bottom ?? 0)
+-        readonly property real horizontal: left + right
+-        readonly property real vertical: top + bottom
+-
+-        signal marginsChanged()
+-
+-        onLeftChanged: marginsChanged()
+-        onTopChanged: marginsChanged()
+-        onRightChanged: marginsChanged()
+-        onBottomChanged: marginsChanged()
+-    }
+-
+-    implicitWidth: __picture?.implicitWidth ?? 0
+-    implicitHeight: __picture?.implicitHeight ?? 0
+-
+-    visible: part.length === 0 || __image !== null
+-
+-    Loader {
+-        id: pictureLoader
+-
+-        // For the drawings of ElementPictures
+-        readonly property Item styledFrame: frame
+-
+-        anchors.fill: parent
+-        active: frame.__image !== null
+-        sourceComponent: frame.__image?.drawing ?? (frame.__image?.elementId ? svgItem : frameSvgItem)
+-    }
+-
+-    Component {
+-        id: frameSvgItem
+-
+-        KSvg.FrameSvgItem {
+-            imagePath: frame.__image?.path ?? ""
+-            prefix: frame.__image?.prefix ?? ""
+-            status: frame.__image?.status ?? KSvg.Svg.Normal
+-            enabledBorders: frame.enabledBorders
+-            opacity: frame.__image?.opacity ?? 1
+-            visible: opacity > 0
+-
+-            Behavior on opacity {
+-                enabled: (frame.__image?.fade ?? 0) > 0
+-                NumberAnimation {
+-                    duration: frame.__image?.fade ?? 0
+-                    easing.type: frame.__image?.easing ?? Easing.OutQuad
+-                }
+-            }
+-        }
+-    }
+-
+-    Component {
+-        id: svgItem
+-
+-        KSvg.SvgItem {
+-            imagePath: frame.__image?.path ?? ""
+-            elementId: frame.__image?.elementId ?? ""
+-        }
+-    }
+-}
+diff --git a/src/declarativeimports/core/styles/styledframebase.cpp b/src/declarativeimports/core/styles/styledframebase.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..6a2623e708be276463d14c5905e01cd91f1d30c5
+--- /dev/null
++++ b/src/declarativeimports/core/styles/styledframebase.cpp
+@@ -0,0 +1,841 @@
++/*
++    SPDX-FileCopyrightText: 2026 Niccolò Venerandi <niccolo@venerandi.com>
++
++    SPDX-License-Identifier: LGPL-2.0-or-later
++*/
++
++#include "styledframebase.h"
++
++#include <QMetaMethod>
++#include <QQmlContext>
++#include <QQmlProperty>
++
++#include <KSvg/FrameSvg>
++
++#include <algorithm>
++
++using namespace Qt::StringLiterals;
++
++StyledFrameMargins::StyledFrameMargins(const QMarginsF &margins)
++    : m_margins(margins)
++{
++}
++
++qreal StyledFrameMargins::left() const
++{
++    return m_margins.left();
++}
++
++qreal StyledFrameMargins::top() const
++{
++    return m_margins.top();
++}
++
++qreal StyledFrameMargins::right() const
++{
++    return m_margins.right();
++}
++
++qreal StyledFrameMargins::bottom() const
++{
++    return m_margins.bottom();
++}
++
++qreal StyledFrameMargins::horizontal() const
++{
++    return m_margins.left() + m_margins.right();
++}
++
++qreal StyledFrameMargins::vertical() const
++{
++    return m_margins.top() + m_margins.bottom();
++}
++
++void StyledFrameMargins::setMargins(const QMarginsF &margins)
++{
++    if (margins == m_margins) {
++        return;
++    }
++    m_margins = margins;
++    Q_EMIT marginsChanged();
++}
++
++StyledFrameBase::StyledFrameBase(QQuickItem *parent)
++    : QQuickItem(parent)
++    , m_enabledBorders(KSvg::FrameSvg::AllBorders)
++{
++}
++
++StyledFrameBase::~StyledFrameBase()
++{
++    // These are still there while the items in this are taken away, and notice that
++    for (QObject *object :
++         {m_unionElement.get(), m_unionStyle.get(), m_partStyle.get(), static_cast<QObject *>(m_background.get()), static_cast<QObject *>(m_picture.get())}) {
++        if (object) {
++            object->disconnect(this);
++        }
++    }
++}
++
++QStringList StyledFrameBase::hints() const
++{
++    return m_hints;
++}
++
++void StyledFrameBase::setHints(const QStringList &hints)
++{
++    if (hints == m_hints) {
++        return;
++    }
++    m_hints = hints;
++    updateUnionHints();
++    Q_EMIT hintsChanged();
++}
++
++QString StyledFrameBase::part() const
++{
++    return m_part;
++}
++
++void StyledFrameBase::setPart(const QString &part)
++{
++    if (part == m_part) {
++        return;
++    }
++    m_part = part;
++    updateParts();
++    Q_EMIT partChanged();
++    Q_EMIT drawsChanged();
++}
++
++QStringList StyledFrameBase::parts() const
++{
++    return m_parts;
++}
++
++void StyledFrameBase::setParts(const QStringList &parts)
++{
++    if (parts == m_parts) {
++        return;
++    }
++    m_parts = parts;
++    updateParts();
++    Q_EMIT partsChanged();
++}
++
++bool StyledFrameBase::setState(State state, bool set)
++{
++    const auto previousStates = m_states;
++    m_states.setFlag(state, set);
++    return m_states != previousStates;
++}
++
++void StyledFrameBase::updateUnionState(const char *name, bool set)
++{
++    // Union creates this for the first state, and most elements never have any
++    if (auto states = m_unionElement ? m_unionElement->property("states").value<QObject *>() : nullptr) {
++        states->setProperty(name, set);
++    }
++}
++
++bool StyledFrameBase::isHovered() const
++{
++    return m_states & Hovered;
++}
++
++void StyledFrameBase::setHovered(bool hovered)
++{
++    if (setState(Hovered, hovered)) {
++        updateUnionState("hovered", hovered);
++        Q_EMIT hoveredChanged();
++    }
++}
++
++bool StyledFrameBase::isPressed() const
++{
++    return m_states & Pressed;
++}
++
++void StyledFrameBase::setPressed(bool pressed)
++{
++    if (setState(Pressed, pressed)) {
++        updateUnionState("pressed", pressed);
++        Q_EMIT pressedChanged();
++    }
++}
++
++bool StyledFrameBase::isChecked() const
++{
++    return m_states & Checked;
++}
++
++void StyledFrameBase::setChecked(bool checked)
++{
++    if (setState(Checked, checked)) {
++        updateUnionState("checked", checked);
++        Q_EMIT checkedChanged();
++    }
++}
++
++bool StyledFrameBase::isHighlighted() const
++{
++    return m_states & Highlighted;
++}
++
++void StyledFrameBase::setHighlighted(bool highlighted)
++{
++    if (setState(Highlighted, highlighted)) {
++        updateUnionState("highlighted", highlighted);
++        Q_EMIT highlightedChanged();
++    }
++}
++
++bool StyledFrameBase::isFocused() const
++{
++    return m_states & Focused;
++}
++
++void StyledFrameBase::setFocused(bool focused)
++{
++    if (setState(Focused, focused)) {
++        updateUnionState("activeFocus", focused);
++        Q_EMIT focusedChanged();
++        if (!m_ownVisualFocus) {
++            resetVisualFocus();
++        }
++    }
++}
++
++bool StyledFrameBase::hasVisualFocus() const
++{
++    return m_states & VisualFocus;
++}
++
++void StyledFrameBase::setVisualFocus(bool visualFocus)
++{
++    m_ownVisualFocus = true;
++    if (setState(VisualFocus, visualFocus)) {
++        updateUnionState("visualFocus", visualFocus);
++        Q_EMIT visualFocusChanged();
++    }
++}
++
++void StyledFrameBase::resetVisualFocus()
++{
++    setVisualFocus(isFocused());
++    m_ownVisualFocus = false;
++}
++
++int StyledFrameBase::enabledBorders() const
++{
++    return m_enabledBorders;
++}
++
++void StyledFrameBase::setEnabledBorders(int enabledBorders)
++{
++    if (enabledBorders == m_enabledBorders) {
++        return;
++    }
++    m_enabledBorders = enabledBorders;
++    updateUnionHints();
++    Q_EMIT enabledBordersChanged();
++}
++
++void StyledFrameBase::updateUnionHints()
++{
++    if (!m_unionElement) {
++        return;
++    }
++    QStringList hints = m_hints;
++    // Style rules round the corners and draw the lines of a frame, but not
++    // where it is attached to the edge of a screen or to a panel.
++    if (!(m_enabledBorders & KSvg::FrameSvg::TopBorder)) {
++        hints.append(u"attached-top"_s);
++    }
++    if (!(m_enabledBorders & KSvg::FrameSvg::BottomBorder)) {
++        hints.append(u"attached-bottom"_s);
++    }
++    if (!(m_enabledBorders & KSvg::FrameSvg::LeftBorder)) {
++        hints.append(u"attached-left"_s);
++    }
++    if (!(m_enabledBorders & KSvg::FrameSvg::RightBorder)) {
++        hints.append(u"attached-right"_s);
++    }
++    m_unionElement->setProperty("additionalHints", hints);
++}
++
++void StyledFrameBase::watch(QObject *object, const char *property, const char *method)
++{
++    const auto notifySignal = object->metaObject()->property(object->metaObject()->indexOfProperty(property)).notifySignal();
++    if (notifySignal.isValid()) {
++        connect(object, notifySignal, this, staticMetaObject.method(staticMetaObject.indexOfMethod(method)), Qt::UniqueConnection);
++    }
++}
++
++QObject *StyledFrameBase::styleGroup(const char *name) const
++{
++    QObject *style = m_partStyle ? m_partStyle : m_unionStyle;
++    const auto properties = style ? style->property("properties").value<QObject *>() : nullptr;
++    return properties ? properties->property(name).value<QObject *>() : nullptr;
++}
++
++static QVariant toVariant(const QVariant &value)
++{
++    return value.metaType() == QMetaType::fromType<QJSValue>() ? value.value<QJSValue>().toVariant() : value;
++}
++
++QVariant StyledFrameBase::styleValue(const char *group, const char *name) const
++{
++    const auto object = styleGroup(group);
++    return object ? toVariant(object->property(name)) : QVariant();
++}
++
++QJSValue StyledFrameBase::defaultValue(const QString &name)
++{
++    if (!m_needsDefaults) {
++        m_needsDefaults = true;
++        Q_EMIT needsDefaultsChanged();
++    }
++    return m_defaults.property(name);
++}
++
++QMarginsF StyledFrameBase::lookUpMargins(Side side)
++{
++    std::optional<QJSValue> fallback;
++    const auto fallbackValue = [this, side, &fallback](const char *name) {
++        if (!fallback) {
++            fallback = side == Inset ? QJSValue() : defaultValue(side == Padding ? u"padding"_s : u"margin"_s);
++        }
++        qreal result = 0;
++        if (fallback->isObject() && !fallback->isQObject()) {
++            result = fallback->property(QLatin1StringView(name)).toNumber();
++        } else {
++            QObject *object = fallback->toQObject();
++            if (!object && side != Margin && m_picture) {
++                object = m_picture->property(side == Padding ? "fixedMargins" : "inset").value<QObject *>();
++            }
++            if (object) {
++                watch(object, name, "updateValues()");
++                result = object->property(name).toReal();
++            }
++        }
++        // SVGs that don't have an inset say that it is -1
++        return std::max(0.0, result);
++    };
++
++    QObject *layout = styleGroup("layout");
++    QObject *style = layout ? layout->property(side == Padding ? "padding" : side == Margin ? "margins" : "inset").value<QObject *>() : nullptr;
++    const auto value = [style, &fallbackValue](const char *name) {
++        const auto result = style ? toVariant(style->property(name)) : QVariant();
++        return result.isValid() ? result.toReal() : fallbackValue(name);
++    };
++    return {value("left"), value("top"), value("right"), value("bottom")};
++}
++
++StyledFrameMargins *StyledFrameBase::margins(Side side)
++{
++    if (!m_margins[side]) {
++        m_margins[side] = std::make_unique<StyledFrameMargins>(lookUpMargins(side));
++    }
++    return m_margins[side].get();
++}
++
++StyledFrameMargins *StyledFrameBase::padding()
++{
++    return margins(Padding);
++}
++
++StyledFrameMargins *StyledFrameBase::margin()
++{
++    return margins(Margin);
++}
++
++StyledFrameMargins *StyledFrameBase::inset()
++{
++    return margins(Inset);
++}
++
++QVariant StyledFrameBase::lookUpValue(Value key)
++{
++    const auto valueOrDefault = [this](const char *group, const char *name, const QString &defaultName) {
++        const auto result = styleValue(group, name);
++        return result.isValid() ? result : defaultValue(defaultName).toVariant();
++    };
++    // The colors and the opacity also change as a part of a transition
++    const auto displayValue = [this](const char *name) {
++        const auto display = styleGroup("display");
++        if (!display) {
++            return QVariant();
++        }
++        watch(display, name, "updateValues()");
++        return toVariant(display->property(name));
++    };
++
++    switch (key) {
++    case Spacing:
++        return valueOrDefault("layout", "spacing", u"spacing"_s);
++    case ElementOpacity: {
++        auto result = displayValue("opacity");
++        if (!result.isValid() && !displayValue("color").isValid()) {
++            result = defaultValue(u"opacity"_s).toVariant();
++        }
++        return result.isValid() ? result : QVariant(1.0);
++    }
++    case Color: {
++        const auto result = displayValue("color");
++        return result.isValid() || m_isStyled ? result : defaultValue(u"color"_s).toVariant();
++    }
++    case Font: {
++        const auto text = styleGroup("text");
++        const auto font = text ? text->property("font") : QVariant();
++        return font.isValid() ? font : QVariantMap{{u"hasAnyValue"_s, false}};
++    }
++    case Radius: {
++        const auto corners = m_isStyled ? styleGroup("corners") : nullptr;
++        if (!corners) {
++            return {};
++        }
++        qreal radius = 0;
++        for (const auto name : {"topLeft", "topRight", "bottomLeft", "bottomRight"}) {
++            const auto corner = corners->property(name).value<QObject *>();
++            radius = std::max(radius, corner ? toVariant(corner->property("radius")).toReal() : 0);
++        }
++        return radius;
++    }
++    case ElementWidth:
++        return valueOrDefault("layout", "width", u"width"_s);
++    case ElementHeight:
++        return valueOrDefault("layout", "height", u"height"_s);
++    }
++    Q_UNREACHABLE_RETURN({});
++}
++
++QVariant StyledFrameBase::value(Value key)
++{
++    auto it = std::ranges::find(m_values, key, &UsedValue::key);
++    if (it != m_values.end()) {
++        return it->value;
++    }
++    const auto result = lookUpValue(key);
++    m_values.push_back({key, result});
++    return result;
++}
++
++void StyledFrameBase::updateValues()
++{
++    static constexpr void (StyledFrameBase::*signalOf[])() = {
++        &StyledFrameBase::spacingChanged,
++        &StyledFrameBase::elementOpacityChanged,
++        &StyledFrameBase::colorChanged,
++        &StyledFrameBase::fontChanged,
++        &StyledFrameBase::radiusChanged,
++        &StyledFrameBase::elementWidthChanged,
++        &StyledFrameBase::elementHeightChanged,
++    };
++
++    layoutBackground();
++
++    for (int side = 0; side < SideCount; ++side) {
++        if (m_margins[side]) {
++            m_margins[side]->setMargins(lookUpMargins(Side(side)));
++        }
++    }
++    // What reads a value after its signal can add others
++    for (size_t i = 0; i < m_values.size(); ++i) {
++        const auto key = m_values[i].key;
++        auto newValue = lookUpValue(key);
++        if (newValue != m_values[i].value) {
++            m_values[i].value = std::move(newValue);
++            Q_EMIT(this->*signalOf[key])();
++        }
++    }
++}
++
++qreal StyledFrameBase::spacing()
++{
++    return value(Spacing).toReal();
++}
++
++qreal StyledFrameBase::elementOpacity()
++{
++    return value(ElementOpacity).toReal();
++}
++
++QVariant StyledFrameBase::color()
++{
++    return value(Color);
++}
++
++QVariant StyledFrameBase::font()
++{
++    return value(Font);
++}
++
++QVariant StyledFrameBase::radius()
++{
++    return value(Radius);
++}
++
++QVariant StyledFrameBase::elementWidth()
++{
++    return value(ElementWidth);
++}
++
++QVariant StyledFrameBase::elementHeight()
++{
++    return value(ElementHeight);
++}
++
++QVariant StyledFrameBase::mask()
++{
++    if (!m_picture) {
++        return {};
++    }
++    watch(m_picture, "mask", "maskChanged()");
++    return m_picture->property("mask");
++}
++
++int StyledFrameBase::minimumDrawingWidth()
++{
++    if (!m_picture) {
++        return 0;
++    }
++    watch(m_picture, "minimumDrawingWidth", "minimumDrawingWidthChanged()");
++    return m_picture->property("minimumDrawingWidth").toInt();
++}
++
++int StyledFrameBase::minimumDrawingHeight()
++{
++    if (!m_picture) {
++        return 0;
++    }
++    watch(m_picture, "minimumDrawingHeight", "minimumDrawingHeightChanged()");
++    return m_picture->property("minimumDrawingHeight").toInt();
++}
++
++bool StyledFrameBase::isStyled() const
++{
++    return m_isStyled;
++}
++
++void StyledFrameBase::updateStyled()
++{
++    const bool isStyled = m_unionElement && m_unionElement->property("hasRules").toBool();
++    if (isStyled == m_isStyled) {
++        return;
++    }
++    m_isStyled = isStyled;
++    Q_EMIT styledChanged();
++    Q_EMIT needsImageChanged();
++    Q_EMIT frameImplicitSizeChanged();
++    updateValues();
++}
++
++QQuickItem *StyledFrameBase::styledFrame()
++{
++    return this;
++}
++
++void StyledFrameBase::setDefaults(const QJSValue &defaults)
++{
++    m_defaults = defaults;
++    Q_EMIT defaultsChanged();
++    if (m_needsDefaults) {
++        updateValues();
++    }
++}
++
++bool StyledFrameBase::needsImage() const
++{
++    return !m_isStyled && isComponentComplete();
++}
++
++void StyledFrameBase::setImage(const QJSValue &image)
++{
++    const bool drew = draws();
++    m_image = image;
++    Q_EMIT imageChanged();
++    updatePicture();
++    if (draws() != drew) {
++        Q_EMIT drawsChanged();
++    }
++}
++
++QQuickItem *StyledFrameBase::create(QQmlComponent *component)
++{
++    // The parent has to be there before the bindings are evaluated
++    QObject *object = component->beginCreate(component->creationContext());
++    const auto item = qobject_cast<QQuickItem *>(object);
++    if (item) {
++        item->setParent(this);
++        item->setParentItem(this);
++    }
++    component->completeCreate();
++    if (object && !item) {
++        delete object;
++    }
++    return item;
++}
++
++void StyledFrameBase::updatePicture()
++{
++    const auto component = m_image.isObject() ? qobject_cast<QQmlComponent *>(m_image.property(u"drawing"_s).toQObject()) : nullptr;
++    if (component == m_pictureComponent) {
++        return;
++    }
++    m_pictureComponent = component;
++
++    if (m_picture) {
++        m_picture->disconnect(this);
++        m_picture->setParentItem(nullptr);
++        m_picture->deleteLater();
++        m_picture = nullptr;
++    }
++    if (component) {
++        m_picture = create(component);
++    }
++    if (m_picture) {
++        // Below everything else in the frame
++        if (const auto first = childItems().constFirst(); first != m_picture) {
++            m_picture->stackBefore(first);
++        }
++        m_picture->setSize(size());
++        connect(m_picture, &QQuickItem::implicitWidthChanged, this, &StyledFrameBase::frameImplicitSizeChanged);
++        connect(m_picture, &QQuickItem::implicitHeightChanged, this, &StyledFrameBase::frameImplicitSizeChanged);
++    }
++
++    Q_EMIT maskChanged();
++    Q_EMIT minimumDrawingWidthChanged();
++    Q_EMIT minimumDrawingHeightChanged();
++    Q_EMIT frameImplicitSizeChanged();
++    updateValues();
++}
++
++QObject *StyledFrameBase::unionElement() const
++{
++    return m_unionElement;
++}
++
++void StyledFrameBase::setUnionElement(QObject *element)
++{
++    if (element == m_unionElement) {
++        return;
++    }
++    m_unionElement = element;
++    Q_EMIT unionElementChanged();
++    if (!element) {
++        return;
++    }
++
++    watch(element, "hasRules", "updateStyled()");
++    updateUnionHints();
++    if (isHovered()) {
++        updateUnionState("hovered", true);
++    }
++    if (isPressed()) {
++        updateUnionState("pressed", true);
++    }
++    if (isChecked()) {
++        updateUnionState("checked", true);
++    }
++    if (isHighlighted()) {
++        updateUnionState("highlighted", true);
++    }
++    if (isFocused()) {
++        updateUnionState("activeFocus", true);
++    }
++    if (hasVisualFocus()) {
++        updateUnionState("visualFocus", true);
++    }
++    if (!isEnabled()) {
++        updateUnionState("enabled", false);
++    }
++    updateStyled();
++}
++
++QObject *StyledFrameBase::unionStyle() const
++{
++    return m_unionStyle;
++}
++
++void StyledFrameBase::setUnionStyle(QObject *style)
++{
++    if (style == m_unionStyle) {
++        return;
++    }
++    m_unionStyle = style;
++    if (style) {
++        connect(style, SIGNAL(updated()), this, SLOT(updateValues()));
++    }
++    Q_EMIT unionStyleChanged();
++    updateValues();
++}
++
++QQuickItem *StyledFrameBase::background() const
++{
++    return m_background;
++}
++
++void StyledFrameBase::setBackground(QQuickItem *background)
++{
++    if (background == m_background) {
++        return;
++    }
++    m_background = background;
++    if (background) {
++        connect(background, &QQuickItem::implicitWidthChanged, this, &StyledFrameBase::frameImplicitSizeChanged);
++        connect(background, &QQuickItem::implicitHeightChanged, this, &StyledFrameBase::frameImplicitSizeChanged);
++    }
++    layoutBackground();
++    Q_EMIT backgroundChanged();
++    Q_EMIT containsPointerChanged();
++    Q_EMIT frameImplicitSizeChanged();
++}
++
++void StyledFrameBase::layoutBackground()
++{
++    if (!m_background || !isComponentComplete()) {
++        return;
++    }
++
++    const auto inset = lookUpMargins(Inset);
++    if (inset != m_backgroundInset) {
++        m_backgroundInset = inset;
++        Q_EMIT frameImplicitSizeChanged();
++    }
++
++    // Only anchors know which side is which if the layout is mirrored
++    if (m_isAnchored || inset.left() != inset.right()) {
++        m_isAnchored = true;
++        QQmlProperty::write(m_background, u"anchors.leftMargin"_s, inset.left());
++        QQmlProperty::write(m_background, u"anchors.topMargin"_s, inset.top());
++        QQmlProperty::write(m_background, u"anchors.rightMargin"_s, inset.right());
++        QQmlProperty::write(m_background, u"anchors.bottomMargin"_s, inset.bottom());
++        QQmlProperty::write(m_background, u"anchors.fill"_s, QVariant::fromValue<QQuickItem *>(this));
++        return;
++    }
++    m_background->setPosition({inset.left(), inset.top()});
++    m_background->setSize(size().shrunkBy(inset));
++}
++
++QObject *StyledFrameBase::components() const
++{
++    return m_components;
++}
++
++void StyledFrameBase::setComponents(QObject *components)
++{
++    if (components == m_components) {
++        return;
++    }
++    m_components = components;
++    Q_EMIT componentsChanged();
++    updateParts();
++}
++
++void StyledFrameBase::updateParts()
++{
++    if (!m_components || !isComponentComplete()) {
++        return;
++    }
++
++    const char *name = !m_part.isEmpty() ? "part" : !m_parts.isEmpty() ? "parts" : nullptr;
++    const auto component = name ? m_components->property(name).value<QQmlComponent *>() : nullptr;
++    if (component == m_partsComponent) {
++        return;
++    }
++    m_partsComponent = component;
++
++    if (m_partStyle) {
++        m_partStyle->disconnect(this);
++        m_partStyle = nullptr;
++    }
++    if (m_partsItem) {
++        m_partsItem->setParentItem(nullptr);
++        m_partsItem->deleteLater();
++        m_partsItem = nullptr;
++    }
++    if (component) {
++        m_partsItem = create(component);
++    }
++    if (m_partsItem) {
++        if (m_background) {
++            m_partsItem->stackAfter(m_background);
++        }
++        if (!m_part.isEmpty()) {
++            m_partStyle = m_partsItem->property("style").value<QObject *>();
++        }
++    }
++    if (m_partStyle) {
++        connect(m_partStyle, SIGNAL(updated()), this, SLOT(updateValues()));
++    }
++    updateValues();
++}
++
++bool StyledFrameBase::containsPointer()
++{
++    if (!m_background) {
++        return false;
++    }
++    watch(m_background, "containsPointer", "containsPointerChanged()");
++    return m_background->property("containsPointer").toBool();
++}
++
++bool StyledFrameBase::draws() const
++{
++    return m_part.isEmpty() || m_image.isObject();
++}
++
++qreal StyledFrameBase::frameImplicitWidth()
++{
++    if (m_isStyled && m_background) {
++        return m_background->implicitWidth() + m_backgroundInset.left() + m_backgroundInset.right();
++    }
++    return m_picture ? m_picture->implicitWidth() : 0;
++}
++
++qreal StyledFrameBase::frameImplicitHeight()
++{
++    if (m_isStyled && m_background) {
++        return m_background->implicitHeight() + m_backgroundInset.top() + m_backgroundInset.bottom();
++    }
++    return m_picture ? m_picture->implicitHeight() : 0;
++}
++
++void StyledFrameBase::geometryChange(const QRectF &newGeometry, const QRectF &oldGeometry)
++{
++    QQuickItem::geometryChange(newGeometry, oldGeometry);
++    if (newGeometry.size() == oldGeometry.size()) {
++        return;
++    }
++    if (m_picture) {
++        m_picture->setSize(newGeometry.size());
++    }
++    if (m_background && !m_isAnchored && isComponentComplete()) {
++        m_background->setSize(newGeometry.size().shrunkBy(m_backgroundInset));
++    }
++}
++
++void StyledFrameBase::itemChange(ItemChange change, const ItemChangeData &value)
++{
++    if (change == ItemEnabledHasChanged) {
++        updateUnionState("enabled", value.boolValue);
++    }
++    QQuickItem::itemChange(change, value);
++}
++
++void StyledFrameBase::componentComplete()
++{
++    QQuickItem::componentComplete();
++    updateStyled();
++    Q_EMIT needsImageChanged();
++    updateParts();
++    // Until now, nothing knew whether the style has the values that something reads
++    if (m_isStyled && m_needsDefaults) {
++        m_needsDefaults = false;
++        Q_EMIT needsDefaultsChanged();
++    }
++    updateValues();
++}
++
++#include "moc_styledframebase.cpp"
+diff --git a/src/declarativeimports/core/styles/styledframebase.h b/src/declarativeimports/core/styles/styledframebase.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..d5f0cfc0f7a73bc0fad43bf1a0ed98b1cff360b2
+--- /dev/null
++++ b/src/declarativeimports/core/styles/styledframebase.h
+@@ -0,0 +1,365 @@
++/*
++    SPDX-FileCopyrightText: 2026 Niccolò Venerandi <niccolo@venerandi.com>
++
++    SPDX-License-Identifier: LGPL-2.0-or-later
++*/
++
++#pragma once
++
++#include <QJSValue>
++#include <QMarginsF>
++#include <QPointer>
++#include <QQmlComponent>
++#include <QQuickItem>
++#include <qqmlregistration.h>
++
++#include <memory>
++#include <optional>
++#include <vector>
++
++/*
++ * The space on each side of a StyledFrame. Only exists for what is used.
++ */
++class StyledFrameMargins : public QObject
++{
++    Q_OBJECT
++    QML_ANONYMOUS
++
++    Q_PROPERTY(qreal left READ left NOTIFY marginsChanged)
++    Q_PROPERTY(qreal top READ top NOTIFY marginsChanged)
++    Q_PROPERTY(qreal right READ right NOTIFY marginsChanged)
++    Q_PROPERTY(qreal bottom READ bottom NOTIFY marginsChanged)
++    Q_PROPERTY(qreal horizontal READ horizontal NOTIFY marginsChanged)
++    Q_PROPERTY(qreal vertical READ vertical NOTIFY marginsChanged)
++
++public:
++    explicit StyledFrameMargins(const QMarginsF &margins);
++
++    qreal left() const;
++    qreal top() const;
++    qreal right() const;
++    qreal bottom() const;
++    qreal horizontal() const;
++    qreal vertical() const;
++
++    void setMargins(const QMarginsF &margins);
++
++Q_SIGNALS:
++    void marginsChanged();
++
++private:
++    QMarginsF m_margins;
++};
++
++/*
++ * What both implementations of StyledFrame have in common: all of its
++ * properties, and the pictures of ElementPictures for everything that the style
++ * has no rules for. Without Union, there never are any rules.
++ *
++ * There are hundreds of these, and most of them only need a few of the values.
++ * So those are only looked up, and watched for changes, once something reads
++ * them.
++ */
++class StyledFrameBase : public QQuickItem
++{
++    Q_OBJECT
++    QML_ELEMENT
++
++    /*
++     * What the frame is, like "panel" or "highlight".
++     */
++    Q_PROPERTY(QString element MEMBER m_element NOTIFY elementChanged)
++    /*
++     * What kind of element it is, and where. ElementPictures lists those that
++     * make a difference for SVGs.
++     */
++    Q_PROPERTY(QStringList hints READ hints WRITE setHints NOTIFY hintsChanged)
++    /*
++     * If this is set, the values below are those of this part of the element,
++     * and nothing is drawn: only the applet knows how to do that. The exception
++     * are parts that Plasma Styles have a separate SVG for. Those that
++     * draw nothing are invisible by default.
++     */
++    Q_PROPERTY(QString part READ part WRITE setPart NOTIFY partChanged)
++    /*
++     * Parts that are drawn on top of the frame, at the place that the style wants
++     * them to be. SVGs contain everything that they need.
++     */
++    Q_PROPERTY(QStringList parts READ parts WRITE setParts NOTIFY partsChanged)
++
++    Q_PROPERTY(bool hovered READ isHovered WRITE setHovered NOTIFY hoveredChanged)
++    Q_PROPERTY(bool pressed READ isPressed WRITE setPressed NOTIFY pressedChanged)
++    Q_PROPERTY(bool checked READ isChecked WRITE setChecked NOTIFY checkedChanged)
++    Q_PROPERTY(bool highlighted READ isHighlighted WRITE setHighlighted NOTIFY highlightedChanged)
++    Q_PROPERTY(bool focused READ isFocused WRITE setFocused NOTIFY focusedChanged)
++    /*
++     * Whether to show that it has the focus. A click gives it to an element
++     * without a need to show that. The same as focused, unless this is set.
++     */
++    Q_PROPERTY(bool visualFocus READ hasVisualFocus WRITE setVisualFocus RESET resetVisualFocus NOTIFY visualFocusChanged)
++
++    // KSvg.FrameSvg.EnabledBorders
++    Q_PROPERTY(int enabledBorders READ enabledBorders WRITE setEnabledBorders NOTIFY enabledBordersChanged)
++    /*
++     * Whether this is the background of its window. Style rules then also decide
++     * about the shape, the shadow and the backdrop of the window.
++     */
++    Q_PROPERTY(bool windowFrame MEMBER m_windowFrame NOTIFY windowFrameChanged)
++
++    /*
++     * What the style says about the element. These have left, top, right, bottom,
++     * horizontal and vertical. Applets lay out their contents with the padding.
++     */
++    Q_PROPERTY(StyledFrameMargins *padding READ padding CONSTANT)
++    Q_PROPERTY(StyledFrameMargins *margin READ margin CONSTANT)
++    Q_PROPERTY(StyledFrameMargins *inset READ inset CONSTANT)
++    Q_PROPERTY(qreal spacing READ spacing NOTIFY spacingChanged)
++    // A style that has a color for something doesn't need the opacity to make it stand back
++    Q_PROPERTY(qreal elementOpacity READ elementOpacity NOTIFY elementOpacityChanged)
++
++    /*
++     * These are undefined if the style does not mention them, to be able to keep
++     * what the contents have anyway:
++     *
++     * \code
++     * color: titleStyle.color ?? Kirigami.Theme.textColor
++     * font.weight: titleStyle.font.weight ?? Font.Bold
++     * \endcode
++     */
++    Q_PROPERTY(QVariant color READ color NOTIFY colorChanged)
++    Q_PROPERTY(QVariant font READ font NOTIFY fontChanged)
++    Q_PROPERTY(QVariant radius READ radius NOTIFY radiusChanged)
++    Q_PROPERTY(QVariant elementWidth READ elementWidth NOTIFY elementWidthChanged)
++    Q_PROPERTY(QVariant elementHeight READ elementHeight NOTIFY elementHeightChanged)
++
++    /*
++     * The shape and the smallest possible size of the picture. The mask is
++     * undefined if the style draws the frame without a picture.
++     */
++    Q_PROPERTY(QVariant mask READ mask NOTIFY maskChanged)
++    Q_PROPERTY(int minimumDrawingWidth READ minimumDrawingWidth NOTIFY minimumDrawingWidthChanged)
++    Q_PROPERTY(int minimumDrawingHeight READ minimumDrawingHeight NOTIFY minimumDrawingHeightChanged)
++
++    /*
++     * Whether the Plasma Style has rules for this type of element. Only needed
++     * for elements that have no picture, by what draws them itself otherwise.
++     */
++    Q_PROPERTY(bool styled READ isStyled NOTIFY styledChanged)
++
++    // For the drawings of ElementPictures, whose parent this is
++    Q_PROPERTY(QQuickItem *styledFrame READ styledFrame CONSTANT)
++
++    /*
++     * From ElementPictures. The defaults are only needed if the style doesn't
++     * have all of the values that something reads.
++     */
++    Q_PROPERTY(QJSValue __defaults MEMBER m_defaults WRITE setDefaults NOTIFY defaultsChanged)
++    Q_PROPERTY(bool __needsDefaults MEMBER m_needsDefaults NOTIFY needsDefaultsChanged)
++    Q_PROPERTY(bool __needsImage READ needsImage NOTIFY needsImageChanged)
++    Q_PROPERTY(QJSValue __image MEMBER m_image WRITE setImage NOTIFY imageChanged)
++
++    /*
++     * Set by the implementation that uses Union: the attached Element and Style,
++     * what draws the frame, and the components for the parts.
++     */
++    Q_PROPERTY(QObject *__element READ unionElement WRITE setUnionElement NOTIFY unionElementChanged)
++    Q_PROPERTY(QObject *__style READ unionStyle WRITE setUnionStyle NOTIFY unionStyleChanged)
++    Q_PROPERTY(QQuickItem *__background READ background WRITE setBackground NOTIFY backgroundChanged)
++    Q_PROPERTY(QObject *__components READ components WRITE setComponents NOTIFY componentsChanged)
++    Q_PROPERTY(bool __containsPointer READ containsPointer NOTIFY containsPointerChanged)
++
++    // The default values of properties that applets can set themselves
++    Q_PROPERTY(bool __draws READ draws NOTIFY drawsChanged)
++    Q_PROPERTY(qreal __implicitWidth READ frameImplicitWidth NOTIFY frameImplicitSizeChanged)
++    Q_PROPERTY(qreal __implicitHeight READ frameImplicitHeight NOTIFY frameImplicitSizeChanged)
++
++public:
++    explicit StyledFrameBase(QQuickItem *parent = nullptr);
++    ~StyledFrameBase() override;
++
++    QStringList hints() const;
++    void setHints(const QStringList &hints);
++    QString part() const;
++    void setPart(const QString &part);
++    QStringList parts() const;
++    void setParts(const QStringList &parts);
++
++    bool isHovered() const;
++    void setHovered(bool hovered);
++    bool isPressed() const;
++    void setPressed(bool pressed);
++    bool isChecked() const;
++    void setChecked(bool checked);
++    bool isHighlighted() const;
++    void setHighlighted(bool highlighted);
++    bool isFocused() const;
++    void setFocused(bool focused);
++    bool hasVisualFocus() const;
++    void setVisualFocus(bool visualFocus);
++    void resetVisualFocus();
++
++    int enabledBorders() const;
++    void setEnabledBorders(int enabledBorders);
++
++    StyledFrameMargins *padding();
++    StyledFrameMargins *margin();
++    StyledFrameMargins *inset();
++    qreal spacing();
++    qreal elementOpacity();
++    QVariant color();
++    QVariant font();
++    QVariant radius();
++    QVariant elementWidth();
++    QVariant elementHeight();
++
++    QVariant mask();
++    int minimumDrawingWidth();
++    int minimumDrawingHeight();
++
++    bool isStyled() const;
++    QQuickItem *styledFrame();
++
++    void setDefaults(const QJSValue &defaults);
++    bool needsImage() const;
++    void setImage(const QJSValue &image);
++
++    QObject *unionElement() const;
++    void setUnionElement(QObject *element);
++    QObject *unionStyle() const;
++    void setUnionStyle(QObject *style);
++    QQuickItem *background() const;
++    void setBackground(QQuickItem *background);
++    QObject *components() const;
++    void setComponents(QObject *components);
++    bool containsPointer();
++
++    bool draws() const;
++    qreal frameImplicitWidth();
++    qreal frameImplicitHeight();
++
++Q_SIGNALS:
++    void elementChanged();
++    void hintsChanged();
++    void partChanged();
++    void partsChanged();
++    void hoveredChanged();
++    void pressedChanged();
++    void checkedChanged();
++    void highlightedChanged();
++    void focusedChanged();
++    void visualFocusChanged();
++    void enabledBordersChanged();
++    void windowFrameChanged();
++    void spacingChanged();
++    void elementOpacityChanged();
++    void colorChanged();
++    void fontChanged();
++    void radiusChanged();
++    void elementWidthChanged();
++    void elementHeightChanged();
++    void maskChanged();
++    void minimumDrawingWidthChanged();
++    void minimumDrawingHeightChanged();
++    void styledChanged();
++    void defaultsChanged();
++    void needsDefaultsChanged();
++    void needsImageChanged();
++    void imageChanged();
++    void unionElementChanged();
++    void unionStyleChanged();
++    void backgroundChanged();
++    void componentsChanged();
++    void containsPointerChanged();
++    void drawsChanged();
++    void frameImplicitSizeChanged();
++
++protected:
++    void geometryChange(const QRectF &newGeometry, const QRectF &oldGeometry) override;
++    void itemChange(ItemChange change, const ItemChangeData &value) override;
++    void componentComplete() override;
++
++private Q_SLOTS:
++    void updateStyled();
++    // Looks up again what has been read
++    void updateValues();
++
++private:
++    enum State {
++        Hovered = 1 << 0,
++        Pressed = 1 << 1,
++        Checked = 1 << 2,
++        Highlighted = 1 << 3,
++        Focused = 1 << 4,
++        VisualFocus = 1 << 5,
++    };
++    Q_DECLARE_FLAGS(States, State)
++    enum Side {
++        Padding,
++        Margin,
++        Inset,
++        SideCount,
++    };
++    // The names of the signals and of the values are in the .cpp
++    enum Value {
++        Spacing,
++        ElementOpacity,
++        Color,
++        Font,
++        Radius,
++        ElementWidth,
++        ElementHeight,
++    };
++    struct UsedValue {
++        Value key;
++        QVariant value;
++    };
++
++    bool setState(State state, bool set);
++    void updateUnionState(const char *name, bool set);
++    void updateUnionHints();
++    void updateParts();
++    void layoutBackground();
++
++    QObject *styleGroup(const char *name) const;
++    QVariant styleValue(const char *group, const char *name) const;
++    QJSValue defaultValue(const QString &name);
++    // Calls a signal or slot of this for each change of the property
++    void watch(QObject *object, const char *property, const char *method);
++
++    StyledFrameMargins *margins(Side side);
++    QMarginsF lookUpMargins(Side side);
++    QVariant value(Value key);
++    QVariant lookUpValue(Value key);
++    QQuickItem *create(QQmlComponent *component);
++    void updatePicture();
++
++    QString m_element;
++    QStringList m_hints;
++    QString m_part;
++    QStringList m_parts;
++    int m_enabledBorders;
++    States m_states;
++    bool m_ownVisualFocus = false;
++    bool m_isStyled = false;
++    bool m_isAnchored = false;
++    bool m_needsDefaults = false;
++    bool m_windowFrame = false;
++
++    QJSValue m_defaults;
++    QJSValue m_image;
++
++    std::unique_ptr<StyledFrameMargins> m_margins[SideCount];
++    std::vector<UsedValue> m_values;
++    QMarginsF m_backgroundInset;
++
++    QPointer<QQuickItem> m_picture;
++    QPointer<QQmlComponent> m_pictureComponent;
++    QPointer<QQuickItem> m_partsItem;
++    QPointer<QQmlComponent> m_partsComponent;
++
++    QPointer<QObject> m_unionElement;
++    QPointer<QObject> m_unionStyle;
++    QPointer<QObject> m_partStyle;
++    QPointer<QQuickItem> m_background;
++    QPointer<QObject> m_components;
++};
+diff --git a/src/declarativeimports/core/styles/svg/StyledFrame.qml b/src/declarativeimports/core/styles/svg/StyledFrame.qml
+index 5f09f360060e18da7beee4ea1913f13a66b715b1..8f13d744103e7fc1754e47f159073e3f6de15396 100644
+--- a/src/declarativeimports/core/styles/svg/StyledFrame.qml
++++ b/src/declarativeimports/core/styles/svg/StyledFrame.qml
+@@ -32,4 +32,12 @@
+  * \since 6.9
+  */
+ StyledFrameBase {
++    id: frame
++
++    __defaults: __needsDefaults ? ElementPictures.defaults(frame) : undefined
++    __image: __needsImage ? ElementPictures.picture(frame) : null
++
++    implicitWidth: __implicitWidth
++    implicitHeight: __implicitHeight
++    visible: __draws
+ }
+diff --git a/src/declarativeimports/core/styles/union/StyledFrame.qml b/src/declarativeimports/core/styles/union/StyledFrame.qml
+index 76f2643d07134cd178ffc8f3d2f8a9cbbe8d0866..eebb3cfdfeb0b8bd8dbc77f3fe28a81a15703834 100644
+--- a/src/declarativeimports/core/styles/union/StyledFrame.qml
++++ b/src/declarativeimports/core/styles/union/StyledFrame.qml
+@@ -4,10 +4,6 @@
+     SPDX-License-Identifier: LGPL-2.0-or-later
+ */
+ 
+-pragma ComponentBehavior: Bound
+-
+-import QtQuick
+-import org.kde.ksvg as KSvg
+ import org.kde.union.impl as Union
+ 
+ /*
+@@ -17,94 +13,26 @@ StyledFrameBase {
+     id: frame
+ 
+     // The style can't know about all elements that there are in Plasma.
+-    __styled: Union.Element.hasRules
+-    __style: partLoader.item ? partLoader.item.Union.Style.properties : Union.Style.properties
+-    __containsPointer: background.containsPointer
++    __defaults: __needsDefaults ? ElementPictures.defaults(frame) : undefined
++    __image: __needsImage ? ElementPictures.picture(frame) : null
++
++    __element: Union.Element
++    __style: background.Union.Style
++    __background: background
++    __components: StyledFrameParts
+ 
+     Union.Element.type: element
+-    Union.Element.additionalHints: {
+-        const result = [...hints];
+-        // Style rules round the corners and draw the lines of a frame, but not
+-        // where it is attached to the edge of a screen or to a panel.
+-        if (!(enabledBorders & KSvg.FrameSvg.TopBorder)) {
+-            result.push("attached-top");
+-        }
+-        if (!(enabledBorders & KSvg.FrameSvg.BottomBorder)) {
+-            result.push("attached-bottom");
+-        }
+-        if (!(enabledBorders & KSvg.FrameSvg.LeftBorder)) {
+-            result.push("attached-left");
+-        }
+-        if (!(enabledBorders & KSvg.FrameSvg.RightBorder)) {
+-            result.push("attached-right");
+-        }
+-        return result;
+-    }
+-    Union.Element.states {
+-        hovered: frame.hovered
+-        pressed: frame.pressed
+-        checked: frame.checked
+-        highlighted: frame.highlighted
+-        activeFocus: frame.focused
+-        visualFocus: frame.visualFocus
+-        enabled: frame.enabled
+-    }
+ 
+-    Union.Positioner.positionItems: partsRepeater.items
+-
+-    implicitWidth: __styled ? background.implicitWidth + inset.horizontal : __picture?.implicitWidth ?? 0
+-    implicitHeight: __styled ? background.implicitHeight + inset.vertical : __picture?.implicitHeight ?? 0
+-
+-    Loader {
+-        id: partLoader
+-        active: frame.part.length > 0
+-        sourceComponent: Item {
+-            Union.Element.subElement: frame.part
+-        }
+-    }
++    implicitWidth: __implicitWidth
++    implicitHeight: __implicitHeight
++    visible: __draws
+ 
+     Union.StyledRectangle {
+         id: background
+ 
+-        anchors {
+-            fill: parent
+-            leftMargin: frame.inset.left
+-            topMargin: frame.inset.top
+-            rightMargin: frame.inset.right
+-            bottomMargin: frame.inset.bottom
+-        }
+-
+         visible: frame.part.length === 0
+         windowFrame: frame.windowFrame
+         opacity: Union.Style.properties.display.opacity ?? 1
+         scale: Union.Style.properties.display.scale ?? 1
+     }
+-
+-    Repeater {
+-        id: partsRepeater
+-
+-        property list<Item> items
+-
+-        model: frame.parts
+-        onItemAdded: updateItems()
+-        onItemRemoved: updateItems()
+-
+-        function updateItems(): void {
+-            const result = [];
+-            for (let i = 0; i < count; ++i) {
+-                const item = itemAt(i);
+-                if (item) {
+-                    result.push(item);
+-                }
+-            }
+-            items = result;
+-        }
+-
+-        Union.StyledRectangle {
+-            required property string modelData
+-
+-            Union.Element.subElement: modelData
+-            visible: Union.Style.properties.display.visible ?? true
+-        }
+-    }
+ }
+diff --git a/src/declarativeimports/core/styles/union/StyledFrameParts.qml b/src/declarativeimports/core/styles/union/StyledFrameParts.qml
+new file mode 100644
+index 0000000000000000000000000000000000000000..53a19d1bde62b4186fd7ebe959b80fd402e4b31a
+--- /dev/null
++++ b/src/declarativeimports/core/styles/union/StyledFrameParts.qml
+@@ -0,0 +1,59 @@
++/*
++    SPDX-FileCopyrightText: 2026 Niccolò Venerandi <niccolo@venerandi.com>
++
++    SPDX-License-Identifier: LGPL-2.0-or-later
++*/
++
++pragma Singleton
++pragma ComponentBehavior: Bound
++
++import QtQuick
++import org.kde.union.impl as Union
++
++/*
++ * What only some of the frames need. The parent of these is the StyledFrame.
++ */
++QtObject {
++    // To know what the style says about a part
++    readonly property Component part: Item {
++        readonly property QtObject style: Union.Style
++
++        Union.Element.subElement: parent?.styledFrame.part ?? ""
++    }
++
++    // Draws the parts on top of the frame
++    readonly property Component parts: Item {
++        id: container
++
++        anchors.fill: parent
++        Union.Positioner.positionItems: repeater.items
++
++        Repeater {
++            id: repeater
++
++            property list<Item> items
++
++            model: container.parent?.styledFrame.parts ?? []
++            onItemAdded: updateItems()
++            onItemRemoved: updateItems()
++
++            function updateItems(): void {
++                const result = [];
++                for (let i = 0; i < count; ++i) {
++                    const item = itemAt(i);
++                    if (item) {
++                        result.push(item);
++                    }
++                }
++                items = result;
++            }
++
++            Union.StyledRectangle {
++                required property string modelData
++
++                Union.Element.subElement: modelData
++                visible: Union.Style.properties.display.visible ?? true
++            }
++        }
++    }
++}
+

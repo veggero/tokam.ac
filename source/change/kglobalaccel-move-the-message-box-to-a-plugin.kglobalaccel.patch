@@ -1,0 +1,196 @@
+From 0dc13f14ef584b571cbe50717ea4900b2ef68338 Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Sat, 26 Dec 2026 19:05:32 +0000
+Subject: [PATCH] Move the message box to a plugin
+
+promptStealShortcutSystemwide() is the only use of Qt Widgets, yet every
+service with global shortcuts had to load that library for it. The message
+box is in a plugin now, loaded when it has to be shown.
+
+Applications still get Qt Widgets through the link interface, to keep them
+building.
+---
+diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
+index 1d7b92a73eeeed77618176dc4908acaa844a7c67..8f7a5df2232740e32e7fa4e3c79d9cfc8f63514b 100644
+--- a/src/CMakeLists.txt
++++ b/src/CMakeLists.txt
+@@ -1,3 +1,4 @@
++set(KGLOBALACCEL_MESSAGEBOX_PLUGIN ${BUILD_SHARED_LIBS})
+ configure_file(config-kglobalaccel.h.cmake ${CMAKE_CURRENT_BINARY_DIR}/config-kglobalaccel.h)
+ 
+ set(kglobalaccel_SRCS
+@@ -44,9 +45,21 @@ target_include_directories(KF6GlobalAccel INTERFACE "$<INSTALL_INTERFACE:${KDE_I
+ target_link_libraries(KF6GlobalAccel
+ PUBLIC
+     Qt6::DBus
+-    Qt6::Widgets
++    Qt6::Gui
++INTERFACE
++    Qt6::Widgets # for source compatibility
+ )
+ 
++if(KGLOBALACCEL_MESSAGEBOX_PLUGIN)
++    add_library(kglobalaccel_messagebox MODULE kglobalaccelmessagebox.cpp kglobalaccelmessageboxplugin.cpp)
++    set_target_properties(kglobalaccel_messagebox PROPERTIES LIBRARY_OUTPUT_DIRECTORY "${CMAKE_LIBRARY_OUTPUT_DIRECTORY}/kf6/kglobalaccel")
++    target_link_libraries(kglobalaccel_messagebox PRIVATE Qt6::Widgets)
++    install(TARGETS kglobalaccel_messagebox DESTINATION ${KDE_INSTALL_PLUGINDIR}/kf6/kglobalaccel)
++else()
++    target_sources(KF6GlobalAccel PRIVATE kglobalaccelmessagebox.cpp)
++    target_link_libraries(KF6GlobalAccel PRIVATE Qt6::Widgets)
++endif()
++
+ if(WITH_X11)
+     target_link_libraries(KF6GlobalAccel PRIVATE Qt6::GuiPrivate) # qtx11extras_p.h
+ endif()
+diff --git a/src/config-kglobalaccel.h.cmake b/src/config-kglobalaccel.h.cmake
+index 034db6a59a1162df0daa433e7f428cfb5c25d64b..02cbd371bce21f57a8b70b5b7f724bd53cda2041 100644
+--- a/src/config-kglobalaccel.h.cmake
++++ b/src/config-kglobalaccel.h.cmake
+@@ -2,3 +2,4 @@
+ 
+ /* Define to 1 if cmake option selected for Qt6::GuiPrivate */
+ #cmakedefine01 WITH_X11
++#cmakedefine01 KGLOBALACCEL_MESSAGEBOX_PLUGIN
+diff --git a/src/kglobalaccel.cpp b/src/kglobalaccel.cpp
+index fe686f76c6eeafb064dd671396fa17d2545b4ff1..8fb5e7e2b273133afec28792dccef81d9fe22e33 100644
+--- a/src/kglobalaccel.cpp
++++ b/src/kglobalaccel.cpp
+@@ -11,6 +11,7 @@
+ #include "kglobalaccel.h"
+ #include "kglobalaccel_debug.h"
+ #include "kglobalaccel_p.h"
++#include "kglobalaccelmessagebox_p.h"
+ 
+ #include <memory>
+ 
+@@ -18,8 +19,7 @@
+ #include <QDBusMessage>
+ #include <QDBusMetaType>
+ #include <QGuiApplication>
+-#include <QMessageBox>
+-#include <QPushButton>
++#include <QPluginLoader>
+ #include <config-kglobalaccel.h>
+ 
+ #if WITH_X11
+@@ -606,13 +606,17 @@ bool KGlobalAccel::promptStealShortcutSystemwide(QWidget *parent, const QList<KG
+ 
+     QString title = tr("Conflict With Registered Global Shortcut");
+ 
+-    QMessageBox box(parent);
+-    box.setWindowTitle(title);
+-    box.setText(message);
+-    box.addButton(QMessageBox::Ok)->setText(tr("Reassign"));
+-    box.addButton(QMessageBox::Cancel);
+-
+-    return box.exec() == QMessageBox::Ok;
++#if KGLOBALACCEL_MESSAGEBOX_PLUGIN
++    QPluginLoader loader(QStringLiteral("kf6/kglobalaccel/kglobalaccel_messagebox"));
++    const auto plugin = qobject_cast<KGlobalAccelMessageBoxPlugin *>(loader.instance());
++    if (!plugin) {
++        qCWarning(KGLOBALACCEL_LOG) << "Failed to load the message box plugin:" << loader.errorString();
++        return false;
++    }
++    return plugin->askToReassign(parent, title, message, tr("Reassign"));
++#else
++    return askToReassignShortcut(parent, title, message, tr("Reassign"));
++#endif
+ }
+ 
+ // static
+diff --git a/src/kglobalaccelmessagebox.cpp b/src/kglobalaccelmessagebox.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..0e3e2cf5abcdbcbd9f0a8d1345241f813dd3fd33
+--- /dev/null
++++ b/src/kglobalaccelmessagebox.cpp
+@@ -0,0 +1,22 @@
++/*
++    This file is part of the KDE libraries
++    SPDX-FileCopyrightText: 2008 Michael Jansen <kde@michael-jansen.biz>
++
++    SPDX-License-Identifier: LGPL-2.0-or-later
++*/
++
++#include "kglobalaccelmessagebox_p.h"
++
++#include <QMessageBox>
++#include <QPushButton>
++
++bool askToReassignShortcut(QWidget *parent, const QString &title, const QString &message, const QString &reassignText)
++{
++    QMessageBox box(parent);
++    box.setWindowTitle(title);
++    box.setText(message);
++    box.addButton(QMessageBox::Ok)->setText(reassignText);
++    box.addButton(QMessageBox::Cancel);
++
++    return box.exec() == QMessageBox::Ok;
++}
+diff --git a/src/kglobalaccelmessagebox_p.h b/src/kglobalaccelmessagebox_p.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..2b31e0a03501e8f57dcf85dbb51c41a738daf0f8
+--- /dev/null
++++ b/src/kglobalaccelmessagebox_p.h
+@@ -0,0 +1,32 @@
++/*
++    This file is part of the KDE libraries
++    SPDX-FileCopyrightText: 2008 Michael Jansen <kde@michael-jansen.biz>
++
++    SPDX-License-Identifier: LGPL-2.0-or-later
++*/
++
++#ifndef KGLOBALACCELMESSAGEBOX_P_H
++#define KGLOBALACCELMESSAGEBOX_P_H
++
++#include <QObject>
++
++class QWidget;
++
++/*!
++ * \internal
++ * Asks whether a shortcut may be reassigned. This is all KGlobalAccel needs Qt Widgets for, so it is only linked to them
++ * directly in static builds; otherwise a plugin does it, which keeps Qt Widgets out of services with global shortcuts.
++ */
++bool askToReassignShortcut(QWidget *parent, const QString &title, const QString &message, const QString &reassignText);
++
++class KGlobalAccelMessageBoxPlugin
++{
++public:
++    virtual ~KGlobalAccelMessageBoxPlugin() = default;
++
++    virtual bool askToReassign(QWidget *parent, const QString &title, const QString &message, const QString &reassignText) const = 0;
++};
++
++Q_DECLARE_INTERFACE(KGlobalAccelMessageBoxPlugin, "org.kde.kglobalaccel.MessageBoxPlugin")
++
++#endif
+diff --git a/src/kglobalaccelmessageboxplugin.cpp b/src/kglobalaccelmessageboxplugin.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..9b3c8379f8c8516468257aede959749345fc0e75
+--- /dev/null
++++ b/src/kglobalaccelmessageboxplugin.cpp
+@@ -0,0 +1,23 @@
++/*
++    This file is part of the KDE libraries
++    SPDX-FileCopyrightText: 2008 Michael Jansen <kde@michael-jansen.biz>
++
++    SPDX-License-Identifier: LGPL-2.0-or-later
++*/
++
++#include "kglobalaccelmessagebox_p.h"
++
++class KGlobalAccelMessageBox : public QObject, public KGlobalAccelMessageBoxPlugin
++{
++    Q_OBJECT
++    Q_PLUGIN_METADATA(IID "org.kde.kglobalaccel.MessageBoxPlugin")
++    Q_INTERFACES(KGlobalAccelMessageBoxPlugin)
++
++public:
++    bool askToReassign(QWidget *parent, const QString &title, const QString &message, const QString &reassignText) const override
++    {
++        return askToReassignShortcut(parent, title, message, reassignText);
++    }
++};
++
++#include "kglobalaccelmessageboxplugin.moc"
+

@@ -1,3 +1,396 @@
+diff --git a/kstyle/CMakeLists.txt b/kstyle/CMakeLists.txt
+index 773ab80d887fccdac2829167447403107a0d0e0d..4d20d0c50f93e21410067e3a469834bfdb7b508a 100644
+--- a/kstyle/CMakeLists.txt
++++ b/kstyle/CMakeLists.txt
+@@ -54,6 +54,14 @@ set(breeze_PART_SRCS
+     breezetoolsareamanager.cpp
+ )
+ 
++if (BREEZE_HAVE_QTQUICK)
++    list(APPEND breeze_PART_SRCS breezequickhelper.cpp)
++
++    add_library(breezequick${QT_MAJOR_VERSION} MODULE breezequickplugin.cpp)
++    target_link_libraries(breezequick${QT_MAJOR_VERSION} Qt${QT_MAJOR_VERSION}::Quick)
++    install(TARGETS breezequick${QT_MAJOR_VERSION} DESTINATION ${KDE_INSTALL_QTPLUGINDIR}/breeze/)
++endif()
++
+ kconfig_add_kcfg_files(breeze_PART_SRCS ../kdecoration/breezesettings.kcfgc)
+ kconfig_add_kcfg_files(breeze_PART_SRCS breezestyleconfigdata.kcfgc)
+ 
+@@ -83,13 +91,6 @@ if(HAVE_QTDBUS)
+     )
+ endif()
+ 
+-if( BREEZE_HAVE_QTQUICK )
+-    target_link_libraries(breeze${QT_MAJOR_VERSION} 
+-        Qt${QT_MAJOR_VERSION}::Quick
+-        KF${QT_MAJOR_VERSION}::CoreAddons
+-    )
+-endif()
+-
+ target_link_libraries(breeze${QT_MAJOR_VERSION}
+     KF${QT_MAJOR_VERSION}::CoreAddons
+     KF${QT_MAJOR_VERSION}::ConfigCore
+diff --git a/kstyle/animations/breezeanimationdata.h b/kstyle/animations/breezeanimationdata.h
+index 60641765adf54a0693d0c3584a3c1fc5cf8b57a9..6bcae5d70e66da8700096ef9f7a67f0b1ec966b5 100644
+--- a/kstyle/animations/breezeanimationdata.h
++++ b/kstyle/animations/breezeanimationdata.h
+@@ -11,7 +11,7 @@
+ #include "breezeanimation.h"
+ 
+ #if BREEZE_HAVE_QTQUICK
+-#include <QQuickItem>
++#include "breezequickhelper.h"
+ #endif
+ 
+ #include <QEvent>
+@@ -86,10 +86,12 @@ protected:
+             widget->update();
+         }
+ #if BREEZE_HAVE_QTQUICK
+-        else if (auto item = qobject_cast<QQuickItem *>(_target)) {
++        else if (QuickHelper::isQuickItem(_target)) {
+             // Note: Calling polish() instead of update() because that's where
+             // Breeze would repaint its image for texture.
+-            item->polish();
++            if (auto helper = QuickHelper::self()) {
++                helper->polish(_target);
++            }
+         }
+ #endif
+     }
+diff --git a/kstyle/animations/breezebusyindicatorengine.cpp b/kstyle/animations/breezebusyindicatorengine.cpp
+index 366852306cc58da8f628f5d9b7dcce7d08077553..653e7fb0a4bf3ab49697ec3ece75d9a75bb3e843 100644
+--- a/kstyle/animations/breezebusyindicatorengine.cpp
++++ b/kstyle/animations/breezebusyindicatorengine.cpp
+@@ -11,7 +11,7 @@
+ #include "breezemetrics.h"
+ 
+ #if BREEZE_HAVE_QTQUICK
+-#include <QQuickItem>
++#include "breezequickhelper.h"
+ #endif
+ 
+ #include <QVariant>
+@@ -41,13 +41,13 @@ bool BusyIndicatorEngine::registerWidget(QObject *object)
+         connect(object, &QObject::destroyed, this, &BusyIndicatorEngine::unregisterWidget, Qt::UniqueConnection);
+ 
+ #if BREEZE_HAVE_QTQUICK
+-        if (QQuickItem *item = qobject_cast<QQuickItem *>(object)) {
+-            connect(item, &QQuickItem::visibleChanged, this, [this, item, object]() {
+-                if (!item->isVisible()) {
++        if (QuickHelper::isQuickItem(object)) {
++            if (auto helper = QuickHelper::self()) {
++                // no need to handle it becoming visible, as its animation will be reset anyway
++                helper->connectHidden(object, this, [this, object]() {
+                     this->setAnimated(object, false);
+-                }
+-                // no need for the else {} branch, as its animation will be reset anyway
+-            });
++                });
++            }
+         }
+ #endif
+     }
+@@ -130,8 +130,10 @@ void BusyIndicatorEngine::setValue(int value)
+             const void *key = iter.key();
+             QObject *obj = const_cast<QObject *>(static_cast<const QObject *>(key));
+ #if BREEZE_HAVE_QTQUICK
+-            if (QQuickItem *item = qobject_cast<QQuickItem *>(obj)) {
+-                item->polish();
++            if (QuickHelper::isQuickItem(obj)) {
++                if (auto helper = QuickHelper::self()) {
++                    helper->polish(obj);
++                }
+             } else
+ #endif
+                 if (QWidget *widget = qobject_cast<QWidget *>(obj)) {
+diff --git a/kstyle/breezequickhelper.cpp b/kstyle/breezequickhelper.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..1d03f0844dd47df05f840c49fc09904861187b9f
+--- /dev/null
++++ b/kstyle/breezequickhelper.cpp
+@@ -0,0 +1,26 @@
++/*
++ * SPDX-FileCopyrightText: 2026 Niccolò Venerandi <niccolo@venerandi.com>
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "breezequickhelper.h"
++#include "breeze_logging.h"
++
++#include <QPluginLoader>
++
++namespace Breeze
++{
++const QuickHelper *QuickHelper::self()
++{
++    static const auto helper = [] {
++        QPluginLoader loader(QStringLiteral("breeze/breezequick" QT_STRINGIFY(QT_VERSION_MAJOR)));
++        const auto helper = qobject_cast<QuickHelper *>(loader.instance());
++        if (!helper) {
++            qCWarning(BREEZE) << "Failed to load the Qt Quick plugin:" << loader.errorString();
++        }
++        return helper;
++    }();
++    return helper;
++}
++}
+diff --git a/kstyle/breezequickhelper.h b/kstyle/breezequickhelper.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..84112d48c99b4e6015e6e87d6b12c81644e9c1db
+--- /dev/null
++++ b/kstyle/breezequickhelper.h
+@@ -0,0 +1,49 @@
++/*
++ * SPDX-FileCopyrightText: 2026 Niccolò Venerandi <niccolo@venerandi.com>
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#pragma once
++
++#include <QObject>
++
++#include <functional>
++
++class QWindow;
++
++namespace Breeze
++{
++/**
++ * What the style needs Qt Quick for. It is in a plugin, so that applications without Qt Quick don't have to load it for
++ * their style. All items must be QQuickItems, see isQuickItem().
++ */
++class QuickHelper
++{
++public:
++    virtual ~QuickHelper() = default;
++
++    //* the helper, or null if the plugin can't be loaded. Only call it with a QQuickItem at hand, it loads Qt Quick
++    static const QuickHelper *self();
++
++    static bool isQuickItem(const QObject *object)
++    {
++        return object && object->inherits("QQuickItem");
++    }
++
++    virtual void polish(QObject *item) const = 0;
++    virtual void ungrabMouse(QObject *item) const = 0;
++    virtual QWindow *window(QObject *item) const = 0;
++
++    //* install event filter for the mouse events of the item's window that no other item handles
++    virtual void filterUnhandledMouseEvents(QObject *item, QObject *filter) const = 0;
++
++    //* call function when the item gets hidden
++    virtual void connectHidden(QObject *item, QObject *context, const std::function<void()> &function) const = 0;
++
++    //* move the window, or the one it is rendered in
++    virtual bool startSystemMove(QWindow *window) const = 0;
++};
++}
++
++Q_DECLARE_INTERFACE(Breeze::QuickHelper, "org.kde.breeze.QuickHelper")
+diff --git a/kstyle/breezequickplugin.cpp b/kstyle/breezequickplugin.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..e6a07ee03f495f4c7e25bc674441ec0faf69b68f
+--- /dev/null
++++ b/kstyle/breezequickplugin.cpp
+@@ -0,0 +1,71 @@
++/*
++ * SPDX-FileCopyrightText: 2014 Hugo Pereira Da Costa <hugo.pereira@free.fr>
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "breezequickhelper.h"
++
++#include <QQuickItem>
++#include <QQuickRenderControl>
++#include <QQuickWindow>
++
++namespace Breeze
++{
++class QuickPlugin : public QObject, public QuickHelper
++{
++    Q_OBJECT
++    Q_PLUGIN_METADATA(IID "org.kde.breeze.QuickHelper")
++    Q_INTERFACES(Breeze::QuickHelper)
++
++public:
++    void polish(QObject *item) const override
++    {
++        static_cast<QQuickItem *>(item)->polish();
++    }
++
++    void ungrabMouse(QObject *item) const override
++    {
++        static_cast<QQuickItem *>(item)->ungrabMouse();
++    }
++
++    QWindow *window(QObject *item) const override
++    {
++        return static_cast<QQuickItem *>(item)->window();
++    }
++
++    void filterUnhandledMouseEvents(QObject *item, QObject *filter) const override
++    {
++        if (auto window = static_cast<QQuickItem *>(item)->window()) {
++            if (auto contentItem = window->contentItem()) {
++                contentItem->setAcceptedMouseButtons(Qt::LeftButton);
++                contentItem->removeEventFilter(filter);
++                contentItem->installEventFilter(filter);
++            }
++        }
++    }
++
++    void connectHidden(QObject *object, QObject *context, const std::function<void()> &function) const override
++    {
++        auto item = static_cast<QQuickItem *>(object);
++        connect(item, &QQuickItem::visibleChanged, context, [item, function] {
++            if (!item->isVisible()) {
++                function();
++            }
++        });
++    }
++
++    bool startSystemMove(QWindow *window) const override
++    {
++        if (auto quickWindow = qobject_cast<QQuickWindow *>(window)) {
++            if (auto renderWindow = QQuickRenderControl::renderWindowFor(quickWindow)) {
++                return renderWindow->startSystemMove();
++            }
++            return window->startSystemMove();
++        }
++        return false;
++    }
++};
++}
++
++#include "breezequickplugin.moc"
+diff --git a/kstyle/breezestyle.cpp b/kstyle/breezestyle.cpp
+index decb82e14544abfa46b8c5e8837353243ce4da7c..f41b7036b05b0bffaf23711714ba9576f25a1d8b 100644
+--- a/kstyle/breezestyle.cpp
++++ b/kstyle/breezestyle.cpp
+@@ -8736,7 +8736,7 @@ bool Style::isQtQuickControl(const QStyleOption *option, const QWidget *widget)
+ {
+ #if BREEZE_HAVE_QTQUICK
+     if (!widget && option) {
+-        if (const auto item = qobject_cast<QQuickItem *>(option->styleObject)) {
++        if (const auto item = option->styleObject; QuickHelper::isQuickItem(item)) {
+             _windowManager->registerQuickItem(item);
+             _animations->registerWidget(item);
+             return true;
+diff --git a/kstyle/breezewindowmanager.cpp b/kstyle/breezewindowmanager.cpp
+index 283e1f0d0a785b6c46a1c8880f841b90436d89f6..2e77b38577f5a731c6ee018d599304804cd07559 100644
+--- a/kstyle/breezewindowmanager.cpp
++++ b/kstyle/breezewindowmanager.cpp
+@@ -43,8 +43,7 @@
+ 
+ #if BREEZE_HAVE_QTQUICK
+ // needed to enable dragging from QQuickWindows
+-#include <QQuickRenderControl>
+-#include <QQuickWindow>
++#include "breezequickhelper.h"
+ #endif
+ 
+ namespace Util
+@@ -164,18 +163,10 @@ void WindowManager::registerWidget(QWidget *widget)
+ 
+ #if BREEZE_HAVE_QTQUICK
+ //_____________________________________________________________
+-void WindowManager::registerQuickItem(QQuickItem *item)
++void WindowManager::registerQuickItem(QObject *item)
+ {
+-    if (!item) {
+-        return;
+-    }
+-
+-    if (auto window = item->window()) {
+-        if (auto contentItem = window->contentItem()) {
+-            contentItem->setAcceptedMouseButtons(Qt::LeftButton);
+-            contentItem->removeEventFilter(this);
+-            contentItem->installEventFilter(this);
+-        }
++    if (auto helper = QuickHelper::self()) {
++        helper->filterUnhandledMouseEvents(item, this);
+     }
+ }
+ #endif
+@@ -269,8 +260,10 @@ void WindowManager::timerEvent(QTimerEvent *event)
+         }
+ #if BREEZE_HAVE_QTQUICK
+         else if (_quickTarget) {
+-            _quickTarget.data()->ungrabMouse();
+-            startDrag(_quickTarget.data()->window());
++            if (auto helper = QuickHelper::self()) {
++                helper->ungrabMouse(_quickTarget);
++                startDrag(helper->window(_quickTarget));
++            }
+         }
+ #endif
+         resetDrag();
+@@ -312,8 +305,8 @@ bool WindowManager::mousePressEvent(QObject *object, QEvent *event)
+ #if BREEZE_HAVE_QTQUICK
+     // check QQuickItem - we can immediately start drag, because QQuickWindow's contentItem
+     // only receives mouse events that weren't handled by children
+-    if (auto item = qobject_cast<QQuickItem *>(object)) {
+-        _quickTarget = item;
++    if (QuickHelper::isQuickItem(object)) {
++        _quickTarget = object;
+         _dragPoint = mouseEvent->pos();
+         _globalDragPoint =
+ #if QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)
+@@ -777,13 +770,8 @@ void WindowManager::startDrag(QWindow *window)
+ 
+ #if BREEZE_HAVE_QTQUICK
+     if (_quickTarget) {
+-        if (QQuickWindow *qw = qobject_cast<QQuickWindow *>(window)) {
+-            QWindow *renderWindow = QQuickRenderControl::renderWindowFor(qw);
+-            if (renderWindow) {
+-                _dragInProgress = renderWindow->startSystemMove();
+-            } else {
+-                _dragInProgress = window->startSystemMove();
+-            }
++        if (auto helper = QuickHelper::self()) {
++            _dragInProgress = helper->startSystemMove(window);
+         }
+     } else
+ #endif
+diff --git a/kstyle/breezewindowmanager.h b/kstyle/breezewindowmanager.h
+index d91af442694d8f25f2dbdc2258995a985e8e1989..a2f9b3a48c7520c7f4e5f79993e1bbb40451cf2e 100644
+--- a/kstyle/breezewindowmanager.h
++++ b/kstyle/breezewindowmanager.h
+@@ -19,10 +19,6 @@
+ #include <QString>
+ #include <QWidget>
+ 
+-#if BREEZE_HAVE_QTQUICK
+-#include <QQuickItem>
+-#endif
+-
+ namespace Breeze
+ {
+ class AppEventFilter;
+@@ -44,7 +40,7 @@ public:
+ 
+ #if BREEZE_HAVE_QTQUICK
+     //* register quick item
+-    void registerQuickItem(QQuickItem *);
++    void registerQuickItem(QObject *);
+ #endif
+ 
+     //* unregister widget
+@@ -252,7 +248,7 @@ private:
+     WeakPointer<QWidget> _target;
+ 
+ #if BREEZE_HAVE_QTQUICK
+-    WeakPointer<QQuickItem> _quickTarget;
++    WeakPointer<QObject> _quickTarget;
+ #endif
+ 
+     //* true if drag is about to start
 diff --git a/wallpapers/Next/metadata.json b/wallpapers/Next/metadata.json
 index f912244b44a7715e45364fc44b16f01a1e2874f1..9944112539f21deb71db0ba2f8d6a5f59df3cac2 100644
 --- a/wallpapers/Next/metadata.json

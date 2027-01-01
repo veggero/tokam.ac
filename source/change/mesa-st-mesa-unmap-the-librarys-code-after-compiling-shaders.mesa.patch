@@ -1,0 +1,75 @@
+From 1e4160e6a8a788bbbf2709503372876fdc7531ab Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Sun, 27 Dec 2026 19:58:49 +0000
+Subject: [PATCH] st/mesa: unmap the library's code after compiling shaders
+
+Compiling needs 7 MB of code and constants that nothing else uses. Unmap them
+2 s after the last shader, so that the kernel can reuse that memory first; the
+parts still in use are mapped again from its file cache.
+---
+diff --git a/src/mesa/state_tracker/st_context.c b/src/mesa/state_tracker/st_context.c
+index f497c66b288594b4807087257ca05de012e98e7d..773db91c0345f38ba263b69f53976c277e3b0ba6 100644
+--- a/src/mesa/state_tracker/st_context.c
++++ b/src/mesa/state_tracker/st_context.c
+@@ -77,7 +77,9 @@
+ #include "nir.h"
+ 
+ #ifdef __GLIBC__
++#include <link.h>
+ #include <malloc.h>
++#include <sys/mman.h>
+ #endif
+ 
+ void
+@@ -797,8 +799,41 @@ st_init_driver_functions(struct pipe_screen *screen,
+ }
+ 
+ 
++#ifdef __GLIBC__
++/* Unmap the code and constants of this library from memory. The kernel maps
++ * those that are used again from its file cache.
++ */
++static int
++release_library_pages(struct dl_phdr_info *info, UNUSED size_t size, UNUSED void *data)
++{
++   const uintptr_t self = (uintptr_t)release_library_pages;
++   const uintptr_t page_mask = ~((uintptr_t)getpagesize() - 1);
++   bool found = false;
++
++   for (unsigned i = 0; i < info->dlpi_phnum; i++) {
++      const ElfW(Phdr) *phdr = &info->dlpi_phdr[i];
++      const uintptr_t start = info->dlpi_addr + phdr->p_vaddr;
++      found |= phdr->p_type == PT_LOAD && self >= start && self < start + phdr->p_memsz;
++   }
++   if (!found)
++      return 0;
++
++   for (unsigned i = 0; i < info->dlpi_phnum; i++) {
++      const ElfW(Phdr) *phdr = &info->dlpi_phdr[i];
++      /* Writable segments contain relocated data that isn't in the file. */
++      if (phdr->p_type != PT_LOAD || phdr->p_flags & PF_W)
++         continue;
++
++      const uintptr_t start = (info->dlpi_addr + phdr->p_vaddr) & page_mask;
++      const uintptr_t end = info->dlpi_addr + phdr->p_vaddr + phdr->p_filesz;
++      madvise((void *)start, end - start, MADV_DONTNEED);
++   }
++   return 1;
++}
++#endif
++
+ /* Compiling shaders takes many small allocations, which malloc doesn't return
+- * to the system by itself.
++ * to the system by itself, and a large part of the code of this library.
+  */
+ static void
+ release_compiler_memory(UNUSED void *data)
+@@ -806,6 +841,7 @@ release_compiler_memory(UNUSED void *data)
+    _mesa_glsl_builtin_functions_release_unused();
+ #ifdef __GLIBC__
+    malloc_trim(0);
++   dl_iterate_phdr(release_library_pages, NULL);
+ #endif
+ }
+ 
+

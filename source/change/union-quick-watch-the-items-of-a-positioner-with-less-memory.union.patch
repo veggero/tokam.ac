@@ -1,0 +1,574 @@
+From 869144bbe0764aa5b50f0f07219d22cf71f4911b Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Sun, 27 Dec 2026 12:33:24 +0000
+Subject: [PATCH] Quick: Watch the items of a positioner with less memory
+
+Each item needed up to ten connections and several QQmlProperty objects.
+Item change listeners do the same with a single entry per item, and
+controls have their paddings and insets as properties in C++.
+---
+diff --git a/src/Layouter.h b/src/Layouter.h
+index 13afb9dcbea2f7eea8a7730b249ed83d46cb5593..eccfa1f770861d5ec83e8166fc0837b862f9cfb7 100644
+--- a/src/Layouter.h
++++ b/src/Layouter.h
+@@ -11,9 +11,8 @@
+ namespace Union
+ {
+ 
+-class UNION_EXPORT Layouter : public QObject
++class UNION_EXPORT Layouter
+ {
+-    Q_OBJECT
+ public:
+     struct LayoutItem {
+         QPointF position = QPointF{0.0, 0.0};
+@@ -127,7 +126,5 @@ public:
+     Union::Properties::Alignment m_verticalAlignment = Union::Properties::Alignment::Unspecified;
+ 
+     void layout();
+-
+-    void update(QObject *element);
+ };
+ }
+diff --git a/src/output/qtquick/plugin/Positioner.cpp b/src/output/qtquick/plugin/Positioner.cpp
+index a37d0ffd5d013ea9dda8ea041201730fdfafc209..363140c61b36bad777728e28904fa4f653ee4962 100644
+--- a/src/output/qtquick/plugin/Positioner.cpp
++++ b/src/output/qtquick/plugin/Positioner.cpp
+@@ -3,6 +3,8 @@
+ 
+ #include "Positioner.h"
+ 
++#include <private/qquickitem_p.h>
++
+ #include <EventHelper.h>
+ 
+ #include "positioner/PositionerLayout.h"
+@@ -13,6 +15,8 @@ using namespace Union::Quick;
+ UNIONQUICKIMPL_EXPORT QEvent::Type PositionedItemChangedEvent::s_type = QEvent::None;
+ static EventTypeRegistration<PositionedItemChangedEvent> positionedItemChangedRegistration;
+ 
++static constexpr auto ItemChanges = QQuickItemPrivate::ChangeTypes{QQuickItemPrivate::Children | QQuickItemPrivate::Destroyed};
++
+ Positioner::Positioner(QObject *parent)
+     : QObject(parent)
+ {
+@@ -22,7 +26,14 @@ Positioner::Positioner(QObject *parent)
+     connect(m_layout, &PositionerLayout::layoutDirectionChanged, this, &Positioner::layoutDirectionChanged);
+ }
+ 
+-Positioner::~Positioner() = default;
++Positioner::~Positioner()
++{
++    for (const auto item : std::as_const(m_positionItems)) {
++        if (item) {
++            QQuickItemPrivate::get(item)->removeItemChangeListener(this, ItemChanges);
++        }
++    }
++}
+ 
+ QList<QQuickItem *> Positioner::positionItems() const
+ {
+@@ -37,14 +48,13 @@ void Positioner::setPositionItems(const ItemList &newItems)
+ 
+     for (const auto item : std::as_const(m_positionItems)) {
+         if (item && !newItems.contains(item)) {
+-            item->disconnect(this);
++            QQuickItemPrivate::get(item)->removeItemChangeListener(this, ItemChanges);
+         }
+     }
+ 
+     for (const auto item : newItems) {
+         if (item) {
+-            connect(item, &QQuickItem::childrenChanged, this, &Positioner::updateItems, Qt::UniqueConnection);
+-            connect(item, &QObject::destroyed, this, &Positioner::itemDestroyed, Qt::UniqueConnection);
++            QQuickItemPrivate::get(item)->updateOrAddItemChangeListener(this, ItemChanges);
+         }
+     }
+ 
+@@ -71,11 +81,19 @@ void Positioner::updateItems()
+     m_layout->setItems(items);
+ }
+ 
+-void Positioner::itemDestroyed(QObject *item)
++void Positioner::itemChildAdded(QQuickItem * /*item*/, QQuickItem * /*child*/)
+ {
+-    m_positionItems.removeIf([item](const QObject *other) {
+-        return other == item;
+-    });
++    updateItems();
++}
++
++void Positioner::itemChildRemoved(QQuickItem * /*item*/, QQuickItem * /*child*/)
++{
++    updateItems();
++}
++
++void Positioner::itemDestroyed(QQuickItem *item)
++{
++    m_positionItems.removeAll(item);
+ }
+ 
+ qreal Positioner::implicitWidth() const
+diff --git a/src/output/qtquick/plugin/Positioner.h b/src/output/qtquick/plugin/Positioner.h
+index bd1e9a6b067407e9b6c9e4a8361543f4f2e2976c..ac529fdfdfbd06558030f3159c7fb33801837443 100644
+--- a/src/output/qtquick/plugin/Positioner.h
++++ b/src/output/qtquick/plugin/Positioner.h
+@@ -8,6 +8,8 @@
+ #include <QQuickItem>
+ #include <qqmlregistration.h>
+ 
++#include <private/qquickitemchangelistener_p.h>
++
+ #include <PropertiesTypes.h>
+ 
+ #include "Types.h"
+@@ -34,7 +36,7 @@ class PositionerLayout;
+  * This will position any items added to `positionItems` based on information
+  * from the style.
+  */
+-class Positioner : public QObject
++class Positioner : public QObject, public QQuickItemChangeListener
+ {
+     Q_OBJECT
+     QML_ELEMENT
+@@ -100,9 +102,13 @@ public:
+ 
+     static Positioner *qmlAttachedProperties(QObject *parent);
+ 
++protected:
++    void itemChildAdded(QQuickItem *item, QQuickItem *child) override;
++    void itemChildRemoved(QQuickItem *item, QQuickItem *child) override;
++    void itemDestroyed(QQuickItem *item) override;
++
+ private:
+     void updateItems();
+-    void itemDestroyed(QObject *item);
+ 
+     ItemList m_positionItems;
+     PositionerLayout *m_layout;
+diff --git a/src/output/qtquick/plugin/positioner/PositionerLayout.cpp b/src/output/qtquick/plugin/positioner/PositionerLayout.cpp
+index e02fb47cf89adbd79c0ec28e53239441534e82ff..4e8733547e408ec7d736fbb0149bde92c2744388 100644
+--- a/src/output/qtquick/plugin/positioner/PositionerLayout.cpp
++++ b/src/output/qtquick/plugin/positioner/PositionerLayout.cpp
+@@ -4,11 +4,13 @@
+ #include "PositionerLayout.h"
+ 
+ #include <QMap>
++#include <QMetaMethod>
+ #include <QPointer>
+ #include <QQmlComponent>
+ #include <QQmlProperty>
+ #include <QQuickWindow>
+ 
++#include <private/qquickcontrol_p.h>
+ #include <private/qquickitem_p.h>
+ #include <private/qquicklayout_p.h>
+ 
+@@ -81,22 +83,39 @@ public:
+     bool completed : 1 = true;
+     bool delayed : 1 = false;
+ 
+-    bool paddingValid : 1 = false;
+-    bool insetValid : 1 = false;
++    // The item that this is attached to. Usually it is a control, but others can
++    // have properties with the same names.
++    QQuickItem *container = nullptr;
++    QQuickControl *control = nullptr;
+ 
+-    QQmlProperty mirroredProperty;
++    struct ContainerProperties {
++        bool paddingValid = false;
++        bool insetValid = false;
+ 
+-    QQmlProperty spacingProperty;
++        QQmlProperty mirroredProperty;
+ 
+-    QQmlProperty leftPaddingProperty;
+-    QQmlProperty rightPaddingProperty;
+-    QQmlProperty topPaddingProperty;
+-    QQmlProperty bottomPaddingProperty;
++        QQmlProperty spacingProperty;
+ 
+-    QQmlProperty leftInsetProperty;
+-    QQmlProperty rightInsetProperty;
+-    QQmlProperty topInsetProperty;
+-    QQmlProperty bottomInsetProperty;
++        QQmlProperty leftPaddingProperty;
++        QQmlProperty rightPaddingProperty;
++        QQmlProperty topPaddingProperty;
++        QQmlProperty bottomPaddingProperty;
++
++        QQmlProperty leftInsetProperty;
++        QQmlProperty rightInsetProperty;
++        QQmlProperty topInsetProperty;
++        QQmlProperty bottomInsetProperty;
++    };
++    // This is null for a control.
++    std::unique_ptr<ContainerProperties> properties;
++
++    void connectControl(PositionerLayout *layout);
++    void connectProperties(PositionerLayout *layout);
++
++    bool isMirrored() const;
++    std::optional<qreal> spacing() const;
++    std::optional<QMarginsF> padding() const;
++    std::optional<QMarginsF> inset() const;
+ };
+ 
+ PositionerLayout::DelayedUpdates::DelayedUpdates()
+@@ -123,14 +142,127 @@ PositionerLayout::DelayedUpdates::~DelayedUpdates()
+     --s_delayedUpdates;
+ }
+ 
++void PositionerLayout::Private::connectControl(PositionerLayout *layout)
++{
++    static const auto signalMethods = {
++        QMetaMethod::fromSignal(&QQuickControl::mirroredChanged),
++        QMetaMethod::fromSignal(&QQuickControl::spacingChanged),
++        QMetaMethod::fromSignal(&QQuickControl::leftPaddingChanged),
++        QMetaMethod::fromSignal(&QQuickControl::rightPaddingChanged),
++        QMetaMethod::fromSignal(&QQuickControl::topPaddingChanged),
++        QMetaMethod::fromSignal(&QQuickControl::bottomPaddingChanged),
++        QMetaMethod::fromSignal(&QQuickControl::leftInsetChanged),
++        QMetaMethod::fromSignal(&QQuickControl::rightInsetChanged),
++        QMetaMethod::fromSignal(&QQuickControl::topInsetChanged),
++        QMetaMethod::fromSignal(&QQuickControl::bottomInsetChanged),
++    };
++    static const auto markDirtyMethod = staticMetaObject.method(staticMetaObject.indexOfSlot("markDirty()"));
++    for (const auto &signalMethod : signalMethods) {
++        QObject::connect(control, signalMethod, layout, markDirtyMethod);
++    }
++}
++
++void PositionerLayout::Private::connectProperties(PositionerLayout *layout)
++{
++    properties = std::make_unique<ContainerProperties>();
++
++    const auto connectProperty = [this, layout](const QString &name) {
++        const QQmlProperty property(container, name);
++        property.connectNotifySignal(layout, SLOT(markDirty()));
++        // Something that is not a control usually doesn't have any of these.
++        return property.isValid() ? property : QQmlProperty{};
++    };
++
++    properties->mirroredProperty = connectProperty(u"mirrored"_s);
++
++    properties->spacingProperty = connectProperty(u"spacing"_s);
++
++    properties->leftPaddingProperty = connectProperty(u"leftPadding"_s);
++    properties->rightPaddingProperty = connectProperty(u"rightPadding"_s);
++    properties->topPaddingProperty = connectProperty(u"topPadding"_s);
++    properties->bottomPaddingProperty = connectProperty(u"bottomPadding"_s);
++
++    const auto paddingProperties = {&properties->leftPaddingProperty,
++                                    &properties->rightPaddingProperty,
++                                    &properties->topPaddingProperty,
++                                    &properties->bottomPaddingProperty};
++    properties->paddingValid = std::ranges::any_of(paddingProperties, std::bind_front(std::equal_to{}, true), &QQmlProperty::isValid);
++
++    properties->leftInsetProperty = connectProperty(u"leftInset"_s);
++    properties->rightInsetProperty = connectProperty(u"rightInset"_s);
++    properties->topInsetProperty = connectProperty(u"topInset"_s);
++    properties->bottomInsetProperty = connectProperty(u"bottomInset"_s);
++
++    const auto insetProperties = {&properties->leftInsetProperty,
++                                  &properties->rightInsetProperty,
++                                  &properties->topInsetProperty,
++                                  &properties->bottomInsetProperty};
++    properties->insetValid = std::ranges::any_of(insetProperties, std::bind_front(std::equal_to{}, true), &QQmlProperty::isValid);
++}
++
++bool PositionerLayout::Private::isMirrored() const
++{
++    if (control) {
++        return control->isMirrored();
++    }
++    return properties && properties->mirroredProperty.isValid() && properties->mirroredProperty.read().toBool();
++}
++
++std::optional<qreal> PositionerLayout::Private::spacing() const
++{
++    if (control) {
++        return control->spacing();
++    }
++    if (!properties || !properties->spacingProperty.isValid()) {
++        return std::nullopt;
++    }
++    return properties->spacingProperty.read().toReal();
++}
++
++std::optional<QMarginsF> PositionerLayout::Private::padding() const
++{
++    if (control) {
++        return QMarginsF{control->leftPadding(), control->topPadding(), control->rightPadding(), control->bottomPadding()};
++    }
++    if (!properties || !properties->paddingValid) {
++        return std::nullopt;
++    }
++    return QMarginsF{properties->leftPaddingProperty.read().toReal(),
++                     properties->topPaddingProperty.read().toReal(),
++                     properties->rightPaddingProperty.read().toReal(),
++                     properties->bottomPaddingProperty.read().toReal()};
++}
++
++std::optional<QMarginsF> PositionerLayout::Private::inset() const
++{
++    if (control) {
++        return QMarginsF{control->leftInset(), control->topInset(), control->rightInset(), control->bottomInset()};
++    }
++    if (!properties || !properties->insetValid) {
++        return std::nullopt;
++    }
++    return QMarginsF{properties->leftInsetProperty.read().toReal(),
++                     properties->topInsetProperty.read().toReal(),
++                     properties->rightInsetProperty.read().toReal(),
++                     properties->bottomInsetProperty.read().toReal()};
++}
++
++// There are many of these, and a listener needs a lot less memory than a connection
++// to each of the signals.
++static constexpr auto ContainerChanges = QQuickItemPrivate::ChangeTypes{QQuickItemPrivate::Geometry //
++                                                                        | QQuickItemPrivate::Visibility //
++                                                                        | QQuickItemPrivate::Destroyed};
++static constexpr auto ItemChanges = ContainerChanges | QQuickItemPrivate::ImplicitWidth | QQuickItemPrivate::ImplicitHeight;
++
+ PositionerLayout::PositionerLayout(QQuickItem *parentItem)
+     : QQuickItem(parentItem)
+     , d(std::make_unique<Private>())
+ {
+     if (parentItem) {
+-        connect(parentItem, &QQuickItem::widthChanged, this, &PositionerLayout::onParentSizeChanged);
+-        connect(parentItem, &QQuickItem::heightChanged, this, &PositionerLayout::onParentSizeChanged);
+-        connect(parentItem, &QQuickItem::visibleChanged, this, &PositionerLayout::onVisibleChanged);
++        d->container = parentItem;
++        d->control = qobject_cast<QQuickControl *>(parentItem);
++
++        QQuickItemPrivate::get(parentItem)->addItemChangeListener(this, ContainerChanges);
+         parentItem->installEventFilter(this);
+ 
+         if (!QQuickItemPrivate::get(parentItem)->componentComplete) {
+@@ -139,39 +271,25 @@ PositionerLayout::PositionerLayout(QQuickItem *parentItem)
+             connect(qmlAttachedPropertiesObject<QQmlComponent>(parentItem), SIGNAL(completed()), this, SLOT(onCompleted()));
+         }
+ 
+-        d->mirroredProperty = QQmlProperty(parentItem, u"mirrored"_s);
+-        d->mirroredProperty.connectNotifySignal(this, SLOT(markDirty()));
+-
+-        d->spacingProperty = QQmlProperty(parentItem, u"spacing"_s);
+-        d->spacingProperty.connectNotifySignal(this, SLOT(markDirty()));
+-
+-        d->leftPaddingProperty = QQmlProperty(parentItem, u"leftPadding"_s);
+-        d->leftPaddingProperty.connectNotifySignal(this, SLOT(markDirty()));
+-        d->rightPaddingProperty = QQmlProperty(parentItem, u"rightPadding"_s);
+-        d->rightPaddingProperty.connectNotifySignal(this, SLOT(markDirty()));
+-        d->topPaddingProperty = QQmlProperty(parentItem, u"topPadding"_s);
+-        d->topPaddingProperty.connectNotifySignal(this, SLOT(markDirty()));
+-        d->bottomPaddingProperty = QQmlProperty(parentItem, u"bottomPadding"_s);
+-        d->bottomPaddingProperty.connectNotifySignal(this, SLOT(markDirty()));
+-
+-        const auto paddingProperties = {&d->leftPaddingProperty, &d->rightPaddingProperty, &d->topPaddingProperty, &d->bottomPaddingProperty};
+-        d->paddingValid = std::ranges::any_of(paddingProperties, std::bind_front(std::equal_to{}, true), &QQmlProperty::isValid);
+-
+-        d->leftInsetProperty = QQmlProperty(parentItem, u"leftInset"_s);
+-        d->leftInsetProperty.connectNotifySignal(this, SLOT(markDirty()));
+-        d->rightInsetProperty = QQmlProperty(parentItem, u"rightInset"_s);
+-        d->rightInsetProperty.connectNotifySignal(this, SLOT(markDirty()));
+-        d->topInsetProperty = QQmlProperty(parentItem, u"topInset"_s);
+-        d->topInsetProperty.connectNotifySignal(this, SLOT(markDirty()));
+-        d->bottomInsetProperty = QQmlProperty(parentItem, u"bottomInset"_s);
+-        d->bottomInsetProperty.connectNotifySignal(this, SLOT(markDirty()));
+-
+-        const auto insetProperties = {&d->leftInsetProperty, &d->rightInsetProperty, &d->topInsetProperty, &d->bottomInsetProperty};
+-        d->insetValid = std::ranges::any_of(insetProperties, std::bind_front(std::equal_to{}, true), &QQmlProperty::isValid);
++        if (d->control) {
++            d->connectControl(this);
++        } else {
++            d->connectProperties(this);
++        }
+     }
+     polish();
+ }
+ 
++PositionerLayout::~PositionerLayout()
++{
++    if (d->container) {
++        QQuickItemPrivate::get(d->container)->removeItemChangeListener(this, ContainerChanges);
++    }
++    for (const auto item : std::as_const(d->items)) {
++        QQuickItemPrivate::get(item)->removeItemChangeListener(this, ItemChanges);
++    }
++}
++
+ void PositionerLayout::markDirty()
+ {
+     d->layoutDirty = true;
+@@ -228,14 +346,7 @@ void PositionerLayout::setItems(const QList<QQuickItem *> &items)
+ 
+ void PositionerLayout::addItem(QQuickItem *item)
+ {
+-    connect(item, &QQuickItem::implicitWidthChanged, this, &PositionerLayout::markDirty);
+-    connect(item, &QQuickItem::implicitHeightChanged, this, &PositionerLayout::markDirty);
+-    connect(item, &QQuickItem::visibleChanged, this, &PositionerLayout::onVisibleChanged);
+-    connect(item, &QQuickItem::xChanged, this, &PositionerLayout::onItemGeometryChanged);
+-    connect(item, &QQuickItem::yChanged, this, &PositionerLayout::onItemGeometryChanged);
+-    connect(item, &QQuickItem::widthChanged, this, &PositionerLayout::onItemGeometryChanged);
+-    connect(item, &QQuickItem::heightChanged, this, &PositionerLayout::onItemGeometryChanged);
+-    connect(item, &QObject::destroyed, this, &PositionerLayout::onItemDestroyed);
++    QQuickItemPrivate::get(item)->updateOrAddItemChangeListener(this, ItemChanges);
+     item->installEventFilter(this);
+ 
+     debug("Add item to layout", item);
+@@ -243,17 +354,22 @@ void PositionerLayout::addItem(QQuickItem *item)
+ 
+ void PositionerLayout::removeItem(QQuickItem *item)
+ {
+-    item->disconnect(this);
++    QQuickItemPrivate::get(item)->removeItemChangeListener(this, ItemChanges);
+     item->removeEventFilter(this);
+ 
+     debug("Remove item from layout", item);
+ }
+ 
+-void PositionerLayout::onItemDestroyed(QObject *item)
++void PositionerLayout::itemDestroyed(QQuickItem *item)
+ {
+-    d->items.removeIf([item](const QObject *other) {
+-        return other == item;
+-    });
++    if (item == d->container) {
++        d->container = nullptr;
++        d->control = nullptr;
++        return;
++    }
++
++    d->items.removeAll(item);
++    d->shownItems.removeAll(item);
+     // The parent may be about to be destroyed as well, so do not tell it anything.
+     d->layoutDirty = true;
+     markPlacementDirty();
+@@ -451,25 +567,9 @@ bool PositionerLayout::updateLayout()
+ 
+     layout.size = containerItem->size();
+ 
+-    layout.spacing = d->spacingProperty.isValid() ? d->spacingProperty.read().toReal() : safePropertyLookup(layoutGroup, 0.0, &LayoutPropertyGroup::spacing);
+-
+-    if (d->paddingValid) {
+-        layout.padding = QMarginsF{d->leftPaddingProperty.read().toReal(),
+-                                   d->topPaddingProperty.read().toReal(),
+-                                   d->rightPaddingProperty.read().toReal(),
+-                                   d->bottomPaddingProperty.read().toReal()};
+-    } else {
+-        layout.padding = safePropertyLookup(layoutGroup, QMarginsF{}, &LayoutPropertyGroup::padding, &SizePropertyGroup::toMargins);
+-    }
+-
+-    if (d->insetValid) {
+-        layout.inset = QMarginsF{d->leftInsetProperty.read().toReal(),
+-                                 d->topInsetProperty.read().toReal(),
+-                                 d->rightInsetProperty.read().toReal(),
+-                                 d->bottomInsetProperty.read().toReal()};
+-    } else {
+-        layout.inset = safePropertyLookup(layoutGroup, QMarginsF{}, &LayoutPropertyGroup::inset, &SizePropertyGroup::toMargins);
+-    }
++    layout.spacing = d->spacing().value_or(safePropertyLookup(layoutGroup, 0.0, &LayoutPropertyGroup::spacing));
++    layout.padding = d->padding().value_or(safePropertyLookup(layoutGroup, QMarginsF{}, &LayoutPropertyGroup::padding, &SizePropertyGroup::toMargins));
++    layout.inset = d->inset().value_or(safePropertyLookup(layoutGroup, QMarginsF{}, &LayoutPropertyGroup::inset, &SizePropertyGroup::toMargins));
+ 
+     layout.layout();
+ 
+@@ -510,7 +610,7 @@ void PositionerLayout::placeItems()
+ 
+     auto direction = d->layoutDirection;
+     if (direction == Qt::LayoutDirectionAuto) {
+-        if (d->mirroredProperty.isValid() && d->mirroredProperty.read().toBool()) {
++        if (d->isMirrored()) {
+             direction = Qt::LayoutDirection::RightToLeft;
+         } else {
+             direction = qApp->layoutDirection();
+@@ -583,7 +683,7 @@ void PositionerLayout::onParentSizeChanged()
+     markPlacementDirty();
+ }
+ 
+-void PositionerLayout::onVisibleChanged()
++void PositionerLayout::itemVisibilityChanged(QQuickItem * /*item*/)
+ {
+     // There is no signal if an item is shown or hidden while the parent is not visible.
+     auto shownItems = d->items;
+@@ -598,13 +698,23 @@ void PositionerLayout::onVisibleChanged()
+     }
+ }
+ 
+-void PositionerLayout::onItemGeometryChanged()
++void PositionerLayout::itemGeometryChanged(QQuickItem *item, QQuickGeometryChange /*change*/, const QRectF & /*oldGeometry*/)
+ {
+-    if (d->ignoreGeometryChange) {
+-        return;
++    if (item == d->container) {
++        onParentSizeChanged();
++    } else if (!d->ignoreGeometryChange) {
++        markPlacementDirty();
+     }
++}
+ 
+-    markPlacementDirty();
++void PositionerLayout::itemImplicitWidthChanged(QQuickItem * /*item*/)
++{
++    markDirty();
++}
++
++void PositionerLayout::itemImplicitHeightChanged(QQuickItem * /*item*/)
++{
++    markDirty();
+ }
+ 
+ #include "moc_PositionerLayout.cpp"
+diff --git a/src/output/qtquick/plugin/positioner/PositionerLayout.h b/src/output/qtquick/plugin/positioner/PositionerLayout.h
+index b44060e102212d76757855c01aafa28e9e6ebd8f..dc42a6fc6b1e784bdc15a159a2e2a8bddeab1737 100644
+--- a/src/output/qtquick/plugin/positioner/PositionerLayout.h
++++ b/src/output/qtquick/plugin/positioner/PositionerLayout.h
+@@ -6,6 +6,8 @@
+ #include <QObject>
+ #include <QQuickItem>
+ 
++#include <private/qquickitemchangelistener_p.h>
++
+ #include <PropertiesTypes.h>
+ 
+ #include "Types.h"
+@@ -55,7 +57,7 @@ struct LayoutContainer;
+  * instance of this class will be added by PositionerAttached to the item it is
+  * attached to.
+  */
+-class PositionerLayout : public QQuickItem
++class PositionerLayout : public QQuickItem, public QQuickItemChangeListener
+ {
+     Q_OBJECT
+ 
+@@ -75,6 +77,7 @@ public:
+     };
+ 
+     PositionerLayout(QQuickItem *parentItem);
++    ~PositionerLayout() override;
+ 
+     /*!
+      * Something changed that the implicit size depends on.
+@@ -106,13 +109,16 @@ protected:
+     void updatePolish() override;
+     void itemChange(ItemChange change, const ItemChangeData &data) override;
+ 
++    void itemGeometryChanged(QQuickItem *item, QQuickGeometryChange change, const QRectF &oldGeometry) override;
++    void itemVisibilityChanged(QQuickItem *item) override;
++    void itemImplicitWidthChanged(QQuickItem *item) override;
++    void itemImplicitHeightChanged(QQuickItem *item) override;
++    void itemDestroyed(QQuickItem *item) override;
++
+ private:
+     void addItem(QQuickItem *item);
+     void removeItem(QQuickItem *item);
+-    void onItemDestroyed(QObject *item);
+-    void onVisibleChanged();
+     void onParentSizeChanged();
+-    void onItemGeometryChanged();
+     void markPlacementDirty();
+ 
+     Q_SLOT void onCompleted();
+

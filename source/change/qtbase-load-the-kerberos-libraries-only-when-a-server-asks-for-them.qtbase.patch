@@ -1,0 +1,215 @@
+From d25e42c514bdf7495437e50a7c4576f614162553 Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Sat, 26 Dec 2026 19:49:03 +0000
+Subject: [PATCH] Load the Kerberos libraries only when a server asks for them
+
+Qt Network links to libgssapi_krb5, which brings six more libraries with
+it, only for servers that offer Negotiate authentication. Nearly every
+application loads Qt Network, so all of them pay for it: about 80 KB of
+private memory in each process and seven more libraries to load and
+relocate at startup.
+
+With MIT Kerberos on Linux, load the library for the first such server
+instead, like the OpenSSL backend can do.
+---
+diff --git a/src/network/CMakeLists.txt b/src/network/CMakeLists.txt
+index e3c903b36411cd6285c700d32fb18ff47677dc80..42d977ff12baf9311634969409085ec3d0be6ac5 100644
+--- a/src/network/CMakeLists.txt
++++ b/src/network/CMakeLists.txt
+@@ -266,7 +266,21 @@ qt_internal_extend_target(Network CONDITION APPLE
+         ${FWNetwork}
+ )
+ 
+-qt_internal_extend_target(Network CONDITION QT_FEATURE_gssapi
++# With MIT Kerberos on Linux, load the library only when it is needed
++if(LINUX AND QT_FEATURE_library AND GSSAPI_LIBRARIES MATCHES "libgssapi_krb5\\.so")
++    set(load_gssapi ON)
++else()
++    set(load_gssapi OFF)
++endif()
++
++qt_internal_extend_target(Network CONDITION QT_FEATURE_gssapi AND load_gssapi
++    INCLUDE_DIRECTORIES
++        ${GSSAPI_INCLUDE_DIRS}
++    DEFINES
++        QT_LOAD_GSSAPI
++)
++
++qt_internal_extend_target(Network CONDITION QT_FEATURE_gssapi AND NOT load_gssapi
+     LIBRARIES
+         GSSAPI::GSSAPI
+ )
+diff --git a/src/network/kernel/qauthenticator.cpp b/src/network/kernel/qauthenticator.cpp
+index 44742ff4f5bc2f0a09a7237c2e5e78fd3484c089..dcf9e8f1af74c18baa72772d72de696e86ce57fa 100644
+--- a/src/network/kernel/qauthenticator.cpp
++++ b/src/network/kernel/qauthenticator.cpp
+@@ -31,6 +31,9 @@
+ #else
+ #include <gssapi/gssapi.h>
+ #endif // Q_OS_DARWIN
++#ifdef QT_LOAD_GSSAPI
++#include <QtCore/qlibrary.h>
++#endif
+ #endif // Q_CONFIG(sspi)
+ 
+ QT_BEGIN_NAMESPACE
+@@ -409,6 +412,59 @@ public:
+     CtxtHandle ctxHandle;
+ };
+ #elif QT_CONFIG(gssapi) // GSSAPI
++#ifdef QT_LOAD_GSSAPI
++// The Kerberos libraries are only loaded for the servers that ask for them
++static decltype(&gss_acquire_cred) q_gss_acquire_cred = nullptr;
++static decltype(&gss_delete_sec_context) q_gss_delete_sec_context = nullptr;
++static decltype(&gss_display_status) q_gss_display_status = nullptr;
++static decltype(&gss_import_name) q_gss_import_name = nullptr;
++static decltype(&gss_init_sec_context) q_gss_init_sec_context = nullptr;
++static decltype(&gss_release_buffer) q_gss_release_buffer = nullptr;
++static decltype(&gss_release_cred) q_gss_release_cred = nullptr;
++static decltype(&gss_release_name) q_gss_release_name = nullptr;
++static decltype(&GSS_C_NT_HOSTBASED_SERVICE) q_gss_nt_hostbased_service = nullptr;
++
++static bool q_GSSAPI_library_load()
++{
++    static const bool loaded = [] {
++        QLibrary library(u"gssapi_krb5"_s, 2);
++        const auto resolve = [&library](auto &function, const char *symbol) {
++            using Function = std::remove_reference_t<decltype(function)>;
++            function = reinterpret_cast<Function>(library.resolve(symbol));
++            return function != nullptr;
++        };
++        const bool ok = resolve(q_gss_acquire_cred, "gss_acquire_cred")
++                && resolve(q_gss_delete_sec_context, "gss_delete_sec_context")
++                && resolve(q_gss_display_status, "gss_display_status")
++                && resolve(q_gss_import_name, "gss_import_name")
++                && resolve(q_gss_init_sec_context, "gss_init_sec_context")
++                && resolve(q_gss_release_buffer, "gss_release_buffer")
++                && resolve(q_gss_release_cred, "gss_release_cred")
++                && resolve(q_gss_release_name, "gss_release_name")
++                && resolve(q_gss_nt_hostbased_service, "GSS_C_NT_HOSTBASED_SERVICE");
++        if (!ok)
++            qCDebug(lcAuthenticator) << "Failed to load GSSAPI:" << library.errorString();
++        return ok;
++    }();
++    return loaded;
++}
++#else
++static constexpr auto q_gss_acquire_cred = gss_acquire_cred;
++static constexpr auto q_gss_delete_sec_context = gss_delete_sec_context;
++static constexpr auto q_gss_display_status = gss_display_status;
++static constexpr auto q_gss_import_name = gss_import_name;
++static constexpr auto q_gss_init_sec_context = gss_init_sec_context;
++static constexpr auto q_gss_release_buffer = gss_release_buffer;
++static constexpr auto q_gss_release_cred = gss_release_cred;
++static constexpr auto q_gss_release_name = gss_release_name;
++static const auto q_gss_nt_hostbased_service = &GSS_C_NT_HOSTBASED_SERVICE;
++
++static bool q_GSSAPI_library_load()
++{
++    return true;
++}
++#endif // QT_LOAD_GSSAPI
++
+ class QGssApiHandles
+ {
+ public:
+@@ -418,9 +474,9 @@ public:
+     {
+         OM_uint32 ignored = 0;
+         if (targetName)
+-            gss_release_name(&ignored, &targetName);
++            q_gss_release_name(&ignored, &targetName);
+         if (gssCtx)
+-            gss_delete_sec_context(&ignored, &gssCtx, GSS_C_NO_BUFFER);
++            q_gss_delete_sec_context(&ignored, &gssCtx, GSS_C_NO_BUFFER);
+     }
+ 
+     gss_ctx_id_t gssCtx = nullptr;
+@@ -1795,9 +1851,9 @@ static void q_GSSAPI_error_int(const char *message, OM_uint32 stat, int type)
+     gss_buffer_desc msg;
+ 
+     do {
+-        gss_display_status(&minStat, stat, type, GSS_C_NO_OID, &msgCtx, &msg);
++        q_gss_display_status(&minStat, stat, type, GSS_C_NO_OID, &msgCtx, &msg);
+         qCDebug(lcAuthenticator) << message << ": " << reinterpret_cast<const char*>(msg.value);
+-        gss_release_buffer(&minStat, &msg);
++        q_gss_release_buffer(&minStat, &msg);
+     } while (msgCtx);
+ }
+ 
+@@ -1818,8 +1874,8 @@ static gss_name_t qGSsapiGetServiceName(QStringView host)
+ 
+     gss_name_t importedName;
+     OM_uint32 minStat;
+-    OM_uint32 majStat = gss_import_name(&minStat, &nameDesc,
+-                              GSS_C_NT_HOSTBASED_SERVICE, &importedName);
++    OM_uint32 majStat = q_gss_import_name(&minStat, &nameDesc,
++                              *q_gss_nt_hostbased_service, &importedName);
+ 
+     if (majStat != GSS_S_COMPLETE) {
+         q_GSSAPI_error("gss_import_name error", majStat, minStat);
+@@ -1860,23 +1916,23 @@ static QByteArray qGssapiContinue(QAuthenticatorPrivate *ctx, QByteArrayView cha
+         inBuf.length = challenge.size();
+     }
+ 
+-    majStat = gss_init_sec_context(&minStat,
+-                                   GSS_C_NO_CREDENTIAL,
+-                                   &ctx->gssApiHandles->gssCtx,
+-                                   ctx->gssApiHandles->targetName,
+-                                   GSS_C_NO_OID,
+-                                   GSS_C_MUTUAL_FLAG,
+-                                   0,
+-                                   GSS_C_NO_CHANNEL_BINDINGS,
+-                                   challenge.isEmpty() ? GSS_C_NO_BUFFER : &inBuf,
+-                                   nullptr,
+-                                   &outBuf,
+-                                   nullptr,
+-                                   nullptr);
++    majStat = q_gss_init_sec_context(&minStat,
++                                     GSS_C_NO_CREDENTIAL,
++                                     &ctx->gssApiHandles->gssCtx,
++                                     ctx->gssApiHandles->targetName,
++                                     GSS_C_NO_OID,
++                                     GSS_C_MUTUAL_FLAG,
++                                     0,
++                                     GSS_C_NO_CHANNEL_BINDINGS,
++                                     challenge.isEmpty() ? GSS_C_NO_BUFFER : &inBuf,
++                                     nullptr,
++                                     &outBuf,
++                                     nullptr,
++                                     nullptr);
+ 
+     if (outBuf.length != 0)
+         result = QByteArray(reinterpret_cast<const char*>(outBuf.value), outBuf.length);
+-    gss_release_buffer(&ignored, &outBuf);
++    q_gss_release_buffer(&ignored, &outBuf);
+ 
+     if (majStat != GSS_S_CONTINUE_NEEDED) {
+         if (majStat != GSS_S_COMPLETE)
+@@ -1889,18 +1945,20 @@ static QByteArray qGssapiContinue(QAuthenticatorPrivate *ctx, QByteArrayView cha
+ 
+ static bool qGssapiTestGetCredentials(QStringView host)
+ {
++    if (!q_GSSAPI_library_load())
++        return false;
+     gss_name_t serviceName = qGSsapiGetServiceName(host);
+     if (!serviceName)
+         return false; // Something was wrong with the service name, so skip this
+     OM_uint32 minStat;
+     gss_cred_id_t cred;
+-    OM_uint32 majStat = gss_acquire_cred(&minStat, serviceName, GSS_C_INDEFINITE,
+-                                         GSS_C_NO_OID_SET, GSS_C_INITIATE, &cred, nullptr,
+-                                         nullptr);
++    OM_uint32 majStat = q_gss_acquire_cred(&minStat, serviceName, GSS_C_INDEFINITE,
++                                           GSS_C_NO_OID_SET, GSS_C_INITIATE, &cred, nullptr,
++                                           nullptr);
+ 
+     OM_uint32 ignored;
+-    gss_release_name(&ignored, &serviceName);
+-    gss_release_cred(&ignored, &cred);
++    q_gss_release_name(&ignored, &serviceName);
++    q_gss_release_cred(&ignored, &cred);
+ 
+     if (majStat != GSS_S_COMPLETE) {
+         q_GSSAPI_error("gss_acquire_cred", majStat, minStat);
+

@@ -1,0 +1,255 @@
+From bb847145376ce85728072e4199cfc40224022174 Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Sun, 27 Dec 2026 19:58:49 +0000
+Subject: [PATCH] glsl: release the built-in functions when no shader is being compiled
+
+They take 5.6 MB in each process that has compiled a shader, and were kept
+until the last context was destroyed. Keep them only until nothing has been
+compiled for 2 s, and return the memory that compiling needed to the system.
+---
+diff --git a/src/compiler/glsl/builtin_functions.cpp b/src/compiler/glsl/builtin_functions.cpp
+index 0f503b043fa4453d4ef2e10d5dd3f965bb73b951..01212231ebce82db48c28539f47026eac8522e7d 100644
+--- a/src/compiler/glsl/builtin_functions.cpp
++++ b/src/compiler/glsl/builtin_functions.cpp
+@@ -9776,6 +9776,24 @@ _mesa_glsl_builtin_functions_decref()
+    simple_mtx_unlock(&builtins_lock);
+ }
+ 
++extern "C" void
++_mesa_glsl_builtin_functions_decref_cached()
++{
++   simple_mtx_lock(&builtins_lock);
++   assert(builtin_users != 0);
++   builtin_users--;
++   simple_mtx_unlock(&builtins_lock);
++}
++
++extern "C" void
++_mesa_glsl_builtin_functions_release_unused()
++{
++   simple_mtx_lock(&builtins_lock);
++   if (builtin_users == 0 && builtins.symbols)
++      builtins.release();
++   simple_mtx_unlock(&builtins_lock);
++}
++
+ ir_function_signature *
+ _mesa_glsl_find_builtin_function(_mesa_glsl_parse_state *state,
+                                  const char *name, ir_exec_list *actual_parameters)
+diff --git a/src/compiler/glsl/builtin_functions.h b/src/compiler/glsl/builtin_functions.h
+index 2d515f686b3488dcda7e5479076890ab4f1157d1..d0ab92043b4251eaf9bafb1ae33de50c7383705b 100644
+--- a/src/compiler/glsl/builtin_functions.h
++++ b/src/compiler/glsl/builtin_functions.h
+@@ -36,6 +36,15 @@ _mesa_glsl_builtin_functions_init_or_ref();
+ void
+ _mesa_glsl_builtin_functions_decref(void);
+ 
++/* Like decref, but keeps the functions for the next user, until
++ * _mesa_glsl_builtin_functions_release_unused() is called.
++ */
++void
++_mesa_glsl_builtin_functions_decref_cached(void);
++
++void
++_mesa_glsl_builtin_functions_release_unused(void);
++
+ #ifdef __cplusplus
+ 
+ } /* extern "C" */
+diff --git a/src/compiler/glsl/glsl_parser_extras.cpp b/src/compiler/glsl/glsl_parser_extras.cpp
+index f2af6ad1935cb2b7d614ea5c99a26cad085d3bcb..f2022acd095f13f76028d832dcaa3bd2475566c5 100644
+--- a/src/compiler/glsl/glsl_parser_extras.cpp
++++ b/src/compiler/glsl/glsl_parser_extras.cpp
+@@ -2464,10 +2464,9 @@ _mesa_glsl_compile_shader(struct gl_context *ctx, struct gl_shader *shader,
+    /* The built-in functions take several MB, so only create them once a shader
+     * that isn't in the cache is compiled.
+     */
+-   if (!state->error && !ctx->shader_builtin_ref) {
++   const bool uses_builtin_functions = !state->error;
++   if (uses_builtin_functions)
+       _mesa_glsl_builtin_functions_init_or_ref();
+-      ctx->shader_builtin_ref = true;
+-   }
+ 
+    if (!state->error) {
+      _mesa_glsl_lexer_ctor(state, source);
+@@ -2573,6 +2572,9 @@ _mesa_glsl_compile_shader(struct gl_context *ctx, struct gl_shader *shader,
+    delete state->symbols;
+    ralloc_free(state);
+ 
++   if (uses_builtin_functions)
++      _mesa_glsl_builtin_functions_decref_cached();
++
+    if (ctx->Cache && shader->CompileStatus == COMPILE_SUCCESS) {
+       char blake3_buf[BLAKE3_HEX_LEN];
+       disk_cache_put_key(ctx->Cache, shader->disk_cache_blake3);
+diff --git a/src/mesa/main/context.c b/src/mesa/main/context.c
+index e7596e202eec5a7d962287f31f76e127fd02b60b..79e44cf77e55018febd7bce60e74e24e03169830 100644
+--- a/src/mesa/main/context.c
++++ b/src/mesa/main/context.c
+@@ -1178,10 +1178,7 @@ _mesa_free_context_data(struct gl_context *ctx, bool destroy_debug_output)
+    }
+ 
+    /* Do this after unbinding context to ensure any thread is finished. */
+-   if (ctx->shader_builtin_ref) {
+-      _mesa_glsl_builtin_functions_decref();
+-      ctx->shader_builtin_ref = false;
+-   }
++   _mesa_glsl_builtin_functions_release_unused();
+ 
+    free(ctx->Const.SpirVExtensions);
+    free(ctx->tmp_draws);
+diff --git a/src/mesa/main/mtypes.h b/src/mesa/main/mtypes.h
+index ff2d6fcb6a9a9168c8f6e2e105e7761ed36c9e7a..1fd290af7ed2c452f037061a5517e86e58f44043 100644
+--- a/src/mesa/main/mtypes.h
++++ b/src/mesa/main/mtypes.h
+@@ -3687,7 +3687,6 @@ struct gl_context
+    struct hash_table_u64 *ResidentImageHandles;
+    /*@}*/
+ 
+-   bool shader_builtin_ref;
+ 
+    struct pipe_draw_start_count_bias *tmp_draws;
+    unsigned num_tmp_draws;
+diff --git a/src/mesa/main/shaderapi.c b/src/mesa/main/shaderapi.c
+index 5cae9d4795f7839cc7ff9d4ab7ccff844ea1549a..49ef16740f937f40fed741870ec1e52f1fcc1c05 100644
+--- a/src/mesa/main/shaderapi.c
++++ b/src/mesa/main/shaderapi.c
+@@ -2338,12 +2338,7 @@ _mesa_GetShaderPrecisionFormat(GLenum shadertype, GLenum precisiontype,
+ void GLAPIENTRY
+ _mesa_ReleaseShaderCompiler(void)
+ {
+-   GET_CURRENT_CONTEXT(ctx);
+-
+-   if (ctx->shader_builtin_ref) {
+-      _mesa_glsl_builtin_functions_decref();
+-      ctx->shader_builtin_ref = false;
+-   }
++   _mesa_glsl_builtin_functions_release_unused();
+ }
+ 
+ 
+diff --git a/src/mesa/state_tracker/st_context.c b/src/mesa/state_tracker/st_context.c
+index eee1b14d8f0771d7ec652173104d921d3e83bb78..f497c66b288594b4807087257ca05de012e98e7d 100644
+--- a/src/mesa/state_tracker/st_context.c
++++ b/src/mesa/state_tracker/st_context.c
+@@ -71,9 +71,15 @@
+ #include "util/thread_sched.h"
+ #include "util/u_threaded_context.h"
+ #include "cso_cache/cso_context.h"
++#include "util/disk_cache.h"
++#include "compiler/glsl/builtin_functions.h"
+ #include "compiler/glsl/glsl_parser_extras.h"
+ #include "nir.h"
+ 
++#ifdef __GLIBC__
++#include <malloc.h>
++#endif
++
+ void
+ st_invalidate_buffers(struct st_context *st)
+ {
+@@ -791,6 +797,19 @@ st_init_driver_functions(struct pipe_screen *screen,
+ }
+ 
+ 
++/* Compiling shaders takes many small allocations, which malloc doesn't return
++ * to the system by itself.
++ */
++static void
++release_compiler_memory(UNUSED void *data)
++{
++   _mesa_glsl_builtin_functions_release_unused();
++#ifdef __GLIBC__
++   malloc_trim(0);
++#endif
++}
++
++
+ struct st_context *
+ st_create_context(gl_api api, struct pipe_context *pipe,
+                   const struct gl_config *visual,
+@@ -824,6 +843,8 @@ st_create_context(gl_api api, struct pipe_context *pipe,
+ 
+    if (pipe->screen->get_disk_shader_cache)
+       ctx->Cache = pipe->screen->get_disk_shader_cache(pipe->screen);
++   if (ctx->Cache)
++      disk_cache_set_idle_func(ctx->Cache, release_compiler_memory, NULL, 2000);
+ 
+    if (pipe->screen->caps.invalidate_buffer)
+       ctx->has_invalidate_buffer = true;
+diff --git a/src/util/disk_cache.c b/src/util/disk_cache.c
+index 3aaa4a8bf6661076789812634c0604d916983938..b659e779753be9175ec40b3bb64e06a3587f6cb6 100644
+--- a/src/util/disk_cache.c
++++ b/src/util/disk_cache.c
+@@ -357,6 +357,14 @@ disk_cache_wait_for_idle(struct disk_cache *cache)
+    util_queue_finish(&cache->cache_queue);
+ }
+ 
++void
++disk_cache_set_idle_func(struct disk_cache *cache, void (*func)(void *data),
++                         void *data, unsigned idle_ms)
++{
++   if (util_queue_is_initialized(&cache->cache_queue))
++      util_queue_set_idle_func(&cache->cache_queue, func, data, idle_ms);
++}
++
+ void
+ disk_cache_remove(struct disk_cache *cache, const cache_key key)
+ {
+diff --git a/src/util/disk_cache.h b/src/util/disk_cache.h
+index 94681b78b31de68c748b91d4ab5d820f7ff0c8fa..7b7e623acd56929b2fb5b2f8122279c9537e1b37 100644
+--- a/src/util/disk_cache.h
++++ b/src/util/disk_cache.h
+@@ -182,6 +182,13 @@ disk_cache_destroy(struct disk_cache *cache);
+ void
+ disk_cache_wait_for_idle(struct disk_cache *cache);
+ 
++/* Call "func" when nothing has been added to the cache for "idle_ms", so when
++ * no shader has been compiled for that long.
++ */
++void
++disk_cache_set_idle_func(struct disk_cache *cache, void (*func)(void *data),
++                         void *data, unsigned idle_ms);
++
+ /**
+  * Remove the item in the cache under the name \key.
+  */
+diff --git a/src/util/u_queue.c b/src/util/u_queue.c
+index 2ce43fbc407905139c007b1ef970a07489ce6178..2a6326f2041c2cb4007c0bb65463dc7fc24d27e7 100644
+--- a/src/util/u_queue.c
++++ b/src/util/u_queue.c
+@@ -319,7 +319,7 @@ util_queue_thread_func(void *input)
+          cnd_signal(&queue->has_space_cond);
+       if (job.job)
+          queue->total_jobs_size -= job.job_size;
+-      idle_pending = queue->idle_func && thread_index == 0;
++      idle_pending = queue->idle_func;
+       mtx_unlock(&queue->lock);
+ 
+       if (job.job) {
+diff --git a/src/util/u_queue.h b/src/util/u_queue.h
+index 0b36a566f17ebbba171da4f2e02e5c4abe896d4d..38886c78c6c4264ddf2944446a15ae078cc564d0 100644
+--- a/src/util/u_queue.h
++++ b/src/util/u_queue.h
+@@ -243,7 +243,7 @@ struct util_queue {
+    struct util_queue_job *jobs;
+    void *global_data;
+ 
+-   /* called once by the first thread when the queue has been empty for idle_ms */
++   /* called once by each thread when the queue has been empty for idle_ms */
+    void (*idle_func)(void *data);
+    void *idle_data;
+    unsigned idle_ms;
+@@ -272,8 +272,8 @@ void util_queue_drop_job(struct util_queue *queue,
+ 
+ void util_queue_finish(struct util_queue *queue);
+ 
+-/* Have the first thread call "func" once whenever no job has been added for
+- * "idle_ms" after the last one, e.g. to release memory.
++/* Have each thread that ran jobs call "func" once when there have been no more
++ * for "idle_ms", e.g. to release memory.
+  */
+ void util_queue_set_idle_func(struct util_queue *queue,
+                               void (*func)(void *data), void *data,
+

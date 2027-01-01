@@ -1,0 +1,102 @@
+From 33820605b81e028cc216bea663b1e6b3865e84a8 Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Sun, 27 Dec 2026 00:19:10 +0000
+Subject: [PATCH] scheduler: Stop idle workers of local protocols after 10 seconds
+
+They have no connection to keep. The worker that lists the tags for the places
+was kept for 3 minutes in every process with a places model.
+---
+diff --git a/src/core/scheduler.cpp b/src/core/scheduler.cpp
+index 003602686d7a1309c1b9667816584ca89221bc8e..d4b524a512fa8d335e51cac885800248675d064e 100644
+--- a/src/core/scheduler.cpp
++++ b/src/core/scheduler.cpp
+@@ -27,6 +27,8 @@
+ 
+ // Workers may be idle for a certain time (3 minutes) before they are killed.
+ static const int s_idleWorkerLifetime = 3 * 60;
++// Workers of local protocols have no connection that is worth keeping.
++static const int s_idleLocalWorkerLifetime = 10;
+ 
+ using namespace KIO;
+ 
+@@ -120,7 +122,8 @@ Scheduler *scheduler()
+ 
+ ////////////////////////////
+ 
+-WorkerManager::WorkerManager()
++WorkerManager::WorkerManager(int idleWorkerLifetime)
++    : m_idleWorkerLifetime(idleWorkerLifetime)
+ {
+     m_grimTimer.setSingleShot(true);
+     connect(&m_grimTimer, &QTimer::timeout, this, &WorkerManager::grimReaper);
+@@ -186,7 +189,7 @@ QList<Worker *> WorkerManager::allWorkers() const
+ void WorkerManager::scheduleGrimReaper()
+ {
+     if (!m_grimTimer.isActive()) {
+-        m_grimTimer.start((s_idleWorkerLifetime / 2) * 1000);
++        m_grimTimer.start((m_idleWorkerLifetime / 2) * 1000);
+     }
+ }
+ 
+@@ -196,7 +199,7 @@ void WorkerManager::grimReaper()
+     QMultiHash<QString, Worker *>::Iterator it = m_idleWorkers.begin();
+     while (it != m_idleWorkers.end()) {
+         Worker *worker = it.value();
+-        if (worker->idleTime() >= s_idleWorkerLifetime) {
++        if (worker->idleTime() >= m_idleWorkerLifetime) {
+             it = m_idleWorkers.erase(it);
+             if (worker->job()) {
+                 // qDebug() << "Idle worker" << worker << "still has job" << worker->job();
+@@ -314,8 +317,9 @@ static void verifyRunningJobsCount(const std::unordered_map<QString, HostQueue>
+ #endif
+ }
+ 
+-ProtoQueue::ProtoQueue(int maxWorkers, int maxWorkersPerHost)
+-    : m_maxConnectionsPerHost(maxWorkersPerHost ? maxWorkersPerHost : maxWorkers)
++ProtoQueue::ProtoQueue(int maxWorkers, int maxWorkersPerHost, int idleWorkerLifetime)
++    : m_workerManager(idleWorkerLifetime)
++    , m_maxConnectionsPerHost(maxWorkersPerHost ? maxWorkersPerHost : maxWorkers)
+     , m_maxConnectionsTotal(qMax(maxWorkers, maxWorkersPerHost))
+     , m_runningJobsCount(0)
+ 
+@@ -864,7 +868,8 @@ ProtoQueue *SchedulerPrivate::protoQ(const QString &protocol, const QString &hos
+             maxWorkersPerHost = KProtocolInfo::maxWorkersPerHost(protocol);
+         }
+         // Never allow maxWorkersPerHost to exceed maxWorkers.
+-        pq = new ProtoQueue(maxWorkers, qMin(maxWorkers, maxWorkersPerHost));
++        const bool isLocal = KProtocolInfo::protocolClass(protocol) == QLatin1String(":local");
++        pq = new ProtoQueue(maxWorkers, qMin(maxWorkers, maxWorkersPerHost), isLocal ? s_idleLocalWorkerLifetime : s_idleWorkerLifetime);
+         m_protocols.insert(protocol, pq);
+     }
+     return pq;
+diff --git a/src/core/scheduler_p.h b/src/core/scheduler_p.h
+index ff2fb08006147e113ce47632090ba07656a3cdd2..bec475abcd316500e9046a45e6541ce639e8fb97 100644
+--- a/src/core/scheduler_p.h
++++ b/src/core/scheduler_p.h
+@@ -21,7 +21,7 @@ class WorkerManager : public QObject
+ {
+     Q_OBJECT
+ public:
+-    WorkerManager();
++    explicit WorkerManager(int idleWorkerLifetime);
+     ~WorkerManager() override;
+     void returnWorker(KIO::Worker *worker);
+     // pick suitable worker for job and return it, return null if no worker found.
+@@ -42,6 +42,7 @@ private Q_SLOTS:
+ private:
+     QMultiHash<QString, KIO::Worker *> m_idleWorkers;
+     QTimer m_grimTimer;
++    const int m_idleWorkerLifetime; // in seconds
+ };
+ 
+ class HostQueue
+@@ -109,7 +110,7 @@ class ProtoQueue : public QObject
+ {
+     Q_OBJECT
+ public:
+-    ProtoQueue(int maxWorkers, int maxWorkersPerHost);
++    ProtoQueue(int maxWorkers, int maxWorkersPerHost, int idleWorkerLifetime);
+     ~ProtoQueue() override;
+ 
+     void queueJob(KIO::SimpleJob *job);
+

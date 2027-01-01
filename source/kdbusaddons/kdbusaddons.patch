@@ -1,0 +1,265 @@
+diff --git a/KF6DBusAddonsConfig.cmake.in b/KF6DBusAddonsConfig.cmake.in
+index 73829ed6deda9a29fbf0a89515d63d9a9733e24c..0642f347314e0d516c31f001cd81e80469b5cc80 100644
+--- a/KF6DBusAddonsConfig.cmake.in
++++ b/KF6DBusAddonsConfig.cmake.in
+@@ -3,13 +3,5 @@
+ include(CMakeFindDependencyMacro)
+ find_dependency(Qt6DBus @REQUIRED_QT_VERSION@)
+ 
+-if(NOT @BUILD_SHARED_LIBS@)
+-    # Qt5::DBus target will have been defined by the find_dependency() call above
+-    # at the time where this file is used
+-    if(@Qt6Gui_FOUND@)
+-        find_dependency(Qt6Gui @REQUIRED_QT_VERSION@) # qtx11extras_p.h
+-    endif()
+-endif()
+-
+ include("${CMAKE_CURRENT_LIST_DIR}/KF6DBusAddonsTargets.cmake")
+ include("${CMAKE_CURRENT_LIST_DIR}/KF6DBusAddonsMacros.cmake")
+diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
+index d2ee5d0dead4b276fd450625b2820bf56c94b5ce..e620cd80957f84c4604b8052884f9a4e418a4050 100644
+--- a/src/CMakeLists.txt
++++ b/src/CMakeLists.txt
+@@ -64,7 +64,11 @@ ecm_generate_export_header(KF6DBusAddons
+ target_link_libraries(KF6DBusAddons PUBLIC Qt6::DBus)
+ 
+ if(HAVE_X11)
+-    target_link_libraries(KF6DBusAddons PRIVATE Qt6::GuiPrivate) # qtx11extras_p.h
++    # A plugin, so that services without a GUI don't load Qt Gui
++    add_library(kdbusaddons_x11 MODULE kdbusservicex11.cpp)
++    set_target_properties(kdbusaddons_x11 PROPERTIES LIBRARY_OUTPUT_DIRECTORY "${CMAKE_LIBRARY_OUTPUT_DIRECTORY}/kf6/kdbusaddons")
++    target_link_libraries(kdbusaddons_x11 PRIVATE Qt6::GuiPrivate) # qtx11extras_p.h
++    install(TARGETS kdbusaddons_x11 DESTINATION ${KDE_INSTALL_PLUGINDIR}/kf6/kdbusaddons)
+ endif()
+ 
+ target_include_directories(KF6DBusAddons INTERFACE "$<INSTALL_INTERFACE:${KDE_INSTALL_INCLUDEDIR_KF}/KDBusAddons>")
+diff --git a/src/kdbusservice.cpp b/src/kdbusservice.cpp
+index 029c3076902b75a5eaaed6ec671f70ad276a68eb..cd67d8442dc3bd071f0294895b9fd93656933438 100644
+--- a/src/kdbusservice.cpp
++++ b/src/kdbusservice.cpp
+@@ -22,13 +22,30 @@
+ #include "config-kdbusaddons.h"
+ 
+ #if HAVE_X11
+-#include <private/qtx11extras_p.h>
++#include "kdbusservicex11_p.h"
++#include <QPluginLoader>
+ #endif
+ 
+ #include "kdbusaddons_debug.h"
+ #include "kdbusservice_adaptor.h"
+ #include "kdbusserviceextensions_adaptor.h"
+ 
++#if HAVE_X11
++static const KDBusServiceX11Plugin *x11Plugin()
++{
++    // QGuiApplication::platformName(), if this is a GUI application
++    if (qApp->property("platformName") != QLatin1String("xcb")) {
++        return nullptr;
++    }
++    QPluginLoader loader(QStringLiteral("kf6/kdbusaddons/kdbusaddons_x11"));
++    const auto plugin = qobject_cast<KDBusServiceX11Plugin *>(loader.instance());
++    if (!plugin) {
++        qCWarning(KDBUSADDONS_LOG) << "Failed to load the X11 plugin:" << loader.errorString();
++    }
++    return plugin;
++}
++#endif
++
+ class KDBusServicePrivate
+ {
+ public:
+@@ -60,10 +77,10 @@ public:
+     static void handlePlatformData(const QVariantMap &platformData)
+     {
+         #if HAVE_X11
+-        if (QX11Info::isPlatformX11()) {
+-            QByteArray desktopStartupId = platformData.value(QStringLiteral("desktop-startup-id")).toByteArray();
+-            if (!desktopStartupId.isEmpty()) {
+-                QX11Info::setNextStartupId(desktopStartupId);
++        const QByteArray desktopStartupId = platformData.value(QStringLiteral("desktop-startup-id")).toByteArray();
++        if (!desktopStartupId.isEmpty()) {
++            if (const auto x11 = x11Plugin()) {
++                x11->setNextStartupId(desktopStartupId);
+             }
+         }
+         #endif
+@@ -198,10 +215,10 @@ private:
+             // Already running so it's ok!
+             QVariantMap platform_data;
+ #if HAVE_X11
+-            if (QX11Info::isPlatformX11()) {
++            if (const auto x11 = x11Plugin()) {
+                 QString startupId = QString::fromUtf8(qgetenv("DESKTOP_STARTUP_ID"));
+                 if (startupId.isEmpty()) {
+-                    startupId = QString::fromUtf8(QX11Info::nextStartupId());
++                    startupId = QString::fromUtf8(x11->nextStartupId());
+                 }
+                 if (!startupId.isEmpty()) {
+                     platform_data.insert(QStringLiteral("desktop-startup-id"), startupId);
+diff --git a/src/kdbusservicex11.cpp b/src/kdbusservicex11.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..994831ef88959da375780cf2d3b9452e96fd0d09
+--- /dev/null
++++ b/src/kdbusservicex11.cpp
+@@ -0,0 +1,31 @@
++/*
++    This file is part of libkdbusaddons
++
++    SPDX-FileCopyrightText: 2011 David Faure <faure@kde.org>
++
++    SPDX-License-Identifier: LGPL-2.1-only OR LGPL-3.0-only OR LicenseRef-KDE-Accepted-LGPL
++*/
++
++#include "kdbusservicex11_p.h"
++
++#include <private/qtx11extras_p.h>
++
++class KDBusServiceX11 : public QObject, public KDBusServiceX11Plugin
++{
++    Q_OBJECT
++    Q_PLUGIN_METADATA(IID "org.kde.kdbusaddons.X11Plugin")
++    Q_INTERFACES(KDBusServiceX11Plugin)
++
++public:
++    QByteArray nextStartupId() const override
++    {
++        return QX11Info::nextStartupId();
++    }
++
++    void setNextStartupId(const QByteArray &id) const override
++    {
++        QX11Info::setNextStartupId(id);
++    }
++};
++
++#include "kdbusservicex11.moc"
+diff --git a/src/kdbusservicex11_p.h b/src/kdbusservicex11_p.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..57ca192bcfc2aed9f385de750d8cf8481a1d1a53
+--- /dev/null
++++ b/src/kdbusservicex11_p.h
+@@ -0,0 +1,30 @@
++/*
++    This file is part of libkdbusaddons
++
++    SPDX-FileCopyrightText: 2011 David Faure <faure@kde.org>
++
++    SPDX-License-Identifier: LGPL-2.1-only OR LGPL-3.0-only OR LicenseRef-KDE-Accepted-LGPL
++*/
++
++#ifndef KDBUSSERVICEX11_P_H
++#define KDBUSSERVICEX11_P_H
++
++#include <QByteArray>
++#include <QObject>
++
++/*!
++ * \internal
++ * Interface of the plugin for applications on X11. It needs Qt Gui, which services without a GUI shouldn't have to load.
++ */
++class KDBusServiceX11Plugin
++{
++public:
++    virtual ~KDBusServiceX11Plugin() = default;
++
++    virtual QByteArray nextStartupId() const = 0;
++    virtual void setNextStartupId(const QByteArray &id) const = 0;
++};
++
++Q_DECLARE_INTERFACE(KDBusServiceX11Plugin, "org.kde.kdbusaddons.X11Plugin")
++
++#endif
+diff --git a/startup-sections.txt b/startup-sections.txt
+new file mode 100644
+index 0000000000000000000000000000000000000000..0bf2c326340c5375aaedae4fd2fd113d3a065dc4
+--- /dev/null
++++ b/startup-sections.txt
+@@ -0,0 +1,87 @@
++# SPDX-FileCopyrightText: None
++# SPDX-License-Identifier: CC0-1.0
++#
++# Used until the Plasma desktop is idle after login, see KDECompilerSettings in extra-cmake-modules
++.text._Z41qRegisterNormalizedMetaTypeImplementationI4QMapI7QStringS1_EEiRK10QByteArray
++.text._ZN10KDEDModule11qt_metacallEN11QMetaObject4CallEiPPv
++.text._ZN10KDEDModule11qt_metacastEPKc
++.text._ZN10KDEDModule13setModuleNameERK7QString
++.text._ZN10KDEDModule16moduleForMessageERK12QDBusMessage
++.text._ZN10KDEDModule16moduleRegisteredERK15QDBusObjectPath
++.text._ZN10KDEDModule18qt_static_metacallEP7QObjectN11QMetaObject4CallEiPPv
++.text._ZN10KDEDModuleC1EP7QObject
++.text._ZN10KDEDModuleC2EP7QObject
++.text._ZN10KDEDModuleD1Ev
++.text._ZN10KDEDModuleD2Ev
++.text._ZN10KDEDModuleD2Ev.*
++.text._ZN12KDBusServiceC1E6QFlagsINS_13StartupOptionEEP7QObject
++.text._ZN12KDBusServiceC1E6QFlagsINS_13StartupOptionEEPFvPS_EP7QObject
++.text._ZN12KDBusServiceC2E6QFlagsINS_13StartupOptionEEP7QObject
++.text._ZN12KDBusServiceC2E6QFlagsINS_13StartupOptionEEPFvPS_EP7QObject
++.text._ZN12Registration19attemptRegistrationEv
++.text._ZN12Registration19generateServiceNameEv
++.text._ZN12_GLOBAL__N_121LanguageChangeWatcher11eventFilterEP7QObjectP6QEvent
++.text._ZN12_GLOBAL__N_1L15loadTranslationERK7QString
++.text._ZN12_GLOBAL__N_1L16loadOnMainThreadEv
++.text._ZN12_GLOBAL__N_1L4loadENS_11LoadOptionsE
++.text._ZN17QArrayDataPointerI7QStringE17reallocateAndGrowEN10QArrayData14GrowthPositionExPS1_
++.text._ZN19KDBusServiceAdaptorC1EP12KDBusService
++.text._ZN19KDBusServiceAdaptorC2EP12KDBusService
++.text._ZN27KUpdateLaunchEnvironmentJob18qt_static_metacallEP7QObjectN11QMetaObject4CallEiPPv
++.text._ZN27KUpdateLaunchEnvironmentJob5startEv
++.text._ZN27KUpdateLaunchEnvironmentJob8finishedEv
++.text._ZN27KUpdateLaunchEnvironmentJobC1ERK19QProcessEnvironment
++.text._ZN27KUpdateLaunchEnvironmentJobC2ERK19QProcessEnvironment
++.text._ZN27KUpdateLaunchEnvironmentJobD0Ev
++.text._ZN27KUpdateLaunchEnvironmentJobD1Ev
++.text._ZN27KUpdateLaunchEnvironmentJobD2Ev
++.text._ZN27KUpdateLaunchEnvironmentJobD2Ev.*
++.text._ZN29KDBusServiceExtensionsAdaptorC1EP12KDBusService
++.text._ZN29KDBusServiceExtensionsAdaptorC2EP12KDBusService
++.text._ZN34KUpdateLaunchEnvironmentJobPrivate11isPosixNameERK7QString
++.text._ZN34KUpdateLaunchEnvironmentJobPrivate22isSystemdApprovedValueERK7QString
++.text._ZN9QtPrivate15QCallableObjectIM27KUpdateLaunchEnvironmentJobFvvENS_4ListIJEEEvE4implEiPNS_15QSlotObjectBaseEP7QObjectPPvPb
++.text._ZN9QtPrivate15QCallableObjectIZN10KDEDModule13setModuleNameERK7QStringEUlvE_NS_4ListIJEEEvE4implEiPNS_15QSlotObjectBaseEP7QObjectPPvPb
++.text._ZN9QtPrivate15QCallableObjectIZN12Registration19attemptRegistrationEvEUlRK7QStringE_NS_4ListIJS4_EEEvE4implEiPNS_15QSlotObjectBaseEP7QObjectPPvPb
++.text._ZN9QtPrivate15QCallableObjectIZN34KUpdateLaunchEnvironmentJobPrivate12monitorReplyERK17QDBusPendingReplyIJEEEUlP23QDBusPendingCallWatcherE_NS_4ListIJS7_EEEvE4implEiPNS_15QSlotObjectBaseEP7QObjectPPvPb
++.text._ZN9QtPrivate16QMovableArrayOpsI7QStringE7emplaceIJRKS1_EEEvxDpOT_
++.text._ZNK10KDEDModule10metaObjectEv
++.text._ZNK10KDEDModule10metaObjectEv.*
++.text._ZNK12KDBusService10metaObjectEv
++.text._ZNK19KDBusServiceAdaptor10metaObjectEv
++.text._ZNK27KUpdateLaunchEnvironmentJob10metaObjectEv
++.text._ZNK29KDBusServiceExtensionsAdaptor10metaObjectEv
++.text._ZNSt17_Function_handlerIFbPKvPvEZN9QMetaType17registerConverterI4QMapI7QStringS7_E9QIterableI16QMetaAssociationEN9QtPrivate34QAssociativeIterableConvertFunctorIS8_EEEEbT1_EUlS1_S2_E_E10_M_managerERSt9_Any_dataRKSI_St18_Manager_operation
++.text._ZNSt17_Function_handlerIFbPvS0_EZN9QMetaType19registerMutableViewI4QMapI7QStringS5_E9QIterableI16QMetaAssociationEN9QtPrivate38QAssociativeIterableMutableViewFunctorIS6_EEEEbT1_EUlS0_S0_E_E10_M_managerERSt9_Any_dataRKSG_St18_Manager_operation
++.text._ZNSt8_Rb_treeI7QStringSt4pairIKS0_S0_ESt10_Select1stIS3_ESt4lessIS0_ESaIS3_EE24_M_get_insert_unique_posERS2_
++.text._ZNSt8_Rb_treeI7QStringSt4pairIKS0_S0_ESt10_Select1stIS3_ESt4lessIS0_ESaIS3_EE29_M_get_insert_hint_unique_posESt23_Rb_tree_const_iteratorIS3_ERS2_
++.text._ZNSt8_Rb_treeI7QStringSt4pairIKS0_S0_ESt10_Select1stIS3_ESt4lessIS0_ESaIS3_EE8_M_eraseEPSt13_Rb_tree_nodeIS3_E
++.text._ZNSt8_Rb_treeI7QStringSt4pairIKS0_S0_ESt10_Select1stIS3_ESt4lessIS0_ESaIS3_EE8_M_eraseEPSt13_Rb_tree_nodeIS3_E.*
++.text._ZZ21qDBusRegisterMetaTypeI4QMapI7QStringS1_EE9QMetaTypevENUlR13QDBusArgumentPKvE_4_FUNES5_S7_
++.text._ZZN12KDBusServiceC4E6QFlagsINS_13StartupOptionEEP7QObjectENUlPS_E_4_FUNES5_
++.text._ZZN9QtPrivate16QMetaTypeForTypeI4QMapI7QStringS2_EE10getCopyCtrEvENUlPKNS_18QMetaTypeInterfaceEPvPKvE_4_FUNES7_S8_SA_
++.text._ZZN9QtPrivate16QMetaTypeForTypeI4QMapI7QStringS2_EE13getDefaultCtrEvENUlPKNS_18QMetaTypeInterfaceEPvE_4_FUNES7_S8_
++.text._ZZN9QtPrivate16QMetaTypeForTypeI4QMapI7QStringS2_EE17getLegacyRegisterEvENUlvE_4_FUNEv
++.text._ZZN9QtPrivate16QMetaTypeForTypeI4QMapI7QStringS2_EE7getDtorEvENUlPKNS_18QMetaTypeInterfaceEPvE_4_FUNES7_S8_
++.rodata._ZL14s_modules_path
++.rodata._ZN10KDEDModule13setModuleNameERK7QString.str1.1
++.rodata._ZN10KDEDModule13setModuleNameERK7QString.str1.8
++.rodata._ZN10KDEDModule32qt_staticMetaObjectStaticContentIN12_GLOBAL__N_129qt_meta_tag_ZN10KDEDModuleE_tEEE
++.rodata._ZN12KDBusServiceC2E6QFlagsINS_13StartupOptionEEPFvPS_EP7QObject.str1.1
++.rodata._ZN12KDBusServiceC2E6QFlagsINS_13StartupOptionEEPFvPS_EP7QObject.str1.8
++.rodata._ZN12Registration19attemptRegistrationEv.str1.1
++.rodata._ZN12Registration19attemptRegistrationEv.str1.8
++.rodata._ZN12Registration19attemptRegistrationEv.str2.2
++.rodata._ZN12Registration19attemptRegistrationEv.str2.8
++.rodata._ZN12Registration19generateServiceNameEv.str2.2
++.rodata._ZN12_GLOBAL__N_1L4loadENS_11LoadOptionsE.str1.1
++.rodata._ZN12_GLOBAL__N_1L4loadENS_11LoadOptionsE.str2.2
++.rodata._ZN19KDBusServiceAdaptor32qt_staticMetaObjectStaticContentIN12_GLOBAL__N_138qt_meta_tag_ZN19KDBusServiceAdaptorE_tEEE
++.rodata._ZN27KUpdateLaunchEnvironmentJob32qt_staticMetaObjectStaticContentIN12_GLOBAL__N_146qt_meta_tag_ZN27KUpdateLaunchEnvironmentJobE_tEEE
++.rodata._ZN27KUpdateLaunchEnvironmentJob5startEv.str1.8
++.rodata._ZN27KUpdateLaunchEnvironmentJob5startEv.str2.2
++.rodata._ZN27KUpdateLaunchEnvironmentJob5startEv.str2.8
++.rodata._ZN29KDBusServiceExtensionsAdaptor32qt_staticMetaObjectStaticContentIN12_GLOBAL__N_148qt_meta_tag_ZN29KDBusServiceExtensionsAdaptorE_tEEE
++.rodata._ZN9QtPrivate16QMetaTypeForTypeI15QDBusObjectPathE4nameE
++.rodata._ZN9QtPrivate16QMetaTypeForTypeI4QMapI7QStringS2_EE4nameE
++.rodata._ZN9QtPrivate16QMetaTypeForTypeI9QIterableI16QMetaAssociationEE4nameE

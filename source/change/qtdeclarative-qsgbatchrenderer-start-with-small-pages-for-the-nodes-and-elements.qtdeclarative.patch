@@ -1,0 +1,154 @@
+From 5292110091a8183ff6ba695bce03bab3c851bec1 Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Sun, 27 Dec 2026 11:45:18 +0000
+Subject: [PATCH] QSGBatchRenderer: Start with small pages for the nodes and elements
+
+Each renderer allocated 21 KB for 256 nodes and 64 elements. Every layer
+has its own renderer, and most layers have just a few nodes. Make the
+first page 16 times smaller, the others stay as they are.
+---
+diff --git a/src/quick/scenegraph/coreapi/qsgbatchrenderer_p.h b/src/quick/scenegraph/coreapi/qsgbatchrenderer_p.h
+index 67baf293b7304319ec2debacef38dacdba9a8519..0a865a01982670c112fe8961053fcb2eac22ea1b 100644
+--- a/src/quick/scenegraph/coreapi/qsgbatchrenderer_p.h
++++ b/src/quick/scenegraph/coreapi/qsgbatchrenderer_p.h
+@@ -32,6 +32,8 @@
+ 
+ #include <rhi/qrhi.h>
+ 
++#include <memory>
++
+ QT_BEGIN_NAMESPACE
+ 
+ namespace QSGBatchRenderer
+@@ -49,15 +51,18 @@ class Updater;
+ class Renderer;
+ class ShaderManager;
+ 
+-template <typename Type, int PageSize> class AllocatorPage
++template <typename Type> class AllocatorPage
+ {
+ public:
+-    // The memory used by this allocator
+-    char data[sizeof(Type) * PageSize];
++    // The number of instances this page has room for
++    const int size;
++
++    // The memory used by this allocator, all zero in new pages
++    std::unique_ptr<char[]> data;
+ 
+     // 'blocks' contains a list of free indices which can be allocated.
+-    // The first available index is found in PageSize - available.
+-    int blocks[PageSize];
++    // The first available index is found in size - available.
++    std::unique_ptr<int[]> blocks;
+ 
+     // 'available' is the number of available instances this page has left to allocate.
+     int available;
+@@ -66,15 +71,15 @@ public:
+     // pretty small..
+     QBitArray allocated;
+ 
+-    AllocatorPage()
+-        : available(PageSize)
+-        , allocated(PageSize)
++    explicit AllocatorPage(int size)
++        : size(size)
++        , data(std::make_unique<char[]>(sizeof(Type) * size))
++        , blocks(std::make_unique<int[]>(size))
++        , available(size)
++        , allocated(size)
+     {
+-        for (int i=0; i<PageSize; ++i)
++        for (int i = 0; i < size; ++i)
+             blocks[i] = i;
+-
+-        // Zero out all new pages.
+-        memset(data, 0, sizeof(data));
+     }
+ 
+     const Type *at(uint index) const
+@@ -93,7 +98,9 @@ template <typename Type, int PageSize> class Allocator
+ public:
+     Allocator()
+     {
+-        pages.push_back(new AllocatorPage<Type, PageSize>());
++        // The first page is small. Every layer has a renderer of its own,
++        // often for just a few nodes.
++        pages.push_back(new AllocatorPage<Type>(PageSize / 16));
+     }
+ 
+     ~Allocator()
+@@ -103,7 +110,7 @@ public:
+ 
+     Type *allocate()
+     {
+-        AllocatorPage<Type, PageSize> *p = 0;
++        AllocatorPage<Type> *p = 0;
+         for (int i = m_freePage; i < pages.size(); i++) {
+             if (pages.at(i)->available > 0) {
+                 p = pages.at(i);
+@@ -117,11 +124,11 @@ public:
+         // scanned: rescanning is expensive, so let's just assume there isn't
+         // one. when an item is released, we'll reset m_freePage anyway.
+         if (!p) {
+-            p = new AllocatorPage<Type, PageSize>();
++            p = new AllocatorPage<Type>(PageSize);
+             m_freePage = pages.size();
+             pages.push_back(p);
+         }
+-        uint pos = p->blocks[PageSize - p->available];
++        uint pos = p->blocks[p->size - p->available];
+         void *mem = p->at(pos);
+         p->available--;
+         p->allocated.setBit(pos);
+@@ -131,7 +138,7 @@ public:
+ 
+     void releaseExplicit(uint pageIndex, uint index)
+     {
+-        AllocatorPage<Type, PageSize> *page = pages.at(pageIndex);
++        AllocatorPage<Type> *page = pages.at(pageIndex);
+         if (!page->allocated.testBit(index))
+             qFatal("Double delete in allocator: page=%d, index=%d", pageIndex , index);
+ 
+@@ -141,12 +148,12 @@ public:
+ 
+         page->allocated[index] = false;
+         page->available++;
+-        page->blocks[PageSize - page->available] = index;
++        page->blocks[page->size - page->available] = index;
+ 
+         // Remove the pages if they are empty and they are the last ones. We need to keep the
+         // order of pages since we have references to their index, so we can only remove
+         // from the end.
+-        while (page->available == PageSize && pages.size() > 1 && pages.back() == page) {
++        while (page->available == page->size && pages.size() > 1 && pages.back() == page) {
+             pages.pop_back();
+             delete page;
+             page = pages.back();
+@@ -160,21 +167,21 @@ public:
+     {
+         int pageIndex = -1;
+         for (int i=0; i<pages.size(); ++i) {
+-            AllocatorPage<Type, PageSize> *p = pages.at(i);
+-            if ((Type *) (&p->data[0]) <= t && (Type *) (&p->data[PageSize * sizeof(Type)]) > t) {
++            AllocatorPage<Type> *p = pages.at(i);
++            if ((Type *) (&p->data[0]) <= t && (Type *) (&p->data[p->size * sizeof(Type)]) > t) {
+                 pageIndex = i;
+                 break;
+             }
+         }
+         Q_ASSERT(pageIndex >= 0);
+ 
+-        AllocatorPage<Type, PageSize> *page = pages.at(pageIndex);
++        AllocatorPage<Type> *page = pages.at(pageIndex);
+         int index = (quint64(t) - quint64(&page->data[0])) / sizeof(Type);
+ 
+         releaseExplicit(pageIndex, index);
+     }
+ 
+-    QList<AllocatorPage<Type, PageSize> *> pages;
++    QList<AllocatorPage<Type> *> pages;
+     int m_freePage = 0;
+ };
+ 
+

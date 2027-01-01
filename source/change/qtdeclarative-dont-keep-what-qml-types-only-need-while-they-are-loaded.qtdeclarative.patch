@@ -1,0 +1,250 @@
+From 8be1e93f5cbe09daa1c33f1382c824d364ee7d46 Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Sun, 27 Dec 2026 05:00:49 +0000
+Subject: [PATCH] Don't keep what QML types only need while they are loaded
+
+Once a type is loaded, it only has to keep the other types it uses alive.
+Drop its references with their locations and namespaces, and the file info
+of its source.
+
+Property caches have a string hash for their own properties, which can have
+few or none: start with a smaller one, and don't make buckets for an empty
+copy. A type only has a property cache for each version of its module that is
+used, so a list is enough for them.
+---
+diff --git a/src/qml/qml/ftw/qstringhash_p.h b/src/qml/qml/ftw/qstringhash_p.h
+index 4fa8a2d7a78681c6e25e2232eb80fe362a46b503..bf31bbfd1d082c1b3ed0d1910f49d84a4a6328a6 100644
+--- a/src/qml/qml/ftw/qstringhash_p.h
++++ b/src/qml/qml/ftw/qstringhash_p.h
+@@ -151,9 +151,9 @@ public:
+ 
+     /*
+         A QHash has initially around pow(2, MinNumBits) buckets. For
+-        example, if MinNumBits is 4, it has 17 buckets.
++        example, if MinNumBits is 2, it has 5 buckets.
+     */
+-    enum { MinNumBits = 4 };
++    enum { MinNumBits = 2 };
+ 
+     QStringHashNode **buckets = nullptr; // life cycle managed by QStringHash
+     int numBuckets = 0;
+@@ -582,6 +582,9 @@ void QStringHash<T>::copy(const QStringHash<T> &other)
+ {
+     Q_ASSERT(data.size == 0);
+ 
++    if (other.data.size == 0)
++        return;
++
+     data.size = other.data.size;
+ 
+     // Ensure buckets array is created
+diff --git a/src/qml/qml/qqmlmetatypedata.cpp b/src/qml/qml/qqmlmetatypedata.cpp
+index 6b95b14f659140a56f0bd0143a04c252c24488ee..5a046d45392c75a5b6fcd4fc39cb0e4933f9322e 100644
+--- a/src/qml/qml/qqmlmetatypedata.cpp
++++ b/src/qml/qml/qqmlmetatypedata.cpp
+@@ -87,9 +87,13 @@ bool QQmlMetaTypeData::registerModuleTypes(const QString &uri)
+ QQmlPropertyCache::ConstPtr QQmlMetaTypeData::propertyCacheForVersion(
+         int index, QTypeRevision version) const
+ {
+-    return (index < types.size())
+-            ? types[index].propertyCaches.value(version)
+-            : QQmlPropertyCache::ConstPtr();
++    if (index < types.size()) {
++        for (const auto &[cacheVersion, cache] : types[index].propertyCaches) {
++            if (cacheVersion == version)
++                return cache;
++        }
++    }
++    return QQmlPropertyCache::ConstPtr();
+ }
+ 
+ void QQmlMetaTypeData::setPropertyCacheForVersion(int index, QTypeRevision version,
+@@ -97,7 +101,15 @@ void QQmlMetaTypeData::setPropertyCacheForVersion(int index, QTypeRevision versi
+ {
+     if (index >= types.size())
+         types.resize(index + 1);
+-    types[index].propertyCaches[version] = cache;
++
++    auto &propertyCaches = types[index].propertyCaches;
++    for (auto &[cacheVersion, existing] : propertyCaches) {
++        if (cacheVersion == version) {
++            existing = cache;
++            return;
++        }
++    }
++    propertyCaches.emplace_back(version, cache);
+ }
+ 
+ QQmlPropertyCache::ConstPtr QQmlMetaTypeData::propertyCache(
+diff --git a/src/qml/qml/qqmlmetatypedata_p.h b/src/qml/qml/qqmlmetatypedata_p.h
+index 4f5115b0eaefe8a7cc4b9ee4152bd5bef1934720..7a78f4e823c61b52fd389be19307e4c12c8f58ab 100644
+--- a/src/qml/qml/qqmlmetatypedata_p.h
++++ b/src/qml/qml/qqmlmetatypedata_p.h
+@@ -38,7 +38,8 @@ struct QQmlMetaTypeData
+     struct Type
+     {
+         QQmlType type;
+-        QHash<QTypeRevision, QQmlPropertyCache::ConstPtr> propertyCaches;
++        // Rarely more than one or two
++        QList<std::pair<QTypeRevision, QQmlPropertyCache::ConstPtr>> propertyCaches;
+     };
+ 
+     QList<Type> types;
+diff --git a/src/qml/qml/qqmltypedata.cpp b/src/qml/qml/qqmltypedata.cpp
+index ec9c1e3f3e8cb722b3484cb1cef1e0ab6d212041..9a2426603b62074f7415a80fad58ebaed1eddba6 100644
+--- a/src/qml/qml/qqmltypedata.cpp
++++ b/src/qml/qml/qqmltypedata.cpp
+@@ -43,6 +43,7 @@ QQmlTypeData::QQmlTypeData(const QUrl &url, QQmlTypeLoader *manager)
+ QQmlTypeData::~QQmlTypeData()
+ {
+     m_scripts.clear();
++    m_dependencies.clear();
+     m_compositeSingletons.clear();
+     m_resolvedTypes.clear();
+ }
+@@ -63,7 +64,7 @@ bool QQmlTypeData::tryLoadFromDiskCache()
+ {
+     assertTypeLoaderThread();
+ 
+-    if (!m_backupSourceCode.isCacheable())
++    if (!m_backupSourceCode->isCacheable())
+         return false;
+ 
+     if (!m_typeLoader->readCacheFile())
+@@ -72,8 +73,8 @@ bool QQmlTypeData::tryLoadFromDiskCache()
+     auto unit = QQml::makeRefPointer<QV4::CompiledData::CompilationUnit>();
+     {
+         QString error;
+-        const auto sourceChecksum = [this]() { return m_backupSourceCode.checksum(); };
+-        if (!unit->loadFromDisk(url(), m_backupSourceCode.sourceTimeStamp(), sourceChecksum,
++        const auto sourceChecksum = [this]() { return m_backupSourceCode->checksum(); };
++        if (!unit->loadFromDisk(url(), m_backupSourceCode->sourceTimeStamp(), sourceChecksum,
+                                 &error)) {
+             qCDebug(DBG_DISK_CACHE) << "Error loading" << urlString() << "from disk cache:" << error;
+             return false;
+@@ -572,9 +573,10 @@ void QQmlTypeData::done()
+     assertTypeLoaderThread();
+ 
+     auto cleanup = qScopeGuard([this]{
+-        m_backupSourceCode = SourceCodeData();
++        m_backupSourceCode.reset();
+         m_document.reset();
+         m_typeReferences.clear();
++        m_namespaces.clear();
+         if (isError()) {
+             const auto encounteredErrors = errors();
+             for (const QQmlError &e : encounteredErrors)
+@@ -582,10 +584,21 @@ void QQmlTypeData::done()
+             m_compiledData.reset();
+             // Clear resolved types, scripts, and composite singletons to break
+             // potential circular references (e.g., A depends on B, B depends on A)
+-            m_resolvedTypes.clear();
+-            m_compositeSingletons.clear();
+             m_scripts.clear();
++        } else {
++            // Keep the other types loaded, but not the rest of the references
++            for (const TypeReference &type : std::as_const(m_resolvedTypes)) {
++                if (type.typeData && !m_dependencies.contains(type.typeData))
++                    m_dependencies.append(type.typeData);
++            }
++            for (const TypeReference &type : std::as_const(m_compositeSingletons)) {
++                if (type.typeData && !m_dependencies.contains(type.typeData))
++                    m_dependencies.append(type.typeData);
++            }
++            m_dependencies.squeeze();
+         }
++        m_resolvedTypes.clear();
++        m_compositeSingletons = {};
+     });
+ 
+     if (isError())
+@@ -781,7 +794,7 @@ void QQmlTypeData::dataReceived(const SourceCodeData &data)
+     if (isError())
+         return;
+ 
+-    if (!m_backupSourceCode.exists()) {
++    if (!m_backupSourceCode->exists()) {
+         if (m_cachedUnitStatus == QQmlMetaType::CachedUnitLookupError::VersionMismatch)
+             setError(QQmlTypeLoader::tr("File was compiled ahead of time with an incompatible version of Qt and the original file cannot be found. Please recompile"));
+         else
+@@ -821,11 +834,11 @@ bool QQmlTypeData::loadFromSource()
+ 
+     m_document.reset(
+             new QmlIR::Document(urlString(), finalUrlString(), m_typeLoader->isDebugging()));
+-    m_document->jsModule.sourceTimeStamp = m_backupSourceCode.sourceTimeStamp();
++    m_document->jsModule.sourceTimeStamp = m_backupSourceCode->sourceTimeStamp();
+     QmlIR::IRBuilder compiler;
+ 
+     QString sourceError;
+-    const QString source = m_backupSourceCode.readAll(&sourceError);
++    const QString source = m_backupSourceCode->readAll(&sourceError);
+     if (!sourceError.isEmpty()) {
+         setError(sourceError);
+         return false;
+@@ -958,7 +971,7 @@ void QQmlTypeData::compile(const QQmlRefPointer<QQmlTypeNameCache> &typeNameCach
+         return;
+     }
+ 
+-    const bool trySaveToDisk = m_backupSourceCode.isCacheable()
++    const bool trySaveToDisk = m_backupSourceCode->isCacheable()
+             && m_typeLoader->writeCacheFile()
+             && !typeRecompilation;
+     if (trySaveToDisk) {
+@@ -967,13 +980,13 @@ void QQmlTypeData::compile(const QQmlRefPointer<QQmlTypeNameCache> &typeNameCach
+         QByteArray cachedChecksum;
+         const auto sourceChecksum = [&]() {
+             if (cachedChecksum.isEmpty())
+-                cachedChecksum = m_backupSourceCode.checksum();
++                cachedChecksum = m_backupSourceCode->checksum();
+             return cachedChecksum;
+         };
+ 
+         if (compilationUnit->saveToDisk(url(), sourceChecksum, &errorString)) {
+             QString error;
+-            if (!compilationUnit->loadFromDisk(url(), m_backupSourceCode.sourceTimeStamp(),
++            if (!compilationUnit->loadFromDisk(url(), m_backupSourceCode->sourceTimeStamp(),
+                                                sourceChecksum, &error)) {
+                 // log but ignore error, keep using the in-memory compilation unit.
+                 qCDebug(DBG_DISK_CACHE)
+diff --git a/src/qml/qml/qqmltypedata_p.h b/src/qml/qml/qqmltypedata_p.h
+index d464b15d83d2d63853f317c9599777eeb3e0f31a..19c04c5ea9ab1316289957e8b753ac3287e1687f 100644
+--- a/src/qml/qml/qqmltypedata_p.h
++++ b/src/qml/qml/qqmltypedata_p.h
+@@ -23,6 +23,8 @@
+ 
+ #include <QtCore/qtyperevision.h>
+ 
++#include <optional>
++
+ QT_BEGIN_NAMESPACE
+ 
+ Q_DECLARE_LOGGING_CATEGORY(lcCycle)
+@@ -63,7 +65,7 @@ public:
+ 
+     QQmlType qmlType(const QString &inlineComponentName = QString()) const;
+     QByteArray typeClassName() const { return m_typeClassName; }
+-    SourceCodeData backupSourceCode() const { return m_backupSourceCode; }
++    SourceCodeData backupSourceCode() const { return m_backupSourceCode.value_or(SourceCodeData()); }
+ 
+ protected:
+     void done() override;
+@@ -103,7 +105,8 @@ private:
+             const QQmlRefPointer<QQmlScriptBlob> &blob, const QV4::CompiledData::Location &location,
+             const QString &nameSpace, const QString &qualifier) override;
+ 
+-    SourceCodeData m_backupSourceCode; // used when cache verification fails.
++    // used when cache verification fails, until loading is done.
++    std::optional<SourceCodeData> m_backupSourceCode = SourceCodeData();
+     QScopedPointer<QmlIR::Document> m_document;
+     QV4::CompiledData::TypeReferenceMap m_typeReferences;
+ 
+@@ -116,6 +119,8 @@ private:
+     // While this could be a hash, a map is chosen here to provide a stable
+     // order, which is used to calculating a check-sum on dependent meta-objects.
+     QMap<int, TypeReference> m_resolvedTypes;
++    // The types of all the above, once loading is done
++    QList<QQmlRefPointer<QQmlTypeData>> m_dependencies;
+     bool m_typesResolved:1;
+ 
+     // Used for self-referencing types, otherwise invalid.
+

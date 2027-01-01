@@ -22,7 +22,7 @@ if ($("#changes")) {
   const X = D.x.map((a, i) => ({ id: String(a[0]), title: a[1], cat: a[2], area: a[3], repos: a[4].map(n => D.repos[n]), add: a[5], del: a[6], date: a[7], perf: a[8], n: a[9] ? String(a[0]) : "", i, low: a[1].toLowerCase() }));
   const S = { in: q.get("in") || "", repo: q.get("repo") || "", sort: q.get("sort") || "", q: q.get("q") || "" };
   let text, list = [], shown = 0, on = -1;
-  const within = (x, k) => { const [c, a] = k.split("."); return !c || (c === "perf" ? x.perf : x.cat === c && (!a || x.area === a)); };
+  const within = (x, k) => { const [c, a] = k.split("."); return !c || (c === "ram" ? x.perf === 2 : c === "perf" ? x.perf === 1 : x.cat === c && (!a || x.area === a)); };
   const name = k => { const [c, a] = k.split("."), t = D.cats.find(x => x[0] === c); return !t ? "All changes" : a ? t[2].find(x => x[0] === a)?.[1] : t[1]; };
 
   const kinds = $("#kinds"), ul = make("ul");
@@ -48,7 +48,7 @@ if ($("#changes")) {
     }
     li.append(a); return li;
   };
-  const heads = () => !S.in.includes(".") && S.in !== "perf" && !S.sort && !words().length;
+  const heads = () => !S.in.includes(".") && S.in !== "perf" && S.in !== "ram" && !S.sort && !words().length;
   const words = () => S.q.toLowerCase().trim().split(/\s+/).filter(Boolean).map(w => w.replace(/^#(?=\d)/, ""));
   const more = n => {
     const w = words(), out = $("#rows"), group = heads(); let u = out.lastElementChild;
@@ -81,7 +81,7 @@ if ($("#changes")) {
     list = base.filter(x => within(x, S.in));
     const len = x => x.add + x.del;
     if (S.sort === "big") list.sort((a, b) => len(b) - len(a)); else if (S.sort === "new") list.sort((a, b) => b.date.localeCompare(a.date)); else if (S.sort === "id") list.sort((a, b) => !a.n - !b.n || (Number(b.n) || 0) - (Number(a.n) || 0));
-    else if (w.length) list.sort((a, b) => rank.get(b) - rank.get(a) || len(a) - len(b)); else if (S.in === "perf") list.sort((a, b) => len(a) - len(b));
+    else if (w.length) list.sort((a, b) => rank.get(b) - rank.get(a) || len(a) - len(b)); else if (S.in === "perf" || S.in === "ram") list.sort((a, b) => len(a) - len(b));
     $("#what").textContent = S.in.startsWith("kde.") ? `KDE ${name(S.in).toLowerCase()}` : name(S.in); shown = 0; on = -1; const out = $("#rows"); out.replaceChildren();
     if (list.length) more(first ? 400 : 120); else { const p = make("p", "empty", "Nothing found. "); if (S.in || S.repo) { const b = make("button", "btn plain", "Search all changes"); b.onclick = () => { S.in = S.repo = $("#repo").value = ""; update(true); }; p.append(b); } out.append(p); }
     const u = new URLSearchParams(Object.entries(S).filter(([, v]) => v)).toString(), to = u ? `?${u}` : location.pathname;

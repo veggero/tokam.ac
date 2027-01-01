@@ -1,0 +1,269 @@
+From 468459e527e88d20104c7a8967d7378d9b41373b Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Mon, 28 Dec 2026 05:55:34 +0000
+Subject: [PATCH] Quick: Only create the background of controls that have one
+
+Labels, headings, switches and the like have an item for their background, but
+the styles don't paint anything there. An application has hundreds of labels, and
+these items are a sixth of what they need.
+
+Styles can still give them a background: then the new property Style.background
+creates the item for it, also later, for example because of a hint.
+---
+diff --git a/autotests/output/quick/TestQuickElement.cpp b/autotests/output/quick/TestQuickElement.cpp
+index 7ca7f01411b8fa9fae100e825c882e68eb0587aa..9cf86c82a09f9577fed6dc6b075401e4fda958eb 100644
+--- a/autotests/output/quick/TestQuickElement.cpp
++++ b/autotests/output/quick/TestQuickElement.cpp
+@@ -30,6 +30,15 @@ public:
+         boxInPanel.append(Selector::create<SelectorType::DescendantCombinator>());
+         boxInPanel.append(box);
+         addRule(style.get(), boxInPanel, 0.75);
++
++        auto properties = std::make_unique<StylePropertyGroup>();
++        auto background = std::make_unique<BackgroundPropertyGroup>();
++        background->setColor(Color::rgba(255, 0, 0, 255));
++        properties->setBackground(std::move(background));
++        auto rule = StyleRule::create();
++        rule->setSelectors({Selector::create<SelectorType::Type>(Identifier{u"card"_s})});
++        rule->setProperties(std::move(properties));
++        style->insert(rule);
+         return true;
+     }
+ 
+@@ -142,6 +151,31 @@ private Q_SLOTS:
+         QCOMPARE(properties(first), sharedProperties);
+     }
+ 
++    // There only is an item for the background if the style has one.
++    void testBackground()
++    {
++        QQmlEngine engine;
++        QQmlComponent component(&engine);
++        component.setData(R"(
++            import QtQuick
++            import org.kde.union.impl as Union
++
++            Item {
++                property string type: "box"
++                readonly property Item background: Union.Style.background
++                Union.Element.type: type
++            }
++        )"_ba,
++                          QUrl{});
++        std::unique_ptr<QObject> root(component.create());
++        QVERIFY2(root, qPrintable(component.errorString()));
++        QVERIFY(!root->property("background").value<QQuickItem *>());
++
++        root->setProperty("type", u"card"_s);
++        QTRY_VERIFY(root->property("background").value<QQuickItem *>());
++        QCOMPARE(root->property("background").value<QQuickItem *>()->parentItem(), root.get());
++    }
++
+     // An item without an element of its own moves to another parent, together with the elements inside of it.
+     void testAncestorChangesParent()
+     {
+diff --git a/src/output/kirigami/Heading.qml b/src/output/kirigami/Heading.qml
+index ba6c9a317584881281be7a8687a9d5bd5953f1f6..a004146ce2807538fb7dc9b4be43dfeb8a744adf 100644
+--- a/src/output/kirigami/Heading.qml
++++ b/src/output/kirigami/Heading.qml
+@@ -55,6 +55,6 @@ KT.Heading {
+     // follow the theme, which has other colors than the style in the Plasma shell.
+     color: Union.Style.properties.display.color ?? Platform.Theme.textColor
+ 
+-    background: Union.StyledRectangle { }
++    background: Union.Style.background
+ }
+ 
+diff --git a/src/output/qtquick/plugin/QuickStyle.cpp b/src/output/qtquick/plugin/QuickStyle.cpp
+index 54923c0819af62a8d9f56231c79a6aa020f7958c..4874e569a8e4d56dc4756d29bd5edbb92dd6b0dd 100644
+--- a/src/output/qtquick/plugin/QuickStyle.cpp
++++ b/src/output/qtquick/plugin/QuickStyle.cpp
+@@ -14,6 +14,7 @@
+ #include "AncestorWatcher.h"
+ #include "QuickElement.h"
+ #include "SharedProperties.h"
++#include "StyledRectangle.h"
+ 
+ using namespace Union;
+ using namespace Union::Quick;
+@@ -64,6 +65,39 @@ StylePropertyGroupQuick *QuickStyle::properties() const
+     return m_properties->group();
+ }
+ 
++QQuickItem *QuickStyle::background() const
++{
++    m_usesBackground = true;
++
++    const auto item = qobject_cast<QQuickItem *>(parent());
++    if (!m_background && item && hasBackground()) {
++        const auto background = new StyledRectangle{item};
++        QQmlEngine::setContextForObject(background, qmlContext(item));
++        static_cast<QQmlParserStatus *>(background)->componentComplete();
++        m_background = background;
++    }
++    return m_background;
++}
++
++bool QuickStyle::hasBackground() const
++{
++    const auto properties = m_stylePropertyGroup.get();
++    if (!properties) {
++        return false;
++    }
++
++    const auto background = properties->background();
++    const auto border = properties->border();
++    const auto outline = properties->outline();
++    const auto shadow = properties->shadow();
++    const auto layout = properties->layout();
++    return (background && (background->color() || background->images() || background->backdropFilter())) //
++        || (border && (border->images() || !border->sizes().isNull())) //
++        || (outline && !outline->sizes().isNull()) //
++        || (shadow && shadow->layers()) //
++        || (layout && (layout->width() || layout->height()));
++}
++
+ TransitionTimings QuickStyle::transitions() const
+ {
+     return TransitionTimings{queryProperties()};
+@@ -259,6 +293,10 @@ void QuickStyle::setProperties(StylePropertyGroupPtr &&newProperties)
+     m_stylePropertyGroup = std::move(newProperties);
+     updateSharedProperties();
+ 
++    if (m_usesBackground && !m_background && hasBackground()) {
++        Q_EMIT backgroundChanged();
++    }
++
+     if (changed) {
+         Q_EMIT transitionsChanged();
+     }
+diff --git a/src/output/qtquick/plugin/QuickStyle.h b/src/output/qtquick/plugin/QuickStyle.h
+index 6493b74e8c7b8c470cdc1cad6d746ca0a80cba46..096ddecba5ea163ca7316b67b6e214ba6496fc0a 100644
+--- a/src/output/qtquick/plugin/QuickStyle.h
++++ b/src/output/qtquick/plugin/QuickStyle.h
+@@ -9,6 +9,7 @@
+ #include <QQmlEngine>
+ #include <QQmlParserStatus>
+ #include <QQuickAttachedPropertyPropagator>
++#include <QQuickItem>
+ #include <qqmlregistration.h>
+ 
+ #include <Color.h>
+@@ -93,6 +94,18 @@ public:
+     StylePropertyGroupQuick *properties() const;
+     Q_SIGNAL void propertiesChanged();
+ 
++    /*!
++     * \qmlattachedproperty Item Style::background
++     *
++     * An item that paints the background of the element and has its implicit
++     * size, or null as long as the style doesn't provide any of that.
++     *
++     * This is for the many controls that usually have no background.
++     */
++    Q_PROPERTY(QQuickItem *background READ background NOTIFY backgroundChanged)
++    QQuickItem *background() const;
++    Q_SIGNAL void backgroundChanged();
++
+     /*!
+      * \qmlattachedproperty transitionTimings Style::transitions
+      *
+@@ -170,6 +183,7 @@ private:
+     void updateFromTransition();
+     void setProperties(Union::StylePropertyGroupPtr &&newProperties);
+     void updateSharedProperties();
++    bool hasBackground() const;
+     void watchAncestors();
+ 
+     // Only exists if QML uses it. Others with the same properties have the same one.
+@@ -179,6 +193,8 @@ private:
+     // What sends the events about changes: the element, or the style if there is none.
+     QPointer<QObject> m_eventSource;
+     QQmlEngine *m_engine = nullptr;
++    mutable QPointer<QQuickItem> m_background;
++    mutable bool m_usesBackground = false;
+     // Only exists if there is no element on the same item, that watches them otherwise.
+     std::unique_ptr<AncestorWatcher> m_ancestorWatcher;
+ };
+diff --git a/src/output/qtquick/style/CheckBox.qml b/src/output/qtquick/style/CheckBox.qml
+index 5fa7160f52f5c57b0ef4fc08734c17256e92b266..a387494476132a86a0c25457a012a7462f6b3ecb 100644
+--- a/src/output/qtquick/style/CheckBox.qml
++++ b/src/output/qtquick/style/CheckBox.qml
+@@ -67,5 +67,5 @@ T.CheckBox {
+         control: control
+     }
+ 
+-    background: Union.StyledRectangle {}
++    background: Union.Style.background
+ }
+diff --git a/src/output/qtquick/style/Label.qml b/src/output/qtquick/style/Label.qml
+index 905d0ea9ec0f5259a6731040873fa69516236f4b..263e56357f12f40963c953c3a8d4324bd9e8e391 100644
+--- a/src/output/qtquick/style/Label.qml
++++ b/src/output/qtquick/style/Label.qml
+@@ -36,5 +36,5 @@ T.Label {
+     horizontalAlignment: Union.Style.properties.text.horizontalAlignment ?? Text.AlignLeft
+     verticalAlignment: Union.Style.properties.text.verticalAlignment ?? Text.AlignVCenter
+ 
+-    background: Union.StyledRectangle { }
++    background: Union.Style.background
+ }
+diff --git a/src/output/qtquick/style/RadioButton.qml b/src/output/qtquick/style/RadioButton.qml
+index 31e321eb3c8a03bd21dc80d0360dc9f2dc78ab27..481ca8f28476481cc5a33b959792a1268b736857 100644
+--- a/src/output/qtquick/style/RadioButton.qml
++++ b/src/output/qtquick/style/RadioButton.qml
+@@ -65,5 +65,5 @@ T.RadioButton {
+         control: control
+     }
+ 
+-    background: Union.StyledRectangle { }
++    background: Union.Style.background
+ }
+diff --git a/src/output/qtquick/style/ScrollBar.qml b/src/output/qtquick/style/ScrollBar.qml
+index 93efb6057f23ce2c2a25435a06b72b6c97b148f2..3638191be148606834a56f6e51645036a6a3cf8d 100644
+--- a/src/output/qtquick/style/ScrollBar.qml
++++ b/src/output/qtquick/style/ScrollBar.qml
+@@ -68,7 +68,7 @@ T.ScrollBar {
+         Union.Element.subElement: "Handle"
+     }
+ 
+-    background: Union.StyledRectangle { }
++    background: Union.Style.background
+ 
+     // Ported from qqc2-desktop-style
+     MouseArea {
+diff --git a/src/output/qtquick/style/ScrollIndicator.qml b/src/output/qtquick/style/ScrollIndicator.qml
+index e27068d65343d542c93ef812f1e00a1b3916a099..c481615b1dd541bdca91076dc5de79c06ecf3bf1 100644
+--- a/src/output/qtquick/style/ScrollIndicator.qml
++++ b/src/output/qtquick/style/ScrollIndicator.qml
+@@ -54,5 +54,5 @@ T.ScrollIndicator {
+         visible: control.size < 1.0
+     }
+ 
+-    background: Union.StyledRectangle { }
++    background: Union.Style.background
+ }
+diff --git a/src/output/qtquick/style/StackView.qml b/src/output/qtquick/style/StackView.qml
+index 87c1ed87e419d899c53beb1485565e41467fec15..adde31078f8abdf5d118fc06584175d7007b4281 100644
+--- a/src/output/qtquick/style/StackView.qml
++++ b/src/output/qtquick/style/StackView.qml
+@@ -43,7 +43,7 @@ T.StackView {
+ 
+     spacing: Union.Style.properties.layout.spacing
+ 
+-    background: Union.StyledRectangle { }
++    background: Union.Style.background
+ 
+     // These are only a part of the StackView of PlasmaComponents: the direction in which pages move,
+     // and whether the style moves everything, not only pages.
+diff --git a/src/output/qtquick/style/Switch.qml b/src/output/qtquick/style/Switch.qml
+index 1cd0c9d01a06bcee054a6812bfab18c0a1bd8e32..2d46ba6a59f9d627b36101535317871a0bc864c1 100644
+--- a/src/output/qtquick/style/Switch.qml
++++ b/src/output/qtquick/style/Switch.qml
+@@ -57,5 +57,5 @@ T.Switch {
+ 
+     contentItem: P.DefaultContentItem { control: control }
+ 
+-    background: Union.StyledRectangle { }
++    background: Union.Style.background
+ }
+

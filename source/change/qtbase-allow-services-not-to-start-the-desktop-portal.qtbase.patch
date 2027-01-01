@@ -1,0 +1,146 @@
+From 67fdb89e7b99beeccdcf0ca8f748c43c0fd0ead4 Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Sat, 26 Dec 2026 18:51:52 +0000
+Subject: [PATCH] Allow services not to start the desktop portal
+
+Every GUI application asks the portal for its Screenshot version and registers
+with it while it starts, which activates xdg-desktop-portal, its backends and
+the document portal. In a desktop session the shell and other services do that
+at login although nobody uses the portal yet, which costs about 25 MB.
+
+With QT_XDG_DESKTOP_PORTAL_AUTOSTART=0, only talk to a portal that is already
+running, register as soon as one appears, and ask for the version when it is
+needed.
+---
+diff --git a/src/gui/platform/unix/qdesktopunixservices.cpp b/src/gui/platform/unix/qdesktopunixservices.cpp
+index 9b1ed60a6b17ed5bf90fc4636d81acd54038299c..67b813f4366f33120288e70a8d23736fb1474ea6 100644
+--- a/src/gui/platform/unix/qdesktopunixservices.cpp
++++ b/src/gui/platform/unix/qdesktopunixservices.cpp
+@@ -35,6 +35,7 @@
+ #include <QtDBus/QDBusPendingCall>
+ #include <QtDBus/QDBusPendingCallWatcher>
+ #include <QtDBus/QDBusPendingReply>
++#include <QtDBus/QDBusReply>
+ #include <QtDBus/QDBusUnixFileDescriptor>
+ 
+ #include <fcntl.h>
+@@ -391,7 +392,17 @@ private:
+     const QString m_parentWindowId;
+ };
+ 
+-void registerWithHostPortal()
++QDBusMessage screenshotPortalVersionMessage()
++{
++    QDBusMessage message = QDBusMessage::createMethodCall(
++            "org.freedesktop.portal.Desktop"_L1, "/org/freedesktop/portal/desktop"_L1,
++            "org.freedesktop.DBus.Properties"_L1, "Get"_L1);
++    message << "org.freedesktop.portal.Screenshot"_L1
++            << "version"_L1;
++    return message;
++}
++
++void registerWithHostPortal(bool startPortal)
+ {
+     static bool registered = false;
+     if (registered) {
+@@ -402,13 +413,14 @@ void registerWithHostPortal()
+             "org.freedesktop.portal.Desktop"_L1, "/org/freedesktop/portal/desktop"_L1,
+             "org.freedesktop.host.portal.Registry"_L1, "Register"_L1);
+     message.setArguments({ QGuiApplication::desktopFileName(), QVariantMap() });
++    message.setAutoStartService(startPortal);
+     auto watcher =
+             new QDBusPendingCallWatcher(QDBusConnection::sessionBus().asyncCall(message), qGuiApp);
+-    QObject::connect(watcher, &QDBusPendingCallWatcher::finished, watcher, [watcher] {
++    QObject::connect(watcher, &QDBusPendingCallWatcher::finished, watcher, [watcher, startPortal] {
+         watcher->deleteLater();
+         if (watcher->isError()) {
+-            // Expected error when running against an older portal
+-            if (watcher->error().type() == QDBusError::UnknownInterface || watcher->error().type() == QDBusError::UnknownMethod)
++            // Expected error when running against an older portal, or when it wasn't to be started
++            if (!startPortal || watcher->error().type() == QDBusError::UnknownInterface || watcher->error().type() == QDBusError::UnknownMethod)
+                 qCInfo(lcQpaServices) << "Failed to register with host portal" << watcher->error();
+             else
+                 qCWarning(lcQpaServices) << "Failed to register with host portal" << watcher->error();
+@@ -431,11 +443,13 @@ QDesktopUnixServices::QDesktopUnixServices()
+     if (qEnvironmentVariableIntValue("QT_NO_XDG_DESKTOP_PORTAL") > 0) {
+         return;
+     }
+-    QDBusMessage message = QDBusMessage::createMethodCall(
+-            "org.freedesktop.portal.Desktop"_L1, "/org/freedesktop/portal/desktop"_L1,
+-            "org.freedesktop.DBus.Properties"_L1, "Get"_L1);
+-    message << "org.freedesktop.portal.Screenshot"_L1
+-            << "version"_L1;
++    // Background services set this to 0 for themselves: they do register with a running portal,
++    // but don't start it (and its backends) just because they were started.
++    bool isSet = false;
++    m_startPortal = qEnvironmentVariableIntValue("QT_XDG_DESKTOP_PORTAL_AUTOSTART", &isSet) != 0 || !isSet;
++
++    QDBusMessage message = screenshotPortalVersionMessage();
++    message.setAutoStartService(m_startPortal);
+ 
+     QDBusPendingCall pendingCall = QDBusConnection::sessionBus().asyncCall(message);
+     auto watcher = new QDBusPendingCallWatcher(pendingCall);
+@@ -445,7 +459,7 @@ QDesktopUnixServices::QDesktopUnixServices()
+                          watcher->deleteLater();
+                          QDBusPendingReply<QVariant> reply = *watcher;
+                          if (reply.isError()) {
+-                             m_hasNoPortal = (reply.error().type() == QDBusError::ServiceUnknown);
++                             m_hasNoPortal = m_startPortal && (reply.error().type() == QDBusError::ServiceUnknown);
+                          } else {
+                              if (reply.value().toUInt() >= 2)
+                                  m_hasScreenshotPortalWithColorPicking = true;
+@@ -459,16 +473,16 @@ QDesktopUnixServices::QDesktopUnixServices()
+     // The program might only set the desktopfilename after creating the app
+     // try again when it's running
+     if (!QGuiApplication::desktopFileName().isEmpty()) {
+-        registerWithHostPortal();
++        registerWithHostPortal(m_startPortal);
+     } else {
+         QMetaObject::invokeMethod(
+                 qGuiApp,
+-                [] {
++                [startPortal = m_startPortal] {
+                     if (QGuiApplication::desktopFileName().isEmpty()) {
+                         qCInfo(lcQpaServices) << "QGuiApplication::desktopFileName not set. Unable to register application with portal registry";
+                         return;
+                     }
+-                    registerWithHostPortal();
++                    registerWithHostPortal(startPortal);
+                 },
+                 Qt::QueuedConnection);
+     }
+@@ -476,7 +490,7 @@ QDesktopUnixServices::QDesktopUnixServices()
+             "org.freedesktop.portal.Desktop"_L1, QDBusConnection::sessionBus(),
+             QDBusServiceWatcher::WatchForRegistration);
+     QObject::connect(m_portalWatcher.get(), &QDBusServiceWatcher::serviceRegistered,
+-                     m_portalWatcher.get(), &registerWithHostPortal);
++                     m_portalWatcher.get(), [] { registerWithHostPortal(true); });
+ #endif
+ }
+ 
+@@ -669,6 +683,12 @@ bool QDesktopUnixServices::hasCapability(Capability capability) const
+ {
+     switch (capability) {
+     case Capability::ColorPicking:
++#if QT_CONFIG(dbus)
++        if (!m_startPortal && !m_hasScreenshotPortalWithColorPicking) {
++            const QDBusReply<QVariant> version = QDBusConnection::sessionBus().call(screenshotPortalVersionMessage());
++            return version.isValid() && version.value().toUInt() >= 2;
++        }
++#endif
+         return m_hasScreenshotPortalWithColorPicking;
+     }
+     return false;
+diff --git a/src/gui/platform/unix/qdesktopunixservices_p.h b/src/gui/platform/unix/qdesktopunixservices_p.h
+index 18abff3694a757acd182bc847d5fb8ae5a9d1052..856a4b553c4c48ac0abf3cc5a30944add3d18d99 100644
+--- a/src/gui/platform/unix/qdesktopunixservices_p.h
++++ b/src/gui/platform/unix/qdesktopunixservices_p.h
+@@ -55,6 +55,7 @@ private:
+ #if QT_CONFIG(dbus)
+     QPointer<QDBusPendingCallWatcher> m_watcher = nullptr;
+     std::unique_ptr<QDBusServiceWatcher> m_portalWatcher;
++    bool m_startPortal = true;
+     bool m_hasNoPortal = false;
+ #else
+     static constexpr bool m_hasNoPortal = true;  // even if we did, we can't talk to it
+

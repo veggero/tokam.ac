@@ -1,0 +1,519 @@
+From 452c8073080b3712b7f1bd09df0a64e9eaaf3831 Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Mon, 28 Dec 2026 03:01:51 +0000
+Subject: [PATCH] Load OpenSSL only when it is needed
+
+QtCore linked to libcrypto for QCryptographicHash, so every process
+loaded it and paid for its relocated data (about 0.5 MB each), although
+most of them only ever hash file names and small files. On Linux it's now
+loaded when the first hash needs it, like ICU. SHA-1 and MD5 of up to 4096
+bytes are computed with the code that Qt has for builds without OpenSSL,
+and up to 64 KB as long as the process hasn't hashed a megabyte that way:
+until then loading OpenSSL takes longer than it saves.
+---
+diff --git a/src/corelib/CMakeLists.txt b/src/corelib/CMakeLists.txt
+index 66c6ad85a29bf4fdd8fe86b642329ad613d787f5..6454e790e4a969f8e7da41067dff1e3402ee7416 100644
+--- a/src/corelib/CMakeLists.txt
++++ b/src/corelib/CMakeLists.txt
+@@ -1043,6 +1043,25 @@ qt_internal_extend_target(Core CONDITION QT_FEATURE_regularexpression
+ )
+ 
+ qt_internal_extend_target(Core CONDITION QT_FEATURE_openssl_hash
++    SOURCES
++        tools/qopenssl_p.h
++)
++
++# On Linux, load OpenSSL only when it is needed
++if(LINUX AND QT_FEATURE_shared)
++    set(load_openssl ON)
++else()
++    set(load_openssl OFF)
++endif()
++
++qt_internal_extend_target(Core CONDITION QT_FEATURE_openssl_hash AND load_openssl
++    LIBRARIES
++        WrapOpenSSLHeaders::WrapOpenSSLHeaders
++    DEFINES
++        QT_LOAD_OPENSSL
++)
++
++qt_internal_extend_target(Core CONDITION QT_FEATURE_openssl_hash AND NOT load_openssl
+     LIBRARIES
+         WrapOpenSSL::WrapOpenSSL
+ )
+diff --git a/src/corelib/tools/qcryptographichash.cpp b/src/corelib/tools/qcryptographichash.cpp
+index 996d7541ea6122991e62aadddc58a5586c187f41..20b8a4553086679374746d8d3bc443278293381c 100644
+--- a/src/corelib/tools/qcryptographichash.cpp
++++ b/src/corelib/tools/qcryptographichash.cpp
+@@ -15,15 +15,17 @@
+ #include <array>
+ #include <climits>
+ #include <numeric>
++#include <utility>
+ 
+ #include "../../3rdparty/sha1/sha1.cpp"
+ 
+ // Header from rfc6234
+ #include "../../3rdparty/rfc6234/sha.h"
+ 
+-#if !QT_CONFIG(openssl_hash)
+ #include "../../3rdparty/md5/md5.h"
+ #include "../../3rdparty/md5/md5.cpp"
++
++#if !QT_CONFIG(openssl_hash)
+ #include "../../3rdparty/md4/md4.h"
+ #include "../../3rdparty/md4/md4.cpp"
+ #endif // !QT_CONFIG(openssl_hash)
+@@ -115,9 +117,7 @@ QT_WARNING_POP
+ 
+ #if !defined(QT_BOOTSTRAPPED) && QT_CONFIG(openssl_hash)
+ #define USING_OPENSSL30
+-#include <openssl/crypto.h>
+-#include <openssl/evp.h>
+-#include <openssl/provider.h>
++#include "qopenssl_p.h"
+ #endif
+ 
+ QT_BEGIN_NAMESPACE
+@@ -227,14 +227,14 @@ static constexpr const char * methodToName(QCryptographicHash::Algorithm method)
+ */
+ static void ensureDefaultProviderLoaded()
+ {
+-    static const bool loaded = OSSL_PROVIDER_try_load(nullptr, "default", /*retain_fallbacks=*/1);
++    static const bool loaded = QOpenSSL::OSSL_PROVIDER_try_load(nullptr, "default", /*retain_fallbacks=*/1);
+     Q_UNUSED(loaded);
+ }
+ 
+ namespace {
+ struct OSSL_LIB_CTX_deleter {
+     void operator()(OSSL_LIB_CTX *ctx) const noexcept {
+-        OSSL_LIB_CTX_free(ctx);
++        QOpenSSL::OSSL_LIB_CTX_free(ctx);
+     }
+ };
+ using OSSL_LIB_CTX_ptr = std::unique_ptr<OSSL_LIB_CTX, OSSL_LIB_CTX_deleter>;
+@@ -250,13 +250,13 @@ using OSSL_LIB_CTX_ptr = std::unique_ptr<OSSL_LIB_CTX, OSSL_LIB_CTX_deleter>;
+ static OSSL_LIB_CTX *legacyProviderContext()
+ {
+     static const OSSL_LIB_CTX_ptr ctx = [] {
+-        OSSL_LIB_CTX_ptr ctx(OSSL_LIB_CTX_new());
++        OSSL_LIB_CTX_ptr ctx(QOpenSSL::OSSL_LIB_CTX_new());
+         if (ctx) {
+             // Unlike the global context's automatic init, this fails when
+             // there is no readable openssl.cnf.
+-            const bool configLoaded = OSSL_LIB_CTX_load_config(ctx.get(), nullptr);
++            const bool configLoaded = QOpenSSL::OSSL_LIB_CTX_load_config(ctx.get(), nullptr);
+             Q_UNUSED(configLoaded);
+-            if (!OSSL_PROVIDER_load(ctx.get(), "legacy"))
++            if (!QOpenSSL::OSSL_PROVIDER_load(ctx.get(), "legacy"))
+                 ctx.reset();
+         }
+         return ctx;
+@@ -293,12 +293,12 @@ public:
+ #ifdef USING_OPENSSL30
+     struct EVP_MD_CTX_deleter {
+         void operator()(EVP_MD_CTX *ctx) const noexcept {
+-            EVP_MD_CTX_free(ctx);
++            QOpenSSL::EVP_MD_CTX_free(ctx);
+         }
+     };
+     struct EVP_MD_deleter {
+         void operator()(EVP_MD *md) const noexcept {
+-            EVP_MD_free(md);
++            QOpenSSL::EVP_MD_free(md);
+         }
+     };
+     using EVP_MD_CTX_ptr = std::unique_ptr<EVP_MD_CTX, EVP_MD_CTX_deleter>;
+@@ -307,10 +307,21 @@ public:
+         EVP_MD_ptr algorithm;
+         EVP_MD_CTX_ptr context;
+         bool initializationFailed;
++        // Most uses of these two hash a file name or a small file. Loading OpenSSL takes longer than
++        // hashing the first megabyte without it, setting it up longer than hashing 4096 bytes.
++        static constexpr qsizetype MaxShortDataSize = 4096;
++        static constexpr qsizetype MaxMediumDataSize = 64 * 1024;
++        static constexpr int MaxTotalMediumDataSize = 1024 * 1024;
++        Q_CONSTINIT static inline QBasicAtomicInt totalMediumDataSize = Q_BASIC_ATOMIC_INITIALIZER(0);
++        bool hasShortData;
++        QByteArray shortData;
+ 
+         explicit EVP(QCryptographicHash::Algorithm method);
++        void init(QCryptographicHash::Algorithm method) noexcept;
+         void reset() noexcept;
+-        void finalizeUnchecked(QSpan<uchar> buffer) noexcept;
++        bool canAddShortData(qsizetype size) const noexcept;
++        void addData(QCryptographicHash::Algorithm method, QByteArrayView data) noexcept;
++        void finalizeUnchecked(QCryptographicHash::Algorithm method, QSpan<uchar> buffer) noexcept;
+     };
+ #endif
+ 
+@@ -322,6 +333,7 @@ public:
+ #endif
+ 
+         void reset(QCryptographicHash::Algorithm method) noexcept;
++        bool canAddShortData(qsizetype size) const noexcept;
+         void addData(QCryptographicHash::Algorithm method, QByteArrayView data) noexcept;
+         void finalizeUnchecked(QCryptographicHash::Algorithm method, QSpan<uchar> buffer) noexcept;
+ 
+@@ -585,7 +597,14 @@ void QCryptographicHashPrivate::State::destroy(QCryptographicHash::Algorithm met
+ }
+ 
+ QCryptographicHashPrivate::EVP::EVP(QCryptographicHash::Algorithm method)
+-    : initializationFailed{true}
++    : initializationFailed{true},
++      hasShortData{method == QCryptographicHash::Sha1 || method == QCryptographicHash::Md5}
++{
++    if (!hasShortData)
++        init(method);
++}
++
++void QCryptographicHashPrivate::EVP::init(QCryptographicHash::Algorithm method) noexcept
+ {
+     OSSL_LIB_CTX *fetchCtx = nullptr;
+     if (method == QCryptographicHash::Md4) {
+@@ -596,7 +615,7 @@ QCryptographicHashPrivate::EVP::EVP(QCryptographicHash::Algorithm method)
+         ensureDefaultProviderLoaded();
+     }
+ 
+-    context = EVP_MD_CTX_ptr(EVP_MD_CTX_new());
++    context = EVP_MD_CTX_ptr(QOpenSSL::EVP_MD_CTX_new());
+ 
+     if (!context) {
+         return;
+@@ -608,12 +627,12 @@ QCryptographicHashPrivate::EVP::EVP(QCryptographicHash::Algorithm method)
+      * that implements the algorithm (including the FIPS provider). For Md4
+      * that is moot: fetchCtx only ever holds the legacy provider.
+      */
+-    algorithm = EVP_MD_ptr{EVP_MD_fetch(fetchCtx, methodToName(method), "-fips")};
++    algorithm = EVP_MD_ptr{QOpenSSL::EVP_MD_fetch(fetchCtx, methodToName(method), "-fips")};
+     if (!algorithm) {
+         return;
+     }
+ 
+-    initializationFailed = !EVP_DigestInit_ex(context.get(), algorithm.get(), nullptr);
++    initializationFailed = !QOpenSSL::EVP_DigestInit_ex(context.get(), algorithm.get(), nullptr);
+ }
+ 
+ #else // USING_OPENSSL30
+@@ -725,12 +744,13 @@ void QCryptographicHashPrivate::State::reset(QCryptographicHash::Algorithm metho
+ 
+ void QCryptographicHashPrivate::EVP::reset() noexcept
+ {
++    shortData.clear();
+     if (!initializationFailed) {
+         Q_ASSERT(context);
+         Q_ASSERT(algorithm);
+         // everything already set up - just reset the context
+-        EVP_MD_CTX_reset(context.get());
+-        initializationFailed = !EVP_DigestInit_ex(context.get(), algorithm.get(), nullptr);
++        QOpenSSL::EVP_MD_CTX_reset(context.get());
++        initializationFailed = !QOpenSSL::EVP_DigestInit_ex(context.get(), algorithm.get(), nullptr);
+     }
+     // if initializationFailed first time around, it will not succeed this time, either
+ }
+@@ -860,14 +880,41 @@ void QCryptographicHashPrivate::State::addData(QCryptographicHash::Algorithm met
+     case QCryptographicHash::RealSha3_512:
+     case QCryptographicHash::Blake2b_512:
+     case QCryptographicHash::Blake2s_256:
+-        if (!evp.initializationFailed)
+-            EVP_DigestUpdate(evp.context.get(), (const unsigned char *)data, length);
++        evp.addData(method, bytes);
+         break;
+     case QCryptographicHash::NumAlgorithms:
+         Q_UNREACHABLE();
+     }
+ }
+ 
++bool QCryptographicHashPrivate::EVP::canAddShortData(qsizetype size) const noexcept
++{
++    if (size <= MaxShortDataSize - shortData.size())
++        return true;
++    if (size > MaxMediumDataSize - shortData.size()
++        || totalMediumDataSize.loadRelaxed() >= MaxTotalMediumDataSize) {
++        return false;
++    }
++    totalMediumDataSize.fetchAndAddRelaxed(int(size));
++    return true;
++}
++
++void QCryptographicHashPrivate::EVP::addData(QCryptographicHash::Algorithm method,
++                                             QByteArrayView data) noexcept
++{
++    if (hasShortData) {
++        if (canAddShortData(data.size())) {
++            shortData.append(data);
++            return;
++        }
++        hasShortData = false;
++        init(method);
++        addData(method, std::exchange(shortData, {}));
++    }
++    if (!initializationFailed)
++        QOpenSSL::EVP_DigestUpdate(context.get(), data.data(), data.size());
++}
++
+ #else // USING_OPENSSL30
+ 
+ void QCryptographicHashPrivate::State::addData(QCryptographicHash::Algorithm method,
+@@ -1075,20 +1122,35 @@ void QCryptographicHashPrivate::State::finalizeUnchecked(QCryptographicHash::Alg
+     case QCryptographicHash::RealSha3_512:
+     case QCryptographicHash::Blake2b_512:
+     case QCryptographicHash::Blake2s_256:
+-        evp.finalizeUnchecked(result);
++        evp.finalizeUnchecked(method, result);
+         break;
+     case QCryptographicHash::NumAlgorithms:
+         Q_UNREACHABLE();
+     }
+ }
+ 
+-void QCryptographicHashPrivate::EVP::finalizeUnchecked(QSpan<uchar> result) noexcept
++void QCryptographicHashPrivate::EVP::finalizeUnchecked(QCryptographicHash::Algorithm method,
++                                                       QSpan<uchar> result) noexcept
+ {
+-    if (!initializationFailed) {
+-        EVP_MD_CTX_ptr copy = EVP_MD_CTX_ptr(EVP_MD_CTX_new());
+-        EVP_MD_CTX_copy_ex(copy.get(), context.get());
+-        Q_ASSERT(result.size() == EVP_MD_get_size(algorithm.get()));
+-        EVP_DigestFinal_ex(copy.get(), result.data(), nullptr);
++    if (hasShortData) {
++        const auto data = reinterpret_cast<const uchar *>(shortData.constData());
++        if (method == QCryptographicHash::Sha1) {
++            Sha1State state;
++            sha1InitState(&state);
++            sha1Update(&state, data, shortData.size());
++            sha1FinalizeState(&state);
++            sha1ToHash(&state, result.data());
++        } else {
++            MD5Context state;
++            MD5Init(&state);
++            MD5Update(&state, data, shortData.size());
++            MD5Final(&state, result.data());
++        }
++    } else if (!initializationFailed) {
++        EVP_MD_CTX_ptr copy = EVP_MD_CTX_ptr(QOpenSSL::EVP_MD_CTX_new());
++        QOpenSSL::EVP_MD_CTX_copy_ex(copy.get(), context.get());
++        Q_ASSERT(result.size() == QOpenSSL::EVP_MD_get_size(algorithm.get()));
++        QOpenSSL::EVP_DigestFinal_ex(copy.get(), result.data(), nullptr);
+     }
+ }
+ 
+@@ -1271,7 +1333,7 @@ bool QCryptographicHashPrivate::supportsAlgorithm(QCryptographicHash::Algorithm
+         return true;
+     case QCryptographicHash::Md4:
+         if (OSSL_LIB_CTX *legacyLibCtx = legacyProviderContext()) {
+-            return EVP_MD_ptr{EVP_MD_fetch(legacyLibCtx, methodToName(method), "-fips")}
++            return EVP_MD_ptr{QOpenSSL::EVP_MD_fetch(legacyLibCtx, methodToName(method), "-fips")}
+                 != nullptr;
+         }
+         return false;
+@@ -1290,7 +1352,7 @@ bool QCryptographicHashPrivate::supportsAlgorithm(QCryptographicHash::Algorithm
+     ensureDefaultProviderLoaded();
+ 
+     const char *restriction = "-fips";
+-    EVP_MD_ptr algorithm = EVP_MD_ptr(EVP_MD_fetch(nullptr, methodToName(method), restriction));
++    EVP_MD_ptr algorithm = EVP_MD_ptr(QOpenSSL::EVP_MD_fetch(nullptr, methodToName(method), restriction));
+ 
+     return algorithm != nullptr;
+ 
+diff --git a/src/corelib/tools/qopenssl_p.h b/src/corelib/tools/qopenssl_p.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..a3e6c2916c0e1e019af209bc5d38dd701fa1e2f1
+--- /dev/null
++++ b/src/corelib/tools/qopenssl_p.h
+@@ -0,0 +1,96 @@
++// Copyright (C) 2026 The Qt Company Ltd.
++// SPDX-License-Identifier: LicenseRef-Qt-Commercial OR LGPL-3.0-only OR GPL-2.0-only OR GPL-3.0-only
++
++#ifndef QOPENSSL_P_H
++#define QOPENSSL_P_H
++
++//
++//  W A R N I N G
++//  -------------
++//
++// This file is not part of the Qt API.  It exists purely as an
++// implementation detail.  This header file may change from version to
++// version without notice, or even be removed.
++//
++// We mean it.
++//
++
++#include <QtCore/private/qglobal_p.h>
++
++#include <openssl/crypto.h>
++#include <openssl/evp.h>
++#include <openssl/kdf.h>
++#include <openssl/params.h>
++#include <openssl/provider.h>
++
++#ifdef QT_LOAD_OPENSSL
++#  include <dlfcn.h>
++#endif
++
++QT_BEGIN_NAMESPACE
++
++// The OpenSSL functions used by QtCore and QtNetwork themselves. With
++// QT_LOAD_OPENSSL the library is only loaded when the first of them is called.
++namespace QOpenSSL {
++
++#ifdef QT_LOAD_OPENSSL
++inline void *resolve(const char *name)
++{
++    static void *const library = [] {
++        void *handle = dlopen("libcrypto.so." QT_STRINGIFY(OPENSSL_SHLIB_VERSION), RTLD_LAZY);
++        if (!handle)
++            qFatal("Could not load OpenSSL: %s", dlerror());
++        return handle;
++    }();
++
++    void *function = dlsym(library, name);
++    if (!function)
++        qFatal("Could not find the OpenSSL function %s: %s", name, dlerror());
++    return function;
++}
++
++#  define QT_OPENSSL_FUNCTION(name) \
++    template <typename... Args> \
++    auto name(Args... args) \
++    { \
++        static const auto function = reinterpret_cast<decltype(&::name)>(resolve(#name)); \
++        return function(args...); \
++    }
++#else
++#  define QT_OPENSSL_FUNCTION(name) using ::name;
++#endif
++
++QT_OPENSSL_FUNCTION(EVP_DigestFinal_ex)
++QT_OPENSSL_FUNCTION(EVP_DigestInit_ex)
++QT_OPENSSL_FUNCTION(EVP_DigestUpdate)
++QT_OPENSSL_FUNCTION(EVP_KDF_CTX_free)
++QT_OPENSSL_FUNCTION(EVP_KDF_CTX_new)
++QT_OPENSSL_FUNCTION(EVP_KDF_CTX_set_params)
++QT_OPENSSL_FUNCTION(EVP_KDF_derive)
++QT_OPENSSL_FUNCTION(EVP_KDF_fetch)
++QT_OPENSSL_FUNCTION(EVP_KDF_free)
++QT_OPENSSL_FUNCTION(EVP_MD_CTX_copy_ex)
++QT_OPENSSL_FUNCTION(EVP_MD_CTX_free)
++QT_OPENSSL_FUNCTION(EVP_MD_CTX_new)
++QT_OPENSSL_FUNCTION(EVP_MD_CTX_reset)
++QT_OPENSSL_FUNCTION(EVP_MD_fetch)
++QT_OPENSSL_FUNCTION(EVP_MD_free)
++QT_OPENSSL_FUNCTION(EVP_MD_get_size)
++QT_OPENSSL_FUNCTION(OSSL_LIB_CTX_free)
++QT_OPENSSL_FUNCTION(OSSL_LIB_CTX_load_config)
++QT_OPENSSL_FUNCTION(OSSL_LIB_CTX_new)
++QT_OPENSSL_FUNCTION(OSSL_PARAM_construct_end)
++QT_OPENSSL_FUNCTION(OSSL_PARAM_construct_int)
++QT_OPENSSL_FUNCTION(OSSL_PARAM_construct_octet_string)
++QT_OPENSSL_FUNCTION(OSSL_PARAM_construct_uint64)
++QT_OPENSSL_FUNCTION(OSSL_PARAM_construct_utf8_string)
++QT_OPENSSL_FUNCTION(OSSL_PROVIDER_load)
++QT_OPENSSL_FUNCTION(OSSL_PROVIDER_try_load)
++
++#undef QT_OPENSSL_FUNCTION
++
++} // namespace QOpenSSL
++
++QT_END_NAMESPACE
++
++#endif // QOPENSSL_P_H
+diff --git a/src/network/CMakeLists.txt b/src/network/CMakeLists.txt
+index 62fb209e2b3d810714a09578299fdcf1fa9cee61..9ed68ee9c3324f2b7938893cd57307f45d471c6f 100644
+--- a/src/network/CMakeLists.txt
++++ b/src/network/CMakeLists.txt
+@@ -370,7 +370,21 @@ qt_internal_extend_target(Network CONDITION QT_FEATURE_localserver AND WIN32
+         socket/qlocalsocket_win.cpp
+ )
+ 
+-qt_internal_extend_target(Network CONDITION QT_FEATURE_openssl_linked AND QT_FEATURE_opensslv30
++# On Linux, load OpenSSL only when it is needed
++if(LINUX AND QT_FEATURE_shared)
++    set(load_openssl ON)
++else()
++    set(load_openssl OFF)
++endif()
++
++qt_internal_extend_target(Network CONDITION QT_FEATURE_openssl_linked AND QT_FEATURE_opensslv30 AND load_openssl
++    LIBRARIES
++        WrapOpenSSLHeaders::WrapOpenSSLHeaders
++    DEFINES
++        QT_LOAD_OPENSSL
++)
++
++qt_internal_extend_target(Network CONDITION QT_FEATURE_openssl_linked AND QT_FEATURE_opensslv30 AND NOT load_openssl
+     LIBRARIES
+         WrapOpenSSL::WrapOpenSSL
+ )
+diff --git a/src/network/ssl/qpassworddigestor.cpp b/src/network/ssl/qpassworddigestor.cpp
+index f2b896124a0bf93f697114c4e87c936bd8618936..6e70a2334013837942bfcd0ba5968e99d1c0eb1f 100644
+--- a/src/network/ssl/qpassworddigestor.cpp
++++ b/src/network/ssl/qpassworddigestor.cpp
+@@ -15,10 +15,8 @@
+ 
+ #if QT_CONFIG(opensslv30) && QT_CONFIG(openssl_linked)
+ #define USING_OPENSSL30
++#include <QtCore/private/qopenssl_p.h>
+ #include <openssl/core_names.h>
+-#include <openssl/kdf.h>
+-#include <openssl/params.h>
+-#include <openssl/provider.h>
+ #endif
+ 
+ QT_BEGIN_NAMESPACE
+@@ -131,22 +129,22 @@ static QByteArray opensslDeriveKeyPbkdf2(QCryptographicHash::Algorithm algorithm
+                                          const QByteArray &data, const QByteArray &salt,
+                                          uint64_t iterations, quint64 dkLen)
+ {
+-    EVP_KDF *kdf = EVP_KDF_fetch(nullptr, "PBKDF2", nullptr);
++    EVP_KDF *kdf = QOpenSSL::EVP_KDF_fetch(nullptr, "PBKDF2", nullptr);
+ 
+     if (!kdf)
+         return QByteArray();
+ 
+     auto cleanUpKdf = qScopeGuard([kdf] {
+-        EVP_KDF_free(kdf);
++        QOpenSSL::EVP_KDF_free(kdf);
+     });
+ 
+-    EVP_KDF_CTX *ctx = EVP_KDF_CTX_new(kdf);
++    EVP_KDF_CTX *ctx = QOpenSSL::EVP_KDF_CTX_new(kdf);
+ 
+     if (!ctx)
+         return QByteArray();
+ 
+     auto cleanUpCtx = qScopeGuard([ctx] {
+-        EVP_KDF_CTX_free(ctx);
++        QOpenSSL::EVP_KDF_CTX_free(ctx);
+     });
+ 
+     // Do not enable SP800-132 compliance check, otherwise we will require:
+@@ -156,19 +154,19 @@ static QByteArray opensslDeriveKeyPbkdf2(QCryptographicHash::Algorithm algorithm
+     // This would be a different behavior from the original implementation.
+     int checkDisabled = 1;
+     QList<OSSL_PARAM> params;
+-    params.append(OSSL_PARAM_construct_utf8_string(OSSL_KDF_PARAM_DIGEST, const_cast<char*>(methodToName(algorithm)), 0));
+-    params.append(OSSL_PARAM_construct_octet_string(OSSL_KDF_PARAM_SALT, const_cast<char*>(salt.data()), salt.size()));
+-    params.append(OSSL_PARAM_construct_octet_string(OSSL_KDF_PARAM_PASSWORD, const_cast<char*>(data.data()), data.size()));
+-    params.append(OSSL_PARAM_construct_uint64(OSSL_KDF_PARAM_ITER, &iterations));
+-    params.append(OSSL_PARAM_construct_int(OSSL_KDF_PARAM_PKCS5, &checkDisabled));
+-    params.append(OSSL_PARAM_construct_end());
++    params.append(QOpenSSL::OSSL_PARAM_construct_utf8_string(OSSL_KDF_PARAM_DIGEST, const_cast<char*>(methodToName(algorithm)), 0));
++    params.append(QOpenSSL::OSSL_PARAM_construct_octet_string(OSSL_KDF_PARAM_SALT, const_cast<char*>(salt.data()), salt.size()));
++    params.append(QOpenSSL::OSSL_PARAM_construct_octet_string(OSSL_KDF_PARAM_PASSWORD, const_cast<char*>(data.data()), data.size()));
++    params.append(QOpenSSL::OSSL_PARAM_construct_uint64(OSSL_KDF_PARAM_ITER, &iterations));
++    params.append(QOpenSSL::OSSL_PARAM_construct_int(OSSL_KDF_PARAM_PKCS5, &checkDisabled));
++    params.append(QOpenSSL::OSSL_PARAM_construct_end());
+ 
+-    if (EVP_KDF_CTX_set_params(ctx, params.data()) <= 0)
++    if (QOpenSSL::EVP_KDF_CTX_set_params(ctx, params.data()) <= 0)
+         return QByteArray();
+ 
+     QByteArray derived(dkLen, '\0');
+ 
+-    if (!EVP_KDF_derive(ctx, reinterpret_cast<unsigned char*>(derived.data()), derived.size(), nullptr))
++    if (!QOpenSSL::EVP_KDF_derive(ctx, reinterpret_cast<unsigned char*>(derived.data()), derived.size(), nullptr))
+         return QByteArray();
+ 
+     return derived;
+

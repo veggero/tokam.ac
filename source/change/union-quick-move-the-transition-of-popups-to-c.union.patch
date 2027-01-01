@@ -1,0 +1,287 @@
+From 906833803dac6cb18b22c8498bab175e674abdd2 Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Mon, 28 Dec 2026 06:05:10 +0000
+Subject: [PATCH] Quick: Move the transition of popups to C++
+
+Each popup has two of these, and each of those a Connections object and six
+properties, but most popups are never opened. The animation is only created when
+the popup is opened or closed now.
+
+testFade needs a style that has a transition for this since the durations come
+from the style.
+---
+diff --git a/autotests/output/quick/TestQuickPopupData/test/contents/css/style.css b/autotests/output/quick/TestQuickPopupData/test/contents/css/style.css
+index 6877382c2f1e2de5ed66c647ae73c99894a7a8ee..ac1f6befad61c38efc00db71e872510c265089c8 100644
+--- a/autotests/output/quick/TestQuickPopupData/test/contents/css/style.css
++++ b/autotests/output/quick/TestQuickPopupData/test/contents/css/style.css
+@@ -10,6 +10,7 @@ menu {
+     backdrop-filter: compositor;
+     border-radius: 6px;
+     box-shadow: 0px 4px 20px #00000080;
++    transition: opacity 200ms;
+ 
+     &:disabled {
+         backdrop-filter: none;
+diff --git a/src/output/qtquick/plugin/CMakeLists.txt b/src/output/qtquick/plugin/CMakeLists.txt
+index 396084a4e55bfea3ac3b139674cf7c53d1b885dd..7a26f1b4568a1ea923cdef606fa617a654550b9f 100644
+--- a/src/output/qtquick/plugin/CMakeLists.txt
++++ b/src/output/qtquick/plugin/CMakeLists.txt
+@@ -36,6 +36,8 @@ target_sources(UnionQuickImpl PRIVATE
+     IndicatorItem.h
+     ItemAnimation.cpp
+     ItemAnimation.h
++    PopupTransition.cpp
++    PopupTransition.h
+     PopupWindow.cpp
+     PopupWindow.h
+     WindowShadow.cpp
+@@ -80,7 +82,6 @@ ecm_target_qml_sources(UnionQuickImpl SOURCES
+     ItemTransitions.qml
+     PageTransition.qml
+     PopupOverlay.qml
+-    PopupTransition.qml
+     SwitchIndicator.qml
+     TabHighlight.qml
+ )
+diff --git a/src/output/qtquick/plugin/PopupTransition.cpp b/src/output/qtquick/plugin/PopupTransition.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..608314ddee986d7925bf58abf1c67572704c9ac3
+--- /dev/null
++++ b/src/output/qtquick/plugin/PopupTransition.cpp
+@@ -0,0 +1,93 @@
++// SPDX-License-Identifier: LGPL-2.1-only OR LGPL-3.0-only OR LicenseRef-KDE-Accepted-LGPL
++// SPDX-FileCopyrightText: 2026 Niccolò Venerandi <niccolo@venerandi.com>
++
++#include "PopupTransition.h"
++
++#include <QQuickItem>
++
++#include "QuickStyle.h"
++#include "TransitionAnimation.h"
++
++using namespace Qt::StringLiterals;
++using namespace Union;
++using namespace Union::Quick;
++
++PopupTransition::PopupTransition(QObject *parent)
++    : QQuickTransition(parent)
++{
++}
++
++QQuickPopup *PopupTransition::popup() const
++{
++    return m_popup;
++}
++
++void PopupTransition::setPopup(QQuickPopup *newPopup)
++{
++    if (newPopup == m_popup) {
++        return;
++    }
++
++    if (m_popup) {
++        m_popup->disconnect(this);
++    }
++
++    m_popup = newPopup;
++    m_isClosing = false;
++    if (m_popup) {
++        // If it is opened or closed before the other transition is done, continue from what is visible.
++        connect(m_popup, &QQuickPopup::aboutToShow, this, [this] {
++            const auto wasClosing = std::exchange(m_isClosing, false);
++            if (!m_closes) {
++                updateAnimation(wasClosing ? m_popup->opacity() : 0);
++            }
++        });
++        connect(m_popup, &QQuickPopup::aboutToHide, this, [this] {
++            m_isClosing = true;
++            if (m_closes) {
++                updateAnimation(m_popup->opacity());
++            }
++        });
++        connect(m_popup, &QQuickPopup::closed, this, [this] {
++            m_isClosing = false;
++        });
++    }
++    Q_EMIT popupChanged();
++}
++
++bool PopupTransition::closes() const
++{
++    return m_closes;
++}
++
++void PopupTransition::setCloses(bool newCloses)
++{
++    if (newCloses == m_closes) {
++        return;
++    }
++
++    m_closes = newCloses;
++    Q_EMIT closesChanged();
++}
++
++void PopupTransition::updateAnimation(qreal startOpacity)
++{
++    if (!m_animation) {
++        m_animation = new TransitionAnimation{this};
++        m_animation->setProperty(u"opacity"_s);
++        auto list = animations();
++        list.append(&list, m_animation);
++    }
++
++    const auto style = qobject_cast<QuickStyle *>(qmlAttachedPropertiesObject<QuickStyle>(m_popup));
++    const auto properties = style->styleProperties();
++    const auto fullOpacity = properties && properties->display() ? properties->display()->opacity().value_or(1.0) : 1.0;
++
++    const auto background = m_popup->background();
++    const auto isItem = background && m_popup->parentItem() && background->window() == m_popup->parentItem()->window();
++    m_animation->setStyle(isItem ? style : nullptr);
++    m_animation->setFrom(isItem ? startOpacity : fullOpacity);
++    m_animation->setTo(isItem && m_closes ? 0.0 : fullOpacity);
++}
++
++#include "moc_PopupTransition.cpp"
+diff --git a/src/output/qtquick/plugin/PopupTransition.h b/src/output/qtquick/plugin/PopupTransition.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..8e2de3dfd9a7f05419b635b413344e3db0807a3b
+--- /dev/null
++++ b/src/output/qtquick/plugin/PopupTransition.h
+@@ -0,0 +1,70 @@
++// SPDX-License-Identifier: LGPL-2.1-only OR LGPL-3.0-only OR LicenseRef-KDE-Accepted-LGPL
++// SPDX-FileCopyrightText: 2026 Niccolò Venerandi <niccolo@venerandi.com>
++
++#pragma once
++
++#include <QPointer>
++#include <private/qquickpopup_p.h>
++#include <private/qquicktransition_p.h>
++#include <qqmlregistration.h>
++
++#include "unionquickimpl_export.h"
++
++namespace Union
++{
++namespace Quick
++{
++
++class TransitionAnimation;
++
++/*!
++ * \qmltype PopupTransition
++ * \inqmlmodule org.kde.union.impl
++ * \inherits Transition
++ * \ingroup qtquick-core
++ *
++ * \brief Fades a popup in or out.
++ *
++ * This does nothing if the popup is a window of its own, as it is up to the
++ * compositor to animate these.
++ */
++class UNIONQUICKIMPL_EXPORT PopupTransition : public QQuickTransition
++{
++    Q_OBJECT
++    QML_ELEMENT
++
++public:
++    explicit PopupTransition(QObject *parent = nullptr);
++
++    /*!
++     * \qmlproperty Popup PopupTransition::popup
++     *
++     * The popup to fade.
++     */
++    Q_PROPERTY(QQuickPopup *popup READ popup WRITE setPopup NOTIFY popupChanged REQUIRED)
++    QQuickPopup *popup() const;
++    void setPopup(QQuickPopup *newPopup);
++    Q_SIGNAL void popupChanged();
++
++    /*!
++     * \qmlproperty bool PopupTransition::closes
++     *
++     * Whether this is the transition for when the popup is closed.
++     */
++    Q_PROPERTY(bool closes READ closes WRITE setCloses NOTIFY closesChanged)
++    bool closes() const;
++    void setCloses(bool newCloses);
++    Q_SIGNAL void closesChanged();
++
++private:
++    void updateAnimation(qreal startOpacity);
++
++    QPointer<QQuickPopup> m_popup;
++    // Most popups are never opened, so this is only created for those that are.
++    TransitionAnimation *m_animation = nullptr;
++    bool m_closes = false;
++    bool m_isClosing = false;
++};
++
++}
++}
+diff --git a/src/output/qtquick/plugin/PopupTransition.qml b/src/output/qtquick/plugin/PopupTransition.qml
+deleted file mode 100644
+index 80c97d2c977275cb608eeb2ed62b365970142cad..0000000000000000000000000000000000000000
+--- a/src/output/qtquick/plugin/PopupTransition.qml
++++ /dev/null
+@@ -1,60 +0,0 @@
+-// SPDX-License-Identifier: LGPL-2.1-only OR LGPL-3.0-only OR LicenseRef-KDE-Accepted-LGPL
+-// SPDX-FileCopyrightText: 2026 Niccolò Venerandi <niccolo@venerandi.com>
+-
+-import QtQuick
+-import QtQuick.Templates as T
+-
+-import org.kde.union.impl as Union
+-
+-/*!
+-    \qmltype PopupTransition
+-    \inqmlmodule org.kde.union.impl
+-    \ingroup qtquick-core
+-
+-    \brief Fades a popup in or out.
+-
+-    This does nothing if the popup is a window of its own, as it is up to the
+-    compositor to animate these.
+- */
+-Transition {
+-    id: root
+-
+-    /*!
+-        The popup to fade.
+-     */
+-    required property T.Popup popup
+-
+-    /*!
+-        Whether this is the transition for when the popup is closed.
+-     */
+-    property bool closes: false
+-
+-    readonly property bool isItem: popup.background?.Window.window === popup.parent?.Window.window
+-    readonly property real fullOpacity: popup.Union.Style.properties.display.opacity ?? 1
+-
+-    // If it is opened or closed before the other transition is done, continue from what is visible.
+-    property real startOpacity: 0
+-    property bool isClosing: false
+-    readonly property Connections connections: Connections {
+-        target: root.popup
+-
+-        function onAboutToShow() {
+-            root.startOpacity = root.isClosing ? root.popup.opacity : 0
+-            root.isClosing = false
+-        }
+-        function onAboutToHide() {
+-            root.startOpacity = root.popup.opacity
+-            root.isClosing = true
+-        }
+-        function onClosed() {
+-            root.isClosing = false
+-        }
+-    }
+-
+-    Union.TransitionAnimation {
+-        style: root.isItem ? root.popup.Union.Style : null
+-        property: "opacity"
+-        from: root.isItem ? root.startOpacity : root.fullOpacity
+-        to: root.isItem && root.closes ? 0 : root.fullOpacity
+-    }
+-}
+

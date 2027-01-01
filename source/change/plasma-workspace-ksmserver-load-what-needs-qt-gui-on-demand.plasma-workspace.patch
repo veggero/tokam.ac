@@ -1,0 +1,368 @@
+From ba7ad7ea91cf2cdacb9415067718193434e2888d Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Sat, 26 Dec 2026 19:45:15 +0000
+Subject: [PATCH] ksmserver: Load what needs Qt Gui on demand
+
+ksmserver only needs KIO to start the applications of a restored
+session, and KNotifications for a few notifications, but had Qt Gui, KIO
+and more loaded all the time. Move this into a plugin that is loaded the
+first time it's needed.
+---
+diff --git a/ksmserver/CMakeLists.txt b/ksmserver/CMakeLists.txt
+index 07ac7da4e9659badbf9bf4eb610a9ed46845551f..bb45ed9b0f129ae02d1ecd13774935c280e78521 100644
+--- a/ksmserver/CMakeLists.txt
++++ b/ksmserver/CMakeLists.txt
+@@ -32,22 +32,28 @@ configure_package_config_file(KSMServerDBusInterfaceConfig.cmake.in
+ 
+ target_link_libraries(ksmserver
+     PW::KWorkspace
+-    KF6::XmlGui
+-    KF6::I18n
+-    KF6::KIOCore
+-    KF6::KIOGui
+-    KF6::Solid
++    KF6::ConfigCore
++    KF6::CoreAddons
+     KF6::DBusAddons
+-    KF6::Notifications
+-    KF6::Package
+-    KF6::WindowSystem
++    KF6::I18n
+     KF6::Crash
++    KF6::WindowSystem # only for fixx11h.h
+     Qt::Concurrent
+     X11::X11
+     X11::SM
+     X11::ICE
+ )
+ 
++# What needs Qt Gui, KIO and KNotifications, but is rarely used
++add_library(ksmserver_desktopintegration MODULE desktopintegrationplugin.cpp desktopintegration.h)
++target_link_libraries(ksmserver_desktopintegration
++    KF6::I18n
++    KF6::KIOGui
++    KF6::Notifications
++    KF6::Service
++)
++install(TARGETS ksmserver_desktopintegration DESTINATION ${KDE_INSTALL_PLUGINDIR}/ksmserver)
++
+ install(TARGETS ksmserver ${KDE_INSTALL_TARGETS_DEFAULT_ARGS})
+ 
+ install(FILES ${CMAKE_CURRENT_BINARY_DIR}/KSMServerDBusInterfaceConfig.cmake
+diff --git a/ksmserver/desktopintegration.h b/ksmserver/desktopintegration.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..61f5979b23a7a7ea9df2aede15c7f246d272cdcc
+--- /dev/null
++++ b/ksmserver/desktopintegration.h
+@@ -0,0 +1,35 @@
++/*
++    SPDX-FileCopyrightText: 2026 Niccolò Venerandi <niccolo@venerandi.com>
++
++    SPDX-License-Identifier: GPL-2.0-or-later
++*/
++
++#pragma once
++
++#include <QObject>
++
++#include <functional>
++
++/**
++ * The rarely used parts of ksmserver that need Qt Gui, KIO and KNotifications. They are in a plugin which is loaded on
++ * first use, so that ksmserver stays small for the rest of the session.
++ */
++class DesktopIntegration
++{
++public:
++    virtual ~DesktopIntegration() = default;
++
++    //! @param xwayland start it as an X11 application
++    virtual void startApplication(const QString &app, const QStringList &arguments, bool xwayland) const = 0;
++
++    virtual void notifyError(const QString &text, bool persistent) const = 0;
++    virtual void notifyLogoutCanceled(const QString &program) const = 0;
++    virtual void notifySessionSaved() const = 0;
++    //! Calls finished when the notification, and thus the logout sound, is over
++    virtual void notifyExit(QObject *context, const std::function<void()> &finished) const = 0;
++
++    //! Loads the plugin, may return null
++    static const DesktopIntegration *self();
++};
++
++Q_DECLARE_INTERFACE(DesktopIntegration, "org.kde.ksmserver.DesktopIntegration")
+diff --git a/ksmserver/desktopintegrationplugin.cpp b/ksmserver/desktopintegrationplugin.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..2be1c1831124b0de0131c7f5ac23e7ac1d803d31
+--- /dev/null
++++ b/ksmserver/desktopintegrationplugin.cpp
+@@ -0,0 +1,73 @@
++/*
++    SPDX-FileCopyrightText: 2000 Matthias Ettrich <ettrich@kde.org>
++    SPDX-FileCopyrightText: 2005 Lubos Lunak <l.lunak@kde.org>
++
++    SPDX-License-Identifier: MIT
++*/
++
++#include "desktopintegration.h"
++
++#include <QPixmap>
++#include <QProcessEnvironment>
++
++#include <KApplicationTrader>
++#include <KIO/CommandLauncherJob>
++#include <KIO/DesktopExecParser>
++#include <KLocalizedString>
++#include <KNotification>
++#include <KService>
++
++class DesktopIntegrationPlugin : public QObject, public DesktopIntegration
++{
++    Q_OBJECT
++    Q_PLUGIN_METADATA(IID "org.kde.ksmserver.DesktopIntegration")
++    Q_INTERFACES(DesktopIntegration)
++
++public:
++    void startApplication(const QString &app, const QStringList &arguments, bool xwayland) const override
++    {
++        auto *job = new KIO::CommandLauncherJob(app, arguments);
++        if (xwayland) {
++            QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
++            env.insert(QStringLiteral("QT_QPA_PLATFORM"), QStringLiteral("xcb"));
++            job->setProcessEnvironment(env);
++        }
++        auto apps = KApplicationTrader::query([&app](const KService::Ptr &service) {
++            const QString binary = KIO::DesktopExecParser::executablePath(service->exec());
++            return !service->noDisplay() && !binary.isEmpty() && app.endsWith(binary);
++        });
++        if (!apps.empty()) {
++            job->setDesktopName(apps[0]->desktopEntryName());
++        }
++        job->start();
++    }
++
++    void notifyError(const QString &text, bool persistent) const override
++    {
++        KNotification::event(KNotification::Error, text, QPixmap(), persistent ? KNotification::Persistent : KNotification::CloseOnTimeout);
++    }
++
++    void notifyLogoutCanceled(const QString &program) const override
++    {
++        KNotification::event(QStringLiteral("cancellogout"), i18n("Logout canceled by '%1'", program), QPixmap(), KNotification::DefaultEvent);
++    }
++
++    void notifySessionSaved() const override
++    {
++        KNotification::event(KNotification::Notification,
++                             i18nc("@title:notification", "Session Saved"),
++                             i18nc("@info:status", "The applications that are open now will be restored on the next login."),
++                             QStringLiteral("system-save-session"));
++    }
++
++    void notifyExit(QObject *context, const std::function<void()> &finished) const override
++    {
++        KNotification *n = KNotification::event(QStringLiteral("exitkde"),
++                                                i18nc("@info:status", "Session is exiting"),
++                                                QPixmap(),
++                                                KNotification::DefaultEvent); // Plasma says good bye
++        connect(n, &KNotification::closed, context, finished);
++    }
++};
++
++#include "desktopintegrationplugin.moc"
+diff --git a/ksmserver/logout.cpp b/ksmserver/logout.cpp
+index 7ce9985405622be1ed847d70144cc921e3e45f92..71f66b0b741a7536631b001668c15849a47efb16 100644
+--- a/ksmserver/logout.cpp
++++ b/ksmserver/logout.cpp
+@@ -42,12 +42,12 @@
+ #include <QtConcurrentRun>
+ 
+ #include "client.h"
++#include "desktopintegration.h"
+ #include "global.h"
+ #include "server.h"
+ #include <KConfig>
+ #include <KConfigGroup>
+ #include <KLocalizedString>
+-#include <KNotification>
+ #include <KSharedConfig>
+ 
+ #include "kwinsession_interface.h"
+@@ -258,7 +258,9 @@ void KSMServer::cancelShutdown(KSMClient *c)
+     qCDebug(KSMSERVER) << state;
+     {
+         qCDebug(KSMSERVER) << "Client " << c->program() << " (" << c->clientId() << ") canceled shutdown.";
+-        KNotification::event(QStringLiteral("cancellogout"), i18n("Logout canceled by '%1'", c->program()), QPixmap(), KNotification::DefaultEvent);
++        if (const auto desktop = DesktopIntegration::self()) {
++            desktop->notifyLogoutCanceled(c->program());
++        }
+         for (KSMClient *c : std::as_const(clients)) {
+             SmsShutdownCancelled(c->connection());
+             if (c->saveYourselfDone) {
+@@ -351,13 +353,13 @@ void KSMServer::completeShutdownOrCheckpoint()
+ 
+     qCDebug(KSMSERVER) << "state is " << state;
+     if (state == Shutdown) {
+-        KNotification *n = KNotification::event(QStringLiteral("exitkde"),
+-                                                  i18nc("@info:status", "Session is exiting"),
+-                                                  QPixmap(),
+-                                                  KNotification::DefaultEvent); // Plasma says good bye
+         m_waitingForLogoutSound = true;
+         m_killingDone = false;
+-        connect(n, &KNotification::closed, this, &KSMServer::logoutSoundFinished);
++        if (const auto desktop = DesktopIntegration::self()) {
++            desktop->notifyExit(this, [this] {
++                logoutSoundFinished();
++            });
++        }
+         QTimer::singleShot(5000, this, &KSMServer::logoutSoundFinished);
+         startKilling();
+     } else if (state == Checkpoint) {
+@@ -365,10 +367,9 @@ void KSMServer::completeShutdownOrCheckpoint()
+             SmsSaveComplete(c->connection());
+         }
+         state = Idle;
+-        KNotification::event(KNotification::Notification,
+-                             i18nc("@title:notification", "Session Saved"),
+-                             i18nc("@info:status", "The applications that are open now will be restored on the next login."),
+-                             QStringLiteral("system-save-session"));
++        if (const auto desktop = DesktopIntegration::self()) {
++            desktop->notifySessionSaved();
++        }
+     }
+ }
+ 
+diff --git a/ksmserver/server.cpp b/ksmserver/server.cpp
+index cf12b64f093518768368c8a159e5d91e59cf6682..e61de944ae7923fec0aba9d473acaccf03856f54 100644
+--- a/ksmserver/server.cpp
++++ b/ksmserver/server.cpp
+@@ -49,14 +49,13 @@
+ #include <QDBusConnection>
+ #include <QDebug>
+ #include <QFile>
++#include <QPluginLoader>
+ #include <QRegularExpression>
+ #include <QScopeGuard>
+ #include <QSocketNotifier>
+ #include <QStandardPaths>
+ 
+-#include <KNotification>
+ #include <KSharedConfig>
+-#include <kactioncollection.h>
+ #include <kauthorized.h>
+ #include <kconfig.h>
+ #include <kconfiggroup.h>
+@@ -64,15 +63,11 @@
+ #include <kprocess.h>
+ #include <kshell.h>
+ 
+-#include <KApplicationTrader>
+-#include <KIO/CommandLauncherJob>
+-#include <KIO/DesktopExecParser>
+-#include <KService>
+-
+ #include <QStandardPaths>
+ #include <krandom.h>
+ #include <startup_interface.h>
+ 
++#include "desktopintegration.h"
+ #include "kwinsession_interface.h"
+ 
+ #include <KUpdateLaunchEnvironmentJob>
+@@ -111,6 +106,19 @@ size_t perAppStartLimit()
+ }
+ } // namespace
+ 
++const DesktopIntegration *DesktopIntegration::self()
++{
++    static const auto integration = [] {
++        QPluginLoader loader(QStringLiteral("ksmserver/ksmserver_desktopintegration"));
++        const auto plugin = qobject_cast<DesktopIntegration *>(loader.instance());
++        if (!plugin) {
++            qCWarning(KSMSERVER) << "Failed to load the desktop integration plugin:" << loader.errorString();
++        }
++        return plugin;
++    }();
++    return integration;
++}
++
+ KSMServer *the_server = nullptr;
+ 
+ KSMServer *KSMServer::self()
+@@ -142,21 +150,9 @@ void KSMServer::startApplication(const QStringList &cmd, const QString &clientMa
+     }
+ 
+     const QString app = command.takeFirst();
+-    const QStringList argList = command;
+-    auto *job = new KIO::CommandLauncherJob(app, argList);
+-    if (xwayland) {
+-        QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
+-        env.insert(QStringLiteral("QT_QPA_PLATFORM"), QStringLiteral("xcb"));
+-        job->setProcessEnvironment(env);
++    if (const auto desktop = DesktopIntegration::self()) {
++        desktop->startApplication(app, command, xwayland);
+     }
+-    auto apps = KApplicationTrader::query([&app](const KService::Ptr &service) {
+-        const QString binary = KIO::DesktopExecParser::executablePath(service->exec());
+-        return !service->noDisplay() && !binary.isEmpty() && app.endsWith(binary);
+-    });
+-    if (!apps.empty()) {
+-        job->setDesktopName(apps[0]->desktopEntryName());
+-    }
+-    job->start();
+ }
+ 
+ /*! Utility function to execute a command on the local machine. Used
+@@ -780,13 +776,13 @@ void KSMServer::newConnection(int /*socket*/)
+             }
+             consumerInfo += QStringLiteral("%1:%2").arg(it->second, QString::number(it->first));
+         }
+-        KNotification::event(KNotification::Error,
+-                             xi18nc("@label notification; %1 is a list of executables",
+-                                    "Unable to manage some apps because the system's session management resources are exhausted. Here are the top three "
+-                                    "consumers of session resources:\n%1",
+-                                    consumerInfo),
+-                             QPixmap(),
+-                             KNotification::Persistent);
++        if (const auto desktop = DesktopIntegration::self()) {
++            desktop->notifyError(xi18nc("@label notification; %1 is a list of executables",
++                                        "Unable to manage some apps because the system's session management resources are exhausted. Here are the top three "
++                                        "consumers of session resources:\n%1",
++                                        consumerInfo),
++                                 true);
++        }
+ 
+         std::ignore = IceCloseConnection(iceConn);
+         return;
+@@ -1039,11 +1035,13 @@ void KSMServer::tryRestore()
+     for (const auto &entry : dontStartEntries) {
+         qCWarning(KSMSERVER) << "Too many application starts issued for" << entry.appName << ". Not starting any more."
+                              << "Something may be broken with the application's session management.";
+-        KNotification::event(KNotification::Error,
+-                             xi18nc("@label notification; %1 is an executable name",
+-                                    "Unable to restore <application>%1</application> because it is broken and has exhausted the system's session restoration "
+-                                    "resources. Please report this to the app's developers.",
+-                                    entry.appName));
++        if (const auto desktop = DesktopIntegration::self()) {
++            desktop->notifyError(xi18nc("@label notification; %1 is an executable name",
++                                        "Unable to restore <application>%1</application> because it is broken and has exhausted the system's session "
++                                        "restoration resources. Please report this to the app's developers.",
++                                        entry.appName),
++                                 false);
++        }
+     }
+ 
+     for (const auto &entry : entries) {
+diff --git a/ksmserver/server.h b/ksmserver/server.h
+index 73c33175c5e71a1fa8185a9521a873e8769685df..9a56031e419be2915e3ffe5b0179f489ef1874fb 100644
+--- a/ksmserver/server.h
++++ b/ksmserver/server.h
+@@ -27,7 +27,7 @@ extern "C" {
+ #include <QTemporaryFile>
+ #include <QTime>
+ #include <QTimer>
+-#include <QWindow>
++#include <qwindowdefs.h>
+ 
+ #include <KConfigGroup>
+ #include <kworkspace.h>
+

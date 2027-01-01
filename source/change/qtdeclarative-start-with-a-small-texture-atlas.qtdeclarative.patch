@@ -1,0 +1,111 @@
+From 4a6ca07f6a2df703f25f7e26d29e59d42c57f686 Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Sat, 26 Dec 2026 19:57:16 +0000
+Subject: [PATCH] Start with a small texture atlas
+
+The atlas was as large as the window, rounded up to powers of two: 16 MB
+for a window of 1920x1080 pixels, even if it only shows a few icons.
+
+Start with 512x512 pixels and add atlases of twice the size, up to the
+size used before, when an image doesn't fit into the ones there are.
+Images in different atlases can't be drawn together, but there are at
+most three for such a window.
+---
+diff --git a/src/quick/scenegraph/util/qsgrhiatlastexture.cpp b/src/quick/scenegraph/util/qsgrhiatlastexture.cpp
+index 62e6780f34e0427897ecc3c46f643300928339a2..49d9cc50050fbec65b5c37380792280d839df346 100644
+--- a/src/quick/scenegraph/util/qsgrhiatlastexture.cpp
++++ b/src/quick/scenegraph/util/qsgrhiatlastexture.cpp
+@@ -51,22 +51,28 @@ Manager::Manager(QSGDefaultRenderContext *rc, const QSize &surfacePixelSize, QSu
+     m_atlas_size_limit = qt_sg_envInt("QSG_ATLAS_SIZE_LIMIT", qMax(w, h) / 2);
+     m_atlas_size = QSize(w, h);
+ 
++    // Most windows only show a few icons. Start small and only add larger
++    // atlases when they are needed.
++    m_first_atlas_size = m_atlas_size;
++    if (!qEnvironmentVariableIsSet("QSG_ATLAS_WIDTH") && !qEnvironmentVariableIsSet("QSG_ATLAS_HEIGHT"))
++        m_first_atlas_size = m_atlas_size.boundedTo(QSize(512, 512));
++
+     qCDebug(QSG_LOG_INFO, "rhi texture atlas dimensions: %dx%d", w, h);
+ }
+ 
+ Manager::~Manager()
+ {
+-    Q_ASSERT(m_atlas == nullptr);
++    Q_ASSERT(m_rgba_atlases.isEmpty());
+     Q_ASSERT(m_atlases.isEmpty());
+ }
+ 
+ void Manager::invalidate()
+ {
+-    if (m_atlas) {
+-        m_atlas->invalidate();
+-        m_atlas->deleteLater();
+-        m_atlas = nullptr;
++    for (Atlas *atlas : std::as_const(m_rgba_atlases)) {
++        atlas->invalidate();
++        atlas->deleteLater();
+     }
++    m_rgba_atlases.clear();
+ 
+     QHash<unsigned int, QSGCompressedAtlasTexture::Atlas*>::iterator i = m_atlases.begin();
+     while (i != m_atlases.end()) {
+@@ -77,13 +83,32 @@ void Manager::invalidate()
+     m_atlases.clear();
+ }
+ 
++bool Manager::addAtlas(const QSize &minimumSize)
++{
++    QSize size = m_first_atlas_size;
++    if (!m_rgba_atlases.isEmpty()) {
++        size = m_rgba_atlases.constLast()->size();
++        if (size == m_atlas_size)
++            return false;
++        size = (size * 2).boundedTo(m_atlas_size);
++    }
++    while (size != m_atlas_size
++           && (size.width() < minimumSize.width() || size.height() < minimumSize.height())) {
++        size = (size * 2).boundedTo(m_atlas_size);
++    }
++
++    m_rgba_atlases.append(new Atlas(m_rc, size));
++    return true;
++}
++
+ QSGTexture *Manager::create(const QImage &image, bool hasAlphaChannel)
+ {
+     Texture *t = nullptr;
+     if (image.width() < m_atlas_size_limit && image.height() < m_atlas_size_limit) {
+-        if (!m_atlas)
+-            m_atlas = new Atlas(m_rc, m_atlas_size);
+-        t = m_atlas->create(image);
++        for (auto it = m_rgba_atlases.crbegin(); !t && it != m_rgba_atlases.crend(); ++it)
++            t = (*it)->create(image);
++        while (!t && addAtlas(image.size() + QSize(2, 2)))
++            t = m_rgba_atlases.constLast()->create(image);
+         if (t && !hasAlphaChannel && t->hasAlphaChannel())
+             t->setHasAlphaChannel(false);
+     }
+diff --git a/src/quick/scenegraph/util/qsgrhiatlastexture_p.h b/src/quick/scenegraph/util/qsgrhiatlastexture_p.h
+index 466b45ab533aa124696758f92162e1eb60de62c2..9e272e224fd2fad15d46dafd4cc44c491f02bd7b 100644
+--- a/src/quick/scenegraph/util/qsgrhiatlastexture_p.h
++++ b/src/quick/scenegraph/util/qsgrhiatlastexture_p.h
+@@ -50,13 +50,17 @@ public:
+     void invalidate();
+ 
+ private:
++    bool addAtlas(const QSize &minimumSize);
++
+     QSGDefaultRenderContext *m_rc;
+     QRhi *m_rhi;
+-    Atlas *m_atlas = nullptr;
++    // in the order they were created, each one larger than the one before
++    QList<Atlas *> m_rgba_atlases;
+     // set of atlases for different compressed formats
+     QHash<unsigned int, QSGCompressedAtlasTexture::Atlas*> m_atlases;
+ 
+     QSize m_atlas_size;
++    QSize m_first_atlas_size;
+     int m_atlas_size_limit;
+ };
+ 
+

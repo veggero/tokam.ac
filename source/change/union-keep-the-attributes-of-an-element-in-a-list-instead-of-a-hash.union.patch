@@ -1,0 +1,121 @@
+From 57ed8dafa2c7306ee187e8f35484bf60a6342e3b Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Mon, 28 Dec 2026 03:37:24 +0000
+Subject: [PATCH] Keep the attributes of an element in a list instead of a hash
+
+A hash allocates room for many entries at once, about 2 KB for the one or two
+attributes that most elements have. A list only uses what it needs and looking
+through it is just as fast.
+
+This saves 0.4 MB in Plasma.
+---
+diff --git a/src/Element.cpp b/src/Element.cpp
+index 1996ccc836562b3f3193b051d478daae45a80d1f..ed1cda7b5f342aa46353ccec6f2ca490c474e4c2 100644
+--- a/src/Element.cpp
++++ b/src/Element.cpp
+@@ -3,6 +3,7 @@
+ 
+ #include "Element.h"
+ 
++#include <algorithm>
+ #include <optional>
+ 
+ #include <QBuffer>
+@@ -28,7 +29,21 @@ public:
+     Identifier id;
+     Element::States states;
+     IdentifierList hints;
+-    IdentifierVariantHash attributes;
++
++    // Sorted by name. There are only a few of these, which use a lot less memory
++    // in a list than in a hash.
++    using Attribute = std::pair<Identifier, QVariant>;
++    QList<Attribute> attributes;
++
++    static bool isBefore(const Attribute &first, const Attribute &second)
++    {
++        return QString{first.first} < QString{second.first};
++    }
++
++    auto findAttribute(const Identifier &name) const
++    {
++        return std::ranges::find(attributes, name, &Attribute::first);
++    }
+ 
+     // Calculated when it is needed, since it is a lot more expensive than all of
+     // the rest of finding cached properties.
+@@ -184,16 +199,28 @@ bool Union::Element::hasHint(const Identifier &name)
+ 
+ IdentifierVariantHash Element::attributes() const
+ {
+-    return d->attributes;
++    IdentifierVariantHash result;
++    result.reserve(d->attributes.size());
++    for (const auto &[name, value] : std::as_const(d->attributes)) {
++        result.insert(name, value);
++    }
++    return result;
+ }
+ 
+ void Element::setAttributes(const IdentifierVariantHash &attributes)
+ {
+-    if (d->attributes == attributes) {
++    QList<ElementPrivate::Attribute> newAttributes;
++    newAttributes.reserve(attributes.size());
++    for (const auto &[name, value] : attributes.asKeyValueRange()) {
++        newAttributes.append({name, value});
++    }
++    std::ranges::sort(newAttributes, &ElementPrivate::isBefore);
++
++    if (newAttributes == d->attributes) {
+         return;
+     }
+ 
+-    d->attributes = attributes;
++    d->attributes = newAttributes;
+ 
+     sendChangeEvent(Change::Attributes);
+ 
+@@ -203,21 +230,28 @@ void Element::setAttributes(const IdentifierVariantHash &attributes)
+ 
+ bool Element::hasAttribute(const Identifier &name) const
+ {
+-    return d->attributes.contains(name);
++    return d->findAttribute(name) != d->attributes.cend();
+ }
+ 
+ QVariant Element::attribute(const Identifier &name) const
+ {
+-    return d->attributes.value(name, QVariant{});
++    const auto itr = d->findAttribute(name);
++    return itr != d->attributes.cend() ? itr->second : QVariant{};
+ }
+ 
+ void Element::setAttribute(const Identifier &name, const QVariant &value)
+ {
+-    if (d->attributes.contains(name) && d->attributes.value(name) == value) {
++    const auto itr = d->findAttribute(name);
++    if (itr != d->attributes.cend() && itr->second == value) {
+         return;
+     }
+ 
+-    d->attributes[name] = value;
++    if (itr != d->attributes.cend()) {
++        d->attributes[std::distance(d->attributes.cbegin(), itr)].second = value;
++    } else {
++        const auto attribute = ElementPrivate::Attribute{name, value};
++        d->attributes.insert(std::ranges::upper_bound(std::as_const(d->attributes), attribute, &ElementPrivate::isBefore), attribute);
++    }
+ 
+     sendChangeEvent(Change::Attributes);
+ 
+@@ -253,7 +287,7 @@ QString Element::toString() const
+     QString attributes;
+     if (!d->attributes.isEmpty()) {
+         attributes = QString{};
+-        for (auto [key, value] : d->attributes.asKeyValueRange()) {
++        for (const auto &[key, value] : std::as_const(d->attributes)) {
+             if (!attributes.isEmpty()) {
+                 attributes += u", ";
+             }
+

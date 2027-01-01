@@ -1,0 +1,251 @@
+From 91241dd1e974ea2cada0adce80d1d258b4c984c2 Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Mon, 28 Dec 2026 04:57:35 +0000
+Subject: [PATCH] Quick: Only create the icon of an indicator if there is one
+
+Nearly every control has an indicator, but only a few show one, and most of
+those don't have an icon in it. It also needed a lot of bindings for the size
+and the icon. Do this in C++ instead.
+
+This also fixes that the size of the buttons of a spin box changed once
+something about their style did, like when it got disabled.
+
+This saves 12 KB for each of them.
+---
+diff --git a/src/output/qtquick/plugin/CMakeLists.txt b/src/output/qtquick/plugin/CMakeLists.txt
+index 46f9192f51236bf084320bfdded429cac27216a2..055e69e4c7527b45b5fe37d0ab89b0871bb014bb 100644
+--- a/src/output/qtquick/plugin/CMakeLists.txt
++++ b/src/output/qtquick/plugin/CMakeLists.txt
+@@ -26,6 +26,8 @@ target_sources(UnionQuickImpl PRIVATE
+     Positioner.cpp
+     Icon.h
+     Icon.cpp
++    IndicatorItem.cpp
++    IndicatorItem.h
+     ItemAnimation.cpp
+     ItemAnimation.h
+     PopupWindow.cpp
+diff --git a/src/output/qtquick/plugin/DefaultIndicator.qml b/src/output/qtquick/plugin/DefaultIndicator.qml
+index 8c00ead06b90e5d304553ff81dbd4102081bb868..80587694e08f3ecf07f18e852d3090ad72b60db3 100644
+--- a/src/output/qtquick/plugin/DefaultIndicator.qml
++++ b/src/output/qtquick/plugin/DefaultIndicator.qml
+@@ -2,7 +2,6 @@
+ // SPDX-FileCopyrightText: 2025 Arjen Hiemstra <ahiemstra@heimr.nl>
+ 
+ import QtQuick
+-import QtQuick.Templates as T
+ 
+ import org.kde.union.impl as Union
+ 
+@@ -15,38 +14,8 @@ import org.kde.union.impl as Union
+ 
+     This draws the "Indicator" sub-element of the element that it is in.
+  */
+-Union.StyledRectangle {
+-    id: root
+-
+-    property alias icon: iconItem
+-
++Union.IndicatorItem {
+     Union.Element.subElement: "Indicator"
+ 
+-    readonly property real leftPadding: Union.Style.properties.layout.padding?.left ?? 0
+-    readonly property real rightPadding: Union.Style.properties.layout.padding?.right ?? 0
+-    readonly property real topPadding: Union.Style.properties.layout.padding?.top ?? 0
+-    readonly property real bottomPadding: Union.Style.properties.layout.padding?.bottom ?? 0
+-
+-    Union.PositionedItem.minimumWidth: implicitWidth
+-    Union.PositionedItem.minimumHeight: implicitHeight
+-
+-    // The padding is around the size of the indicator.
+-    implicitWidth: (Union.Style.properties.layout.width ?? 0) + leftPadding + rightPadding
+-    implicitHeight: (Union.Style.properties.layout.height ?? 0) + topPadding + bottomPadding
+-
+     visible: Union.Style.properties.display.visible ?? true
+-
+-    Union.Icon {
+-        id: iconItem
+-
+-        anchors.centerIn: parent
+-        anchors.horizontalCenterOffset: (root.leftPadding - root.rightPadding) / 2
+-        anchors.verticalCenterOffset: (root.topPadding - root.bottomPadding) / 2
+-        width: Union.Style.properties.layout?.width ?? 0
+-        height: Union.Style.properties.layout?.height ?? 0
+-        name: Union.Style.properties.icon?.name ?? ""
+-        source: Union.Style.properties.icon?.source ?? ""
+-        color: Union.Style.properties.display.color
+-        accentColor: Union.Style.properties.icon?.accentColor ?? "transparent"
+-    }
+ }
+diff --git a/src/output/qtquick/plugin/IndicatorItem.cpp b/src/output/qtquick/plugin/IndicatorItem.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..8c549428f1a02cf22e9c15a4c3c7032ec66b792b
+--- /dev/null
++++ b/src/output/qtquick/plugin/IndicatorItem.cpp
+@@ -0,0 +1,88 @@
++// SPDX-License-Identifier: LGPL-2.1-only OR LGPL-3.0-only OR LicenseRef-KDE-Accepted-LGPL
++// SPDX-FileCopyrightText: 2026 Niccolò Venerandi <niccolo@venerandi.com>
++
++#include "IndicatorItem.h"
++
++#include <QQmlContext>
++#include <QQmlEngine>
++#include <private/qquickanchors_p.h>
++#include <private/qquickitem_p.h>
++
++#include "Icon.h"
++#include "Positioner.h"
++#include "QuickStyle.h"
++
++using namespace Union::Properties;
++using namespace Union::Quick;
++
++IndicatorItem::IndicatorItem(QQuickItem *parent)
++    : StyledRectangle(parent)
++{
++}
++
++Icon *IndicatorItem::icon() const
++{
++    return m_icon;
++}
++
++bool IndicatorItem::eventFilter(QObject *target, QEvent *event)
++{
++    if (event->type() == QuickStyleColorsChangedEvent::s_type) {
++        updateIcon();
++    }
++
++    return StyledRectangle::eventFilter(target, event);
++}
++
++void IndicatorItem::updateImplicitSize()
++{
++    StyledRectangle::updateImplicitSize();
++
++    if (!style() || !style()->styleProperties()) {
++        setImplicitSize(0.0, 0.0);
++    }
++
++    const auto positioned = static_cast<PositionedItem *>(qmlAttachedPropertiesObject<PositionedItem>(this, true));
++    positioned->setMinimumWidth(implicitWidth());
++    positioned->setMinimumHeight(implicitHeight());
++
++    updateIcon();
++}
++
++void IndicatorItem::updateIcon()
++{
++    const auto properties = style() ? style()->styleProperties() : nullptr;
++    const auto iconProperties = properties ? properties->icon() : nullptr;
++    const auto name = iconProperties ? iconProperties->name().value_or(QString{}) : QString{};
++    const auto source = iconProperties ? iconProperties->source().value_or(QUrl{}) : QUrl{};
++
++    if (!m_icon) {
++        if (name.isEmpty() && source.isEmpty()) {
++            return;
++        }
++
++        m_icon = new Icon{this};
++        QQmlEngine::setContextForObject(m_icon, qmlContext(this));
++        QQuickItemPrivate::get(m_icon)->anchors()->setCenterIn(this);
++        Q_EMIT iconChanged();
++    }
++
++    const auto layout = properties ? properties->layout() : nullptr;
++    const auto padding = layout ? layout->padding() : nullptr;
++    const auto display = properties ? properties->display() : nullptr;
++
++    const auto anchors = QQuickItemPrivate::get(m_icon)->anchors();
++    anchors->setHorizontalCenterOffset(padding ? (padding->left().value_or(0.0) - padding->right().value_or(0.0)) / 2 : 0.0);
++    anchors->setVerticalCenterOffset(padding ? (padding->top().value_or(0.0) - padding->bottom().value_or(0.0)) / 2 : 0.0);
++    m_icon->setSize(layout ? QSizeF{layout->width().value_or(0.0), layout->height().value_or(0.0)} : QSizeF{});
++
++    const auto toQColor = [this](const std::optional<Union::Color> &color) {
++        return color ? style()->toQColor(*color) : QColor{Qt::transparent};
++    };
++    m_icon->setName(name);
++    m_icon->setSource(source);
++    m_icon->setColor(toQColor(display ? display->color() : std::nullopt));
++    m_icon->setAccentColor(toQColor(iconProperties ? iconProperties->accentColor() : std::nullopt));
++}
++
++#include "moc_IndicatorItem.cpp"
+diff --git a/src/output/qtquick/plugin/IndicatorItem.h b/src/output/qtquick/plugin/IndicatorItem.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..a2481dc6dd519cb4c6069923088eff0882dfa2d9
+--- /dev/null
++++ b/src/output/qtquick/plugin/IndicatorItem.h
+@@ -0,0 +1,53 @@
++// SPDX-License-Identifier: LGPL-2.1-only OR LGPL-3.0-only OR LicenseRef-KDE-Accepted-LGPL
++// SPDX-FileCopyrightText: 2026 Niccolò Venerandi <niccolo@venerandi.com>
++
++#pragma once
++
++#include "StyledRectangle.h"
++
++namespace Union
++{
++namespace Quick
++{
++
++class Icon;
++
++/*!
++ * \qmltype IndicatorItem
++ * \inqmlmodule org.kde.union.impl
++ * \ingroup qtquick-core
++ *
++ * \brief What DefaultIndicator consists of.
++ *
++ * Nearly every control has an indicator, but only a few show one, and even less
++ * have an icon in it. So this only creates the icon if the style has one.
++ */
++class IndicatorItem : public StyledRectangle
++{
++    Q_OBJECT
++    QML_ELEMENT
++
++public:
++    explicit IndicatorItem(QQuickItem *parent = nullptr);
++
++    /*!
++     * \qmlproperty Icon IndicatorItem::icon
++     *
++     * The icon, or null if the style doesn't have one.
++     */
++    Q_PROPERTY(Union::Quick::Icon *icon READ icon NOTIFY iconChanged)
++    Icon *icon() const;
++    Q_SIGNAL void iconChanged();
++
++protected:
++    bool eventFilter(QObject *target, QEvent *event) override;
++    void updateImplicitSize() override;
++
++private:
++    void updateIcon();
++
++    Icon *m_icon = nullptr;
++};
++
++}
++}
+diff --git a/src/output/qtquick/plugin/StyledRectangle.h b/src/output/qtquick/plugin/StyledRectangle.h
+index 265d0947dcb77bd75dfbe551f68c1a80b3a2012c..3c324102cc687ed4fc7c5b7eaf21c01029375846 100644
+--- a/src/output/qtquick/plugin/StyledRectangle.h
++++ b/src/output/qtquick/plugin/StyledRectangle.h
+@@ -175,12 +175,12 @@ protected:
+     void itemChange(QQuickItem::ItemChange change, const QQuickItem::ItemChangeData &value) override;
+     void geometryChange(const QRectF &newGeometry, const QRectF &oldGeometry) override;
+     void updatePolish() override;
++    virtual void updateImplicitSize();
+     QSGNode *updatePaintNode(QSGNode *node, QQuickItem::UpdatePaintNodeData *data) override;
+ 
+ private:
+     void setContainsPointer(bool newContainsPointer);
+     void updateStyleSource();
+-    void updateImplicitSize();
+     void updateLightRegistration();
+     void updateContents();
+     bool usesPointer() const;
+

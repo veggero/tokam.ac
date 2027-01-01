@@ -1,0 +1,295 @@
+From 62cdc004a6f42d93771812a28b67305b13f90334 Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Mon, 28 Dec 2026 03:44:56 +0000
+Subject: [PATCH] Quick: Tell elements and styles about changes without event filters
+
+Every element and nearly every style is told about changes by a single other
+object. An event filter needs a few hundred bytes for each of them, so call it
+directly instead.
+
+This saves 0.7 MB in Plasma.
+---
+diff --git a/src/Element.cpp b/src/Element.cpp
+index ed1cda7b5f342aa46353ccec6f2ca490c474e4c2..97ed7efa89cbe9e9114e89bbf9573b74b8c043e8 100644
+--- a/src/Element.cpp
++++ b/src/Element.cpp
+@@ -56,6 +56,11 @@ Element::Element(std::unique_ptr<ElementPrivate> &&dd)
+ {
+ }
+ 
++Element::Element()
++    : Element(std::make_unique<ElementPrivate>())
++{
++}
++
+ Element::~Element() = default;
+ 
+ Identifier Element::type() const
+diff --git a/src/Element.h b/src/Element.h
+index 803bd9cd9ac48691c7bff0ffb869775f65974821..9f5f3380443fb7e52325e0b2c049c2538f17735c 100644
+--- a/src/Element.h
++++ b/src/Element.h
+@@ -253,6 +253,9 @@ public:
+      */
+     static Element::Ptr create();
+ 
++protected:
++    Element();
++
+ private:
+     void sendChangeEvent(Changes changes);
+ 
+diff --git a/src/output/qtquick/plugin/QuickElement.cpp b/src/output/qtquick/plugin/QuickElement.cpp
+index 0b518cc15f5826742ef58d49c6c1d2df1cf13551..11a787db4b0b6814c220fa25a6f2c8422a022936 100644
+--- a/src/output/qtquick/plugin/QuickElement.cpp
++++ b/src/output/qtquick/plugin/QuickElement.cpp
+@@ -298,6 +298,31 @@ void ElementAttribute::resetValue()
+     setValue(QVariant{});
+ }
+ 
++/*
++ * Tells the QuickElement it belongs to about changes. Every item has an element,
++ * and this uses less memory than an event filter for each of them.
++ */
++class QuickElement::OwnElement : public Union::Element
++{
++public:
++    explicit OwnElement(QuickElement *element)
++        : quickElement(element)
++    {
++    }
++
++    // Queries can keep the element for longer than the item exists.
++    QuickElement *quickElement = nullptr;
++
++protected:
++    bool event(QEvent *event) override
++    {
++        if (quickElement && event->type() == ElementChangedEvent::s_type) {
++            quickElement->elementChanged(static_cast<ElementChangedEvent *>(event)->changes);
++        }
++        return Union::Element::event(event);
++    }
++};
++
+ QuickElement::QuickElement(QObject *parent)
+     : QQuickAttachedPropertyPropagator(parent)
+     , m_ancestorWatcher(std::make_unique<AncestorWatcher>([this] {
+@@ -305,8 +330,7 @@ QuickElement::QuickElement(QObject *parent)
+         watchAncestors();
+     }))
+ {
+-    m_element = Element::create();
+-    m_element->installEventFilter(this);
++    m_element = std::make_shared<OwnElement>(this);
+ 
+     StyleRegistry::instance()->platform()->installEventFilter(this);
+ 
+@@ -316,7 +340,10 @@ QuickElement::QuickElement(QObject *parent)
+     update();
+ }
+ 
+-QuickElement::~QuickElement() = default;
++QuickElement::~QuickElement()
++{
++    m_element->quickElement = nullptr;
++}
+ 
+ QString QuickElement::styleId() const
+ {
+@@ -496,32 +523,40 @@ void QuickElement::attachedParentChange(QQuickAttachedPropertyPropagator * /*new
+     update();
+ }
+ 
+-bool QuickElement::eventFilter(QObject *watched, QEvent *event)
++void QuickElement::elementChanged(Element::Changes changes)
+ {
+-    if (watched == m_element.get() && event->type() == ElementChangedEvent::s_type) {
+-        auto changeEvent = static_cast<ElementChangedEvent *>(event);
+-        if (changeEvent->changes & Element::Change::Type) {
+-            Q_EMIT typeChanged();
++    if (changes & Element::Change::Type) {
++        Q_EMIT typeChanged();
++    }
++    if (changes & Element::Change::Id) {
++        Q_EMIT elementIdChanged();
++    }
++    if (changes & Element::Change::States) {
++        if (m_statesGroup) {
++            m_statesGroup->setActiveStates(m_element->states());
+         }
+-        if (changeEvent->changes & Element::Change::Id) {
+-            Q_EMIT elementIdChanged();
+-        }
+-        if (changeEvent->changes & Element::Change::States) {
+-            if (m_statesGroup) {
+-                m_statesGroup->setActiveStates(m_element->states());
+-            }
+-        }
+-        if (changeEvent->changes & Element::Change::Hints) {
+-            Q_EMIT hintsChanged();
+-        }
+-        if (changeEvent->changes & Element::Change::Attributes) {
+-            Q_EMIT attributesChanged();
+-        }
+-
+-        update();
+-        return false;
++    }
++    if (changes & Element::Change::Hints) {
++        Q_EMIT hintsChanged();
++    }
++    if (changes & Element::Change::Attributes) {
++        Q_EMIT attributesChanged();
+     }
+ 
++    update();
++}
++
++bool QuickElement::event(QEvent *event)
++{
++    if (m_itemStyle) {
++        m_itemStyle->elementEvent(event);
++    }
++
++    return QQuickAttachedPropertyPropagator::event(event);
++}
++
++bool QuickElement::eventFilter(QObject *watched, QEvent *event)
++{
+     if (event->type() == StyleChangedEvent::s_type) {
+         // Forward style changes so that other objects (QuickStyle) filtering
+         // this do not need to install their own event filter on a style that
+diff --git a/src/output/qtquick/plugin/QuickElement.h b/src/output/qtquick/plugin/QuickElement.h
+index ffe2489ec4d7513399abad3f08c264bd1532c88e..1a6175b615d503899fcf5305bc536cc89507533a 100644
+--- a/src/output/qtquick/plugin/QuickElement.h
++++ b/src/output/qtquick/plugin/QuickElement.h
+@@ -27,6 +27,7 @@ namespace Quick
+ 
+ class AncestorWatcher;
+ class QuickElement;
++class QuickStyle;
+ 
+ class UNIONQUICKIMPL_EXPORT StatesGroup : public QObject
+ {
+@@ -528,17 +529,21 @@ public:
+ 
+ protected:
+     void attachedParentChange(QQuickAttachedPropertyPropagator *newParent, QQuickAttachedPropertyPropagator *oldParent) override;
++    bool event(QEvent *event) override;
+     bool eventFilter(QObject *watched, QEvent *event) override;
+ 
+     void classBegin() override;
+ 
+ private:
++    class OwnElement;
++    friend class QuickStyle;
+     friend class StatesGroup;
+     friend class ElementHint;
+     friend class ElementAttribute;
+ 
+     void setActiveStates(Union::Element::States newActiveStates);
+     void setStyle(const std::shared_ptr<Union::Style> &newStyle);
++    void elementChanged(Union::Element::Changes changes);
+     void updateHints();
+     void updateAttributes();
+     void update();
+@@ -549,7 +554,10 @@ private:
+     bool updateColorOverrides();
+     void updateColors();
+ 
+-    std::shared_ptr<Union::Element> m_element;
++    std::shared_ptr<OwnElement> m_element;
++    // The style on the same item, which gets all events of this. This uses less
++    // memory than an event filter for each element.
++    QuickStyle *m_itemStyle = nullptr;
+     mutable std::unique_ptr<StatesGroup> m_statesGroup;
+ 
+     QList<ElementHint *> m_hints;
+diff --git a/src/output/qtquick/plugin/QuickStyle.cpp b/src/output/qtquick/plugin/QuickStyle.cpp
+index a8ddcfdef7558e3fd74e876f94b4ea55aaae76bf..198f0c5164bbb250f2a29f0683b0e7227372fbb5 100644
+--- a/src/output/qtquick/plugin/QuickStyle.cpp
++++ b/src/output/qtquick/plugin/QuickStyle.cpp
+@@ -47,7 +47,12 @@ QuickStyle::QuickStyle(QQmlEngine *engine, QObject *parent)
+     update();
+ }
+ 
+-QuickStyle::~QuickStyle() = default;
++QuickStyle::~QuickStyle()
++{
++    if (m_element && m_element->m_itemStyle == this) {
++        m_element->m_itemStyle = nullptr;
++    }
++}
+ 
+ StylePropertyGroupQuick *QuickStyle::properties() const
+ {
+@@ -152,6 +157,17 @@ bool QuickStyle::event(QEvent *event)
+ }
+ 
+ bool QuickStyle::eventFilter(QObject *watched, QEvent *event)
++{
++    if (watched == m_eventSource) {
++        // Allow the event to be processed by other event filters.
++        elementEvent(event);
++        return false;
++    }
++
++    return QObject::eventFilter(watched, event);
++}
++
++void QuickStyle::elementEvent(QEvent *event)
+ {
+     if (event->type() == StyleChangedEvent::s_type) {
+         if (m_properties) {
+@@ -161,22 +177,11 @@ bool QuickStyle::eventFilter(QObject *watched, QEvent *event)
+         QuickStyleColorsChangedEvent event;
+         // Send to self to allow event filtering on this instance to react to changes.
+         QCoreApplication::sendEvent(this, &event);
+-
+-        return false;
+-    }
+-
+-    if (watched == m_element && event->type() == QuickElementUpdatedEvent::s_type) {
++    } else if (event->type() == QuickElementUpdatedEvent::s_type) {
+         update();
+-        // Allow the event to be processed by other event filters.
+-        return false;
+-    }
+-
+-    if (watched == m_element && event->type() == QuickElementTransitionEvent::s_type) {
++    } else if (event->type() == QuickElementTransitionEvent::s_type) {
+         updateFromTransition();
+-        return false;
+     }
+-
+-    return QObject::eventFilter(watched, event);
+ }
+ 
+ void QuickStyle::setElement(QuickElement *newElement)
+@@ -200,7 +205,9 @@ void QuickStyle::setElement(QuickElement *newElement)
+ 
+     m_eventSource = newSource;
+ 
+-    if (m_eventSource) {
++    if (newElement && newElement->parent() == parent()) {
++        newElement->m_itemStyle = this;
++    } else if (m_eventSource) {
+         m_eventSource->installEventFilter(this);
+     }
+ }
+diff --git a/src/output/qtquick/plugin/QuickStyle.h b/src/output/qtquick/plugin/QuickStyle.h
+index 22f21088f427136a3716feae2dfe126236050ac8..03cbf4f03818bbdcba077785b5d4cef537b53ed6 100644
+--- a/src/output/qtquick/plugin/QuickStyle.h
++++ b/src/output/qtquick/plugin/QuickStyle.h
+@@ -160,6 +160,9 @@ protected:
+     bool eventFilter(QObject *watched, QEvent *event) override;
+ 
+ private:
++    friend class QuickElement;
++
++    void elementEvent(QEvent *event);
+     void setElement(QuickElement *newElement);
+     void update();
+     void updateFromTransition();
+

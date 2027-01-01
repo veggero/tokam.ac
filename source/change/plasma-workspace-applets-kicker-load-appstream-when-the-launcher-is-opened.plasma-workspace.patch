@@ -1,0 +1,346 @@
+From 721809e0c66f16d9da00b48779f631de3705f38f Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Sat, 26 Dec 2026 19:31:58 +0000
+Subject: [PATCH] applets/kicker: Load AppStream when the launcher is opened
+
+The AppStream pool is only used to know which applications get the
+"Uninstall or Manage Add-Ons…" item in their context menu, but it and its
+libraries were loaded at every login. That is about 6 MB of plasmashell's
+memory.
+
+Move it to a plugin, and load it half a second after the launcher is opened
+for the first time. With an up to date cache that takes about 20 ms in a
+thread, so it is ready for the first context menu.
+---
+diff --git a/applets/kicker/CMakeLists.txt b/applets/kicker/CMakeLists.txt
+index b859bb4fe248ead17c4c8d23e96d2bec60a774da..c78cc7631d89da8307f09057e96b72bf49cbb1d6 100644
+--- a/applets/kicker/CMakeLists.txt
++++ b/applets/kicker/CMakeLists.txt
+@@ -1,6 +1,5 @@
+ add_definitions(
+   -DTRANSLATION_DOMAIN=\"libkicker\"
+-  -DCMAKE_INSTALL_FULL_LIBEXECDIR=\"${CMAKE_INSTALL_FULL_LIBEXECDIR}\"
+ )
+ 
+ set(kickerplugin_SRCS
+@@ -103,7 +102,11 @@ qt_generate_wayland_protocol_client_sources(kickerplugin
+ )
+ 
+ if (${HAVE_APPSTREAMQT})
+-target_link_libraries(kickerplugin PRIVATE AppStreamQt)
++add_library(kickerappstream MODULE appstreamplugin.cpp appstreamplugin.h)
++set_target_properties(kickerappstream PROPERTIES LIBRARY_OUTPUT_DIRECTORY "${CMAKE_LIBRARY_OUTPUT_DIRECTORY}/plasma/kicker")
++target_compile_definitions(kickerappstream PRIVATE "CMAKE_INSTALL_FULL_LIBEXECDIR=\"${CMAKE_INSTALL_FULL_LIBEXECDIR}\"")
++target_link_libraries(kickerappstream PRIVATE Qt::Core AppStreamQt)
++install(TARGETS kickerappstream DESTINATION ${KDE_INSTALL_PLUGINDIR}/plasma/kicker)
+ 
+ add_executable(plasma-update-appstream-cache appstreamcache.cpp)
+ target_link_libraries(plasma-update-appstream-cache PRIVATE Qt::Core AppStreamQt)
+diff --git a/applets/kicker/abstractmodel.cpp b/applets/kicker/abstractmodel.cpp
+index 7e38fdf5e01e7e27227e49a39d2538674a253fca..41257185b85880e719149a399235949134b84a24 100644
+--- a/applets/kicker/abstractmodel.cpp
++++ b/applets/kicker/abstractmodel.cpp
+@@ -11,8 +11,6 @@
+ AbstractModel::AbstractModel(QObject *parent)
+     : QAbstractListModel(parent)
+ {
+-    Kicker::initAppstream();
+-
+     connect(LaunchShortcuts::self(), &LaunchShortcuts::shortcutChanged, this, [this] {
+         if (rowCount() > 0) {
+             Q_EMIT dataChanged(index(0, 0), index(rowCount() - 1, 0), {Kicker::LaunchShortcutRole});
+diff --git a/applets/kicker/actionlist.cpp b/applets/kicker/actionlist.cpp
+index 3505fc59c8cd7fd199c307f1ada9c7687316beeb..e7736a83f776ac33c7f341bd23f5fa5a3e3d1bd9 100644
+--- a/applets/kicker/actionlist.cpp
++++ b/applets/kicker/actionlist.cpp
+@@ -14,7 +14,6 @@
+ #include <QApplication>
+ #include <QDesktopServices>
+ #include <QDir>
+-#include <QProcess>
+ #include <QStandardPaths>
+ 
+ #include <KApplicationTrader>
+@@ -41,13 +40,17 @@
+ #include "containmentinterface.h"
+ 
+ #ifdef HAVE_APPSTREAMQT
+-#include <AppStreamQt/pool.h>
++#include "appstreamplugin.h"
++
++#include <QPluginLoader>
++#include <QTimer>
+ #endif
+ 
+ namespace KAStats = KActivities::Stats;
+ 
+ using namespace KAStats;
+ using namespace KAStats::Terms;
++using namespace std::chrono_literals;
+ 
+ namespace Kicker
+ {
+@@ -502,9 +505,9 @@ bool handleDedicatedGpuAction(const QString &actionId, const KService::Ptr &serv
+ }
+ 
+ #ifdef HAVE_APPSTREAMQT
+-static AppStream::Pool *appstreamPool = nullptr;
++static AppstreamPlugin *appstreamPlugin = nullptr;
+ 
+-void initAppstream()
++static void loadAppstreamPlugin()
+ {
+     static bool initialized = false;
+     if (initialized) {
+@@ -512,28 +515,25 @@ void initAppstream()
+     }
+     initialized = true;
+ 
+-    appstreamPool = new AppStream::Pool(QCoreApplication::instance());
+-    QObject::connect(appstreamPool, &AppStream::Pool::loadFinished, appstreamPool, [](const auto success) {
+-        if (!success) {
+-            qWarning() << "Failed to load AppStream metadata pool:" << appstreamPool->lastError();
+-        }
+-    });
++    QPluginLoader loader(QStringLiteral("plasma/kicker/kickerappstream"));
++    appstreamPlugin = qobject_cast<AppstreamPlugin *>(loader.instance());
++    if (!appstreamPlugin) {
++        qWarning() << "Failed to load the AppStream plugin:" << loader.errorString();
++        return;
++    }
++    appstreamPlugin->load();
++}
+ 
+-    // If the cache is outdated, loading the pool rebuilds it. Have another process do that first,
+-    // so that the pool only needs to map the result.
+-    auto updateCache = new QProcess(appstreamPool);
+-    updateCache->setProcessChannelMode(QProcess::ForwardedChannels);
+-    const auto load = [updateCache] {
+-        updateCache->deleteLater();
+-        appstreamPool->loadAsync();
+-    };
+-    QObject::connect(updateCache, &QProcess::finished, appstreamPool, load);
+-    QObject::connect(updateCache, &QProcess::errorOccurred, appstreamPool, [load](QProcess::ProcessError error) {
+-        if (error == QProcess::FailedToStart) {
+-            load();
+-        }
+-    });
+-    updateCache->start(QStringLiteral(CMAKE_INSTALL_FULL_LIBEXECDIR "/plasma-update-appstream-cache"), {});
++void initAppstream()
++{
++    // Not right away, to keep out of the way of the launcher that is opening
++    QTimer::singleShot(500ms, qApp, &loadAppstreamPlugin);
++}
++
++static QString appstreamId(const KService::Ptr &service)
++{
++    loadAppstreamPlugin();
++    return appstreamPlugin ? appstreamPlugin->componentId(service->desktopEntryName() + QLatin1String(".desktop")) : QString();
+ }
+ #else
+ void initAppstream()
+@@ -544,9 +544,6 @@ void initAppstream()
+ QVariantList appstreamActions(const KService::Ptr &service)
+ {
+ #ifdef HAVE_APPSTREAMQT
+-    if (!appstreamPool) {
+-        return {};
+-    }
+     const KService::Ptr appStreamHandler = KApplicationTrader::preferredService(QStringLiteral("x-scheme-handler/appstream"));
+ 
+     // Don't show action if we can't find any app to handle appstream:// URLs.
+@@ -554,9 +551,7 @@ QVariantList appstreamActions(const KService::Ptr &service)
+         return {};
+     }
+ 
+-    const auto components =
+-        appstreamPool->componentsByLaunchable(AppStream::Launchable::KindDesktopId, service->desktopEntryName() + QLatin1String(".desktop")).toList();
+-    if (components.isEmpty()) {
++    if (appstreamId(service).isEmpty()) {
+         return {};
+     }
+ 
+@@ -575,15 +570,11 @@ bool handleAppstreamActions(const QString &actionId, const KService::Ptr &servic
+         return false;
+     }
+ #ifdef HAVE_APPSTREAMQT
+-    if (!appstreamPool) {
++    const QString id = appstreamId(service);
++    if (id.isEmpty()) {
+         return false;
+     }
+-    const auto components =
+-        appstreamPool->componentsByLaunchable(AppStream::Launchable::KindDesktopId, service->desktopEntryName() + QLatin1String(".desktop")).toList();
+-    if (components.isEmpty()) {
+-        return false;
+-    }
+-    return QDesktopServices::openUrl(QUrl(QLatin1String("appstream://") + components.first().id()));
++    return QDesktopServices::openUrl(QUrl(QLatin1String("appstream://") + id));
+ #else
+     Q_UNUSED(service)
+     return false;
+diff --git a/applets/kicker/actionlist.h b/applets/kicker/actionlist.h
+index 2a11f71dff992d98062cf7bf2c0673a6831bac60..ff5d72a389423c2cc582971d38506a7208845393 100644
+--- a/applets/kicker/actionlist.h
++++ b/applets/kicker/actionlist.h
+@@ -65,7 +65,7 @@ bool handleEditApplicationAction(const QString &actionId, const KService::Ptr &s
+ QVariantList dedicatedGpuActions(const KService::Ptr &service);
+ bool handleDedicatedGpuAction(const QString &actionId, const KService::Ptr &service);
+ 
+-// Starts loading the AppStream metadata asynchronously. Safe to call multiple times.
++// Starts loading the AppStream metadata asynchronously, soon. Safe to call multiple times.
+ void initAppstream();
+ QVariantList appstreamActions(const KService::Ptr &service);
+ bool handleAppstreamActions(const QString &actionId, const KService::Ptr &service);
+diff --git a/applets/kicker/appsmodel.cpp b/applets/kicker/appsmodel.cpp
+index 3139d056229cc1a863f5e7735d602db0fdc26b40..84535d62138fc036bc5212ab9275f132e329f10a 100644
+--- a/applets/kicker/appsmodel.cpp
++++ b/applets/kicker/appsmodel.cpp
+@@ -18,6 +18,7 @@
+ #include <KLocalizedString>
+ #include <KSharedConfig>
+ #include <KSycoca>
++#include <PlasmaQuick/AppletQuickItem>
+ #include <algorithm>
+ #include <chrono>
+ #include <shadowedapplication.h>
+@@ -459,6 +460,11 @@ void AppsModel::setAppletInterface(QObject *appletInterface)
+     if (m_appletInterface != appletInterface) {
+         m_appletInterface = appletInterface;
+ 
++        // Once the launcher is open, get ready for the first context menu
++        if (auto item = qobject_cast<PlasmaQuick::AppletQuickItem *>(appletInterface)) {
++            connect(item, &PlasmaQuick::AppletQuickItem::expandedChanged, this, &Kicker::initAppstream, Qt::SingleShotConnection);
++        }
++
+         refresh();
+ 
+         Q_EMIT appletInterfaceChanged();
+diff --git a/applets/kicker/appstreamplugin.cpp b/applets/kicker/appstreamplugin.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..eecdaaa1e4c9c33e29aa2577779776eb1b52f319
+--- /dev/null
++++ b/applets/kicker/appstreamplugin.cpp
+@@ -0,0 +1,56 @@
++/*
++    SPDX-FileCopyrightText: 2026 Niccolò Venerandi <niccolo@venerandi.com>
++
++    SPDX-License-Identifier: GPL-2.0-or-later
++*/
++
++#include "appstreamplugin.h"
++
++#include <AppStreamQt/pool.h>
++
++#include <QDebug>
++#include <QProcess>
++
++class LibAppstreamPlugin : public QObject, public AppstreamPlugin
++{
++    Q_OBJECT
++    Q_PLUGIN_METADATA(IID "org.kde.plasma.kicker.AppstreamPlugin")
++    Q_INTERFACES(AppstreamPlugin)
++
++public:
++    void load() override
++    {
++        connect(&m_pool, &AppStream::Pool::loadFinished, this, [this](const auto success) {
++            if (!success) {
++                qWarning() << "Failed to load AppStream metadata pool:" << m_pool.lastError();
++            }
++        });
++
++        // If the cache is outdated, loading the pool rebuilds it. Have another process do that first,
++        // so that the pool only needs to map the result.
++        auto updateCache = new QProcess(this);
++        updateCache->setProcessChannelMode(QProcess::ForwardedChannels);
++        const auto loadPool = [this, updateCache] {
++            updateCache->deleteLater();
++            m_pool.loadAsync();
++        };
++        connect(updateCache, &QProcess::finished, this, loadPool);
++        connect(updateCache, &QProcess::errorOccurred, this, [loadPool](QProcess::ProcessError error) {
++            if (error == QProcess::FailedToStart) {
++                loadPool();
++            }
++        });
++        updateCache->start(QStringLiteral(CMAKE_INSTALL_FULL_LIBEXECDIR "/plasma-update-appstream-cache"), {});
++    }
++
++    QString componentId(const QString &desktopId) override
++    {
++        const auto components = m_pool.componentsByLaunchable(AppStream::Launchable::KindDesktopId, desktopId).toList();
++        return components.isEmpty() ? QString() : components.first().id();
++    }
++
++private:
++    AppStream::Pool m_pool;
++};
++
++#include "appstreamplugin.moc"
+diff --git a/applets/kicker/appstreamplugin.h b/applets/kicker/appstreamplugin.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..bdda908276756d458caac62b79c7476b77d8c568
+--- /dev/null
++++ b/applets/kicker/appstreamplugin.h
+@@ -0,0 +1,26 @@
++/*
++    SPDX-FileCopyrightText: 2026 Niccolò Venerandi <niccolo@venerandi.com>
++
++    SPDX-License-Identifier: GPL-2.0-or-later
++*/
++
++#pragma once
++
++#include <QObject>
++
++/**
++ * Finds the AppStream component of an application. This is a plugin because AppStream is only
++ * needed for the context menus of applications.
++ */
++class AppstreamPlugin
++{
++public:
++    virtual ~AppstreamPlugin() = default;
++
++    // Starts loading the metadata asynchronously
++    virtual void load() = 0;
++    // Empty when there is none, or while the metadata is loading
++    virtual QString componentId(const QString &desktopId) = 0;
++};
++
++Q_DECLARE_INTERFACE(AppstreamPlugin, "org.kde.plasma.kicker.AppstreamPlugin")
+diff --git a/applets/kicker/autotests/CMakeLists.txt b/applets/kicker/autotests/CMakeLists.txt
+index fbd35dc047df73fcbb78fdf791b54f4346948ab2..23345ce93d944959f9e4e3a6298a5cdb0897b0ed 100644
+--- a/applets/kicker/autotests/CMakeLists.txt
++++ b/applets/kicker/autotests/CMakeLists.txt
+@@ -11,8 +11,4 @@ ecm_add_test(
+     LINK_LIBRARIES Qt::Test Qt::Quick KF6::ConfigCore KF6::GlobalAccel KF6::Runner KF6::Service KF6::I18n KF6::KIOGui KF6::KIOWidgets KF6::JobWidgets Plasma::Plasma Plasma::PlasmaQuick Plasma::Activities Plasma::ActivitiesStats PW::LibTaskManager PW::KWorkspace
+ )
+ 
+-if (${HAVE_APPSTREAMQT})
+-target_link_libraries(testrunnermodel AppStreamQt)
+-endif()
+-
+ set_tests_properties(testrunnermodel PROPERTIES REPEAT UNTIL_PASS:2)
+diff --git a/applets/kicker/dashboardwindow.cpp b/applets/kicker/dashboardwindow.cpp
+index f5bdce132746b07210b27ab93da250da262fac99..33dadcc134959215c0b6289c968a3e11f30a66ca 100644
+--- a/applets/kicker/dashboardwindow.cpp
++++ b/applets/kicker/dashboardwindow.cpp
+@@ -5,6 +5,7 @@
+ */
+ 
+ #include "dashboardwindow.h"
++#include "actionlist.h"
+ 
+ #include <QCoreApplication>
+ #include <QGuiApplication>
+@@ -144,6 +145,7 @@ bool DashboardWindow::event(QEvent *event)
+         }
+     } else if (event->type() == QEvent::Show) {
+         updateTheme();
++        Kicker::initAppstream();
+ 
+         if (m_mainItem) {
+             m_mainItem->setVisible(true);
+

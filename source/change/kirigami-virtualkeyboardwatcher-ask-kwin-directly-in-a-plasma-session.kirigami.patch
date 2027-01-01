@@ -1,0 +1,256 @@
+From 4f7f2b832d90a7555d63d3a5a534c54a628fc071 Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Sun, 27 Dec 2026 22:35:57 +0000
+Subject: [PATCH] VirtualKeyboardWatcher: Ask KWin directly in a Plasma session
+
+Like the TabletModeWatcher does. The launcher asks at login whether the virtual
+keyboard is going to appear, which started the desktop portal and its backends
+although they only forward what KWin says.
+---
+diff --git a/src/platform/CMakeLists.txt b/src/platform/CMakeLists.txt
+index bc918516c8700963ec087be519c03115d63a3dd2..873d0dbe09b0d0d5b4fcce500aeb145227d5c7a7 100644
+--- a/src/platform/CMakeLists.txt
++++ b/src/platform/CMakeLists.txt
+@@ -55,6 +55,7 @@ if (WITH_DBUS)
+     set_source_files_properties(org.freedesktop.portal.Settings.xml PROPERTIES INCLUDE dbustypes.h)
+     qt_add_dbus_interface(libkirigami_extra_sources org.freedesktop.portal.Settings.xml settings_interface)
+     qt_add_dbus_interface(libkirigami_extra_sources org.kde.KWin.TabletModeManager.xml tabletmodemanager_interface)
++    qt_add_dbus_interface(libkirigami_extra_sources org.kde.KWin.VirtualKeyboard.xml virtualkeyboard_interface)
+     set(LIBKIRIGAMKI_EXTRA_LIBS Qt6::DBus)
+ endif()
+ 
+diff --git a/src/platform/dbustypes.h b/src/platform/dbustypes.h
+index 2357c4675bf5344c65158b97c28d5d80a780ba61..8824d462fed3ba43993df66aa9630e10989bc137 100644
+--- a/src/platform/dbustypes.h
++++ b/src/platform/dbustypes.h
+@@ -9,6 +9,7 @@
+ 
+ #pragma once
+ 
++#include <QFileInfo>
+ #include <QMap>
+ #include <QString>
+ 
+@@ -16,3 +17,11 @@
+ using VariantMapMap = QMap<QString, QMap<QString, QVariant>>;
+ 
+ Q_DECLARE_METATYPE(VariantMapMap)
++
++// The portal only forwards what KWin says about the tablet mode and the virtual keyboard, so in a Plasma session ask KWin
++// instead of starting the portal and its backends
++inline bool canAskKWin()
++{
++    using namespace Qt::Literals::StringLiterals;
++    return qEnvironmentVariableIsSet("KDE_FULL_SESSION") && !QFileInfo::exists(u"/.flatpak-info"_s) && !qEnvironmentVariableIsSet("SNAP");
++}
+diff --git a/src/platform/org.kde.KWin.VirtualKeyboard.xml b/src/platform/org.kde.KWin.VirtualKeyboard.xml
+new file mode 100644
+index 0000000000000000000000000000000000000000..d97e26b96e90b53be9d191343916fd671195a0a2
+--- /dev/null
++++ b/src/platform/org.kde.KWin.VirtualKeyboard.xml
+@@ -0,0 +1,30 @@
++<!DOCTYPE node PUBLIC "-//freedesktop//DTD D-BUS Object Introspection 1.0//EN"
++"http://www.freedesktop.org/standards/dbus/1.0/introspect.dtd">
++<!--
++  SPDX-License-Identifier: CC0-1.0
++  SPDX-FileCopyrightText: None
++-->
++<node>
++  <interface name="org.kde.kwin.VirtualKeyboard">
++    <property name="available" type="b" access="read"/>
++    <property name="enabled" type="b" access="readwrite"/>
++    <property name="active" type="b" access="readwrite"/>
++    <property name="visible" type="b" access="read"/>
++    <property name="activeClientSupportsTextInput" type="b" access="read"/>
++    <signal name="enabledChanged">
++    </signal>
++    <signal name="activeChanged">
++    </signal>
++    <signal name="visibleChanged">
++    </signal>
++    <signal name="availableChanged">
++    </signal>
++    <signal name="activeClientSupportsTextInputChanged">
++    </signal>
++    <method name="willShowOnActive">
++      <arg type="b" direction="out"/>
++    </method>
++    <method name="forceActivate">
++    </method>
++  </interface>
++</node>
+diff --git a/src/platform/tabletmodewatcher.cpp b/src/platform/tabletmodewatcher.cpp
+index 2250525b07b18d4b5615afd6f8b76b7af17c90ef..bc6d74ae694b0019e7c7858fdda0da0a06466a57 100644
+--- a/src/platform/tabletmodewatcher.cpp
++++ b/src/platform/tabletmodewatcher.cpp
+@@ -12,7 +12,6 @@
+ #include "settings_interface.h"
+ #include "tabletmodemanager_interface.h"
+ #include <QDBusConnection>
+-#include <QFileInfo>
+ #endif
+ 
+ using namespace Qt::Literals::StringLiterals;
+@@ -60,7 +59,6 @@ public:
+         } else if (qEnvironmentVariableIsSet("QT_NO_XDG_DESKTOP_PORTAL")) {
+             isTabletMode = false;
+         } else if (canAskKWin()) {
+-            // The portal only forwards what KWin says, so don't start it (and its backends) in every session
+             auto kwin = new OrgKdeKWinTabletModeManagerInterface(u"org.kde.KWin"_s, u"/org/kde/KWin"_s, QDBusConnection::sessionBus(), q);
+             QObject::connect(kwin, &OrgKdeKWinTabletModeManagerInterface::tabletModeAvailableChanged, q, &TabletModeWatcher::tabletModeAvailableChanged);
+             QObject::connect(kwin, &OrgKdeKWinTabletModeManagerInterface::tabletModeChanged, q, [this](bool enabled) {
+@@ -120,12 +118,6 @@ public:
+ #endif
+     }
+     ~TabletModeWatcherPrivate() = default;
+-#if defined(KIRIGAMI_ENABLE_DBUS)
+-    static bool canAskKWin()
+-    {
+-        return qEnvironmentVariableIsSet("KDE_FULL_SESSION") && !QFileInfo::exists(u"/.flatpak-info"_s) && !qEnvironmentVariableIsSet("SNAP");
+-    }
+-#endif
+     void setIsTablet(bool tablet);
+ 
+     TabletModeWatcher *q;
+diff --git a/src/platform/virtualkeyboardwatcher.cpp b/src/platform/virtualkeyboardwatcher.cpp
+index 088db8270c950543cc751609ca1f118f0a17ac83..97a14fbec9e1d2b10dce21b5e81a94d0c31e61f4 100644
+--- a/src/platform/virtualkeyboardwatcher.cpp
++++ b/src/platform/virtualkeyboardwatcher.cpp
+@@ -10,6 +10,7 @@
+ 
+ #ifdef KIRIGAMI_ENABLE_DBUS
+ #include "settings_interface.h"
++#include "virtualkeyboard_interface.h"
+ #include <QDBusConnection>
+ #include <QDBusPendingCallWatcher>
+ #endif
+@@ -42,6 +43,18 @@ public:
+         : q(qq)
+     {
+ #ifdef KIRIGAMI_ENABLE_DBUS
++        if (canAskKWin()) {
++            kwinInterface = new OrgKdeKwinVirtualKeyboardInterface(u"org.kde.KWin"_s, u"/VirtualKeyboard"_s, QDBusConnection::sessionBus(), q);
++            const auto update = [this] {
++                getAllProperties();
++            };
++            QObject::connect(kwinInterface, &OrgKdeKwinVirtualKeyboardInterface::availableChanged, q, update);
++            QObject::connect(kwinInterface, &OrgKdeKwinVirtualKeyboardInterface::activeChanged, q, update);
++            QObject::connect(kwinInterface, &OrgKdeKwinVirtualKeyboardInterface::visibleChanged, q, update);
++            getAllProperties();
++            return;
++        }
++
+         qDBusRegisterMetaType<VariantMapMap>();
+         settingsInterface = new OrgFreedesktopPortalSettingsInterface(serviceName, objectName, QDBusConnection::sessionBus(), q);
+ 
+@@ -80,6 +93,10 @@ public:
+     void getAllProperties();
+     void updateWillShowOnActive();
+ 
++    void setProperties(const QVariantMap &values);
++    void setWillShowOnActive(bool willShow);
++
++    OrgKdeKwinVirtualKeyboardInterface *kwinInterface = nullptr;
+     OrgFreedesktopPortalSettingsInterface *settingsInterface = nullptr;
+ 
+     QDBusPendingCallWatcher *willShowOnActiveCall = nullptr;
+@@ -141,24 +158,74 @@ void VirtualKeyboardWatcher::Private::updateWillShowOnActive()
+         return;
+     }
+ 
++    if (kwinInterface) {
++        willShowOnActiveCall = new QDBusPendingCallWatcher(kwinInterface->willShowOnActive(), q);
++        connect(willShowOnActiveCall, &QDBusPendingCallWatcher::finished, q, [this](auto call) {
++            const QDBusPendingReply<bool> reply = *call;
++            if (reply.isError()) {
++                qCDebug(KirigamiPlatform) << reply.error().message();
++            } else {
++                setWillShowOnActive(reply.value());
++            }
++            call->deleteLater();
++            willShowOnActiveCall = nullptr;
++        });
++        return;
++    }
++
+     willShowOnActiveCall = new QDBusPendingCallWatcher(settingsInterface->Read(GROUP, KEY_WILL_SHOW_ON_ACTIVE), q);
+     connect(willShowOnActiveCall, &QDBusPendingCallWatcher::finished, q, [this](auto call) {
+         QDBusPendingReply<QVariant> reply = *call;
+         if (reply.isError()) {
+             qCDebug(KirigamiPlatform) << reply.error().message();
+         } else {
+-            if (reply.value().value<QDBusVariant>().variant().toBool() != willShowOnActive) {
+-                willShowOnActive = reply.value().value<QDBusVariant>().variant().toBool();
+-                Q_EMIT q->willShowOnActiveChanged();
+-            }
++            setWillShowOnActive(reply.value().value<QDBusVariant>().variant().toBool());
+         }
+         call->deleteLater();
+         willShowOnActiveCall = nullptr;
+     });
+ }
+ 
++void VirtualKeyboardWatcher::Private::setWillShowOnActive(bool willShow)
++{
++    if (willShow != willShowOnActive) {
++        willShowOnActive = willShow;
++        Q_EMIT q->willShowOnActiveChanged();
++    }
++}
++
++void VirtualKeyboardWatcher::Private::setProperties(const QVariantMap &values)
++{
++    available = values.value(KEY_AVAILABLE).toBool();
++    enabled = values.value(KEY_ENABLED).toBool();
++    active = values.value(KEY_ACTIVE).toBool();
++    visible = values.value(KEY_VISIBLE).toBool();
++
++    Q_EMIT q->availableChanged();
++    Q_EMIT q->enabledChanged();
++    Q_EMIT q->activeChanged();
++    Q_EMIT q->visibleChanged();
++}
++
+ void VirtualKeyboardWatcher::Private::getAllProperties()
+ {
++    if (kwinInterface) {
++        auto message = QDBusMessage::createMethodCall(kwinInterface->service(), kwinInterface->path(), u"org.freedesktop.DBus.Properties"_s, u"GetAll"_s);
++        message << kwinInterface->interface();
++        auto call = new QDBusPendingCallWatcher(QDBusConnection::sessionBus().asyncCall(message), q);
++        connect(call, &QDBusPendingCallWatcher::finished, q, [this](auto call) {
++            const QDBusPendingReply<QVariantMap> reply = *call;
++            if (reply.isError()) {
++                qCDebug(KirigamiPlatform) << reply.error().message();
++            } else {
++                setProperties(reply.value());
++            }
++            call->deleteLater();
++        });
++        updateWillShowOnActive();
++        return;
++    }
++
+     auto call = new QDBusPendingCallWatcher(settingsInterface->ReadAll({GROUP}), q);
+     connect(call, &QDBusPendingCallWatcher::finished, q, [this](auto call) {
+         QDBusPendingReply<VariantMapMap> reply = *call;
+@@ -166,18 +233,11 @@ void VirtualKeyboardWatcher::Private::getAllProperties()
+             qCDebug(KirigamiPlatform) << reply.error().message();
+         } else {
+             const auto groupValues = reply.value().value(GROUP);
+-            available = groupValues.value(KEY_AVAILABLE).toBool();
+-            enabled = groupValues.value(KEY_ENABLED).toBool();
+-            active = groupValues.value(KEY_ACTIVE).toBool();
+-            visible = groupValues.value(KEY_VISIBLE).toBool();
++            setProperties(groupValues);
+             willShowOnActive = groupValues.value(KEY_WILL_SHOW_ON_ACTIVE).toBool();
+         }
+         call->deleteLater();
+ 
+-        Q_EMIT q->availableChanged();
+-        Q_EMIT q->enabledChanged();
+-        Q_EMIT q->activeChanged();
+-        Q_EMIT q->visibleChanged();
+         Q_EMIT q->willShowOnActiveChanged();
+     });
+ }
+

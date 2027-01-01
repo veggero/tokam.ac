@@ -1,0 +1,130 @@
+From 40c8ca2a1f5e8b0e7c637f01d1a6003885f05408 Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Sat, 26 Dec 2026 19:29:17 +0000
+Subject: [PATCH] PlatformTheme: use less memory per item
+
+Plasma's panel and popups have almost 2000 PlatformThemes, and half of them
+have data of their own.
+
+Fill the palette only when somebody asks for it: it needs 800 bytes, was
+updated with all colors each time one of them changed, and most items only
+use the colors. For the same reason, only emit paletteChanged() with the
+palette if something is connected.
+
+PlatformThemeData doesn't need to be a QObject, and updating twice when the
+item is enabled or disabled doesn't need two connections.
+---
+diff --git a/src/platform/platformtheme.cpp b/src/platform/platformtheme.cpp
+index 373056e558013b72e79747017a6e09c4133a3da5..f9c88fb0ce9d92e9a754a599b90147497f1954bf 100644
+--- a/src/platform/platformtheme.cpp
++++ b/src/platform/platformtheme.cpp
+@@ -14,6 +14,7 @@
+ #include <QDir>
+ #include <QFontDatabase>
+ #include <QGuiApplication>
++#include <QMetaMethod>
+ #include <QPluginLoader>
+ #include <QPointer>
+ #include <QQmlContext>
+@@ -70,10 +71,8 @@ static constexpr qreal DefaultFrameContrast = 0.2;
+ // This class encapsulates the actual data of the Theme object. It may be shared
+ // among several instances of PlatformTheme, to ensure that the memory usage of
+ // PlatformTheme stays low.
+-class PlatformThemeData : public QObject
++class PlatformThemeData
+ {
+-    Q_OBJECT
+-
+ public:
+     using ColorRole = PlatformTheme::ColorRole;
+     using enum PlatformTheme::ColorRole;
+@@ -93,7 +92,10 @@ public:
+     QFont smallFont = QFontDatabase::systemFont(QFontDatabase::SmallestReadableFont);
+     QFont fixedWidthFont = QFontDatabase::systemFont(QFontDatabase::FixedFont);
+ 
+-    QPalette palette;
++    // The palette is only filled when something asks for it. It takes more memory
++    // than everything else in here and most items only use the colors.
++    mutable QPalette palette;
++    mutable bool paletteOutdated = false;
+ 
+     // A list of PlatformTheme instances that want to be notified when the data
+     // changes. This is used instead of signal/slots as this way we only store
+@@ -126,7 +128,6 @@ public:
+         auto oldValue = colorGroup;
+ 
+         colorGroup = group;
+-        palette.setCurrentColorGroup(QPalette::ColorGroup(group));
+ 
+         notifyWatchers<PlatformTheme::ColorGroup>(sender, oldValue, group);
+     }
+@@ -140,7 +141,7 @@ public:
+         auto oldValue = colors[role];
+ 
+         colors[role] = color;
+-        updatePalette(palette, colors);
++        paletteOutdated = true;
+ 
+         notifyWatchers<QColor>(sender, oldValue, colors[role]);
+     }
+@@ -203,6 +204,16 @@ public:
+         }
+     }
+ 
++    inline QPalette updatedPalette() const
++    {
++        if (paletteOutdated) {
++            paletteOutdated = false;
++            updatePalette(palette, colors);
++        }
++        palette.setCurrentColorGroup(QPalette::ColorGroup(colorGroup));
++        return palette;
++    }
++
+     // Update a palette from a list of colors.
+     inline static void updatePalette(QPalette &palette, const std::array<QColor, ColorRoleCount> &colors)
+     {
+@@ -408,11 +419,13 @@ PlatformTheme::PlatformTheme(QObject *parent)
+     if (QQuickItem *item = qobject_cast<QQuickItem *>(parent)) {
+         connect(item, &QQuickItem::windowChanged, this, &PlatformTheme::update);
+         connect(item, &QQuickItem::parentChanged, this, &PlatformTheme::update);
+-        // Needs to be connected to enabledChanged twice to correctly fully update when a
++        // Needs to be updated twice to correctly fully update when a
+         // Theme that does inherit becomes temporarily non-inherit and back due to
+         // the item being enabled or disabled.
+-        connect(item, &QQuickItem::enabledChanged, this, &PlatformTheme::update);
+-        connect(item, &QQuickItem::enabledChanged, this, &PlatformTheme::update, Qt::QueuedConnection);
++        connect(item, &QQuickItem::enabledChanged, this, [this] {
++            update();
++            QMetaObject::invokeMethod(this, &PlatformTheme::update, Qt::QueuedConnection);
++        });
+     }
+ 
+     update();
+@@ -882,7 +895,7 @@ QPalette PlatformTheme::palette() const
+         return QPalette{};
+     }
+ 
+-    auto palette = d->data->palette;
++    auto palette = d->data->updatedPalette();
+ 
+     if (d->localOverrides) {
+         PlatformThemeData::updatePalette(palette, *d->localOverrides);
+@@ -957,7 +970,10 @@ void PlatformTheme::emitSignalsForChanges(int changes)
+     }
+ 
+     if (propertyChanges & PlatformThemeChangeTracker::PropertyChange::Palette) {
+-        Q_EMIT paletteChanged(d->data->palette);
++        static const auto paletteChangedSignal = QMetaMethod::fromSignal(&PlatformTheme::paletteChanged);
++        if (isSignalConnected(paletteChangedSignal)) {
++            Q_EMIT paletteChanged(d->data->updatedPalette());
++        }
+     }
+ 
+     if (propertyChanges & PlatformThemeChangeTracker::PropertyChange::Font) {
+@@ -1192,4 +1208,3 @@ void PlatformThemeChangeTracker::markDirty(PropertyChanges changes)
+ }
+ 
+ #include "moc_platformtheme.cpp"
+-#include "platformtheme.moc"
+

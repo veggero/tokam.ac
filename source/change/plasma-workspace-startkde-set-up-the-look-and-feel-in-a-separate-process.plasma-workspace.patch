@@ -1,0 +1,415 @@
+From bf12a306b92e30f98fafc223c5b5eac3df5e43c9 Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Sat, 26 Dec 2026 19:05:33 +0000
+Subject: [PATCH] startkde: Set up the look and feel in a separate process
+
+startplasma stays around for as long as the session does, and kept Qt Gui,
+KIO, KPackage, KNotifications and others loaded for the things it does with
+them at startup. A helper process does those now and exits.
+
+startplasma-wayland goes from 3 to 1 MB of memory.
+---
+diff --git a/startkde/CMakeLists.txt b/startkde/CMakeLists.txt
+index 7904e2164cfd49da6e8a036837e6095078044e26..73709cf360b7b32f866f4d823d25fd22c45d8cea 100644
+--- a/startkde/CMakeLists.txt
++++ b/startkde/CMakeLists.txt
+@@ -12,16 +12,21 @@ add_executable(startplasma-wayland startplasma.cpp ${startplasma_SRCS})
+ target_link_libraries(startplasma-wayland PRIVATE
+     Qt::Core
+     Qt::DBus
+-    KF6::ConfigGui
++    KF6::ConfigCore
+     KF6::DBusAddons
+-    KF6::Notifications
++)
++
++add_executable(plasma-session-setup sessionsetup.cpp ${startplasma_SRCS})
++target_link_libraries(plasma-session-setup PRIVATE
++    Qt::Core
++    KF6::ConfigGui
+     KF6::Package
+     PW::KLookAndFeel
+     PW::KWorkspace
+     KNightTime
+ )
+ 
+-kconfig_target_kcfg_file(startplasma-wayland
++kconfig_target_kcfg_file(plasma-session-setup
+     FILE ${CMAKE_SOURCE_DIR}/kcms/lookandfeel/lookandfeelsettings.kcfg
+     CLASS_NAME LookAndFeelSettings
+     MUTATORS
+@@ -44,5 +49,6 @@ endif()
+ configure_file(config-startplasma.h.cmake ${CMAKE_CURRENT_BINARY_DIR}/config-startplasma.h)
+ 
+ install(TARGETS startplasma-wayland ${KDE_INSTALL_TARGETS_DEFAULT_ARGS})
++install(TARGETS plasma-session-setup DESTINATION ${KDE_INSTALL_LIBEXECDIR})
+ install(PROGRAMS plasma-sourceenv.sh DESTINATION ${KDE_INSTALL_LIBEXECDIR})
+ install(PROGRAMS plasma-dbus-run-session-if-needed DESTINATION ${KDE_INSTALL_LIBEXECDIR})
+diff --git a/startkde/sessionsetup.cpp b/startkde/sessionsetup.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..fe23b5efd04ffc59c50ff27eb763e4a9e00b7455
+--- /dev/null
++++ b/startkde/sessionsetup.cpp
+@@ -0,0 +1,166 @@
++/*
++    SPDX-FileCopyrightText: 2019 Aleix Pol Gonzalez <aleixpol@kde.org>
++
++    SPDX-License-Identifier: LGPL-2.0-or-later
++*/
++
++// The parts of startplasma that need big libraries. They are only used for a moment, but startplasma stays around as long
++// as the session does.
++
++#include <QCoreApplication>
++#include <QCryptographicHash>
++#include <QDateTime>
++#include <QDir>
++#include <QFile>
++#include <QStandardPaths>
++
++#include <optional>
++
++#include <KConfig>
++#include <KConfigGroup>
++#include <KDarkLightSchedule>
++#include <KPackage/Package>
++#include <KPackage/PackageLoader>
++
++#include <autostartscriptdesktopfile.h>
++
++#include "debug.h"
++#include "klookandfeelmanager.h"
++#include "lookandfeelsettings.h"
++
++using namespace std::chrono_literals;
++
++// Create .desktop files for the scripts in .config/autostart-scripts
++static void migrateUserScriptsAutostart()
++{
++    QDir configLocation(QStandardPaths::writableLocation(QStandardPaths::GenericConfigLocation));
++    QDir autostartScriptsLocation(configLocation.filePath(QStringLiteral("autostart-scripts")));
++    if (!autostartScriptsLocation.exists()) {
++        return;
++    }
++    const QDir autostartScriptsMovedLocation(configLocation.filePath(QStringLiteral("old-autostart-scripts")));
++    const auto entries = autostartScriptsLocation.entryInfoList(QDir::Files);
++    for (const auto &info : entries) {
++        const auto scriptName = info.fileName();
++        const auto scriptPath = info.absoluteFilePath();
++        const auto scriptMovedPath = autostartScriptsMovedLocation.filePath(scriptName);
++
++        // Don't migrate backup files
++        if (scriptName.endsWith(QLatin1Char('~')) || scriptName.endsWith(QLatin1String(".bak"))
++            || (scriptName[0] == QLatin1Char('%') && scriptName.endsWith(QLatin1Char('%')))
++            || (scriptName[0] == QLatin1Char('#') && scriptName.endsWith(QLatin1Char('#')))) {
++            qCDebug(PLASMA_STARTUP) << "Not migrating backup autostart script" << scriptName;
++            continue;
++        }
++
++        // Migrate autostart script to a standard .desktop autostart file
++        AutostartScriptDesktopFile desktopFile(scriptName,
++                                               info.isSymLink() ? info.symLinkTarget() : scriptMovedPath,
++                                               QStringLiteral("application-x-executable-script"));
++        qCInfo(PLASMA_STARTUP) << "Migrated legacy autostart script" << scriptPath << "to" << desktopFile.fileName();
++
++        if (info.isSymLink() && QFile::remove(scriptPath)) {
++            qCInfo(PLASMA_STARTUP) << "Removed legacy autostart script" << scriptPath << "that pointed to" << info.symLinkTarget();
++        }
++    }
++    // Delete or rename autostart-scripts to old-autostart-scripts to avoid running the migration again
++    if (autostartScriptsLocation.entryInfoList(QDir::Files).empty()) {
++        autostartScriptsLocation.removeRecursively();
++    } else {
++        configLocation.rename(autostartScriptsLocation.dirName(), autostartScriptsMovedLocation.dirName());
++    }
++}
++
++static std::optional<std::pair<QString, KLookAndFeelManager::Contents>> dayNightLookAndFeel(const LookAndFeelSettings &settings)
++{
++    const KConfig lookandfeelautoswitcherstaterc(QStringLiteral("lookandfeelautoswitcherstaterc"), KConfig::SimpleConfig, QStandardPaths::GenericStateLocation);
++    const KConfigGroup darkNightCycleGroup(&lookandfeelautoswitcherstaterc, QStringLiteral("DarkLightCycle"));
++    if (!darkNightCycleGroup.isValid()) {
++        return std::nullopt;
++    }
++
++    const std::optional<KDarkLightSchedule> darkLightSchedule =
++        KDarkLightSchedule::fromState(darkNightCycleGroup.readEntry(QStringLiteral("SerializedSchedule")));
++    if (!darkLightSchedule) {
++        return std::nullopt;
++    }
++
++    const QDateTime now = QDateTime::currentDateTime();
++    const auto previousOrCurrentTransition = darkLightSchedule->previousTransition(now);
++    const QDateTime transitionBreakPoint = previousOrCurrentTransition->startDateTime() + (previousOrCurrentTransition->endDateTime() - previousOrCurrentTransition->startDateTime()) / 2;
++
++    bool wantsDarkTheme = false;
++    if (transitionBreakPoint - now > 5s) {
++        wantsDarkTheme = previousOrCurrentTransition->type() == KDarkLightTransition::Morning;
++    } else {
++        // We are past or at the transition break point.
++        wantsDarkTheme = previousOrCurrentTransition->type() == KDarkLightTransition::Evening;
++    }
++
++    const QString lookAndFeelName = wantsDarkTheme ? settings.defaultDarkLookAndFeel() : settings.defaultLightLookAndFeel();
++    return std::make_pair(lookAndFeelName, KLookAndFeelManager::AppearanceSettings);
++}
++
++static std::pair<QString, KLookAndFeelManager::Contents> determineLookAndFeel(const LookAndFeelSettings &settings)
++{
++    if (settings.automaticLookAndFeel()) {
++        if (const auto lookAndFeel = dayNightLookAndFeel(settings)) {
++            return *lookAndFeel;
++        }
++    }
++
++    return std::make_pair(settings.lookAndFeelPackage(), KLookAndFeelManager::AllSettings);
++}
++
++static void setupLookAndFeel()
++{
++    LookAndFeelSettings lookAndFeelSettings;
++    const auto &[lookAndFeelName, lookAndFeelContents] = determineLookAndFeel(lookAndFeelSettings);
++    qCDebug(PLASMA_STARTUP) << "Applying" << lookAndFeelName << "global theme";
++
++    if (lookAndFeelSettings.lookAndFeelPackage() != lookAndFeelName) {
++        lookAndFeelSettings.setLookAndFeelPackage(lookAndFeelName);
++        lookAndFeelSettings.save();
++    }
++
++    QFile activeLnf(QStandardPaths::writableLocation(QStandardPaths::GenericConfigLocation) + QLatin1String("/kdedefaults/package"));
++    if (!activeLnf.open(QIODevice::ReadOnly) || activeLnf.readLine() != lookAndFeelName.toUtf8()) {
++        KPackage::Package package = KPackage::PackageLoader::self()->loadPackage(QStringLiteral("Plasma/LookAndFeel"), lookAndFeelName);
++        KLookAndFeelManager lnfManager;
++        lnfManager.setMode(KLookAndFeelManager::Mode::Defaults);
++        lnfManager.save(package, lookAndFeelContents);
++    }
++    // check if colors changed, if so apply them and discard plasma cache
++    {
++        KLookAndFeelManager lnfManager;
++        lnfManager.setMode(KLookAndFeelManager::Mode::Apply);
++        KConfig globals(QStringLiteral("kdeglobals")); // Reload the config
++        KConfigGroup generalGroup(&globals, QStringLiteral("General"));
++        const QString colorScheme = generalGroup.readEntry("ColorScheme", QStringLiteral("BreezeLight"));
++        QString path = lnfManager.colorSchemeFile(colorScheme);
++
++        // If you change ColorSchemeHash code, also update applyScheme() in colorsapplicator.cpp.
++        if (!path.isEmpty()) {
++            QFile f(path);
++            QCryptographicHash hash(QCryptographicHash::Sha1);
++            if (f.open(QFile::ReadOnly) && hash.addData(&f)) {
++                const QString fileHash = QString::fromUtf8(hash.result().toHex());
++                if (fileHash != generalGroup.readEntry("ColorSchemeHash", QString())) {
++                    lnfManager.setColors(colorScheme, path);
++                    generalGroup.writeEntry("ColorSchemeHash", fileHash);
++                    generalGroup.sync();
++                }
++            }
++        }
++    }
++}
++
++int main(int argc, char **argv)
++{
++    QCoreApplication app(argc, argv);
++
++    migrateUserScriptsAutostart();
++    setupLookAndFeel();
++
++    return 0;
++}
+diff --git a/startkde/startplasma.cpp b/startkde/startplasma.cpp
+index f4873802945e5aeb1215b50ccb6c077a89ae08d4..c0828608410d5a76d0f95d05b78e9d26a146ebeb 100644
+--- a/startkde/startplasma.cpp
++++ b/startkde/startplasma.cpp
+@@ -13,6 +13,7 @@
+ #include <algorithm>
+ #include <ranges>
+ 
++#include <QCoreApplication>
+ #include <QDir>
+ #include <QElapsedTimer>
+ #include <QEventLoop>
+@@ -29,15 +30,10 @@
+ 
+ #include <KConfig>
+ #include <KConfigGroup>
+-#include <KDarkLightSchedule>
+-#include <KPackage/Package>
+-#include <KPackage/PackageLoader>
+ #include <KSharedConfig>
+ 
+ #include <unistd.h>
+ 
+-#include <autostartscriptdesktopfile.h>
+-
+ #include <KUpdateLaunchEnvironmentJob>
+ 
+ #include <signal.h>
+@@ -45,8 +41,6 @@
+ 
+ #include "../config-workspace.h"
+ #include "debug.h"
+-#include "klookandfeelmanager.h"
+-#include "lookandfeelsettings.h"
+ 
+ using namespace std::chrono_literals;
+ using namespace Qt::StringLiterals;
+@@ -366,47 +360,6 @@ void runEnvironmentScripts()
+ // Since KDE4 there is also KDE_SESSION_VERSION, containing the major version number.
+ //
+ 
+-static std::optional<std::pair<QString, KLookAndFeelManager::Contents>> dayNightLookAndFeel(const LookAndFeelSettings &settings)
+-{
+-    const KConfig lookandfeelautoswitcherstaterc(QStringLiteral("lookandfeelautoswitcherstaterc"), KConfig::SimpleConfig, QStandardPaths::GenericStateLocation);
+-    const KConfigGroup darkNightCycleGroup(&lookandfeelautoswitcherstaterc, QStringLiteral("DarkLightCycle"));
+-    if (!darkNightCycleGroup.isValid()) {
+-        return std::nullopt;
+-    }
+-
+-    const std::optional<KDarkLightSchedule> darkLightSchedule =
+-        KDarkLightSchedule::fromState(darkNightCycleGroup.readEntry(QStringLiteral("SerializedSchedule")));
+-    if (!darkLightSchedule) {
+-        return std::nullopt;
+-    }
+-
+-    const QDateTime now = QDateTime::currentDateTime();
+-    const auto previousOrCurrentTransition = darkLightSchedule->previousTransition(now);
+-    const QDateTime transitionBreakPoint = previousOrCurrentTransition->startDateTime() + (previousOrCurrentTransition->endDateTime() - previousOrCurrentTransition->startDateTime()) / 2;
+-
+-    bool wantsDarkTheme = false;
+-    if (transitionBreakPoint - now > 5s) {
+-        wantsDarkTheme = previousOrCurrentTransition->type() == KDarkLightTransition::Morning;
+-    } else {
+-        // We are past or at the transition break point.
+-        wantsDarkTheme = previousOrCurrentTransition->type() == KDarkLightTransition::Evening;
+-    }
+-
+-    const QString lookAndFeelName = wantsDarkTheme ? settings.defaultDarkLookAndFeel() : settings.defaultLightLookAndFeel();
+-    return std::make_pair(lookAndFeelName, KLookAndFeelManager::AppearanceSettings);
+-}
+-
+-static std::pair<QString, KLookAndFeelManager::Contents> determineLookAndFeel(const LookAndFeelSettings &settings)
+-{
+-    if (settings.automaticLookAndFeel()) {
+-        if (const auto lookAndFeel = dayNightLookAndFeel(settings)) {
+-            return *lookAndFeel;
+-        }
+-    }
+-
+-    return std::make_pair(settings.lookAndFeelPackage(), KLookAndFeelManager::AllSettings);
+-}
+-
+ void setupPlasmaEnvironment()
+ {
+     qputenv("KDE_FULL_SESSION", "true");
+@@ -425,45 +378,7 @@ void setupPlasmaEnvironment()
+     QDir().mkpath(extraConfigDir);
+     qputenv("XDG_CONFIG_DIRS", QByteArray(QFile::encodeName(extraConfigDir) + ':' + currentConfigDirs));
+ 
+-    LookAndFeelSettings lookAndFeelSettings;
+-    const auto &[lookAndFeelName, lookAndFeelContents] = determineLookAndFeel(lookAndFeelSettings);
+-    qCDebug(PLASMA_STARTUP) << "Applying" << lookAndFeelName << "global theme";
+-
+-    if (lookAndFeelSettings.lookAndFeelPackage() != lookAndFeelName) {
+-        lookAndFeelSettings.setLookAndFeelPackage(lookAndFeelName);
+-        lookAndFeelSettings.save();
+-    }
+-
+-    QFile activeLnf(extraConfigDir + QLatin1String("/package"));
+-    if (!activeLnf.open(QIODevice::ReadOnly) || activeLnf.readLine() != lookAndFeelName.toUtf8()) {
+-        KPackage::Package package = KPackage::PackageLoader::self()->loadPackage(QStringLiteral("Plasma/LookAndFeel"), lookAndFeelName);
+-        KLookAndFeelManager lnfManager;
+-        lnfManager.setMode(KLookAndFeelManager::Mode::Defaults);
+-        lnfManager.save(package, lookAndFeelContents);
+-    }
+-    // check if colors changed, if so apply them and discard plasma cache
+-    {
+-        KLookAndFeelManager lnfManager;
+-        lnfManager.setMode(KLookAndFeelManager::Mode::Apply);
+-        KConfig globals(QStringLiteral("kdeglobals")); // Reload the config
+-        KConfigGroup generalGroup(&globals, QStringLiteral("General"));
+-        const QString colorScheme = generalGroup.readEntry("ColorScheme", QStringLiteral("BreezeLight"));
+-        QString path = lnfManager.colorSchemeFile(colorScheme);
+-
+-        // If you change ColorSchemeHash code, also update applyScheme() in colorsapplicator.cpp.
+-        if (!path.isEmpty()) {
+-            QFile f(path);
+-            QCryptographicHash hash(QCryptographicHash::Sha1);
+-            if (f.open(QFile::ReadOnly) && hash.addData(&f)) {
+-                const QString fileHash = QString::fromUtf8(hash.result().toHex());
+-                if (fileHash != generalGroup.readEntry("ColorSchemeHash", QString())) {
+-                    lnfManager.setColors(colorScheme, path);
+-                    generalGroup.writeEntry("ColorSchemeHash", fileHash);
+-                    generalGroup.sync();
+-                }
+-            }
+-        }
+-    }
++    runSync(QStringLiteral(CMAKE_INSTALL_FULL_LIBEXECDIR "/plasma-session-setup"), {});
+ }
+ 
+ void cleanupPlasmaEnvironment(const std::optional<QProcessEnvironment> &oldSystemdEnvironment)
+@@ -642,52 +557,6 @@ void startKSplashViaSystemd()
+     }
+ }
+ 
+-static void migrateUserScriptsAutostart()
+-{
+-    QDir configLocation(QStandardPaths::writableLocation(QStandardPaths::GenericConfigLocation));
+-    QDir autostartScriptsLocation(configLocation.filePath(QStringLiteral("autostart-scripts")));
+-    if (!autostartScriptsLocation.exists()) {
+-        return;
+-    }
+-    const QDir autostartScriptsMovedLocation(configLocation.filePath(QStringLiteral("old-autostart-scripts")));
+-    const auto entries = autostartScriptsLocation.entryInfoList(QDir::Files);
+-    for (const auto &info : entries) {
+-        const auto scriptName = info.fileName();
+-        const auto scriptPath = info.absoluteFilePath();
+-        const auto scriptMovedPath = autostartScriptsMovedLocation.filePath(scriptName);
+-
+-        // Don't migrate backup files
+-        if (scriptName.endsWith(QLatin1Char('~')) || scriptName.endsWith(QLatin1String(".bak"))
+-            || (scriptName[0] == QLatin1Char('%') && scriptName.endsWith(QLatin1Char('%')))
+-            || (scriptName[0] == QLatin1Char('#') && scriptName.endsWith(QLatin1Char('#')))) {
+-            qCDebug(PLASMA_STARTUP) << "Not migrating backup autostart script" << scriptName;
+-            continue;
+-        }
+-
+-        // Migrate autostart script to a standard .desktop autostart file
+-        AutostartScriptDesktopFile desktopFile(scriptName,
+-                                               info.isSymLink() ? info.symLinkTarget() : scriptMovedPath,
+-                                               QStringLiteral("application-x-executable-script"));
+-        qCInfo(PLASMA_STARTUP) << "Migrated legacy autostart script" << scriptPath << "to" << desktopFile.fileName();
+-
+-        if (info.isSymLink() && QFile::remove(scriptPath)) {
+-            qCInfo(PLASMA_STARTUP) << "Removed legacy autostart script" << scriptPath << "that pointed to" << info.symLinkTarget();
+-        }
+-    }
+-    // Delete or rename autostart-scripts to old-autostart-scripts to avoid running the migration again
+-    if (autostartScriptsLocation.entryInfoList(QDir::Files).empty()) {
+-        autostartScriptsLocation.removeRecursively();
+-    } else {
+-        configLocation.rename(autostartScriptsLocation.dirName(), autostartScriptsMovedLocation.dirName());
+-    }
+-    // Reload systemd so that the XDG autostart generator is run again to pick up the new .desktop files
+-    QDBusMessage message = QDBusMessage::createMethodCall(QStringLiteral("org.freedesktop.systemd1"),
+-                                                          QStringLiteral("/org/freedesktop/systemd1"),
+-                                                          QStringLiteral("org.freedesktop.systemd1.Manager"),
+-                                                          QStringLiteral("Reload"));
+-    QDBusConnection::sessionBus().call(message);
+-}
+-
+ bool startPlasmaSession()
+ {
+     QDBusConnection::sessionBus().interface()->registerService(QStringLiteral("org.kde.PlasmaLoading"),
+@@ -719,9 +588,6 @@ bool startPlasmaSession()
+         }
+     });
+ 
+-    // Create .desktop files for the scripts in .config/autostart-scripts
+-    migrateUserScriptsAutostart();
+-
+     std::unique_ptr<QProcess, KillBeforeDeleter> startPlasmaSession;
+     if (!useSystemdBoot()) {
+         startPlasmaSession.reset(new QProcess);
+

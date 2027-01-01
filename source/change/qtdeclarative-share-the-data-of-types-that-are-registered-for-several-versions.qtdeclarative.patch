@@ -1,0 +1,218 @@
+From 1fd22d3d235eb81044c69a195c5779e4242829e7 Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Sun, 27 Dec 2026 04:23:16 +0000
+Subject: [PATCH] Share the data of types that are registered for several versions
+
+Most types are registered once for each version of their module, with
+the same data. Keep that data and the names only once, and make the full
+name of a type from the module and the name when it's asked for, which
+only happens for error messages and singletons.
+---
+diff --git a/src/qml/qml/qqmlmetatype.cpp b/src/qml/qml/qqmlmetatype.cpp
+index 869d2f13e099091c5b9acfa051c36a103aa0097e..4f50d8a92d12e9b32e99b8d2e37ea22396c98222 100644
+--- a/src/qml/qml/qqmlmetatype.cpp
++++ b/src/qml/qml/qqmlmetatype.cpp
+@@ -64,6 +64,15 @@ private:
+     LockedData *data = nullptr;
+ };
+ 
++// The types of a module share its name
++static QString moduleName(QQmlMetaTypeData *data, const char *uri, QTypeRevision version)
++{
++    const QString name = QString::fromUtf8(uri);
++    if (const QQmlTypeModule *module = data->findTypeModule(name, version))
++        return module->module();
++    return name;
++}
++
+ static QQmlTypePrivate *createQQmlType(QQmlMetaTypeData *data,
+                                        const QQmlPrivate::RegisterInterface &type)
+ {
+@@ -85,7 +94,7 @@ static QQmlTypePrivate *createQQmlType(
+     auto *d = new QQmlTypePrivate(QQmlType::SingletonType);
+     data->registerType(d);
+ 
+-    d->setName(QString::fromUtf8(type.uri), elementName);
++    d->setName(moduleName(data, type.uri, type.version), elementName);
+     d->version = type.version;
+ 
+     if (type.qObjectApi) {
+@@ -106,7 +115,7 @@ static QQmlTypePrivate *createQQmlType(QQmlMetaTypeData *data, const QString &el
+ {
+     QQmlTypePrivate *d = new QQmlTypePrivate(QQmlType::CppType);
+     data->registerType(d);
+-    d->setName(QString::fromUtf8(type.uri), elementName);
++    d->setName(moduleName(data, type.uri, type.version), elementName);
+ 
+     d->version = type.version;
+     d->revision = type.revision;
+@@ -153,6 +162,9 @@ static QQmlTypePrivate *createQQmlType(QQmlMetaTypeData *data, const QString &el
+         }
+     }
+ 
++    if (const QQmlTypePrivate *previous = data->idToType.value(d->typeId.id()))
++        d->shareData(previous);
++
+     return d;
+ }
+ 
+@@ -195,7 +207,7 @@ static QQmlTypePrivate *createQQmlType(QQmlMetaTypeData *data, const QString &el
+ {
+     auto *d = new QQmlTypePrivate(QQmlType::CompositeType);
+     data->registerType(d);
+-    d->setName(QString::fromUtf8(type.uri), elementName);
++    d->setName(moduleName(data, type.uri, type.version), elementName);
+     d->version = type.version;
+ 
+     const QUrl normalized = QQmlMetaType::normalizedUrl(type.url);
+@@ -212,7 +224,7 @@ static QQmlTypePrivate *createQQmlType(
+ {
+     auto *d = new QQmlTypePrivate(QQmlType::CompositeSingletonType);
+     data->registerType(d);
+-    d->setName(QString::fromUtf8(type.uri), elementName);
++    d->setName(moduleName(data, type.uri, type.version), elementName);
+ 
+     d->version = type.version;
+ 
+@@ -805,7 +817,7 @@ QQmlType QQmlMetaType::registerSequentialContainer(
+     QQmlTypePrivate *priv = new QQmlTypePrivate(QQmlType::SequentialContainerType);
+ 
+     data->registerType(priv);
+-    priv->setName(QString::fromUtf8(container.uri), QString());
++    priv->setName(moduleName(data, container.uri, container.version), QString());
+     priv->version = container.version;
+     priv->revision = container.revision;
+     priv->typeId = container.metaSequence.valueMetaType();
+diff --git a/src/qml/qml/qqmltype.cpp b/src/qml/qml/qqmltype.cpp
+index a9659500e8eac810e1bc24f3a20ae3d18f8349ba..8a4774b553287e7cf7e765c676e85c38871a9eaf 100644
+--- a/src/qml/qml/qqmltype.cpp
++++ b/src/qml/qml/qqmltype.cpp
+@@ -37,6 +37,8 @@ QQmlTypePrivate::QQmlTypePrivate(QQmlType::RegistrationType type)
+         extraData.cppTypeData->finalizerCast = -1;
+         extraData.cppTypeData->registerEnumClassesUnscoped = true;
+         extraData.cppTypeData->registerEnumsFromRelatedTypes = true;
++        extraData.cppTypeData->constructValueType = false;
++        extraData.cppTypeData->populateValueType = false;
+         break;
+     case QQmlType::SingletonType:
+     case QQmlType::CompositeSingletonType:
+@@ -64,6 +66,33 @@ QQmlTypePrivate::QQmlTypePrivate(QQmlType::RegistrationType type)
+     }
+ }
+ 
++QQmlTypePrivate::QQmlCppTypeData::~QQmlCppTypeData()
++{
++    delete customParser;
++}
++
++bool QQmlTypePrivate::QQmlCppTypeData::hasSameData(const QQmlCppTypeData &other) const
++{
++    return !customParser && !other.customParser
++            && allocationSize == other.allocationSize
++            && newFunc == other.newFunc
++            && userdata == other.userdata
++            && noCreationReason == other.noCreationReason
++            && createValueTypeFunc == other.createValueTypeFunc
++            && parserStatusCast == other.parserStatusCast
++            && extFunc == other.extFunc
++            && extMetaObject == other.extMetaObject
++            && attachedPropertiesFunc == other.attachedPropertiesFunc
++            && attachedPropertiesType == other.attachedPropertiesType
++            && propertyValueSourceCast == other.propertyValueSourceCast
++            && propertyValueInterceptorCast == other.propertyValueInterceptorCast
++            && finalizerCast == other.finalizerCast
++            && registerEnumClassesUnscoped == other.registerEnumClassesUnscoped
++            && registerEnumsFromRelatedTypes == other.registerEnumsFromRelatedTypes
++            && constructValueType == other.constructValueType
++            && populateValueType == other.populateValueType;
++}
++
+ QQmlTypePrivate::~QQmlTypePrivate()
+ {
+     delete enums.fetchAndStoreAcquire(nullptr);
+@@ -72,8 +101,7 @@ QQmlTypePrivate::~QQmlTypePrivate()
+ 
+     switch (regType) {
+     case QQmlType::CppType:
+-        delete extraData.cppTypeData->customParser;
+-        delete extraData.cppTypeData;
++        extraData.cppTypeData->release();
+         break;
+     case QQmlType::SingletonType:
+     case QQmlType::CompositeSingletonType:
+@@ -486,7 +514,22 @@ void QQmlTypePrivate::setName(const QString &uri, const QString &element)
+ {
+     module = uri;
+     elementName = element;
+-    name = uri.isEmpty() ? element : (uri + QLatin1Char('/') + element);
++}
++
++// Types are registered once for each version of their module, with the same data
++void QQmlTypePrivate::shareData(const QQmlTypePrivate *other)
++{
++    if (module == other->module)
++        module = other->module;
++    if (elementName == other->elementName)
++        elementName = other->elementName;
++
++    if (regType == QQmlType::CppType && other->regType == QQmlType::CppType
++            && extraData.cppTypeData->hasSameData(*other->extraData.cppTypeData)) {
++        other->extraData.cppTypeData->addref();
++        extraData.cppTypeData->release();
++        extraData.cppTypeData = other->extraData.cppTypeData;
++    }
+ }
+ 
+ QByteArray QQmlType::typeName() const
+@@ -511,7 +554,9 @@ QString QQmlType::qmlTypeName() const
+ {
+     if (!d)
+         return QString();
+-    return d->name;
++    if (d->module.isEmpty())
++        return d->elementName;
++    return static_cast<const QString &>(d->module) + QLatin1Char('/') + d->elementName;
+ }
+ 
+ /*!
+diff --git a/src/qml/qml/qqmltype_p_p.h b/src/qml/qml/qqmltype_p_p.h
+index fc4acf193a94fd04955f91c5f1a7b4a08b2cea11..4d338ca41e2a084b345777968d629f8d5b43d798 100644
+--- a/src/qml/qml/qqmltype_p_p.h
++++ b/src/qml/qml/qqmltype_p_p.h
+@@ -119,7 +119,8 @@ public:
+     QQmlType resolveCompositeBaseType(QQmlTypeLoader *typeLoader) const;
+     QQmlPropertyCache::ConstPtr compositePropertyCache(QQmlTypeLoader *typeLoader) const;
+ 
+-    struct QQmlCppTypeData
++    // Shared by all the versions a type is registered for
++    struct QQmlCppTypeData final : public QQmlRefCounted<QQmlCppTypeData>
+     {
+         int allocationSize;
+         void (*newFunc)(void *, void *);
+@@ -139,6 +140,9 @@ public:
+         bool registerEnumsFromRelatedTypes;
+         bool constructValueType;
+         bool populateValueType;
++
++        ~QQmlCppTypeData();
++        bool hasSameData(const QQmlCppTypeData &other) const;
+     };
+ 
+     struct QQmlSingletonTypeData
+@@ -165,7 +169,6 @@ public:
+     static_assert(sizeof(extraData) == sizeof(void *));
+ 
+     QHashedString module;
+-    QString name;
+     QString elementName;
+     QMetaType typeId;
+     QMetaType listId;
+@@ -175,6 +178,7 @@ public:
+     const QMetaObject *baseMetaObject = nullptr;
+ 
+     void setName(const QString &uri, const QString &element);
++    void shareData(const QQmlTypePrivate *other);
+ 
+     template<typename String>
+     static int enumValue(
+

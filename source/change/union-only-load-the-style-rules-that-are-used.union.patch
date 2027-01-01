@@ -1,0 +1,419 @@
+From 84ee097603d17632cdfdaa93a853c765a14a3b87 Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Sun, 27 Dec 2026 12:33:23 +0000
+Subject: [PATCH] Only load the style rules that are used
+
+Every application read all rules of the style from the cache, though it
+only uses a few of the elements they are for. The file is now mapped, which
+is the same memory for all applications, and a rule is read once there is
+an element that it can match. Everything that needs all of the rules is in
+the cache as well.
+---
+diff --git a/autotests/TestStyleCache.cpp b/autotests/TestStyleCache.cpp
+index 00fcbef674a024cc998e77c2d84e53174aa426b4..11213c75b22b9a1f61c4e97721980e198c494c45 100644
+--- a/autotests/TestStyleCache.cpp
++++ b/autotests/TestStyleCache.cpp
+@@ -5,10 +5,12 @@
+ #include <QTemporaryDir>
+ #include <QtTest>
+ 
++#include "Style.h"
+ #include "StyleCache_p.h"
+ #include "Style_p.h"
+ 
+ using namespace Union;
++using namespace Qt::StringLiterals;
+ 
+ class TestStyleCache : public QObject
+ {
+@@ -39,6 +41,72 @@ private Q_SLOTS:
+         QGuiApplication::setFont(originalFont);
+         QVERIFY(cache.load(style.path));
+     }
++
++    // Only the rules for elements that are used get loaded.
++    void testRules()
++    {
++        QTemporaryDir directory;
++        auto original = std::make_unique<StylePrivate>();
++        original->path = directory.path().toStdString();
++
++        const auto addRule = [&original](const SelectorList &selectors, qreal opacity, bool usesBackdrop = false) {
++            auto properties = std::make_unique<Properties::StylePropertyGroup>();
++            properties->setDisplay(std::make_unique<Properties::DisplayPropertyGroup>());
++            properties->display()->setOpacity(opacity);
++            if (usesBackdrop) {
++                properties->setBackground(std::make_unique<Properties::BackgroundPropertyGroup>());
++                properties->background()->setBackdropFilter(BackdropFilter{.type = BackdropFilter::Type::Compositor, .colors = {}});
++            }
++            const auto rule = StyleRule::create();
++            rule->setSelectors(selectors);
++            rule->setProperties(std::move(properties));
++            original->rules.append(rule);
++        };
++        const auto button = Selector::create<SelectorType::Type>(Identifier{u"button"_s});
++        const auto checked = Selector::create<SelectorType::State>(Element::State::Checked);
++        addRule({button}, 0.1);
++        addRule({Selector::create<SelectorType::Type>(Identifier{u"popup"_s})}, 0.2, true);
++        addRule({button, checked}, 0.3);
++        addRule({checked}, 0.4);
++
++        StyleCache cache;
++        QVERIFY(cache.save(original.get()));
++        auto loaded = cache.load(original->path);
++        QVERIFY(loaded);
++        QCOMPARE(loaded->rules.size(), 4);
++        const auto data = loaded.get();
++        const auto isLoaded = [data] {
++            QList<bool> result;
++            std::ranges::transform(data->rules, std::back_inserter(result), [](const auto &rule) {
++                return bool(rule);
++            });
++            return result;
++        };
++        const auto style = std::make_shared<Style>(std::move(loaded));
++        QVERIFY(style->usesBackdrop());
++        QVERIFY(!style->usesTransitions());
++        QVERIFY(style->hasRulesForType(u"popup"_s));
++        QVERIFY(!style->hasRulesForType(u"slider"_s));
++        QCOMPARE(isLoaded(), (QList{false, false, false, false}));
++
++        // The file is replaced, but what this has loaded is still the same.
++        original->rules.clear();
++        original->ruleIndex = {};
++        QVERIFY(cache.save(original.get()));
++
++        const auto element = Element::create();
++        element->setType(u"button"_s);
++        element->setStates(Element::State::Checked);
++        const auto matches = style->matches({element});
++        QCOMPARE(matches.size(), 3);
++        QCOMPARE(matches.at(0)->properties()->display()->opacity(), 0.3);
++        QCOMPARE(matches.at(1)->properties()->display()->opacity(), 0.4);
++        QCOMPARE(matches.at(2)->properties()->display()->opacity(), 0.1);
++        QCOMPARE(isLoaded(), (QList{true, false, true, true}));
++
++        QCOMPARE(style->rules().size(), 4);
++        QCOMPARE(style->rules().at(1)->properties()->display()->opacity(), 0.2);
++    }
+ };
+ 
+ QTEST_MAIN(TestStyleCache)
+diff --git a/src/Style.cpp b/src/Style.cpp
+index b5d7da1101a129bbebfd44d577d22068edb0d3e5..2cbcb7918b3490f8f658af563bc6c59a3ad4409a 100644
+--- a/src/Style.cpp
++++ b/src/Style.cpp
+@@ -91,6 +91,50 @@ private:
+     QList<QPointer<Style>> m_styles;
+ };
+ 
++StyleRule::Ptr StylePrivate::rule(qsizetype index)
++{
++    auto &rule = rules[index];
++    if (!rule) {
++        QDataStream reader(cachedRules.data);
++        reader.setVersion(StyleCacheStreamVersion);
++        reader.device()->seek(cachedRules.offsets.at(index));
++
++        rule = StyleRule::create();
++        reader >> rule;
++    }
++    return rule;
++}
++
++const QList<StyleRule::Ptr> &StylePrivate::allRules()
++{
++    for (qsizetype i = 0; i < cachedRules.offsets.size(); ++i) {
++        rule(i);
++    }
++    return rules;
++}
++
++bool StylePrivate::anyRuleUsesBackdrop()
++{
++    if (!usesBackdrop) {
++        usesBackdrop = std::ranges::any_of(allRules(), [](const auto &rule) {
++            return rule->properties()
++                && rule->properties()->safePropertyLookup(BackdropFilter{}, &StylePropertyGroup::background, &BackgroundPropertyGroup::backdropFilter);
++        });
++    }
++    return *usesBackdrop;
++}
++
++bool StylePrivate::anyRuleUsesTransitions()
++{
++    if (!usesTransitions) {
++        usesTransitions = std::ranges::any_of(allRules(), [](const auto &rule) {
++            return rule->properties()
++                && !rule->properties()->safePropertyLookup(TransitionList{}, &StylePropertyGroup::display, &DisplayPropertyGroup::transitions).isEmpty();
++        });
++    }
++    return *usesTransitions;
++}
++
+ void StylePrivate::updateRuleIndex()
+ {
+     for (; ruleIndex.count < rules.size(); ++ruleIndex.count) {
+@@ -207,7 +251,7 @@ void Style::insert(StyleRule::Ptr style)
+ 
+ QList<StyleRule::Ptr> Style::rules()
+ {
+-    return d->rules;
++    return d->allRules();
+ }
+ 
+ bool Style::hasRulesForType(const QString &type)
+@@ -218,24 +262,12 @@ bool Style::hasRulesForType(const QString &type)
+ 
+ bool Style::usesBackdrop() const
+ {
+-    if (!d->usesBackdrop) {
+-        d->usesBackdrop = std::ranges::any_of(d->rules, [](const auto &rule) {
+-            return rule->properties()
+-                && rule->properties()->safePropertyLookup(BackdropFilter{}, &StylePropertyGroup::background, &BackgroundPropertyGroup::backdropFilter);
+-        });
+-    }
+-    return *d->usesBackdrop;
++    return d->anyRuleUsesBackdrop();
+ }
+ 
+ bool Style::usesTransitions() const
+ {
+-    if (!d->usesTransitions) {
+-        d->usesTransitions = std::ranges::any_of(d->rules, [](const auto &rule) {
+-            return rule->properties()
+-                && !rule->properties()->safePropertyLookup(TransitionList{}, &StylePropertyGroup::display, &DisplayPropertyGroup::transitions).isEmpty();
+-        });
+-    }
+-    return *d->usesTransitions;
++    return d->anyRuleUsesTransitions();
+ }
+ 
+ QList<StyleRule::Ptr> Union::Style::matches(const QList<Element::Ptr> &elements)
+@@ -253,7 +285,7 @@ QList<StyleRule::Ptr> Union::Style::matches(const QList<Element::Ptr> &elements)
+     d->updateRuleIndex();
+     const auto candidates = d->rulesForElement(elements.last().get());
+     for (const auto index : candidates) {
+-        const auto &rule = d->rules.at(index);
++        const auto rule = d->rule(index);
+         const auto selectors = rule->selectors();
+         if (selectors.matches(elements)) {
+             qCDebug(UNION_QUERY) << "Matches selector" << selectors;
+diff --git a/src/StyleCache.cpp b/src/StyleCache.cpp
+index 8272bbe95919e6faa46d6e49d2482ba715c790eb..55c802adb2ec5427638d89c14b16ecd74de1830a 100644
+--- a/src/StyleCache.cpp
++++ b/src/StyleCache.cpp
+@@ -26,7 +26,7 @@ static constexpr quint64 CacheMagic = 0x23'55'4E'49'4F'55'43'46;
+ // way the cache is structured. We include a hash of the properties.yml file
+ // that is used to generate the data model so changes to that file do not need
+ // to bump the cache version.
+-static constexpr uint32_t CacheVersion = 17;
++static constexpr uint32_t CacheVersion = 18;
+ 
+ class StyleCache::Private
+ {
+@@ -79,13 +79,22 @@ std::unique_ptr<StylePrivate> StyleCache::load(const fs::path &path, const QMap<
+         return nullptr;
+     }
+ 
+-    QFile cacheFile(cachePath);
+-    if (!cacheFile.open(QIODevice::ReadOnly)) {
++    auto cacheFile = std::make_unique<QFile>(cachePath);
++    if (!cacheFile->open(QIODevice::ReadOnly)) {
+         return nullptr;
+     }
+ 
+-    QDataStream reader(&cacheFile);
+-    reader.setVersion(QDataStream::Qt_6_9);
++    // The rules are used from this, see StylePrivate::CachedRules. Saving
++    // replaces the file, so what is mapped does not change.
++    const auto mapped = cacheFile->map(0, cacheFile->size());
++    if (!mapped) {
++        return nullptr;
++    }
++    const auto data = QByteArray::fromRawData(reinterpret_cast<const char *>(mapped), cacheFile->size());
++    cacheFile->close();
++
++    QDataStream reader(data);
++    reader.setVersion(StyleCacheStreamVersion);
+ 
+     quint64 magic = 0;
+     reader >> magic;
+@@ -160,24 +169,27 @@ std::unique_ptr<StylePrivate> StyleCache::load(const fs::path &path, const QMap<
+         }
+     }
+ 
+-    qsizetype count;
+-    reader >> count;
++    reader >> result->usesBackdrop >> result->usesTransitions;
++    reader >> result->ruleIndex.types >> result->ruleIndex.subElements >> result->ruleIndex.other;
+ 
+-    for (int i = 0; i < count; ++i) {
+-        auto rule = StyleRule::create();
+-        reader >> rule;
+-        result->rules.append(rule);
+-    }
++    qsizetype rulesSize = 0;
++    reader >> result->cachedRules.offsets >> rulesSize;
++    result->ruleIndex.count = result->cachedRules.offsets.size();
++    result->rules.resize(result->cachedRules.offsets.size());
+ 
+-    if (reader.status() != QDataStream::Status::Ok) {
++    const auto rulesStart = reader.device()->pos();
++    if (reader.status() != QDataStream::Status::Ok || data.size() - rulesStart != rulesSize) {
+         qCDebug(UNION_GENERAL) << "Ignoring cache for style" << path.string() << "restoring cached data failed";
+         return nullptr;
+     }
+ 
++    result->cachedRules.data = QByteArray::fromRawData(data.constData() + rulesStart, rulesSize);
++    result->cachedRules.file = std::move(cacheFile);
++
+     return result;
+ }
+ 
+-bool Union::StyleCache::save(const StylePrivate *style) const
++bool Union::StyleCache::save(StylePrivate *style) const
+ {
+     if (!enabled()) {
+         return false;
+@@ -201,7 +213,7 @@ bool Union::StyleCache::save(const StylePrivate *style) const
+     }
+ 
+     QDataStream writer(&cacheFile);
+-    writer.setVersion(QDataStream::Qt_6_9);
++    writer.setVersion(StyleCacheStreamVersion);
+ 
+     writer << CacheMagic;
+     writer << CacheVersion;
+@@ -214,10 +226,22 @@ bool Union::StyleCache::save(const StylePrivate *style) const
+     writer << style->cachePaths;
+     writer << style->modificationTimes;
+ 
+-    writer << style->rules.size();
+-    for (const auto &rule : std::as_const(style->rules)) {
+-        writer << rule;
++    // The rules are only read when an element needs them, so everything that
++    // needs all of them is determined here.
++    writer << std::optional(style->anyRuleUsesBackdrop()) << std::optional(style->anyRuleUsesTransitions());
++    style->updateRuleIndex();
++    writer << style->ruleIndex.types << style->ruleIndex.subElements << style->ruleIndex.other;
++
++    QByteArray rules;
++    QList<qsizetype> offsets;
++    QDataStream ruleWriter(&rules, QIODevice::WriteOnly);
++    ruleWriter.setVersion(StyleCacheStreamVersion);
++    for (const auto &rule : style->allRules()) {
++        offsets.append(rules.size());
++        ruleWriter << rule;
+     }
++    writer << offsets << rules.size();
++    writer.writeRawData(rules.constData(), rules.size());
+ 
+     if (!cacheFile.commit()) {
+         qCWarning(UNION_GENERAL) << "Could not commit cache file" << qPrintable(cacheFile.fileName());
+diff --git a/src/StyleCache_p.h b/src/StyleCache_p.h
+index 3c0a7f4bbf5303ea0405cff73b7dd05300d6960c..331a6b2d417c8493abd71f2e35c73ec00974935a 100644
+--- a/src/StyleCache_p.h
++++ b/src/StyleCache_p.h
+@@ -55,7 +55,7 @@ public:
+     //
+     // This will serialize the given style data to a file in an appropriate
+     // cache location on disk.
+-    bool save(const StylePrivate *style) const;
++    bool save(StylePrivate *style) const;
+ 
+ private:
+     class Private;
+diff --git a/src/StyleRegistry.cpp b/src/StyleRegistry.cpp
+index d65d1bbfd49ed846bdb48e4a46fbf9439416a3b0..086a0edc8d7e3ee988845afe263e9e061d827d69 100644
+--- a/src/StyleRegistry.cpp
++++ b/src/StyleRegistry.cpp
+@@ -133,8 +133,8 @@ void StyleRegistry::load()
+ void StyleRegistry::save()
+ {
+     for (const auto &style : std::as_const(d->styles)) {
+-        if (style->d->modified) {
+-            d->styleCache->save(style->d.get());
++        if (style->d->modified && d->styleCache->save(style->d.get())) {
++            style->d->modified = false;
+         }
+     }
+ }
+@@ -206,6 +206,15 @@ std::shared_ptr<Style> StyleRegistry::style(const QString &styleId)
+         return nullptr;
+     }
+ 
++    // Applications that start from now on can use the cache. This one does as
++    // well, because that needs less memory than what was just loaded.
++    if (d->styleCache->save(style->d.get())) {
++        if (auto data = d->styleCache->load(stylePackage.path(), stylePackage.settingValues(changedSettings)); data) {
++            data->loader = std::move(style->d->loader);
++            style = std::make_shared<Style>(std::move(data));
++        }
++    }
++
+     d->styles.insert(stylePackage.path(), style);
+     qCDebug(UNION_GENERAL) << "Loaded style" << styleId << "from" << stylePackage.path().string();
+     return style;
+diff --git a/src/Style_p.h b/src/Style_p.h
+index 42b35c61f42cc98252fa6c4e70db5c24073830e5..bfc432c915b116869cdb045353ceb38527bdb06d 100644
+--- a/src/Style_p.h
++++ b/src/Style_p.h
+@@ -7,6 +7,9 @@
+ #include <filesystem>
+ #include <optional>
+ 
++#include <QByteArray>
++#include <QDataStream>
++#include <QFile>
+ #include <QHash>
+ #include <QList>
+ #include <QMap>
+@@ -19,6 +22,9 @@
+ 
+ namespace Union
+ {
++// The version for the rules in the files of the cache.
++static constexpr auto StyleCacheStreamVersion = QDataStream::Qt_6_9;
++
+ class StylePrivate
+ {
+ public:
+@@ -36,11 +42,24 @@ public:
+     QList<std::filesystem::path> cachePaths;
+     QList<std::filesystem::file_time_type> modificationTimes;
+ 
++    // Those of a style from the cache are null until they are first needed. Use
++    // rule() to get them.
+     QList<StyleRule::Ptr> rules;
+     // Determined when it is first needed.
+     std::optional<bool> usesBackdrop;
+     std::optional<bool> usesTransitions;
+ 
++    // An application only uses some of the elements that a style has rules for.
++    // The rules for the others stay in the file of the cache, which is mapped so
++    // it is the same memory for all applications.
++    struct CachedRules {
++        std::unique_ptr<QFile> file;
++        QByteArray data;
++        // Where each of the rules is in the data.
++        QList<qsizetype> offsets;
++    };
++    CachedRules cachedRules;
++
+     // The positions of the rules in the list above, by the name of the element
+     // they are for. Rules that are not for a specific element are in "other".
+     // Most rules can only ever match a single type of element, so this avoids
+@@ -54,6 +73,11 @@ public:
+     };
+     RuleIndex ruleIndex;
+ 
++    StyleRule::Ptr rule(qsizetype index);
++    const QList<StyleRule::Ptr> &allRules();
++    bool anyRuleUsesBackdrop();
++    bool anyRuleUsesTransitions();
++
+     void updateRuleIndex();
+     QList<qsizetype> rulesForElement(const Element *element) const;
+ 
+

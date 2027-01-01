@@ -1,0 +1,185 @@
+From cc699b92486b4a467a44f3c9bb90a30471c41f65 Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Sun, 27 Dec 2026 03:26:55 +0000
+Subject: [PATCH] QPluginLoader: Don't keep the parsed metadata of loaded plugins
+
+Plugins can have several kilobytes of metadata, for example when their
+name and description are translated, and QLibraryPrivate kept a parsed
+copy of it for as long as the plugin was loaded. The metadata is part of
+the loaded library, so parse it again in the rare case that somebody asks
+for it after loading.
+---
+diff --git a/src/corelib/plugin/qfactoryloader.cpp b/src/corelib/plugin/qfactoryloader.cpp
+index 5034bcd71e2754b0726d05349f263a029727288a..af9aa52c535dbd0154bfdf6c4b172053919a033d 100644
+--- a/src/corelib/plugin/qfactoryloader.cpp
++++ b/src/corelib/plugin/qfactoryloader.cpp
+@@ -267,8 +267,8 @@ inline void QFactoryLoader::Private::updateSinglePath(const QString &path)
+ #endif
+                 QDirListing::IteratorFlag::FilesOnly | QDirListing::IteratorFlag::ResolveSymlinks);
+ 
+-    auto versionFromLib = [](const QLibraryPrivate *lib) {
+-        return lib->metaData.value(QtPluginMetaDataKeys::QtVersion).toInteger();
++    auto versionFromLib = [](QLibraryPrivate *lib) {
++        return lib->pluginMetaData().value(QtPluginMetaDataKeys::QtVersion).toInteger();
+     };
+ 
+     for (const auto &dirEntry : plugins) {
+@@ -293,9 +293,10 @@ inline void QFactoryLoader::Private::updateSinglePath(const QString &path)
+         QStringList keys;
+         bool metaDataOk = false;
+ 
+-        QString iid = library->metaData.value(QtPluginMetaDataKeys::IID).toString();
++        const QPluginParsedMetaData libraryMetaData = library->pluginMetaData();
++        QString iid = libraryMetaData.value(QtPluginMetaDataKeys::IID).toString();
+         if (iid == QLatin1StringView(this->iid.constData(), this->iid.size())) {
+-            QCborMap object = library->metaData.value(QtPluginMetaDataKeys::MetaData).toMap();
++            QCborMap object = libraryMetaData.value(QtPluginMetaDataKeys::MetaData).toMap();
+             metaDataOk = true;
+ 
+             const QCborArray k = object.value("Keys"_L1).toArray();
+@@ -325,8 +326,8 @@ inline void QFactoryLoader::Private::updateSinglePath(const QString &path)
+             QLibraryPrivate *&keyMapEntry = keyMap[key];
+             if (QLibraryPrivate *existingLibrary = keyMapEntry) {
+                 static constexpr bool QtBuildIsDebug = QT_CONFIG(debug);
+-                bool existingIsDebug = existingLibrary->metaData.value(QtPluginMetaDataKeys::IsDebug).toBool();
+-                bool thisIsDebug = library->metaData.value(QtPluginMetaDataKeys::IsDebug).toBool();
++                bool existingIsDebug = existingLibrary->pluginMetaData().value(QtPluginMetaDataKeys::IsDebug).toBool();
++                bool thisIsDebug = libraryMetaData.value(QtPluginMetaDataKeys::IsDebug).toBool();
+                 bool configsAreDifferent = thisIsDebug != existingIsDebug;
+                 bool thisConfigDoesNotMatchQt = thisIsDebug != QtBuildIsDebug;
+                 if (configsAreDifferent && thisConfigDoesNotMatchQt)
+@@ -489,7 +490,7 @@ QFactoryLoader::MetaDataList QFactoryLoader::metaData() const
+     QMutexLocker locker(&d->mutex);
+     metaData.reserve(qsizetype(d->libraries.size()));
+     for (const auto &library : d->libraries)
+-        metaData.append(library->metaData);
++        metaData.append(library->pluginMetaData());
+     locker.unlock();
+ #endif
+ 
+@@ -515,7 +516,7 @@ QList<QCborArray> QFactoryLoader::metaDataKeys() const
+     QMutexLocker locker(&d->mutex);
+     metaData.reserve(qsizetype(d->libraries.size()));
+     for (const auto &library : d->libraries) {
+-        const QCborValue md = library->metaData.value(QtPluginMetaDataKeys::MetaData);
++        const QCborValue md = library->pluginMetaData().value(QtPluginMetaDataKeys::MetaData);
+         metaData.append(md["Keys"_L1].toArray());
+     }
+     locker.unlock();
+diff --git a/src/corelib/plugin/qlibrary.cpp b/src/corelib/plugin/qlibrary.cpp
+index 914a968a43a748eafaf6c13a60069ecebab6b434..dbc28154945a15125346efa8a16b6afc3fe6e557 100644
+--- a/src/corelib/plugin/qlibrary.cpp
++++ b/src/corelib/plugin/qlibrary.cpp
+@@ -713,6 +713,40 @@ static bool qt_get_metadata(QLibraryPrivate *priv, QString *errMsg)
+     return false;
+ }
+ 
++/*
++    Returns the metadata of the plugin, which is parsed again if it has been released.
++*/
++QPluginParsedMetaData QLibraryPrivate::pluginMetaData()
++{
++    QMutexLocker locker(&mutex);
++    if (!metaDataReleased)
++        return metaData;
++
++    QString ignored;
++    if (pHnd.loadRelaxed()) {
++        qt_get_metadata(this, &ignored);
++    } else {
++        findPatternUnloaded(fileName, this);
++        metaDataReleased = false; // the library was unloaded
++        return metaData;
++    }
++    return std::exchange(metaData, {});
++}
++
++/*
++    Frees the parsed metadata. A loaded library has it in its read-only data
++    anyway, and it isn't often needed once the plugin has been selected and
++    loaded. It can be several kilobytes, for example when it is translated.
++*/
++void QLibraryPrivate::releasePluginMetaData()
++{
++    QMutexLocker locker(&mutex);
++    if (pluginState == IsAPlugin && pHnd.loadRelaxed()) {
++        metaData = {};
++        metaDataReleased = true;
++    }
++}
++
+ bool QLibraryPrivate::isPlugin()
+ {
+     if (pluginState == MightBeAPlugin)
+diff --git a/src/corelib/plugin/qlibrary_p.h b/src/corelib/plugin/qlibrary_p.h
+index 28412d161f815270f9b658f6ba02052bd2a006d6..f20728f5c8ba57d58cf028120044e660cb84fa03 100644
+--- a/src/corelib/plugin/qlibrary_p.h
++++ b/src/corelib/plugin/qlibrary_p.h
+@@ -97,13 +97,16 @@ public:
+     // the mutex protects the fields below
+     QMutex mutex;
+     QPointer<QObject> inst;         // used by QFactoryLoader
+-    QPluginParsedMetaData metaData;
++    QPluginParsedMetaData metaData; // may have been released, see pluginMetaData()
+     QString errorString;
+     QString qualifiedFileName;
+ 
+     void updatePluginState();
+     bool isPlugin();
+ 
++    QPluginParsedMetaData pluginMetaData();
++    void releasePluginMetaData();
++
+     static QLibraryPrivate* get(QLibrary* lib)
+     {
+         return lib->d.data();
+@@ -126,6 +129,7 @@ private:
+     QAtomicInt libraryUnloadCount;
+ 
+     enum { IsAPlugin, IsNotAPlugin, MightBeAPlugin } pluginState;
++    bool metaDataReleased = false;
+     friend class QLibraryStore;
+ };
+ 
+diff --git a/src/corelib/plugin/qpluginloader.cpp b/src/corelib/plugin/qpluginloader.cpp
+index 78c6999b3c8604e1089d8aff8396848988cdd63c..9ad47934b7cca555db2e5696da4f59356d888ca7 100644
+--- a/src/corelib/plugin/qpluginloader.cpp
++++ b/src/corelib/plugin/qpluginloader.cpp
+@@ -158,7 +158,7 @@ QJsonObject QPluginLoader::metaData() const
+ {
+     if (!d)
+         return QJsonObject();
+-    return d->metaData.toJson();
++    return d->pluginMetaData().toJson();
+ }
+ 
+ /*!
+@@ -180,7 +180,10 @@ bool QPluginLoader::load()
+     if (!d->isPlugin())
+         return false;
+     did_load = true;
+-    return d->loadPlugin();
++    if (!d->loadPlugin())
++        return false;
++    d->releasePluginMetaData();
++    return true;
+ }
+ 
+ /*!
+diff --git a/tests/auto/corelib/plugin/qpluginloader/tst_qpluginloader.cpp b/tests/auto/corelib/plugin/qpluginloader/tst_qpluginloader.cpp
+index 9230cc4bc04e8c206476da04bb5ec3ebe25c9593..dfa24211c640a2e2fa753357f5f851976d9d6f9d 100644
+--- a/tests/auto/corelib/plugin/qpluginloader/tst_qpluginloader.cpp
++++ b/tests/auto/corelib/plugin/qpluginloader/tst_qpluginloader.cpp
+@@ -351,8 +351,11 @@ void tst_QPluginLoader::errorString()
+         QString pluginName = theplugin->pluginName();
+         QCOMPARE(pluginName, QLatin1String("Plugin ok"));
+ 
++        // The metadata is still available, also after unloading
++        QCOMPARE(loader.metaData(), metaData);
+         QCOMPARE(loader.unload(), true);
+         QCOMPARE(loader.errorString(), unknown);
++        QCOMPARE(loader.metaData(), metaData);
+     }
+ }
+ 
+

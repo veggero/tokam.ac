@@ -1,0 +1,847 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 41835d6113d88ad2dcb44f09c51e6b2dd34d0cd3..cc290adc12417f6a59fed6ad4d968f69a2f8ce8d 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -88,6 +88,8 @@ set_package_properties(Inotify PROPERTIES
+     PURPOSE "Filesystem alteration notifications using inotify")
+ set(BUILD_KINOTIFY ${Inotify_FOUND})
+ 
++include(CheckFunctionExists)
++check_function_exists(malloc_trim HAVE_MALLOC_TRIM)
+ configure_file(config.h.in ${CMAKE_BINARY_DIR}/config.h)
+ 
+ include_directories(
+diff --git a/config.h.in b/config.h.in
+index 329a998dbd5592c4a572e5a88c5472147e1812d2..8dfedd2e9087f73092ca166a30e4adfb24841f60 100644
+--- a/config.h.in
++++ b/config.h.in
+@@ -3,4 +3,6 @@
+ 
+ #define KDE_INSTALL_FULL_LIBEXECDIR_KF "@KDE_INSTALL_FULL_LIBEXECDIR_KF@"
+ 
++#cmakedefine01 HAVE_MALLOC_TRIM
++
+ #endif
+diff --git a/src/engine/database.cpp b/src/engine/database.cpp
+index ca8aecca3a5e58067550ff71b08c89fdb4245065..43d2934983be0a3fb78f681e4fb5fbe2d6a4c78b 100644
+--- a/src/engine/database.cpp
++++ b/src/engine/database.cpp
+@@ -59,6 +59,17 @@ Database::~Database()
+     }
+ }
+ 
++Database::OpenResult Database::reopen()
++{
++    {
++        QMutexLocker locker(&m_mutex);
++        Q_ASSERT(m_env);
++        mdb_env_close(m_env);
++        m_env = nullptr;
++    }
++    return open(m_mode);
++}
++
+ Database::OpenResult Database::open(OpenMode mode)
+ {
+     QMutexLocker locker(&m_mutex);
+diff --git a/src/engine/database.h b/src/engine/database.h
+index 963e023720ae87ffe3b49e69f5cbd19667659c71..3e9697a6ec9b14486949ae9da06728aeefe0023b 100644
+--- a/src/engine/database.h
++++ b/src/engine/database.h
+@@ -70,6 +70,12 @@ public:
+      */
+     OpenResult open(OpenMode mode);
+ 
++    /**
++     * Close the database and open it again, which releases the page buffers LMDB keeps
++     * from past write transactions. There must not be any transaction on any thread.
++     */
++    OpenResult reopen();
++
+ private:
+     /**
+      * serialize access, as open might be called from multiple threads
+diff --git a/src/file/baloo_idle_monitor.cpp b/src/file/baloo_idle_monitor.cpp
+index 8277a6ce5fff454008e4290202cc722b5d916edd..96f1692e9ceb05706c2da2c73c3f54776d4f8db1 100644
+--- a/src/file/baloo_idle_monitor.cpp
++++ b/src/file/baloo_idle_monitor.cpp
+@@ -43,6 +43,12 @@ public:
+         });
+     }
+ 
++public Q_SLOTS:
++    Q_SCRIPTABLE void quit()
++    {
++        QCoreApplication::quit();
++    }
++
+ Q_SIGNALS:
+     void idle(bool);
+ 
+@@ -88,7 +94,7 @@ int main(int argc, char **argv)
+     }
+ 
+     Baloo::IdleMonitor monitor{};
+-    bus.registerObject(QStringLiteral("/"), &monitor, QDBusConnection::ExportScriptableProperties);
++    bus.registerObject(QStringLiteral("/"), &monitor, QDBusConnection::ExportScriptableProperties | QDBusConnection::ExportScriptableSlots);
+     QObject::connect(&monitor, &Baloo::IdleMonitor::idle, [bus](bool idle) {
+         Baloo::dbusSignalIdleChanged(bus, idle);
+     });
+diff --git a/src/file/extractor/main.cpp b/src/file/extractor/main.cpp
+index 1b5dddf88660028893d2aff76b0a0f680f6f7f1c..1ffc7bfbce43bb5c47e9121a491b99367481abba 100644
+--- a/src/file/extractor/main.cpp
++++ b/src/file/extractor/main.cpp
+@@ -25,7 +25,10 @@ int main(int argc, char* argv[])
+     qputenv("QT_QPA_PLATFORM", "offscreen");
+     QCoreApplication::setAttribute(Qt::AA_DisableSessionManager);
+     QGuiApplication::setDesktopSettingsAware(false);
++    // Indexing files is no reason to start the desktop portal and its backends
++    qputenv("QT_XDG_DESKTOP_PORTAL_AUTOSTART", "0");
+     QGuiApplication app(argc, argv);
++    qunsetenv("QT_XDG_DESKTOP_PORTAL_AUTOSTART");
+ 
+     KAboutData aboutData(QStringLiteral("baloo"), i18n("Baloo File Extractor"), QLatin1String(PROJECT_VERSION));
+     KAboutData::setApplicationData(aboutData);
+diff --git a/src/file/fileindexscheduler.cpp b/src/file/fileindexscheduler.cpp
+index 00fd64fc77b03db52f1eb2dd257750733ec5d786..7eebce0f2164c0cb9101606966964adf4a966bee 100644
+--- a/src/file/fileindexscheduler.cpp
++++ b/src/file/fileindexscheduler.cpp
+@@ -7,6 +7,8 @@
+ #include "fileindexscheduler.h"
+ 
+ #include "baloodebug.h"
++#include "config.h"
++#include "database.h"
+ #include "firstrunindexer.h"
+ #include "newfileindexer.h"
+ #include "modifiedfileindexer.h"
+@@ -21,7 +23,12 @@
+ 
+ #include <QDBusConnection>
+ 
++#if HAVE_MALLOC_TRIM
++#include <malloc.h>
++#endif
++
+ using namespace Baloo;
++using namespace std::chrono_literals;
+ 
+ FileIndexScheduler::FileIndexScheduler(Database *db, FileIndexerConfig *config, bool firstRun, QObject *parent)
+     : QObject(parent)
+@@ -54,6 +61,20 @@ FileIndexScheduler::FileIndexScheduler(Database *db, FileIndexerConfig *config,
+     });
+     connect(&m_sessionIdleMonitor, &SessionIdleMonitor::idleChanged, m_contentIndexer, &FileContentIndexer::sessionIdle);
+ 
++    m_releaseTimer.setSingleShot(true);
++    m_releaseTimer.setInterval(10s);
++    connect(&m_releaseTimer, &QTimer::timeout, this, [this] {
++        m_sessionIdleMonitor.release();
++        releaseMemory();
++    });
++    connect(this, &FileIndexScheduler::stateChanged, this, [this](int state) {
++        if (state == Idle || state == LowPowerIdle || state == Suspended) {
++            m_releaseTimer.start();
++        } else {
++            m_releaseTimer.stop();
++        }
++    });
++
+     QDBusConnection::sessionBus().registerObject(QStringLiteral("/scheduler"),
+                                                  this, QDBusConnection::ExportScriptableContents);
+     Q_EMIT stateChanged(m_indexerState);
+@@ -77,6 +98,10 @@ void FileIndexScheduler::scheduleIndexing()
+     }
+     m_isGoingIdle = false;
+ 
++    if (m_indexerState == FirstRun) {
++        releaseMemory();
++    }
++
+     if (m_isSuspended) {
+         if (m_indexerState != Suspended) {
+             m_indexerState = Suspended;
+@@ -193,6 +218,24 @@ void FileIndexScheduler::scheduleIndexing()
+     }
+ }
+ 
++void FileIndexScheduler::releaseMemory()
++{
++#if HAVE_MALLOC_TRIM
++    // LMDB asks for a 2 MB list that it hardly uses, keep it out of the heap where all of it would be cleared
++    mallopt(M_MMAP_THRESHOLD, 128 * 1024);
++#endif
++
++    // LMDB keeps the pages of the largest transaction, which may have added thousands of files, for the next one
++    if (m_db->reopen() != Database::OpenResult::Success) {
++        qCCritical(BALOO) << "Not able to reopen the DB. Exiting";
++        exit(1);
++    }
++
++#if HAVE_MALLOC_TRIM
++    malloc_trim(0);
++#endif
++}
++
+ static void removeStartsWith(QStringList& list, const QString& dir)
+ {
+     const auto tail = std::remove_if(list.begin(), list.end(),
+diff --git a/src/file/fileindexscheduler.h b/src/file/fileindexscheduler.h
+index 9c9aaeeec28a9de3edca01e911903270ae375e9d..c6a5c5423105cec62a8ca92631d4829d685e4052 100644
+--- a/src/file/fileindexscheduler.h
++++ b/src/file/fileindexscheduler.h
+@@ -88,6 +88,7 @@ private Q_SLOTS:
+     void powerManagementStatusChanged(bool isOnBattery);
+ 
+ private:
++    void releaseMemory();
+     void setSuspend(bool suspend);
+     bool isIndexerIdle() {
+         return m_isGoingIdle ||
+@@ -112,6 +113,8 @@ private:
+     PowerStateMonitor m_powerMonitor;
+     SessionIdleMonitor m_sessionIdleMonitor;
+ 
++    QTimer m_releaseTimer;
++
+     IndexerState m_indexerState;
+     TimeEstimator m_timeEstimator;
+ 
+diff --git a/src/file/sessionidlemonitor.cpp b/src/file/sessionidlemonitor.cpp
+index 1790597991d1522a3fdb3422620ecdc1091a7f43..566217ece8a9d60b39b125b9f3421b0976b4a8cd 100644
+--- a/src/file/sessionidlemonitor.cpp
++++ b/src/file/sessionidlemonitor.cpp
+@@ -94,4 +94,23 @@ void SessionIdleMonitor::updateIdleState()
+         });
+ }
+ 
++void SessionIdleMonitor::release()
++{
++    if (!m_idleMonitorRegistered) {
++        return;
++    }
++
++    auto message = QDBusMessage::createMethodCall( //
++        IDLE_MONITOR_SERVICE,
++        u"/"_s,
++        u"org.kde.baloo.idle_monitor"_s,
++        u"quit"_s);
++    message.setAutoStartService(false);
++    QDBusConnection::sessionBus().send(message);
++
++    m_idleMonitorRegistered = false;
++    m_sessionIdle = false;
++    Q_EMIT idleChanged(false);
++}
++
+ #include "moc_sessionidlemonitor.cpp"
+diff --git a/src/file/sessionidlemonitor.h b/src/file/sessionidlemonitor.h
+index dc0552bb9c7596c9b6ede50205a58c4f4253b693..3c6cce0c9213719b4eb1f05b3ddf1f277c142fb7 100644
+--- a/src/file/sessionidlemonitor.h
++++ b/src/file/sessionidlemonitor.h
+@@ -21,6 +21,10 @@ class SessionIdleMonitor : public QObject
+ public:
+     SessionIdleMonitor(QObject *parent = nullptr);
+     void updateIdleState();
++    /**
++     * Quit the monitor until the next updateIdleState()
++     */
++    void release();
+ 
+ Q_SIGNALS:
+     void idleChanged(bool isIdle);
+diff --git a/startup-sections.txt b/startup-sections.txt
+new file mode 100644
+index 0000000000000000000000000000000000000000..0deae5d3c558456f6a3f82b511194d1b2597ce70
+--- /dev/null
++++ b/startup-sections.txt
+@@ -0,0 +1,590 @@
++# SPDX-FileCopyrightText: None
++# SPDX-License-Identifier: CC0-1.0
++#
++# Used until the Plasma desktop is idle after login, see KDECompilerSettings in extra-cmake-modules
++.text._Z13lowerPriorityv
++.text._Z15lowerIOPriorityv
++.text._Z23lowerSchedulingPriorityv
++.text._Z5BALOOv
++.text._ZN10QMultiHashI7QStringN13KFileMetaData4Type4TypeEE14emplace_helperIJRKS3_EEENS4_8iteratorEOS0_DpOT_
++.text._ZN10QMultiHashI7QStringN13KFileMetaData4Type4TypeEE6detachEv
++.text._ZN11RegExpCache26rebuildCacheFromFilterListERK5QListI7QStringE
++.text._ZN11RegExpCacheC1Ev
++.text._ZN11RegExpCacheC2Ev
++.text._ZN12QHashPrivate4DataINS_4NodeI10QByteArray5QListIN5Baloo16WriteTransaction9OperationEEEEE6rehashEm
++.text._ZN12QHashPrivate4DataINS_4NodeI10QByteArray5QListIN5Baloo16WriteTransaction9OperationEEEEE8detachedEPS9_
++.text._ZN12QHashPrivate4DataINS_4NodeI10QByteArray5QListIN5Baloo16WriteTransaction9OperationEEEEE8detachedEPS9_m
++.text._ZN12QHashPrivate4DataINS_4NodeI7QString5QTimeEEE6rehashEm
++.text._ZN12QHashPrivate4DataINS_4NodeI7QStringN5Baloo14StorageDevices5EntryEEEE8detachedEPS7_
++.text._ZN12_GLOBAL__N_1L16typesForMimeTypeERK7QString
++.text._ZN13BalooSettings11itemChangedEy
++.text._ZN13BalooSettings22excludedFiltersChangedEv
++.text._ZN13BalooSettings29excludedFiltersVersionChangedEv
++.text._ZN13BalooSettingsC1EP7QObject
++.text._ZN13BalooSettingsC2EP7QObject
++.text._ZN14KPluginFactory14createInstanceIN5Baloo12SearchModuleE7QObjectEEPS3_P7QWidgetS4_RK15KPluginMetaDataRK5QListI8QVariantE
++.text._ZN17QArrayDataPointerI10QByteArrayE17reallocateAndGrowEN10QArrayData14GrowthPositionExPS1_
++.text._ZN17QArrayDataPointerI18QRegularExpressionE17reallocateAndGrowEN10QArrayData14GrowthPositionExPS1_
++.text._ZN17QArrayDataPointerI4QUrlE17reallocateAndGrowEN10QArrayData14GrowthPositionExPS1_
++.text._ZN17QArrayDataPointerI7QStringE17reallocateAndGrowEN10QArrayData14GrowthPositionExPS1_
++.text._ZN17QArrayDataPointerIDsED1Ev
++.text._ZN17QArrayDataPointerIDsED2Ev
++.text._ZN17QArrayDataPointerIN5Baloo16WriteTransaction9OperationEE17reallocateAndGrowEN10QArrayData14GrowthPositionExPS3_
++.text._ZN17QArrayDataPointerIyE17reallocateAndGrowEN10QArrayData14GrowthPositionExPS0_
++.text._ZN19SearchModuleFactory11qt_metacastEPKc
++.text._ZN4QMapI10QByteArray5QListIjEEixERKS0_
++.text._ZN5Baloo10DocumentDB3delEy
++.text._ZN5Baloo10DocumentDB3getEy
++.text._ZN5Baloo10DocumentDB3putEyRK5QListI10QByteArrayE
++.text._ZN5Baloo10DocumentDB4openEPKcP7MDB_txn
++.text._ZN5Baloo10DocumentDB6createEPKcP7MDB_txn
++.text._ZN5Baloo10DocumentDB8containsEy
++.text._ZN5Baloo10DocumentDBC1EjP7MDB_txn
++.text._ZN5Baloo10DocumentDBC2EjP7MDB_txn
++.text._ZN5Baloo10DocumentDBD1Ev
++.text._ZN5Baloo10DocumentDBD2Ev
++.text._ZN5Baloo10PositionDB3delERK10QByteArray
++.text._ZN5Baloo10PositionDB3getERK10QByteArray
++.text._ZN5Baloo10PositionDB4openEP7MDB_txn
++.text._ZN5Baloo10PositionDB6createEP7MDB_txn
++.text._ZN5Baloo10PositionDBC1EjP7MDB_txn
++.text._ZN5Baloo10PositionDBC2EjP7MDB_txn
++.text._ZN5Baloo10PositionDBD1Ev
++.text._ZN5Baloo10PositionDBD2Ev
++.text._ZN5Baloo11PendingFile5mergeERKS0_
++.text._ZN5Baloo11PendingFileC1ERK7QString
++.text._ZN5Baloo11PendingFileC2ERK7QString
++.text._ZN5Baloo11Transaction11addDocumentERKNS_8DocumentE
++.text._ZN5Baloo11Transaction14removeDocumentEy
++.text._ZN5Baloo11Transaction15replaceDocumentERKNS_8DocumentE6QFlagsINS_17DocumentOperationEE
++.text._ZN5Baloo11Transaction4initENS0_15TransactionTypeE
++.text._ZN5Baloo11Transaction5abortEv
++.text._ZN5Baloo11Transaction6commitEv
++.text._ZN5Baloo11TransactionC1EPNS_8DatabaseENS0_15TransactionTypeE
++.text._ZN5Baloo11TransactionC1ERKNS_8DatabaseENS0_15TransactionTypeE
++.text._ZN5Baloo11TransactionC2EPNS_8DatabaseENS0_15TransactionTypeE
++.text._ZN5Baloo11TransactionC2ERKNS_8DatabaseENS0_15TransactionTypeE
++.text._ZN5Baloo11TransactionD1Ev
++.text._ZN5Baloo11TransactionD2Ev
++.text._ZN5Baloo12DocumentIdDB10fetchItemsEi
++.text._ZN5Baloo12DocumentIdDB3delEy
++.text._ZN5Baloo12DocumentIdDB3putEy
++.text._ZN5Baloo12DocumentIdDB4openEPKcP7MDB_txn
++.text._ZN5Baloo12DocumentIdDB4sizeEv
++.text._ZN5Baloo12DocumentIdDB6createEPKcP7MDB_txn
++.text._ZN5Baloo12DocumentIdDBC1EjP7MDB_txn
++.text._ZN5Baloo12DocumentIdDBC2EjP7MDB_txn
++.text._ZN5Baloo12DocumentIdDBD1Ev
++.text._ZN5Baloo12DocumentIdDBD2Ev
++.text._ZN5Baloo12IdFilenameDB3delEy
++.text._ZN5Baloo12IdFilenameDB3getEy
++.text._ZN5Baloo12IdFilenameDB3getEyRNS0_8FilePathE
++.text._ZN5Baloo12IdFilenameDB3putEyRKNS0_8FilePathE
++.text._ZN5Baloo12IdFilenameDB4openEP7MDB_txn
++.text._ZN5Baloo12IdFilenameDB6createEP7MDB_txn
++.text._ZN5Baloo12IdFilenameDB8containsEy
++.text._ZN5Baloo12IdFilenameDBC1EjP7MDB_txn
++.text._ZN5Baloo12IdFilenameDBC2EjP7MDB_txn
++.text._ZN5Baloo12IdFilenameDBD1Ev
++.text._ZN5Baloo12IdFilenameDBD2Ev
++.text._ZN5Baloo12IndexCleaner18qt_static_metacallEP7QObjectN11QMetaObject4CallEiPPv
++.text._ZN5Baloo12IndexCleaner3runEv
++.text._ZN5Baloo12IndexCleanerC1EPNS_8DatabaseEPNS_17FileIndexerConfigE
++.text._ZN5Baloo12IndexCleanerC2EPNS_8DatabaseEPNS_17FileIndexerConfigE
++.text._ZN5Baloo12PostingCodec6decodeERK10QByteArray
++.text._ZN5Baloo12PostingCodec6encodeERK5QListIyE
++.text._ZN5Baloo12SearchModule11qt_metacallEN11QMetaObject4CallEiPPv
++.text._ZN5Baloo12SearchModule11qt_metacastEPKc
++.text._ZN5Baloo12SearchModule17registerSearchUrlERK7QString
++.text._ZN5Baloo12SearchModule18qt_static_metacallEP7QObjectN11QMetaObject4CallEiPPv
++.text._ZN5Baloo12SearchModule23slotFileMetaDataChangedERK5QListI7QStringE
++.text._ZN5Baloo12SearchModule4initEv
++.text._ZN5Baloo13DocTermsCodec6decodeERK10QByteArray
++.text._ZN5Baloo13DocTermsCodec6encodeERK5QListI10QByteArrayE
++.text._ZN5Baloo13DocumentUrlDB3addEyyRK10QByteArray
++.text._ZN5Baloo13DocumentUrlDB3delEy
++.text._ZN5Baloo13DocumentUrlDB3putEyyRK10QByteArray
++.text._ZN5Baloo13DocumentUrlDB7addPathERK10QByteArray
++.text._ZN5Baloo13DocumentUrlDB9updateUrlEyyRK10QByteArray
++.text._ZN5Baloo13DocumentUrlDBC1EjjP7MDB_txn
++.text._ZN5Baloo13DocumentUrlDBC2EjjP7MDB_txn
++.text._ZN5Baloo13DocumentUrlDBD1Ev
++.text._ZN5Baloo13DocumentUrlDBD2Ev
++.text._ZN5Baloo13MetadataMover14removeMetadataEPNS_11TransactionERK7QString
++.text._ZN5Baloo13MetadataMover18qt_static_metacallEP7QObjectN11QMetaObject4CallEiPPv
++.text._ZN5Baloo13MetadataMover18removeFileMetadataERK7QString
++.text._ZN5Baloo13MetadataMoverC1EPNS_8DatabaseEP7QObject
++.text._ZN5Baloo13MetadataMoverC2EPNS_8DatabaseEP7QObject
++.text._ZN5Baloo13TermGenerator13indexMimetypeERK7QString
++.text._ZN5Baloo13TermGenerator17indexFileNameTextERK7QString
++.text._ZN5Baloo13TermGenerator8termListERK7QString
++.text._ZN5Baloo13TermGeneratorC1ERNS_8DocumentE
++.text._ZN5Baloo13TermGeneratorC2ERNS_8DocumentE
++.text._ZN5Baloo13TimeEstimator18handleNewBatchTimeEjj
++.text._ZN5Baloo13TimeEstimatorC1Ev
++.text._ZN5Baloo13TimeEstimatorC2Ev
++.text._ZN5Baloo14DocumentDataDB3delEy
++.text._ZN5Baloo14DocumentDataDB3putEyRK10QByteArray
++.text._ZN5Baloo14DocumentDataDB4openEP7MDB_txn
++.text._ZN5Baloo14DocumentDataDB6createEP7MDB_txn
++.text._ZN5Baloo14DocumentDataDBC1EjP7MDB_txn
++.text._ZN5Baloo14DocumentDataDBC2EjP7MDB_txn
++.text._ZN5Baloo14DocumentDataDBD1Ev
++.text._ZN5Baloo14DocumentDataDBD2Ev
++.text._ZN5Baloo14DocumentTimeDB3delEy
++.text._ZN5Baloo14DocumentTimeDB3getEy
++.text._ZN5Baloo14DocumentTimeDB3putEyRKNS0_8TimeInfoE
++.text._ZN5Baloo14DocumentTimeDB4openEP7MDB_txn
++.text._ZN5Baloo14DocumentTimeDB6createEP7MDB_txn
++.text._ZN5Baloo14DocumentTimeDBC1EjP7MDB_txn
++.text._ZN5Baloo14DocumentTimeDBC2EjP7MDB_txn
++.text._ZN5Baloo14DocumentTimeDBD1Ev
++.text._ZN5Baloo14DocumentTimeDBD2Ev
++.text._ZN5Baloo14NewFileIndexer18qt_static_metacallEP7QObjectN11QMetaObject4CallEiPPv
++.text._ZN5Baloo14NewFileIndexer3runEv
++.text._ZN5Baloo14NewFileIndexerC1EPNS_8DatabaseEPKNS_17FileIndexerConfigERK5QListI7QStringE
++.text._ZN5Baloo14NewFileIndexerC2EPNS_8DatabaseEPKNS_17FileIndexerConfigERK5QListI7QStringE
++.text._ZN5Baloo14StorageDevices16createCacheEntryERKN5Solid6DeviceE
++.text._ZN5Baloo14StorageDevices16initCacheEntriesEv
++.text._ZN5Baloo14StorageDevicesC1EP7QObject
++.text._ZN5Baloo14StorageDevicesC2EP7QObject
++.text._ZN5Baloo14sortedIdInsertI5QListIyEyEEvRT_RKT0_
++.text._ZN5Baloo15fileIndexDbPathEv
++.text._ZN5Baloo16BasicIndexingJob5indexEv
++.text._ZN5Baloo16BasicIndexingJobC1ERK7QStringS3_NS0_13IndexingLevelE
++.text._ZN5Baloo16BasicIndexingJobC2ERK7QStringS3_NS0_13IndexingLevelE
++.text._ZN5Baloo16BasicIndexingJobD1Ev
++.text._ZN5Baloo16BasicIndexingJobD2Ev
++.text._ZN5Baloo16ExtractorProcess12setIndexFastEb
++.text._ZN5Baloo16ExtractorProcess18qt_static_metacallEP7QObjectN11QMetaObject4CallEiPPv
++.text._ZN5Baloo16ExtractorProcess19startedIndexingFileERK7QString
++.text._ZN5Baloo16ExtractorProcess5indexERK5QListIyE
++.text._ZN5Baloo16ExtractorProcessC1ERK7QStringP7QObject
++.text._ZN5Baloo16ExtractorProcessC2ERK7QStringP7QObject
++.text._ZN5Baloo16ExtractorProcessD1Ev
++.text._ZN5Baloo16ExtractorProcessD2Ev
++.text._ZN5Baloo16PendingFileQueue12processCacheERK5QTime
++.text._ZN5Baloo16PendingFileQueue18qt_static_metacallEP7QObjectN11QMetaObject4CallEiPPv
++.text._ZN5Baloo16PendingFileQueue19processPendingFilesERK5QTime
++.text._ZN5Baloo16PendingFileQueue20clearRecentlyEmittedERK5QTime
++.text._ZN5Baloo16PendingFileQueue7enqueueERKNS_11PendingFileE
++.text._ZN5Baloo16PendingFileQueueC1EP7QObject
++.text._ZN5Baloo16PendingFileQueueC2EP7QObject
++.text._ZN5Baloo16WriteTransaction11addDocumentERKNS_8DocumentE
++.text._ZN5Baloo16WriteTransaction11removeTermsEyRK5QListI10QByteArrayE
++.text._ZN5Baloo16WriteTransaction12replaceTermsEyRK5QListI10QByteArrayERK4QMapIS2_S1_IjEE
++.text._ZN5Baloo16WriteTransaction14removeDocumentEy
++.text._ZN5Baloo16WriteTransaction15replaceDocumentERKNS_8DocumentE6QFlagsINS_17DocumentOperationEE
++.text._ZN5Baloo16WriteTransaction6commitEv
++.text._ZN5Baloo16WriteTransaction8addTermsEyRK4QMapI10QByteArray5QListIjEE
++.text._ZN5Baloo17FileIndexerConfig11FolderCache15addFolderConfigERKNS0_12FolderConfigE
++.text._ZN5Baloo17FileIndexerConfig11FolderCache7cleanupEv
++.text._ZN5Baloo17FileIndexerConfig16buildFolderCacheEv
++.text._ZN5Baloo17FileIndexerConfig16buildFolderCacheEv.*
++.text._ZN5Baloo17FileIndexerConfig17forceConfigUpdateEv
++.text._ZN5Baloo17FileIndexerConfig18buildMimeTypeCacheEv
++.text._ZN5Baloo17FileIndexerConfigC1EP7QObject
++.text._ZN5Baloo17FileIndexerConfigC2EP7QObject
++.text._ZN5Baloo17PowerStateMonitor18qt_static_metacallEP7QObjectN11QMetaObject4CallEiPPv
++.text._ZN5Baloo17PowerStateMonitorC1EP7QObject
++.text._ZN5Baloo17PowerStateMonitorC2EP7QObject
++.text._ZN5Baloo18FileContentIndexer11sessionIdleEb
++.text._ZN5Baloo18FileContentIndexer18qt_static_metacallEP7QObjectN11QMetaObject4CallEiPPv
++.text._ZN5Baloo18FileContentIndexer3runEv
++.text._ZN5Baloo18FileContentIndexer4doneEv
++.text._ZN5Baloo18FileContentIndexerC1EjPNS_26FileContentIndexerProviderERNS_13TimeEstimatorEP7QObject
++.text._ZN5Baloo18FileContentIndexerC2EjPNS_26FileContentIndexerProviderERNS_13TimeEstimatorEP7QObject
++.text._ZN5Baloo18FileIndexScheduler12indexNewFileERK7QString
++.text._ZN5Baloo18FileIndexScheduler14runnerFinishedEv
++.text._ZN5Baloo18FileIndexScheduler15startupFinishedEv
++.text._ZN5Baloo18FileIndexScheduler16scheduleIndexingEv
++.text._ZN5Baloo18FileIndexScheduler16scheduleIndexingEv.*
++.text._ZN5Baloo18FileIndexScheduler17handleFileRemovedERK7QString
++.text._ZN5Baloo18FileIndexScheduler17indexModifiedFileERK7QString
++.text._ZN5Baloo18FileIndexScheduler18qt_static_metacallEP7QObjectN11QMetaObject4CallEiPPv
++.text._ZN5Baloo18FileIndexScheduler28powerManagementStatusChangedEb
++.text._ZN5Baloo18FileIndexSchedulerC1EPNS_8DatabaseEPNS_17FileIndexerConfigEbP7QObject
++.text._ZN5Baloo18FileIndexSchedulerC2EPNS_8DatabaseEPNS_17FileIndexerConfigEbP7QObject
++.text._ZN5Baloo18SessionIdleMonitor11qt_metacallEN11QMetaObject4CallEiPPv
++.text._ZN5Baloo18SessionIdleMonitor11qt_metacastEPKc
++.text._ZN5Baloo18SessionIdleMonitor15updateIdleStateEv
++.text._ZN5Baloo18SessionIdleMonitor15updateIdleStateEv.*
++.text._ZN5Baloo18SessionIdleMonitor18qt_static_metacallEP7QObjectN11QMetaObject4CallEiPPv
++.text._ZN5Baloo18SessionIdleMonitor21idlePropertiesChangedERK7QStringRK4QMapIS1_8QVariantERK5QListIS1_E
++.text._ZN5Baloo18SessionIdleMonitor7releaseEv
++.text._ZN5Baloo18SessionIdleMonitorC1EP7QObject
++.text._ZN5Baloo18SessionIdleMonitorC2EP7QObject
++.text._ZN5Baloo19FilteredDirIterator4nextEv
++.text._ZN5Baloo19FilteredDirIteratorC1EPKNS_17FileIndexerConfigERK7QStringNS0_6FilterE
++.text._ZN5Baloo19FilteredDirIteratorC2EPKNS_17FileIndexerConfigERK7QStringNS0_6FilterE
++.text._ZN5Baloo19FilteredDirIteratorD1Ev
++.text._ZN5Baloo19FilteredDirIteratorD2Ev
++.text._ZN5Baloo19ModifiedFileIndexer18qt_static_metacallEP7QObjectN11QMetaObject4CallEiPPv
++.text._ZN5Baloo19ModifiedFileIndexer3runEv
++.text._ZN5Baloo19ModifiedFileIndexerC1EPNS_8DatabaseEPKNS_17FileIndexerConfigERK5QListI7QStringE
++.text._ZN5Baloo19ModifiedFileIndexerC2EPNS_8DatabaseEPKNS_17FileIndexerConfigERK5QListI7QStringE
++.text._ZN5Baloo19sourceCodeMimeTypesEv
++.text._ZN5Baloo20UnindexedFileIndexer18qt_static_metacallEP7QObjectN11QMetaObject4CallEiPPv
++.text._ZN5Baloo20UnindexedFileIndexer3runEv
++.text._ZN5Baloo20UnindexedFileIndexerC1EPNS_8DatabaseEPKNS_17FileIndexerConfigE
++.text._ZN5Baloo20UnindexedFileIndexerC2EPNS_8DatabaseEPKNS_17FileIndexerConfigE
++.text._ZN5Baloo21UnIndexedFileIterator11shouldIndexERK7QString
++.text._ZN5Baloo21UnIndexedFileIterator4nextEv
++.text._ZN5Baloo21UnIndexedFileIteratorC1EPKNS_17FileIndexerConfigEPNS_11TransactionERK7QString
++.text._ZN5Baloo21UnIndexedFileIteratorC2EPKNS_17FileIndexerConfigEPNS_11TransactionERK7QString
++.text._ZN5Baloo21UnIndexedFileIteratorD1Ev
++.text._ZN5Baloo21UnIndexedFileIteratorD2Ev
++.text._ZN5Baloo22globalDatabaseInstanceEv
++.text._ZN5Baloo23defaultExcludeMimetypesEv
++.text._ZN5Baloo24defaultExcludeFilterListEv
++.text._ZN5Baloo26FileContentIndexerProvider4sizeEv
++.text._ZN5Baloo26FileContentIndexerProvider5fetchEj
++.text._ZN5Baloo26FileContentIndexerProviderC1EPNS_8DatabaseE
++.text._ZN5Baloo26FileContentIndexerProviderC2EPNS_8DatabaseE
++.text._ZN5Baloo31defaultExcludeFilterListVersionEv
++.text._ZN5Baloo6ENGINEEv
++.text._ZN5Baloo6detail16verifySurrogatesE11QStringView
++.text._ZN5Baloo7MTimeDB3delEjy
++.text._ZN5Baloo7MTimeDB3putEjy
++.text._ZN5Baloo7MTimeDB4openEP7MDB_txn
++.text._ZN5Baloo7MTimeDB6createEP7MDB_txn
++.text._ZN5Baloo7MTimeDBC1EjP7MDB_txn
++.text._ZN5Baloo7MTimeDBC2EjP7MDB_txn
++.text._ZN5Baloo7MTimeDBD1Ev
++.text._ZN5Baloo7MTimeDBD2Ev
++.text._ZN5Baloo7MainHubC1EPNS_8DatabaseEPNS_17FileIndexerConfigEb
++.text._ZN5Baloo7MainHubC2EPNS_8DatabaseEPNS_17FileIndexerConfigEb
++.text._ZN5Baloo7Private14ControllerPipe10processIdsERK5QListIyE
++.text._ZN5Baloo7Private14ControllerPipe13setIndexSpeedENS0_10IndexSpeedE
++.text._ZN5Baloo7Private14ControllerPipe17processStatusDataEv
++.text._ZN5Baloo7Private14ControllerPipe18qt_static_metacallEP7QObjectN11QMetaObject4CallEiPPv
++.text._ZN5Baloo7Private14ControllerPipeC1EP9QIODeviceS3_
++.text._ZN5Baloo7Private14ControllerPipeC2EP9QIODeviceS3_
++.text._ZN5Baloo8Database4openENS0_8OpenModeE
++.text._ZN5Baloo8Database4openENS0_8OpenModeE.*
++.text._ZN5Baloo8Database6reopenEv
++.text._ZN5Baloo8DatabaseC1ERK7QString
++.text._ZN5Baloo8DatabaseC2ERK7QString
++.text._ZN5Baloo8Document11setMimetypeERK7QString
++.text._ZN5Baloo8Document11setParentIdEy
++.text._ZN5Baloo8Document15addFileNameTermERK10QByteArray
++.text._ZN5Baloo8Document18setContentIndexingEb
++.text._ZN5Baloo8Document5setIdEy
++.text._ZN5Baloo8Document6setUrlERK10QByteArray
++.text._ZN5Baloo8Document7addTermERK10QByteArray
++.text._ZN5Baloo8DocumentC1Ev
++.text._ZN5Baloo8DocumentC2Ev
++.text._ZN5Baloo8IdTreeDB3getEy
++.text._ZN5Baloo8IdTreeDB3setEyRK5QListIyE
++.text._ZN5Baloo8IdTreeDB4openEP7MDB_txn
++.text._ZN5Baloo8IdTreeDB6createEP7MDB_txn
++.text._ZN5Baloo8IdTreeDBC1EjP7MDB_txn
++.text._ZN5Baloo8IdTreeDBC2EjP7MDB_txn
++.text._ZN5Baloo8MigratorC1ERK7QStringPNS_17FileIndexerConfigE
++.text._ZN5Baloo8MigratorC2ERK7QStringPNS_17FileIndexerConfigE
++.text._ZN5Baloo9FileWatch11fileRemovedERK7QString
++.text._ZN5Baloo9FileWatch12indexNewFileERK7QString
++.text._ZN5Baloo9FileWatch15slotFileCreatedERK7QStringb
++.text._ZN5Baloo9FileWatch15slotFileDeletedERK7QStringb
++.text._ZN5Baloo9FileWatch16installedWatchesEv
++.text._ZN5Baloo9FileWatch16slotFileModifiedERK7QString
++.text._ZN5Baloo9FileWatch17indexModifiedFileERK7QString
++.text._ZN5Baloo9FileWatch18qt_static_metacallEP7QObjectN11QMetaObject4CallEiPPv
++.text._ZN5Baloo9FileWatch24slotFileClosedAfterWriteERK7QString
++.text._ZN5Baloo9FileWatch27updateIndexedFoldersWatchesEv
++.text._ZN5Baloo9FileWatch27updateIndexedFoldersWatchesEv.*
++.text._ZN5Baloo9FileWatchC1EPNS_8DatabaseEPNS_17FileIndexerConfigEP7QObject
++.text._ZN5Baloo9FileWatchC2EPNS_8DatabaseEPNS_17FileIndexerConfigEP7QObject
++.text._ZN5Baloo9PostingDB3delERK10QByteArray
++.text._ZN5Baloo9PostingDB3getERK10QByteArray
++.text._ZN5Baloo9PostingDB3putERK10QByteArrayRK5QListIyE
++.text._ZN5Baloo9PostingDB4openEP7MDB_txn
++.text._ZN5Baloo9PostingDB6createEP7MDB_txn
++.text._ZN5Baloo9PostingDBC1EjP7MDB_txn
++.text._ZN5Baloo9PostingDBC2EjP7MDB_txn
++.text._ZN5Baloo9PostingDBD1Ev
++.text._ZN5Baloo9PostingDBD2Ev
++.text._ZN5QHashI10QByteArrayiE14emplace_helperIJRKiEEENS1_8iteratorEOS0_DpOT_
++.text._ZN5QHashI10QByteArrayiE14emplace_helperIJRKiEEENS1_8iteratorEOS0_DpOT_.*
++.text._ZN5QHashI10QByteArrayiE6detachEv
++.text._ZN5QHashI7QString15QHashDummyValueE14emplace_helperIJS1_EEENS2_8iteratorEOS0_DpOT_
++.text._ZN5QHashI7QString15QHashDummyValueE14emplace_helperIJS1_EEENS2_8iteratorEOS0_DpOT_.*
++.text._ZN5QHashI7QString5QTimeE15tryEmplace_implIRKS0_JEEENS2_16TryEmplaceResultEOT_DpOT0_
++.text._ZN5QHashI7QString5QTimeE6detachEv
++.text._ZN5QHashI7QString5QTimeE7emplaceIJRKS1_EEENS2_8iteratorEOS0_DpOT_
++.text._ZN5QHashI7QStringSt4pairIN5Baloo11PendingFileExEE14emplace_helperIJS4_EEENS5_8iteratorEOS0_DpOT_
++.text._ZN5QHashI7QStringSt4pairIN5Baloo11PendingFileExEE14emplace_helperIJS4_EEENS5_8iteratorEOS0_DpOT_.*
++.text._ZN5QHashI7QStringSt4pairIN5Baloo11PendingFileExEE6detachEv
++.text._ZN5QHashIi10QByteArrayE14emplace_helperIJRKS0_EEENS1_8iteratorEOiDpOT_
++.text._ZN5QHashIi10QByteArrayE14emplace_helperIJRKS0_EEENS1_8iteratorEOiDpOT_.*
++.text._ZN5QHashIi10QByteArrayE6detachEv
++.text._ZN5QListI10QByteArrayE7reserveEx
++.text._ZN5QListIN13KFileMetaData4Type4TypeEE7reserveEx
++.text._ZN5QListIyE7reserveEx
++.text._ZN6QDebuglsEPKc
++.text._ZN8KInotify11removeWatchERK7QString
++.text._ZN8KInotify18processEventBufferEPKci
++.text._ZN8KInotify18qt_static_metacallEP7QObjectN11QMetaObject4CallEiPPv
++.text._ZN8KInotify7Private13processEventsEv
++.text._ZN8KInotify7Private8addWatchERK7QString
++.text._ZN8KInotify7Private8addWatchERK7QString.*
++.text._ZN8KInotify8addWatchERK7QString6QFlagsINS_10WatchEventEES3_INS_9WatchFlagEE
++.text._ZN8KInotifyC1EPN5Baloo17FileIndexerConfigEP7QObject
++.text._ZN8KInotifyC2EPN5Baloo17FileIndexerConfigEP7QObject
++.text._ZN9QtPrivate15QCallableObjectIM10QEventLoopFvvENS_4ListIJEEEvE4implEiPNS_15QSlotObjectBaseEP7QObjectPPvPb
++.text._ZN9QtPrivate15QCallableObjectIMN5Baloo12SearchModuleEFvRK7QStringENS_4ListIJS5_EEEvE4implEiPNS_15QSlotObjectBaseEP7QObjectPPvPb
++.text._ZN9QtPrivate15QCallableObjectIMN5Baloo13MetadataMoverEFvRK7QStringENS_4ListIJS5_EEEvE4implEiPNS_15QSlotObjectBaseEP7QObjectPPvPb
++.text._ZN9QtPrivate15QCallableObjectIMN5Baloo16ExtractorProcessEFvRK7QStringENS_4ListIJS5_EEEvE4implEiPNS_15QSlotObjectBaseEP7QObjectPPvPb
++.text._ZN9QtPrivate15QCallableObjectIMN5Baloo18FileContentIndexerEFvbENS_4ListIJbEEEvE4implEiPNS_15QSlotObjectBaseEP7QObjectPPvPb
++.text._ZN9QtPrivate15QCallableObjectIMN5Baloo18FileContentIndexerEFvvENS_4ListIJEEEvE4implEiPNS_15QSlotObjectBaseEP7QObjectPPvPb
++.text._ZN9QtPrivate15QCallableObjectIMN5Baloo18FileIndexSchedulerEFvRK7QStringENS_4ListIJS5_EEEvE4implEiPNS_15QSlotObjectBaseEP7QObjectPPvPb
++.text._ZN9QtPrivate15QCallableObjectIMN5Baloo18FileIndexSchedulerEFvbENS_4ListIJbEEEvE4implEiPNS_15QSlotObjectBaseEP7QObjectPPvPb
++.text._ZN9QtPrivate15QCallableObjectIMN5Baloo18FileIndexSchedulerEFvvENS_4ListIJEEEvE4implEiPNS_15QSlotObjectBaseEP7QObjectPPvPb
++.text._ZN9QtPrivate15QCallableObjectIMN5Baloo7Private14ControllerPipeEFvvENS_4ListIJEEEvE4implEiPNS_15QSlotObjectBaseEP7QObjectPPvPb
++.text._ZN9QtPrivate15QCallableObjectIMN5Baloo9FileWatchEFvRK7QStringENS_4ListIJS5_EEEvE4implEiPNS_15QSlotObjectBaseEP7QObjectPPvPb
++.text._ZN9QtPrivate15QCallableObjectIMN5Baloo9FileWatchEFvRK7QStringbENS_4ListIJS5_bEEEvE4implEiPNS_15QSlotObjectBaseEP7QObjectPPvPb
++.text._ZN9QtPrivate15QCallableObjectIMN5Baloo9FileWatchEFvvENS_4ListIJEEEvE4implEiPNS_15QSlotObjectBaseEP7QObjectPPvPb
++.text._ZN9QtPrivate15QCallableObjectIZN5Baloo16ExtractorProcessC4ERK7QStringP7QObjectEUlS5_bNS1_11IndexResult10FileStatusEE_NS_4ListIJS5_bS9_EEEvE4implEiPNS_15QSlotObjectBaseES7_PPvPb
++.text._ZN9QtPrivate15QCallableObjectIZN5Baloo16ExtractorProcessC4ERK7QStringP7QObjectEUliN8QProcess10ExitStatusEE_NS_4ListIJiS9_EEEvE4implEiPNS_15QSlotObjectBaseES7_PPvPb
++.text._ZN9QtPrivate15QCallableObjectIZN5Baloo16ExtractorProcessC4ERK7QStringP7QObjectEUlvE_NS_4ListIJEEEvE4implEiPNS_15QSlotObjectBaseES7_PPvPb
++.text._ZN9QtPrivate15QCallableObjectIZN5Baloo16PendingFileQueueC4EP7QObjectEUlvE0_NS_4ListIJEEEvE4implEiPNS_15QSlotObjectBaseES4_PPvPb
++.text._ZN9QtPrivate15QCallableObjectIZN5Baloo16PendingFileQueueC4EP7QObjectEUlvE1_NS_4ListIJEEEvE4implEiPNS_15QSlotObjectBaseES4_PPvPb
++.text._ZN9QtPrivate15QCallableObjectIZN5Baloo16PendingFileQueueC4EP7QObjectEUlvE_NS_4ListIJEEEvE4implEiPNS_15QSlotObjectBaseES4_PPvPb
++.text._ZN9QtPrivate15QCallableObjectIZN5Baloo17PowerStateMonitorC4EP7QObjectEUlP23QDBusPendingCallWatcherE_NS_4ListIJS6_EEEvE4implEiPNS_15QSlotObjectBaseES4_PPvPb
++.text._ZN9QtPrivate15QCallableObjectIZN5Baloo18FileContentIndexer3runEvEUlRK7QStringE_NS_4ListIJS5_EEEvE4implEiPNS_15QSlotObjectBaseEP7QObjectPPvPb
++.text._ZN9QtPrivate15QCallableObjectIZN5Baloo18FileContentIndexer3runEvEUlRK7QStringbE_NS_4ListIJS5_bEEEvE4implEiPNS_15QSlotObjectBaseEP7QObjectPPvPb
++.text._ZN9QtPrivate15QCallableObjectIZN5Baloo18FileContentIndexer3runEvEUlRK7QStringbT_E_NS_4ListIJS5_bNS1_11IndexResult10FileStatusEEEEvE4implEiPNS_15QSlotObjectBaseEP7QObjectPPvPb
++.text._ZN9QtPrivate15QCallableObjectIZN5Baloo18FileContentIndexer3runEvEUlbE_NS_4ListIJbEEEvE4implEiPNS_15QSlotObjectBaseEP7QObjectPPvPb
++.text._ZN9QtPrivate15QCallableObjectIZN5Baloo18FileContentIndexer3runEvEUlvE0_NS_4ListIJEEEvE4implEiPNS_15QSlotObjectBaseEP7QObjectPPvPb
++.text._ZN9QtPrivate15QCallableObjectIZN5Baloo18FileContentIndexer3runEvEUlvE_NS_4ListIJEEEvE4implEiPNS_15QSlotObjectBaseEP7QObjectPPvPb
++.text._ZN9QtPrivate15QCallableObjectIZN5Baloo18FileIndexSchedulerC4EPNS1_8DatabaseEPNS1_17FileIndexerConfigEbP7QObjectEUliE_NS_4ListIJiEEEvE4implEiPNS_15QSlotObjectBaseES8_PPvPb
++.text._ZN9QtPrivate15QCallableObjectIZN5Baloo18FileIndexSchedulerC4EPNS1_8DatabaseEPNS1_17FileIndexerConfigEbP7QObjectEUljjE_NS_4ListIJjjEEEvE4implEiPNS_15QSlotObjectBaseES8_PPvPb
++.text._ZN9QtPrivate15QCallableObjectIZN5Baloo18FileIndexSchedulerC4EPNS1_8DatabaseEPNS1_17FileIndexerConfigEbP7QObjectEUlvE_NS_4ListIJEEEvE4implEiPNS_15QSlotObjectBaseES8_PPvPb
++.text._ZN9QtPrivate15QCallableObjectIZN5Baloo18SessionIdleMonitor15updateIdleStateEvEUlP23QDBusPendingCallWatcherE_NS_4ListIJS4_EEEvE4implEiPNS_15QSlotObjectBaseEP7QObjectPPvPb
++.text._ZN9QtPrivate15QCallableObjectIZN5Baloo18SessionIdleMonitorC4EP7QObjectEUlRK7QStringE0_NS_4ListIJS7_EEEvE4implEiPNS_15QSlotObjectBaseES4_PPvPb
++.text._ZN9QtPrivate15QCallableObjectIZN5Baloo18SessionIdleMonitorC4EP7QObjectEUlRK7QStringE_NS_4ListIJS7_EEEvE4implEiPNS_15QSlotObjectBaseES4_PPvPb
++.text._ZN9QtPrivate15QCallableObjectIZN5Baloo7MainHubC4EPNS1_8DatabaseEPNS1_17FileIndexerConfigEbEUlvE_NS_4ListIJEEEvE4implEiPNS_15QSlotObjectBaseEP7QObjectPPvPb
++.text._ZN9QtPrivate15QCallableObjectIZN8KInotify7Private4openEvEUl17QSocketDescriptorN15QSocketNotifier4TypeEE_NS_4ListIJS3_S5_EEEvE4implEiPNS_15QSlotObjectBaseEP7QObjectPPvPb
++.text._ZN9QtPrivate15QCallableObjectIZN8KInotify8addWatchERK7QString6QFlagsINS1_10WatchEventEES5_INS1_9WatchFlagEEEUlvE_NS_4ListIJEEEvE4implEiPNS_15QSlotObjectBaseEP7QObjectPPvPb
++.text._ZN9QtPrivate16QMovableArrayOpsI10QByteArrayE7emplaceIJRKS1_EEEvxDpOT_
++.text._ZN9QtPrivate16QMovableArrayOpsI7QStringE7emplaceIJRKS1_EEEvxDpOT_
++.text._ZN9QtPrivate16QMovableArrayOpsIN5Baloo16WriteTransaction9OperationEE7emplaceIJRKS3_EEEvxDpOT_
++.text._ZN9QtPrivate20sequential_erase_oneI5QListI7QStringES2_EEDaRT_RKT0_
++.text._ZN9QtPrivate20sequential_erase_oneI5QListI7QStringES2_EEDaRT_RKT0_.*
++.text._ZN9QtPrivate20sequential_erase_oneI5QListIyEyEEDaRT_RKT0_
++.text._ZN9QtPrivate20sequential_erase_oneI5QListIyEyEEDaRT_RKT0_.*
++.text._ZNK11RegExpCache10exactMatchERK7QString
++.text._ZNK5Baloo11PendingFile19shouldIndexContentsEv
++.text._ZNK5Baloo11PendingFile20shouldIndexXAttrOnlyEv
++.text._ZNK5Baloo11PendingFile4pathEv
++.text._ZNK5Baloo11PendingFile9isNewFileEv
++.text._ZNK5Baloo11Transaction10documentIdERK10QByteArray
++.text._ZNK5Baloo11Transaction11documentUrlEy
++.text._ZNK5Baloo11Transaction11hasDocumentEy
++.text._ZNK5Baloo11Transaction12phaseOneSizeEv
++.text._ZNK5Baloo11Transaction16documentTimeInfoEy
++.text._ZNK5Baloo11Transaction16fetchPhaseOneIdsEi
++.text._ZNK5Baloo12IndexCleaner10metaObjectEv
++.text._ZNK5Baloo12SearchModule10metaObjectEv
++.text._ZNK5Baloo13DocumentUrlDB3getEy
++.text._ZNK5Baloo13DocumentUrlDB5getIdEyRK10QByteArray
++.text._ZNK5Baloo13DocumentUrlDB8containsEy
++.text._ZNK5Baloo14NewFileIndexer10metaObjectEv
++.text._ZNK5Baloo14StorageDevices5Entry8isUsableEv
++.text._ZNK5Baloo14StorageDevices5Entry9mountPathEv
++.text._ZNK5Baloo14StorageDevices8allMediaEv
++.text._ZNK5Baloo16ExtractorProcess10metaObjectEv
++.text._ZNK5Baloo17FileIndexerConfig14excludeFoldersEv
++.text._ZNK5Baloo17FileIndexerConfig14includeFoldersEv
++.text._ZNK5Baloo17FileIndexerConfig15databaseVersionEv
++.text._ZNK5Baloo17FileIndexerConfig15indexingEnabledEv
++.text._ZNK5Baloo17FileIndexerConfig17onlyBasicIndexingEv
++.text._ZNK5Baloo17FileIndexerConfig18folderInFolderListERK7QStringRS1_
++.text._ZNK5Baloo17FileIndexerConfig18maxUncomittedFilesEv
++.text._ZNK5Baloo17FileIndexerConfig19shouldFileBeIndexedERK7QString
++.text._ZNK5Baloo17FileIndexerConfig21shouldFolderBeIndexedERK7QString
++.text._ZNK5Baloo17FileIndexerConfig26indexHiddenFilesAndFoldersEv
++.text._ZNK5Baloo17PowerStateMonitor10metaObjectEv
++.text._ZNK5Baloo18FileContentIndexer10metaObjectEv
++.text._ZNK5Baloo18FileIndexScheduler10metaObjectEv
++.text._ZNK5Baloo18SessionIdleMonitor10metaObjectEv
++.text._ZNK5Baloo19FilteredDirIterator8fileInfoEv
++.text._ZNK5Baloo19FilteredDirIterator8filePathEv
++.text._ZNK5Baloo19ModifiedFileIndexer10metaObjectEv
++.text._ZNK5Baloo20UnindexedFileIndexer10metaObjectEv
++.text._ZNK5Baloo21UnIndexedFileIterator12cTimeChangedEv
++.text._ZNK5Baloo21UnIndexedFileIterator12mTimeChangedEv
++.text._ZNK5Baloo21UnIndexedFileIterator8filePathEv
++.text._ZNK5Baloo21UnIndexedFileIterator8mimetypeEv
++.text._ZNK5Baloo7MainHub10metaObjectEv
++.text._ZNK5Baloo8Document15contentIndexingEv
++.text._ZNK5Baloo8Document2idEv
++.text._ZNK5Baloo8Document3urlEv
++.text._ZNK5Baloo8Document4dataEv
++.text._ZNK5Baloo8Document8parentIdEv
++.text._ZNK5Baloo8Migrator17migrationRequiredEv
++.text._ZNK5Baloo9FileWatch10metaObjectEv
++.text._ZNK8KInotify12watchingPathERK7QString
++.text._ZNSt8_Rb_treeI10QByteArraySt4pairIKS0_5QListIjEESt10_Select1stIS5_ESt4lessIS0_ESaIS5_EE24_M_get_insert_unique_posERS2_
++.text._ZNSt8_Rb_treeI10QByteArraySt4pairIKS0_5QListIjEESt10_Select1stIS5_ESt4lessIS0_ESaIS5_EE8_M_eraseEPSt13_Rb_tree_nodeIS5_E
++.text._ZNSt8_Rb_treeI10QByteArraySt4pairIKS0_5QListIjEESt10_Select1stIS5_ESt4lessIS0_ESaIS5_EE8_M_eraseEPSt13_Rb_tree_nodeIS5_E.*
++.text._ZThn16_N5Baloo12IndexCleaner3runEv
++.text._ZThn16_N5Baloo12IndexCleanerD0Ev
++.text._ZThn16_N5Baloo14NewFileIndexer3runEv
++.text._ZThn16_N5Baloo14NewFileIndexerD0Ev
++.text._ZThn16_N5Baloo18FileContentIndexer3runEv
++.text._ZThn16_N5Baloo19ModifiedFileIndexer3runEv
++.text._ZThn16_N5Baloo19ModifiedFileIndexerD0Ev
++.text._ZThn16_N5Baloo20UnindexedFileIndexer3runEv
++.text._ZThn16_N5Baloo20UnindexedFileIndexerD0Ev
++.text._start
++.text.main
++.text.qt_plugin_instance
++.text.unlikely._ZN5Baloo8Database4openENS0_8OpenModeE
++.rodata._Z15lowerIOPriorityv.str1.8
++.rodata._Z5BALOOv.str1.1
++.rodata._ZN11RegExpCache26rebuildCacheFromFilterListERK5QListI7QStringE.str1.1
++.rodata._ZN11RegExpCache26rebuildCacheFromFilterListERK5QListI7QStringE.str2.2
++.rodata._ZN11RegExpCache26rebuildCacheFromFilterListERK5QListI7QStringE.str2.8
++.rodata._ZN12_GLOBAL__N_1L16typesForMimeTypeERK7QString.str1.1
++.rodata._ZN12_GLOBAL__N_1L16typesForMimeTypeERK7QString.str2.2
++.rodata._ZN12_GLOBAL__N_1L16typesForMimeTypeERK7QString.str2.8
++.rodata._ZN13BalooSettings11itemChangedEy
++.rodata._ZN13BalooSettingsC2EP7QObject.str2.2
++.rodata._ZN13BalooSettingsC2EP7QObject.str2.8
++.rodata._ZN14KPluginFactory14createInstanceIN5Baloo12SearchModuleE7QObjectEEPS3_P7QWidgetS4_RK15KPluginMetaDataRK5QListI8QVariantE.str1.1
++.rodata._ZN19SearchModuleFactory11qt_metacastEPKc.str1.1
++.rodata._ZN5Baloo10DocumentDB3delEy.str1.1
++.rodata._ZN5Baloo10DocumentDB3getEy.str1.1
++.rodata._ZN5Baloo10DocumentDB3getEy.str1.8
++.rodata._ZN5Baloo10DocumentDB3putEyRK5QListI10QByteArrayE.str1.1
++.rodata._ZN5Baloo10DocumentDB4openEPKcP7MDB_txn.str1.1
++.rodata._ZN5Baloo10DocumentDB6createEPKcP7MDB_txn.str1.1
++.rodata._ZN5Baloo10DocumentDB8containsEy.str1.1
++.rodata._ZN5Baloo10PositionDB3delERK10QByteArray.str1.1
++.rodata._ZN5Baloo10PositionDB3getERK10QByteArray.str1.1
++.rodata._ZN5Baloo10PositionDB4openEP7MDB_txn.str1.1
++.rodata._ZN5Baloo10PositionDB6createEP7MDB_txn.str1.1
++.rodata._ZN5Baloo11Transaction11addDocumentERKNS_8DocumentE.str1.1
++.rodata._ZN5Baloo11Transaction15replaceDocumentERKNS_8DocumentE6QFlagsINS_17DocumentOperationEE.str1.1
++.rodata._ZN5Baloo11Transaction4initENS0_15TransactionTypeE.str1.1
++.rodata._ZN5Baloo11Transaction6commitEv.str1.1
++.rodata._ZN5Baloo11TransactionD2Ev.str1.8
++.rodata._ZN5Baloo12DocumentIdDB10fetchItemsEi.str1.1
++.rodata._ZN5Baloo12DocumentIdDB3delEy.str1.1
++.rodata._ZN5Baloo12DocumentIdDB3putEy.str1.1
++.rodata._ZN5Baloo12DocumentIdDB4openEPKcP7MDB_txn.str1.1
++.rodata._ZN5Baloo12DocumentIdDB4sizeEv.str1.1
++.rodata._ZN5Baloo12DocumentIdDB6createEPKcP7MDB_txn.str1.1
++.rodata._ZN5Baloo12IdFilenameDB3delEy.str1.1
++.rodata._ZN5Baloo12IdFilenameDB3getEyRNS0_8FilePathE.str1.1
++.rodata._ZN5Baloo12IdFilenameDB3putEyRKNS0_8FilePathE.str1.1
++.rodata._ZN5Baloo12IdFilenameDB4openEP7MDB_txn.str1.1
++.rodata._ZN5Baloo12IdFilenameDB6createEP7MDB_txn.str1.1
++.rodata._ZN5Baloo12IdFilenameDB8containsEy.str1.1
++.rodata._ZN5Baloo12PostingCodec6decodeERK10QByteArray.str1.1
++.rodata._ZN5Baloo12PostingCodec6decodeERK10QByteArray.str1.8
++.rodata._ZN5Baloo12SearchModule17registerSearchUrlERK7QString.str1.1
++.rodata._ZN5Baloo12SearchModule18qt_static_metacallEP7QObjectN11QMetaObject4CallEiPPv
++.rodata._ZN5Baloo12SearchModule4initEv.str1.1
++.rodata._ZN5Baloo12SearchModule4initEv.str1.8
++.rodata._ZN5Baloo12SearchModule4initEv.str2.2
++.rodata._ZN5Baloo13DocumentUrlDB3delEy.str1.1
++.rodata._ZN5Baloo13DocumentUrlDB9updateUrlEyyRK10QByteArray.str1.1
++.rodata._ZN5Baloo13MetadataMover32qt_staticMetaObjectStaticContentIN12_GLOBAL__N_138qt_meta_tag_ZN5Baloo13MetadataMoverE_tEEE
++.rodata._ZN5Baloo13TermGenerator13indexMimetypeERK7QString.str1.1
++.rodata._ZN5Baloo13TermGenerator17indexFileNameTextERK7QString.str1.1
++.rodata._ZN5Baloo14DocumentDataDB3delEy.str1.1
++.rodata._ZN5Baloo14DocumentDataDB3putEyRK10QByteArray.str1.1
++.rodata._ZN5Baloo14DocumentDataDB4openEP7MDB_txn.str1.1
++.rodata._ZN5Baloo14DocumentDataDB6createEP7MDB_txn.str1.1
++.rodata._ZN5Baloo14DocumentTimeDB3delEy.str1.1
++.rodata._ZN5Baloo14DocumentTimeDB3getEy.str1.1
++.rodata._ZN5Baloo14DocumentTimeDB3putEyRKNS0_8TimeInfoE.str1.1
++.rodata._ZN5Baloo14DocumentTimeDB4openEP7MDB_txn.str1.1
++.rodata._ZN5Baloo14DocumentTimeDB6createEP7MDB_txn.str1.1
++.rodata._ZN5Baloo14NewFileIndexer3runEv.str2.8
++.rodata._ZN5Baloo15FirstRunIndexer32qt_staticMetaObjectStaticContentIN12_GLOBAL__N_140qt_meta_tag_ZN5Baloo15FirstRunIndexerE_tEEE
++.rodata._ZN5Baloo15fileIndexDbPathEv.str1.1
++.rodata._ZN5Baloo16BasicIndexingJob5indexEv.str1.1
++.rodata._ZN5Baloo16BasicIndexingJob5indexEv.str2.8
++.rodata._ZN5Baloo16ExtractorProcess32qt_staticMetaObjectStaticContentIN12_GLOBAL__N_141qt_meta_tag_ZN5Baloo16ExtractorProcessE_tEEE
++.rodata._ZN5Baloo16PendingFileQueue12processCacheERK5QTime.str1.1
++.rodata._ZN5Baloo16PendingFileQueue18qt_static_metacallEP7QObjectN11QMetaObject4CallEiPPv
++.rodata._ZN5Baloo16PendingFileQueue32qt_staticMetaObjectStaticContentIN12_GLOBAL__N_141qt_meta_tag_ZN5Baloo16PendingFileQueueE_tEEE
++.rodata._ZN5Baloo16WriteTransaction11addDocumentERKNS_8DocumentE.str1.1
++.rodata._ZN5Baloo17FileIndexerConfig11FolderCache15addFolderConfigERKNS0_12FolderConfigE.str1.1
++.rodata._ZN5Baloo17FileIndexerConfig11FolderCache15addFolderConfigERKNS0_12FolderConfigE.str1.8
++.rodata._ZN5Baloo17FileIndexerConfig16buildFolderCacheEv.part.0.str1.1
++.rodata._ZN5Baloo17FileIndexerConfig16buildFolderCacheEv.part.0.str1.8
++.rodata._ZN5Baloo17FileIndexerConfigC2EP7QObject.str2.8
++.rodata._ZN5Baloo17PowerStateMonitor32qt_staticMetaObjectStaticContentIN12_GLOBAL__N_142qt_meta_tag_ZN5Baloo17PowerStateMonitorE_tEEE
++.rodata._ZN5Baloo17PowerStateMonitorC2EP7QObject.str1.8
++.rodata._ZN5Baloo17PowerStateMonitorC2EP7QObject.str2.8
++.rodata._ZN5Baloo18FileContentIndexer11sessionIdleEb.str1.1
++.rodata._ZN5Baloo18FileContentIndexer18qt_static_metacallEP7QObjectN11QMetaObject4CallEiPPv
++.rodata._ZN5Baloo18FileContentIndexer32qt_staticMetaObjectStaticContentIN12_GLOBAL__N_143qt_meta_tag_ZN5Baloo18FileContentIndexerE_tEEE
++.rodata._ZN5Baloo18FileContentIndexer3runEv.str1.8
++.rodata._ZN5Baloo18FileContentIndexer3runEv.str2.2
++.rodata._ZN5Baloo18FileContentIndexerC2EjPNS_26FileContentIndexerProviderERNS_13TimeEstimatorEP7QObject.str1.1
++.rodata._ZN5Baloo18FileContentIndexerC2EjPNS_26FileContentIndexerProviderERNS_13TimeEstimatorEP7QObject.str1.8
++.rodata._ZN5Baloo18FileContentIndexerC2EjPNS_26FileContentIndexerProviderERNS_13TimeEstimatorEP7QObject.str2.2
++.rodata._ZN5Baloo18FileContentIndexerC2EjPNS_26FileContentIndexerProviderERNS_13TimeEstimatorEP7QObject.str2.8
++.rodata._ZN5Baloo18FileIndexScheduler18qt_static_metacallEP7QObjectN11QMetaObject4CallEiPPv
++.rodata._ZN5Baloo18FileIndexScheduler28powerManagementStatusChangedEb.str1.1
++.rodata._ZN5Baloo18FileIndexScheduler28powerManagementStatusChangedEb.str1.8
++.rodata._ZN5Baloo18FileIndexScheduler32qt_staticMetaObjectStaticContentIN12_GLOBAL__N_143qt_meta_tag_ZN5Baloo18FileIndexSchedulerE_tEEE
++.rodata._ZN5Baloo18FileIndexSchedulerC2EPNS_8DatabaseEPNS_17FileIndexerConfigEbP7QObject.str2.2
++.rodata._ZN5Baloo18SessionIdleMonitor15updateIdleStateEv.part.0.str2.2
++.rodata._ZN5Baloo18SessionIdleMonitor15updateIdleStateEv.part.0.str2.8
++.rodata._ZN5Baloo18SessionIdleMonitor32qt_staticMetaObjectStaticContentIN12_GLOBAL__N_143qt_meta_tag_ZN5Baloo18SessionIdleMonitorE_tEEE
++.rodata._ZN5Baloo18SessionIdleMonitor7releaseEv.str2.2
++.rodata._ZN5Baloo18SessionIdleMonitor7releaseEv.str2.8
++.rodata._ZN5Baloo18SessionIdleMonitorC2EP7QObject.str1.8
++.rodata._ZN5Baloo18SessionIdleMonitorC2EP7QObject.str2.2
++.rodata._ZN5Baloo18SessionIdleMonitorC2EP7QObject.str2.8
++.rodata._ZN5Baloo19ModifiedFileIndexer3runEv.str2.8
++.rodata._ZN5Baloo19sourceCodeMimeTypesEv.str1.1
++.rodata._ZN5Baloo20UnindexedFileIndexer3runEv.str1.1
++.rodata._ZN5Baloo21UnIndexedFileIterator11shouldIndexERK7QString.str1.1
++.rodata._ZN5Baloo21UnIndexedFileIterator11shouldIndexERK7QString.str2.8
++.rodata._ZN5Baloo24defaultExcludeFilterListEv.str1.1
++.rodata._ZN5Baloo6ENGINEEv.str1.1
++.rodata._ZN5Baloo7MTimeDB3delEjy.str1.1
++.rodata._ZN5Baloo7MTimeDB3putEjy.str1.1
++.rodata._ZN5Baloo7MTimeDB4openEP7MDB_txn.str1.1
++.rodata._ZN5Baloo7MTimeDB6createEP7MDB_txn.str1.1
++.rodata._ZN5Baloo7MainHubC2EPNS_8DatabaseEPNS_17FileIndexerConfigEb.str2.2
++.rodata._ZN5Baloo7Private14ControllerPipe17processStatusDataEv
++.rodata._ZN5Baloo7Private14ControllerPipe17processStatusDataEv.str1.8
++.rodata._ZN5Baloo7Private14ControllerPipe32qt_staticMetaObjectStaticContentIN12_GLOBAL__N_147qt_meta_tag_ZN5Baloo7Private14ControllerPipeE_tEEE
++.rodata._ZN5Baloo8Database4openENS0_8OpenModeE.str1.1
++.rodata._ZN5Baloo8Database4openENS0_8OpenModeE.str1.8
++.rodata._ZN5Baloo8Database4openENS0_8OpenModeE.str2.2
++.rodata._ZN5Baloo8IdTreeDB3getEy.str1.1
++.rodata._ZN5Baloo8IdTreeDB3setEyRK5QListIyE.str1.1
++.rodata._ZN5Baloo8IdTreeDB4openEP7MDB_txn.str1.1
++.rodata._ZN5Baloo8IdTreeDB6createEP7MDB_txn.str1.1
++.rodata._ZN5Baloo9FileWatch18qt_static_metacallEP7QObjectN11QMetaObject4CallEiPPv
++.rodata._ZN5Baloo9FileWatch32qt_staticMetaObjectStaticContentIN12_GLOBAL__N_133qt_meta_tag_ZN5Baloo9FileWatchE_tEEE
++.rodata._ZN5Baloo9PostingDB3delERK10QByteArray.str1.1
++.rodata._ZN5Baloo9PostingDB3getERK10QByteArray.str1.1
++.rodata._ZN5Baloo9PostingDB3putERK10QByteArrayRK5QListIyE.str1.1
++.rodata._ZN5Baloo9PostingDB4openEP7MDB_txn.str1.1
++.rodata._ZN5Baloo9PostingDB6createEP7MDB_txn.str1.1
++.rodata._ZN8KInotify18processEventBufferEPKci.str1.8
++.rodata._ZN8KInotify18qt_static_metacallEP7QObjectN11QMetaObject4CallEiPPv
++.rodata._ZN8KInotify32qt_staticMetaObjectStaticContentIN12_GLOBAL__N_126qt_meta_tag_ZN8KInotifyE_tEEE
++.rodata._ZN8KInotify7Private13processEventsEv.str1.1
++.rodata._ZN8KInotify7Private8addWatchERK7QString.isra.0.str1.1
++.rodata._ZN9QtPrivate15QCallableObjectIZN5Baloo16ExtractorProcessC4ERK7QStringP7QObjectEUliN8QProcess10ExitStatusEE_NS_4ListIJiS9_EEEvE4implEiPNS_15QSlotObjectBaseES7_PPvPb.str1.1
++.rodata._ZN9QtPrivate15QCallableObjectIZN5Baloo16ExtractorProcessC4ERK7QStringP7QObjectEUlvE_NS_4ListIJEEEvE4implEiPNS_15QSlotObjectBaseES7_PPvPb.str1.1
++.rodata._ZN9QtPrivate15QCallableObjectIZN5Baloo18SessionIdleMonitorC4EP7QObjectEUlRK7QStringE0_NS_4ListIJS7_EEEvE4implEiPNS_15QSlotObjectBaseES4_PPvPb.str1.1
++.rodata._ZN9QtPrivate15QCallableObjectIZN5Baloo18SessionIdleMonitorC4EP7QObjectEUlRK7QStringE_NS_4ListIJS7_EEEvE4implEiPNS_15QSlotObjectBaseES4_PPvPb.str1.1
++.rodata._ZN9QtPrivate16QMetaTypeForTypeIN5Baloo11IndexResult10FileStatusEE4nameE
++.rodata._ZNK5Baloo14StorageDevices5Entry8isUsableEv.str2.2
++.rodata._ZNK5Baloo8Document4dataEv.str2.2
++.rodata.main.str1.1
++.rodata.main.str1.8
++.rodata.main.str2.2
++.rodata.main.str2.8

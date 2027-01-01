@@ -1,0 +1,469 @@
+From a5fd46231325105103f760b166bfcdd2d5dc5fe9 Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Mon, 28 Dec 2026 04:57:35 +0000
+Subject: [PATCH] Quick: Move the content of controls to C++
+
+Every button, tab and list item has an icon and a text, with about twenty
+bindings and several objects for the values of the style, that don't exist if
+this is not in QML.
+---
+diff --git a/src/output/qtquick/plugin/CMakeLists.txt b/src/output/qtquick/plugin/CMakeLists.txt
+index 055e69e4c7527b45b5fe37d0ab89b0871bb014bb..1da7ee3c7b66a887886d56eddfa5c6d8e92b8939 100644
+--- a/src/output/qtquick/plugin/CMakeLists.txt
++++ b/src/output/qtquick/plugin/CMakeLists.txt
+@@ -21,6 +21,8 @@ target_sources(UnionQuickImpl PRIVATE
+     AncestorWatcher.h
+     BackdropArea.cpp
+     BackdropArea.h
++    ControlContent.cpp
++    ControlContent.h
+     ControlTypes.h
+     Positioner.h
+     Positioner.cpp
+diff --git a/src/output/qtquick/plugin/ControlContent.cpp b/src/output/qtquick/plugin/ControlContent.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..d7e249a202e7ce02ce31c3a7d25ca9654b495d9e
+--- /dev/null
++++ b/src/output/qtquick/plugin/ControlContent.cpp
+@@ -0,0 +1,252 @@
++// SPDX-License-Identifier: LGPL-2.1-only OR LGPL-3.0-only OR LicenseRef-KDE-Accepted-LGPL
++// SPDX-FileCopyrightText: 2026 Niccolò Venerandi <niccolo@venerandi.com>
++
++#include "ControlContent.h"
++
++#include <QQmlContext>
++#include <QQmlEngine>
++#include <QQmlProperty>
++#include <private/qquickcontrol_p.h>
++#include <private/qquicktext_p.h>
++
++#include "Icon.h"
++#include "Mnemonics.h"
++#include "Positioner.h"
++#include "QuickElement.h"
++#include "QuickStyle.h"
++
++using namespace Union;
++using namespace Union::Properties;
++using namespace Union::Quick;
++using namespace Qt::StringLiterals;
++
++namespace
++{
++template<typename T>
++T *attached(QObject *object)
++{
++    return static_cast<T *>(qmlAttachedPropertiesObject<T>(object, true));
++}
++
++void setSubElement(QQuickItem *item, const QString &subElement)
++{
++    // QML does this for what it creates.
++    const auto element = attached<QuickElement>(item);
++    element->setSubElement(subElement);
++    element->componentComplete();
++}
++}
++
++class ControlContent::ContentIcon : public Icon
++{
++public:
++    explicit ContentIcon(ControlContent *content)
++        : Icon(content)
++        , m_content(content)
++    {
++    }
++
++    QSizeF controlSize;
++
++protected:
++    void controlIconChange(QSizeF size) override
++    {
++        controlSize = size;
++        m_content->updateIcon();
++    }
++
++private:
++    ControlContent *const m_content;
++};
++
++class ControlContent::ContentText : public QQuickText
++{
++public:
++    explicit ContentText(ControlContent *content)
++        : QQuickText(content)
++        , m_content(content)
++    {
++    }
++
++protected:
++    bool event(QEvent *event) override
++    {
++        if ((event->type() == QuickStyleUpdatedEvent::s_type || event->type() == QuickStyleColorsChangedEvent::s_type) && m_content->m_text) {
++            m_content->updateTextStyle();
++        }
++        return QQuickText::event(event);
++    }
++
++private:
++    ControlContent *const m_content;
++};
++
++ControlContent::ControlContent(QQuickItem *parent)
++    : QQuickItem(parent)
++{
++}
++
++QQuickItem *ControlContent::control() const
++{
++    return m_control;
++}
++
++void ControlContent::setControl(QQuickItem *newControl)
++{
++    if (newControl == m_control) {
++        return;
++    }
++
++    if (m_control) {
++        m_control->disconnect(this);
++    }
++
++    m_control = newControl;
++
++    if (m_control) {
++        QQmlProperty{m_control, u"text"_s}.connectNotifySignal(this, SLOT(updateLabel()));
++        QQmlProperty{m_control, u"font"_s}.connectNotifySignal(this, SLOT(updateFont()));
++        connect(m_control, &QQuickItem::enabledChanged, this, &ControlContent::updateLabel);
++        connect(m_control, &QQuickItem::visibleChanged, this, &ControlContent::updateLabel);
++        if (const auto control = qobject_cast<QQuickControl *>(m_control)) {
++            connect(control, &QQuickControl::spacingChanged, this, &ControlContent::updateIcon);
++        }
++    }
++
++    if (m_text) {
++        m_icon->setControl(m_control);
++        updateLabel();
++        updateFont();
++    }
++
++    Q_EMIT controlChanged();
++}
++
++qreal ControlContent::indent() const
++{
++    return m_indent;
++}
++
++void ControlContent::setIndent(qreal newIndent)
++{
++    if (newIndent == m_indent) {
++        return;
++    }
++
++    m_indent = newIndent;
++    updateIcon();
++    Q_EMIT indentChanged();
++}
++
++void ControlContent::componentComplete()
++{
++    QQuickItem::componentComplete();
++    createContents();
++}
++
++void ControlContent::createContents()
++{
++    attached<PositionedItem>(this)->setPositionChildren(true);
++
++    m_mnemonics = attached<Mnemonics>(this);
++    m_mnemonics->setControlType(Mnemonics::ActionElement);
++
++    m_icon = new ContentIcon{this};
++    QQmlEngine::setContextForObject(m_icon, qmlContext(this));
++    setSubElement(m_icon, u"Icon"_s);
++    m_icon->setControl(m_control);
++
++    const auto text = new ContentText{this};
++    QQmlEngine::setContextForObject(text, qmlContext(this));
++    static_cast<QQmlParserStatus *>(text)->classBegin();
++    setSubElement(text, u"Text"_s);
++    // Whatever this doesn't use can still have an effect on the positions.
++    attached<QuickStyle>(text);
++    m_text = text;
++    updateFont();
++    updateLabel();
++    updateTextStyle();
++    static_cast<QQmlParserStatus *>(text)->componentComplete();
++    updateTextSize();
++
++    connect(m_mnemonics, &Mnemonics::richTextLabelChanged, this, &ControlContent::updateText);
++    connect(m_text, &QQuickText::contentSizeChanged, this, &ControlContent::updateTextSize);
++    connect(m_text, &QQuickText::lineCountChanged, this, &ControlContent::updateTextSize);
++}
++
++void ControlContent::updateIcon()
++{
++    if (!m_icon) {
++        return;
++    }
++
++    const auto properties = attached<QuickStyle>(m_icon)->styleProperties();
++    const auto hasIcon = !m_icon->name().isEmpty() || !m_icon->source().isEmpty();
++
++    QSizeF minimumSize;
++    if (hasIcon) {
++        // The size of the icon of the control, that the icon uses as well.
++        minimumSize = m_icon->controlSize;
++    } else if (const auto control = qobject_cast<QQuickControl *>(m_control)) {
++        minimumSize.setWidth(m_indent - control->spacing());
++    }
++
++    const auto positioned = attached<PositionedItem>(m_icon);
++    positioned->setMinimumWidth(minimumSize.width());
++    positioned->setMinimumHeight(minimumSize.height());
++
++    const auto isVisible = !properties || properties->safePropertyLookup(true, &StylePropertyGroup::display, &DisplayPropertyGroup::visible);
++    m_icon->setVisible((hasIcon || m_indent > 0) && isVisible);
++    m_icon->setOpacity(properties ? properties->safePropertyLookup(1.0, &StylePropertyGroup::display, &DisplayPropertyGroup::opacity) : 1.0);
++}
++
++void ControlContent::updateLabel()
++{
++    if (!m_text) {
++        return;
++    }
++
++    m_mnemonics->setEnabled(m_control && m_control->isEnabled() && m_control->isVisible());
++    m_mnemonics->setLabel(m_control ? m_control->property("text").toString() : QString{});
++    updateText();
++}
++
++void ControlContent::updateText()
++{
++    m_text->setText(m_mnemonics->richTextLabel());
++    updateTextStyle();
++}
++
++void ControlContent::updateFont()
++{
++    if (m_text && m_control) {
++        m_text->setFont(m_control->property("font").value<QFont>());
++    }
++}
++
++void ControlContent::updateTextStyle()
++{
++    const auto style = attached<QuickStyle>(m_text);
++    const auto properties = style->styleProperties();
++    const auto display = properties ? properties->display() : nullptr;
++    const auto text = properties ? properties->text() : nullptr;
++
++    const auto color = display ? display->color() : std::nullopt;
++    m_text->setColor(color ? style->toQColor(*color) : QColor{Qt::black});
++
++    m_text->setElideMode(QQuickText::TextElideMode(text ? text->elide().value_or(TextElide::None) : TextElide::None));
++    m_text->setWrapMode(QQuickText::WrapMode(text ? text->wrapMode().value_or(TextWrapMode::NoWrap) : TextWrapMode::NoWrap));
++    m_text->setHAlign(QQuickText::HAlignment(text ? text->horizontalAlignment().value_or(HorizontalTextAlignment::Start) : HorizontalTextAlignment::Start));
++    m_text->setVAlign(QQuickText::VAlignment(text ? text->verticalAlignment().value_or(VerticalTextAlignment::Middle) : VerticalTextAlignment::Middle));
++
++    m_text->setVisible(!m_text->text().isEmpty() && (display ? display->visible().value_or(true) : true));
++    m_text->setOpacity(display ? display->opacity().value_or(1.0) : 1.0);
++}
++
++void ControlContent::updateTextSize()
++{
++    // It can have fewer lines if there is not enough space, but not half of one.
++    attached<PositionedItem>(m_text)->setMinimumHeight(m_text->contentHeight() / std::max(m_text->lineCount(), 1));
++}
++
++#include "moc_ControlContent.cpp"
+diff --git a/src/output/qtquick/plugin/ControlContent.h b/src/output/qtquick/plugin/ControlContent.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..2740a57745dbb1ade88d71e7f48324d00795f203
+--- /dev/null
++++ b/src/output/qtquick/plugin/ControlContent.h
+@@ -0,0 +1,79 @@
++// SPDX-License-Identifier: LGPL-2.1-only OR LGPL-3.0-only OR LicenseRef-KDE-Accepted-LGPL
++// SPDX-FileCopyrightText: 2026 Niccolò Venerandi <niccolo@venerandi.com>
++
++#pragma once
++
++#include <QPointer>
++#include <QQuickItem>
++#include <qqmlregistration.h>
++
++namespace Union
++{
++class Mnemonics;
++
++namespace Quick
++{
++
++/*!
++ * \qmltype ControlContent
++ * \inqmlmodule org.kde.union.impl
++ * \ingroup qtquick-core
++ *
++ * \brief The icon and the text of a control.
++ *
++ * These are the "Icon" and "Text" sub-elements of the control. Every button, tab
++ * and list item has one of these, so it uses as little memory as possible.
++ */
++class ControlContent : public QQuickItem
++{
++    Q_OBJECT
++    QML_ELEMENT
++
++public:
++    explicit ControlContent(QQuickItem *parent = nullptr);
++
++    /*!
++     * \qmlproperty Control ControlContent::control
++     *
++     * The control to show the icon and the text of.
++     */
++    Q_PROPERTY(QQuickItem *control READ control WRITE setControl NOTIFY controlChanged REQUIRED)
++    QQuickItem *control() const;
++    void setControl(QQuickItem *newControl);
++    Q_SIGNAL void controlChanged();
++
++    /*!
++     * \qmlproperty real ControlContent::indent
++     *
++     * Space before the text where an icon would be, if there is none, so that
++     * texts line up.
++     */
++    Q_PROPERTY(qreal indent READ indent WRITE setIndent NOTIFY indentChanged)
++    qreal indent() const;
++    void setIndent(qreal newIndent);
++    Q_SIGNAL void indentChanged();
++
++    void componentComplete() override;
++
++private:
++    class ContentIcon;
++    class ContentText;
++
++    void createContents();
++    void updateIcon();
++    void updateText();
++    void updateTextStyle();
++    void updateTextSize();
++    Q_SLOT void updateLabel();
++    Q_SLOT void updateFont();
++
++    QPointer<QQuickItem> m_control;
++    qreal m_indent = 0.0;
++
++    Mnemonics *m_mnemonics = nullptr;
++    ContentIcon *m_icon = nullptr;
++    ContentText *m_text = nullptr;
++};
++
++}
++}
+diff --git a/src/output/qtquick/plugin/Icon.cpp b/src/output/qtquick/plugin/Icon.cpp
+index 7b28fc895d6b3433e95b4b89e2b3e49ccdcc10dc..6187593d1d4cd0c375147d34a521945f8265fbd8 100644
+--- a/src/output/qtquick/plugin/Icon.cpp
++++ b/src/output/qtquick/plugin/Icon.cpp
+@@ -364,6 +364,7 @@ void Icon::onControlIconChanged()
+     auto name = nameProperty.readOnGadget(data).toString();
+     auto source = sourceProperty.readOnGadget(data).toUrl();
+     auto color = colorProperty.readOnGadget(data).value<QColor>();
++    const QSizeF controlSize{width, height};
+ 
+     if (const auto properties = m_style->styleProperties()) {
+         if (width <= 0) {
+@@ -396,6 +397,12 @@ void Icon::onControlIconChanged()
+     setName(name);
+     setSource(source);
+     setColor(color);
++
++    controlIconChange(controlSize);
++}
++
++void Icon::controlIconChange(QSizeF /*size*/)
++{
+ }
+ 
+ // Helper for std::visit
+diff --git a/src/output/qtquick/plugin/Icon.h b/src/output/qtquick/plugin/Icon.h
+index fbafd5e5a55fd904b8c8c8be1a73925149e3fe3f..e05548d75cb7fc7c06fd06a83d8089b807d96e9e 100644
+--- a/src/output/qtquick/plugin/Icon.h
++++ b/src/output/qtquick/plugin/Icon.h
+@@ -86,6 +86,13 @@ public:
+     Q_SIGNAL void controlChanged();
+ 
+ protected:
++    /**
++     * Called whenever anything about the icon of the control may have changed.
++     *
++     * \a size The size of the icon of the control, which is not positive if it has none.
++     */
++    virtual void controlIconChange(QSizeF size);
++
+     bool eventFilter(QObject *watched, QEvent *event) override;
+     void itemChange(QQuickItem::ItemChange change, const QQuickItem::ItemChangeData &value) override;
+     void geometryChange(const QRectF &newGeometry, const QRectF &oldGeometry) override;
+diff --git a/src/output/qtquick/private/DefaultContentItem.qml b/src/output/qtquick/private/DefaultContentItem.qml
+index ba8c189c26af9b0e24ebc9e43e607659cf060b40..838272a6644bedc2ffff9ef679e1d90deae2ec74 100644
+--- a/src/output/qtquick/private/DefaultContentItem.qml
++++ b/src/output/qtquick/private/DefaultContentItem.qml
+@@ -1,54 +1,6 @@
+ // SPDX-License-Identifier: LGPL-3.0-only OR GPL-2.0-only OR GPL-3.0-only
+ // SPDX-FileCopyrightText: 2025 Arjen Hiemstra <ahiemstra@heimr.nl>
+ 
+-import QtQuick
+-import QtQuick.Templates as T
+-
+ import org.kde.union.impl as Union
+ 
+-Item {
+-    id: root
+-
+-    required property T.Control control
+-    // Space before the label where an icon would be, if there is none, so that labels line up.
+-    property real indent: 0
+-
+-    Union.PositionedItem.positionChildren: true
+-    Union.Mnemonics.enabled: root.control.enabled && root.control.visible
+-    Union.Mnemonics.controlType: Union.Mnemonics.ActionElement
+-    Union.Mnemonics.label: root.control.text ?? ""
+-
+-    Union.Icon {
+-        id: iconItem
+-
+-        Union.Element.subElement: "Icon"
+-
+-        readonly property bool hasIcon: name || source.toString()
+-
+-        Union.PositionedItem.minimumWidth: hasIcon ? root.control.icon.width : root.indent - root.control.spacing
+-        Union.PositionedItem.minimumHeight: hasIcon ? root.control.icon.height : 0
+-
+-        control: root.control
+-        visible: (hasIcon || root.indent > 0) && (Union.Style.properties.display.visible ?? true)
+-        opacity: Union.Style.properties.display.opacity ?? 1.0
+-    }
+-
+-    Text {
+-        Union.Element.subElement: "Text"
+-
+-        // It can have fewer lines if there is not enough space, but not half of one.
+-        Union.PositionedItem.minimumHeight: contentHeight / Math.max(lineCount, 1)
+-
+-        text: root.Union.Mnemonics.richTextLabel ?? (root.control.text ?? "")
+-        font: root.control.font
+-        color: Union.Style.properties.display.color ?? "black"
+-        elide: Union.Style.properties.text.elide ?? Text.ElideNone
+-        wrapMode: Union.Style.properties.text.wrapMode ?? Text.NoWrap
+-
+-        visible: text.length > 0 && (Union.Style.properties.display.visible ?? true)
+-        opacity: Union.Style.properties.display.opacity ?? 1.0
+-
+-        horizontalAlignment: Union.Style.properties.text.horizontalAlignment ?? Text.AlignLeft
+-        verticalAlignment: Union.Style.properties.text.verticalAlignment ?? Text.AlignVCenter
+-    }
+-}
++Union.ControlContent {}
+

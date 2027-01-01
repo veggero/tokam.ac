@@ -1,0 +1,180 @@
+From dab8ff47015c0d8cbab681e7727f373072b78ebb Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Sat, 26 Dec 2026 18:10:01 +0000
+Subject: [PATCH] Only start Vulkan when there is more than one GPU
+
+It's only used for copying buffers between GPUs, but starting it loads every
+installed Vulkan driver, which takes tens of MB.
+---
+diff --git a/autotests/integration/vulkan_test.cpp b/autotests/integration/vulkan_test.cpp
+index 31b754983e5048eb6b2e0d6f12a68ccb5f8ddd71..85f3113ee774fbed07676c887c6c12724d0b80d2 100644
+--- a/autotests/integration/vulkan_test.cpp
++++ b/autotests/integration/vulkan_test.cpp
+@@ -40,6 +40,7 @@ void VulkanTest::initTestCase()
+ 
+     const auto &renderDevices = GpuManager::self()->renderDevices();
+     for (const auto &dev : renderDevices) {
++        dev->enableVulkan();
+         if (dev->vulkanDevice()) {
+             m_device = dev->vulkanDevice();
+             break;
+diff --git a/src/core/gpumanager.cpp b/src/core/gpumanager.cpp
+index 1d535275eea762b9100ace43a6d9292b124a8a44..84f5a1f8f2a19a45ab609012e200678ac0f967e0 100644
+--- a/src/core/gpumanager.cpp
++++ b/src/core/gpumanager.cpp
+@@ -380,6 +380,15 @@ const FileDescriptor &GpuManager::udmabuf() const
+ void GpuManager::addDevice(std::unique_ptr<RenderDevice> &&device)
+ {
+     m_renderDevices.push_back(std::move(device));
++    // Vulkan is used for copying buffers between GPUs. With only one, OpenGL can do everything that's needed
++    const auto hardwareDevices = std::ranges::count_if(m_renderDevices, [](const auto &dev) {
++        return dev->drmDevice() != nullptr;
++    });
++    if (hardwareDevices > 1) {
++        for (const auto &dev : m_renderDevices) {
++            dev->enableVulkan();
++        }
++    }
+     updateCompatibilityMap();
+     qCDebug(KWIN_CORE, "Added render device %s: %s", qPrintable(m_renderDevices.back()->path()), qPrintable(m_renderDevices.back()->name()));
+     Q_EMIT renderDeviceAdded(m_renderDevices.back().get());
+diff --git a/src/core/renderdevice.cpp b/src/core/renderdevice.cpp
+index 164c856538be5ec449fcdb4e68448d86fbdee4c2..f5a9e07a039151dfaf32973c859e882b0b9108de 100644
+--- a/src/core/renderdevice.cpp
++++ b/src/core/renderdevice.cpp
+@@ -93,28 +93,42 @@ static FormatModifierMap getRenderableFormats(EglDisplay *eglDisplay, VulkanDevi
+     return ret;
+ }
+ 
++struct RenderDevice::Vulkan
++{
++    const vk::raii::Context context;
++    const vk::raii::Instance instance = createVulkanInstance(context);
++};
++
+ RenderDevice::RenderDevice(std::unique_ptr<DrmDevice> &&device, std::unique_ptr<EglDisplay> &&display)
+     : m_device(std::move(device))
+     , m_display(std::move(display))
+-    , m_vulkanInstance(createVulkanInstance(m_vulkanContext))
+     , m_path(m_device->path())
+     , m_deviceId(m_device->deviceId())
+ {
+-    createVulkanDevice();
+-    fetchName();
+-    m_allImportableFormats = getImportFormats(m_display.get(), m_vulkanDevice.get());
+-    m_renderableFormats = getRenderableFormats(m_display.get(), m_vulkanDevice.get());
++    updateFormats();
+ }
+ 
+ RenderDevice::RenderDevice(std::unique_ptr<UDmabufAllocator> &&allocator, std::unique_ptr<EglDisplay> &&display, dev_t deviceId)
+     : m_udmabufAllocator(std::move(allocator))
+     , m_display(std::move(display))
+-    , m_vulkanInstance(createVulkanInstance(m_vulkanContext))
+     , m_path(QStringLiteral("/dev/udmabuf"))
+     , m_deviceId(deviceId)
+ {
++    updateFormats();
++}
++
++void RenderDevice::enableVulkan()
++{
++    if (m_vulkan) {
++        return;
++    }
++    m_vulkan = std::make_unique<Vulkan>();
+     createVulkanDevice();
+-    fetchName();
++    updateFormats();
++}
++
++void RenderDevice::updateFormats()
++{
+     m_allImportableFormats = getImportFormats(m_display.get(), m_vulkanDevice.get());
+     m_renderableFormats = getRenderableFormats(m_display.get(), m_vulkanDevice.get());
+ }
+@@ -138,9 +152,13 @@ QString RenderDevice::path() const
+     return m_path;
+ }
+ 
+-QString RenderDevice::name() const
++QString RenderDevice::name()
+ {
+-    return m_name;
++    if (m_name.isEmpty()) {
++        fetchName();
++    }
++    // the path is better than nothing
++    return m_name.isEmpty() ? m_path : m_name;
+ }
+ 
+ dev_t RenderDevice::deviceId() const
+@@ -374,10 +392,10 @@ void RenderDevice::handleVulkanDeviceLoss()
+ 
+ void RenderDevice::createVulkanDevice()
+ {
+-    if (!*m_vulkanInstance) {
++    if (!*m_vulkan->instance) {
+         return;
+     }
+-    m_vulkanDevice = openVulkanDevice(m_vulkanInstance, m_device.get(), m_path);
++    m_vulkanDevice = openVulkanDevice(m_vulkan->instance, m_device.get(), m_path);
+     if (m_vulkanDevice) {
+         connect(m_vulkanDevice.get(), &VulkanDevice::deviceLost, this, &RenderDevice::handleVulkanDeviceLoss);
+         connect(m_vulkanDevice.get(), &VulkanDevice::deviceLost, this, &RenderDevice::resetDetected);
+@@ -469,10 +487,7 @@ void RenderDevice::fetchName()
+     auto context = eglContext();
+     if (context && context->makeCurrent()) {
+         m_name = prettify(QString::fromLatin1(context->glPlatform()->glRendererString()));
+-        return;
+     }
+-    // better than nothing
+-    m_name = m_path;
+ }
+ 
+ FileDescriptor RenderDevice::clearBuffer(GraphicsBuffer *buffer)
+diff --git a/src/core/renderdevice.h b/src/core/renderdevice.h
+index c9d38e1a1f21cbf3858e66187a2a24575cf7a2ee..c0aa6906fc551df13d570a04981c072bad9ed0ba 100644
+--- a/src/core/renderdevice.h
++++ b/src/core/renderdevice.h
+@@ -45,7 +45,7 @@ public:
+     DrmDevice *drmDevice() const;
+     GraphicsBufferAllocator *allocator() const;
+     QString path() const;
+-    QString name() const;
++    QString name();
+ 
+     dev_t deviceId() const;
+     EglDisplay *eglDisplay() const;
+@@ -64,6 +64,14 @@ public:
+      */
+     std::shared_ptr<EglContext> eglShareContext();
+ 
++    /**
++     * Loading Vulkan maps all of the installed drivers and takes a lot of memory,
++     * so it's not done until this is called.
++     */
++    void enableVulkan();
++    /**
++     * @returns the Vulkan device, or nullptr if Vulkan isn't enabled or supported
++     */
+     VulkanDevice *vulkanDevice() const;
+ 
+     /**
+@@ -134,13 +142,14 @@ Q_SIGNALS:
+ private:
+     void handleVulkanDeviceLoss();
+     void createVulkanDevice();
++    void updateFormats();
+     void fetchName();
+ 
+     const std::unique_ptr<DrmDevice> m_device;
+     const std::unique_ptr<UDmabufAllocator> m_udmabufAllocator;
+     const std::unique_ptr<EglDisplay> m_display;
+-    const vk::raii::Context m_vulkanContext;
+-    const vk::raii::Instance m_vulkanInstance;
++    struct Vulkan;
++    std::unique_ptr<Vulkan> m_vulkan;
+     std::unique_ptr<VulkanDevice> m_vulkanDevice;
+     FormatModifierMap m_allImportableFormats;
+     FormatModifierMap m_renderableFormats;
+

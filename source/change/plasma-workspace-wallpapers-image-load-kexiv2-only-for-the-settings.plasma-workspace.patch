@@ -1,0 +1,186 @@
+From 0bf236d2409fab9c2f919c715b11d9b02d4b4dcd Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Sat, 26 Dec 2026 19:12:44 +0000
+Subject: [PATCH] wallpapers/image: Load KExiv2 only for the settings
+
+Only the wallpaper settings show an image's title and author, but the
+wallpaper itself linked to KExiv2, so every session loaded Exiv2 and its
+large tables, 2 MB of memory. Read the metadata in a plugin that is loaded
+for the first image that needs it.
+---
+diff --git a/wallpapers/image/plugin/CMakeLists.txt b/wallpapers/image/plugin/CMakeLists.txt
+index 6810169b451d8d6bee56def1d87e54ce946f1477..6fc06f85c8286e5fcd991a5b2024cad074670a2c 100644
+--- a/wallpapers/image/plugin/CMakeLists.txt
++++ b/wallpapers/image/plugin/CMakeLists.txt
+@@ -58,7 +58,13 @@ target_link_libraries(plasma_wallpaper_imageplugin_static
+     )
+ 
+ if(HAVE_KExiv2)
+-    target_link_libraries(plasma_wallpaper_imageplugin_static KExiv2Qt6)
++    add_library(plasma_wallpaper_mediametadata MODULE finder/mediametadataplugin.cpp finder/mediametadataplugin.h)
++    set_target_properties(plasma_wallpaper_mediametadata PROPERTIES
++        OUTPUT_NAME mediametadata
++        LIBRARY_OUTPUT_DIRECTORY "${CMAKE_LIBRARY_OUTPUT_DIRECTORY}/plasma/wallpapers"
++    )
++    target_link_libraries(plasma_wallpaper_mediametadata PRIVATE Qt::Core KExiv2Qt6)
++    install(TARGETS plasma_wallpaper_mediametadata DESTINATION ${KDE_INSTALL_PLUGINDIR}/plasma/wallpapers)
+ endif()
+ configure_file(config-KExiv2.h.in ${CMAKE_CURRENT_BINARY_DIR}/config-KExiv2.h)
+ 
+diff --git a/wallpapers/image/plugin/autotests/CMakeLists.txt b/wallpapers/image/plugin/autotests/CMakeLists.txt
+index 103f27de8c0385c068f2c6778bcd8769cea2cea2..6d93c51b57ee1cf9b45b1cd89691b2736d99c83d 100644
+--- a/wallpapers/image/plugin/autotests/CMakeLists.txt
++++ b/wallpapers/image/plugin/autotests/CMakeLists.txt
+@@ -8,6 +8,9 @@ ecm_add_test(test_imagefinder.cpp TEST_NAME testimagefinder
+ # MediaMetadataFinder test
+ ecm_add_test(test_mediametadatafinder.cpp TEST_NAME testmediametadatafinder
+     LINK_LIBRARIES Qt::Test plasma_wallpaper_imageplugin_static)
++if(HAVE_KExiv2)
++    target_link_libraries(testmediametadatafinder KExiv2Qt6)
++endif()
+ 
+ # PackageFinder test
+ ecm_add_test(test_packagefinder.cpp TEST_NAME testpackageimagefinder
+diff --git a/wallpapers/image/plugin/finder/mediametadatafinder.cpp b/wallpapers/image/plugin/finder/mediametadatafinder.cpp
+index a3d6bd1d5770467c5fd20c2bec72b25251e40a4a..d051331ab6123112fd6d9f77eb1e3830c97a8161 100644
+--- a/wallpapers/image/plugin/finder/mediametadatafinder.cpp
++++ b/wallpapers/image/plugin/finder/mediametadatafinder.cpp
+@@ -9,7 +9,10 @@
+ 
+ #include "config-KExiv2.h"
+ #if HAVE_KExiv2
+-#include <KExiv2/KExiv2>
++#include "debug.h"
++#include "mediametadataplugin.h"
++
++#include <QPluginLoader>
+ #endif
+ 
+ MediaMetadata MediaMetadata::read(const QString &path)
+@@ -17,27 +20,16 @@ MediaMetadata MediaMetadata::read(const QString &path)
+     MediaMetadata metadata;
+ 
+ #if HAVE_KExiv2
+-    KExiv2Iface::KExiv2 exivImage(path);
+-
+-    // Extract title from XPTitle
+-    metadata.title = exivImage.getExifTagString("Exif.Image.XPTitle");
+-
+-    // Use documentName as title
+-    if (metadata.title.isEmpty()) {
+-        metadata.title = exivImage.getExifTagString("Exif.Image.DocumentName");
+-    }
+-
+-    // Extract author from artist
+-    metadata.author = exivImage.getExifTagString("Exif.Image.Artist");
+-
+-    // Extract author from XPAuthor
+-    if (metadata.author.isEmpty()) {
+-        metadata.author = exivImage.getExifTagString("Exif.Image.XPAuthor");
+-    }
+-
+-    // Extract author from copyright
+-    if (metadata.author.isEmpty()) {
+-        metadata.author = exivImage.getExifTagString("Exif.Image.Copyright");
++    static const auto plugin = [] {
++        QPluginLoader loader(QStringLiteral("plasma/wallpapers/mediametadata"));
++        auto plugin = qobject_cast<MediaMetadataPlugin *>(loader.instance());
++        if (!plugin) {
++            qCWarning(IMAGEWALLPAPER) << "Failed to load the image metadata plugin:" << loader.errorString();
++        }
++        return plugin;
++    }();
++    if (plugin) {
++        metadata = plugin->read(path);
+     }
+ #endif
+ 
+diff --git a/wallpapers/image/plugin/finder/mediametadataplugin.cpp b/wallpapers/image/plugin/finder/mediametadataplugin.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..dedfa7da3cf7e9a90c2e7c94219ee7679d074cd5
+--- /dev/null
++++ b/wallpapers/image/plugin/finder/mediametadataplugin.cpp
+@@ -0,0 +1,50 @@
++/*
++    SPDX-FileCopyrightText: 2007 Aurélien Gâteau <agateau@kde.org>
++    SPDX-FileCopyrightText: 2022 Fushan Wen <qydwhotmail@gmail.com>
++
++    SPDX-License-Identifier: GPL-2.0-or-later
++*/
++
++#include "mediametadataplugin.h"
++
++#include <KExiv2/KExiv2>
++
++class KExiv2MetadataPlugin : public QObject, public MediaMetadataPlugin
++{
++    Q_OBJECT
++    Q_PLUGIN_METADATA(IID "org.kde.plasma.wallpapers.image.MediaMetadataPlugin")
++    Q_INTERFACES(MediaMetadataPlugin)
++
++public:
++    MediaMetadata read(const QString &path) const override
++    {
++        MediaMetadata metadata;
++
++        KExiv2Iface::KExiv2 exivImage(path);
++
++        // Extract title from XPTitle
++        metadata.title = exivImage.getExifTagString("Exif.Image.XPTitle");
++
++        // Use documentName as title
++        if (metadata.title.isEmpty()) {
++            metadata.title = exivImage.getExifTagString("Exif.Image.DocumentName");
++        }
++
++        // Extract author from artist
++        metadata.author = exivImage.getExifTagString("Exif.Image.Artist");
++
++        // Extract author from XPAuthor
++        if (metadata.author.isEmpty()) {
++            metadata.author = exivImage.getExifTagString("Exif.Image.XPAuthor");
++        }
++
++        // Extract author from copyright
++        if (metadata.author.isEmpty()) {
++            metadata.author = exivImage.getExifTagString("Exif.Image.Copyright");
++        }
++
++        return metadata;
++    }
++};
++
++#include "mediametadataplugin.moc"
+diff --git a/wallpapers/image/plugin/finder/mediametadataplugin.h b/wallpapers/image/plugin/finder/mediametadataplugin.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..8594ff6ff38fe3cc3ad52e8bf58e7303986c5dcc
+--- /dev/null
++++ b/wallpapers/image/plugin/finder/mediametadataplugin.h
+@@ -0,0 +1,26 @@
++/*
++    SPDX-FileCopyrightText: 2007 Aurélien Gâteau <agateau@kde.org>
++    SPDX-FileCopyrightText: 2022 Fushan Wen <qydwhotmail@gmail.com>
++
++    SPDX-License-Identifier: GPL-2.0-or-later
++*/
++
++#pragma once
++
++#include "mediametadatafinder.h"
++
++#include <QObject>
++
++/**
++ * Reads the metadata of an image with KExiv2. This is a plugin because only the settings show the metadata, but the
++ * wallpaper would load KExiv2 and Exiv2 in every session.
++ */
++class MediaMetadataPlugin
++{
++public:
++    virtual ~MediaMetadataPlugin() = default;
++
++    virtual MediaMetadata read(const QString &path) const = 0;
++};
++
++Q_DECLARE_INTERFACE(MediaMetadataPlugin, "org.kde.plasma.wallpapers.image.MediaMetadataPlugin")
+

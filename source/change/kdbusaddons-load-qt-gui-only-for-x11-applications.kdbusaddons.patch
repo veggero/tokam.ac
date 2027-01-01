@@ -1,0 +1,182 @@
+From f88cbdb9f0cde4e640235bc33dd53f980036791b Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Sat, 26 Dec 2026 19:05:32 +0000
+Subject: [PATCH] Load Qt Gui only for X11 applications
+
+It was linked for the startup ids of X11, which made every D-Bus service without a GUI load Qt Gui with its fonts, X11 and
+GL libraries. That code is a small plugin now, which is loaded when the application runs on X11 and there is a startup id
+to pass on.
+---
+diff --git a/KF6DBusAddonsConfig.cmake.in b/KF6DBusAddonsConfig.cmake.in
+index 73829ed6deda9a29fbf0a89515d63d9a9733e24c..0642f347314e0d516c31f001cd81e80469b5cc80 100644
+--- a/KF6DBusAddonsConfig.cmake.in
++++ b/KF6DBusAddonsConfig.cmake.in
+@@ -3,13 +3,5 @@
+ include(CMakeFindDependencyMacro)
+ find_dependency(Qt6DBus @REQUIRED_QT_VERSION@)
+ 
+-if(NOT @BUILD_SHARED_LIBS@)
+-    # Qt5::DBus target will have been defined by the find_dependency() call above
+-    # at the time where this file is used
+-    if(@Qt6Gui_FOUND@)
+-        find_dependency(Qt6Gui @REQUIRED_QT_VERSION@) # qtx11extras_p.h
+-    endif()
+-endif()
+-
+ include("${CMAKE_CURRENT_LIST_DIR}/KF6DBusAddonsTargets.cmake")
+ include("${CMAKE_CURRENT_LIST_DIR}/KF6DBusAddonsMacros.cmake")
+diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
+index d2ee5d0dead4b276fd450625b2820bf56c94b5ce..e620cd80957f84c4604b8052884f9a4e418a4050 100644
+--- a/src/CMakeLists.txt
++++ b/src/CMakeLists.txt
+@@ -64,7 +64,11 @@ ecm_generate_export_header(KF6DBusAddons
+ target_link_libraries(KF6DBusAddons PUBLIC Qt6::DBus)
+ 
+ if(HAVE_X11)
+-    target_link_libraries(KF6DBusAddons PRIVATE Qt6::GuiPrivate) # qtx11extras_p.h
++    # A plugin, so that services without a GUI don't load Qt Gui
++    add_library(kdbusaddons_x11 MODULE kdbusservicex11.cpp)
++    set_target_properties(kdbusaddons_x11 PROPERTIES LIBRARY_OUTPUT_DIRECTORY "${CMAKE_LIBRARY_OUTPUT_DIRECTORY}/kf6/kdbusaddons")
++    target_link_libraries(kdbusaddons_x11 PRIVATE Qt6::GuiPrivate) # qtx11extras_p.h
++    install(TARGETS kdbusaddons_x11 DESTINATION ${KDE_INSTALL_PLUGINDIR}/kf6/kdbusaddons)
+ endif()
+ 
+ target_include_directories(KF6DBusAddons INTERFACE "$<INSTALL_INTERFACE:${KDE_INSTALL_INCLUDEDIR_KF}/KDBusAddons>")
+diff --git a/src/kdbusservice.cpp b/src/kdbusservice.cpp
+index 029c3076902b75a5eaaed6ec671f70ad276a68eb..cd67d8442dc3bd071f0294895b9fd93656933438 100644
+--- a/src/kdbusservice.cpp
++++ b/src/kdbusservice.cpp
+@@ -22,13 +22,30 @@
+ #include "config-kdbusaddons.h"
+ 
+ #if HAVE_X11
+-#include <private/qtx11extras_p.h>
++#include "kdbusservicex11_p.h"
++#include <QPluginLoader>
+ #endif
+ 
+ #include "kdbusaddons_debug.h"
+ #include "kdbusservice_adaptor.h"
+ #include "kdbusserviceextensions_adaptor.h"
+ 
++#if HAVE_X11
++static const KDBusServiceX11Plugin *x11Plugin()
++{
++    // QGuiApplication::platformName(), if this is a GUI application
++    if (qApp->property("platformName") != QLatin1String("xcb")) {
++        return nullptr;
++    }
++    QPluginLoader loader(QStringLiteral("kf6/kdbusaddons/kdbusaddons_x11"));
++    const auto plugin = qobject_cast<KDBusServiceX11Plugin *>(loader.instance());
++    if (!plugin) {
++        qCWarning(KDBUSADDONS_LOG) << "Failed to load the X11 plugin:" << loader.errorString();
++    }
++    return plugin;
++}
++#endif
++
+ class KDBusServicePrivate
+ {
+ public:
+@@ -60,10 +77,10 @@ public:
+     static void handlePlatformData(const QVariantMap &platformData)
+     {
+         #if HAVE_X11
+-        if (QX11Info::isPlatformX11()) {
+-            QByteArray desktopStartupId = platformData.value(QStringLiteral("desktop-startup-id")).toByteArray();
+-            if (!desktopStartupId.isEmpty()) {
+-                QX11Info::setNextStartupId(desktopStartupId);
++        const QByteArray desktopStartupId = platformData.value(QStringLiteral("desktop-startup-id")).toByteArray();
++        if (!desktopStartupId.isEmpty()) {
++            if (const auto x11 = x11Plugin()) {
++                x11->setNextStartupId(desktopStartupId);
+             }
+         }
+         #endif
+@@ -198,10 +215,10 @@ private:
+             // Already running so it's ok!
+             QVariantMap platform_data;
+ #if HAVE_X11
+-            if (QX11Info::isPlatformX11()) {
++            if (const auto x11 = x11Plugin()) {
+                 QString startupId = QString::fromUtf8(qgetenv("DESKTOP_STARTUP_ID"));
+                 if (startupId.isEmpty()) {
+-                    startupId = QString::fromUtf8(QX11Info::nextStartupId());
++                    startupId = QString::fromUtf8(x11->nextStartupId());
+                 }
+                 if (!startupId.isEmpty()) {
+                     platform_data.insert(QStringLiteral("desktop-startup-id"), startupId);
+diff --git a/src/kdbusservicex11.cpp b/src/kdbusservicex11.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..994831ef88959da375780cf2d3b9452e96fd0d09
+--- /dev/null
++++ b/src/kdbusservicex11.cpp
+@@ -0,0 +1,31 @@
++/*
++    This file is part of libkdbusaddons
++
++    SPDX-FileCopyrightText: 2011 David Faure <faure@kde.org>
++
++    SPDX-License-Identifier: LGPL-2.1-only OR LGPL-3.0-only OR LicenseRef-KDE-Accepted-LGPL
++*/
++
++#include "kdbusservicex11_p.h"
++
++#include <private/qtx11extras_p.h>
++
++class KDBusServiceX11 : public QObject, public KDBusServiceX11Plugin
++{
++    Q_OBJECT
++    Q_PLUGIN_METADATA(IID "org.kde.kdbusaddons.X11Plugin")
++    Q_INTERFACES(KDBusServiceX11Plugin)
++
++public:
++    QByteArray nextStartupId() const override
++    {
++        return QX11Info::nextStartupId();
++    }
++
++    void setNextStartupId(const QByteArray &id) const override
++    {
++        QX11Info::setNextStartupId(id);
++    }
++};
++
++#include "kdbusservicex11.moc"
+diff --git a/src/kdbusservicex11_p.h b/src/kdbusservicex11_p.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..57ca192bcfc2aed9f385de750d8cf8481a1d1a53
+--- /dev/null
++++ b/src/kdbusservicex11_p.h
+@@ -0,0 +1,30 @@
++/*
++    This file is part of libkdbusaddons
++
++    SPDX-FileCopyrightText: 2011 David Faure <faure@kde.org>
++
++    SPDX-License-Identifier: LGPL-2.1-only OR LGPL-3.0-only OR LicenseRef-KDE-Accepted-LGPL
++*/
++
++#ifndef KDBUSSERVICEX11_P_H
++#define KDBUSSERVICEX11_P_H
++
++#include <QByteArray>
++#include <QObject>
++
++/*!
++ * \internal
++ * Interface of the plugin for applications on X11. It needs Qt Gui, which services without a GUI shouldn't have to load.
++ */
++class KDBusServiceX11Plugin
++{
++public:
++    virtual ~KDBusServiceX11Plugin() = default;
++
++    virtual QByteArray nextStartupId() const = 0;
++    virtual void setNextStartupId(const QByteArray &id) const = 0;
++};
++
++Q_DECLARE_INTERFACE(KDBusServiceX11Plugin, "org.kde.kdbusaddons.X11Plugin")
++
++#endif
+

@@ -1,0 +1,641 @@
+From 2a78fbdb75633a3c3bc8b88e348c6eabcbf34e4a Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Sun, 27 Dec 2026 03:18:23 +0000
+Subject: [PATCH] Plasma Components: Use less memory for each control
+
+Plasma's popups are loaded at login, with around 60 buttons and 30 tooltips
+that are seldom used. Buttons now only have the layouts, the label and the
+background states they need, tooltips make their contents when they are
+first shown, and all buttons share the Svg object they ask for elements.
+---
+diff --git a/autotests/declarativetests/tooltiptest.qml b/autotests/declarativetests/tooltiptest.qml
+index c35ecb95121415941ba0ce22aa8eb09d8961543a..387368b890aa660d2adb95309ff914637fcc7d64 100644
+--- a/autotests/declarativetests/tooltiptest.qml
++++ b/autotests/declarativetests/tooltiptest.qml
+@@ -15,6 +15,12 @@ TestCase {
+ 
+     PC3.ToolTip {
+         id: toolTip
++        delay: 0
++    }
++
++    function initTestCase() {
++        // The label is made when the tooltip is first shown
++        toolTip.open();
+     }
+ 
+     function init() {
+diff --git a/src/declarativeimports/plasmacomponents3/CMakeLists.txt b/src/declarativeimports/plasmacomponents3/CMakeLists.txt
+index 260c763d420207850f6b0380fd43670213e0ad69..c281ebbc200b913bcf550ebceca3fbf8ee656d1a 100644
+--- a/src/declarativeimports/plasmacomponents3/CMakeLists.txt
++++ b/src/declarativeimports/plasmacomponents3/CMakeLists.txt
+@@ -24,6 +24,10 @@ ecm_target_qml_sources(plasmacomponents_impl VERSION 3.0 PATH mobiletextselectio
+     mobiletextselection/MobileTextActionsToolBar.qml
+     mobiletextselection/MobileTextActionsToolBarImpl.qml
+ )
++set_source_files_properties(private/SharedSvgs.qml PROPERTIES QT_QML_SINGLETON_TYPE TRUE)
++ecm_target_qml_sources(plasmacomponents_impl VERSION 3.0 PATH private SOURCES
++    private/SharedSvgs.qml
++)
+ # Add public sources
+ ecm_target_qml_sources(plasmacomponents_impl VERSION 3.0 SOURCES
+     AbstractButton.qml
+diff --git a/src/declarativeimports/plasmacomponents3/Label.qml b/src/declarativeimports/plasmacomponents3/Label.qml
+index 66f782120a51852968a57c5fe9b674403cd7d94c..39cd8c9bfc46ae7bd74790df6392e3af1e449a35 100644
+--- a/src/declarativeimports/plasmacomponents3/Label.qml
++++ b/src/declarativeimports/plasmacomponents3/Label.qml
+@@ -28,7 +28,4 @@ T.Label {
+     linkColor: Kirigami.Theme.linkColor
+ 
+     opacity: enabled ? 1 : 0.75
+-
+-    Accessible.role: Accessible.StaticText
+-    Accessible.name: text
+ }
+diff --git a/src/declarativeimports/plasmacomponents3/ToolTip.qml b/src/declarativeimports/plasmacomponents3/ToolTip.qml
+index a843cdf7dd91a8e174e43d1b4317184ef4815260..1a63dec4f7b9a105f11a40c87adb79bbfaabb893 100644
+--- a/src/declarativeimports/plasmacomponents3/ToolTip.qml
++++ b/src/declarativeimports/plasmacomponents3/ToolTip.qml
+@@ -23,7 +23,16 @@ import org.kde.kirigami as Kirigami
+ T.ToolTip {
+     id: control
+ 
+-    property alias textFormat: label.textFormat
++    property int textFormat: Text.AutoText
++
++    // Everything that is seen. There are many tooltips and most of them are never
++    // shown, so it's made when the tooltip is about to be.
++    property QtObject __parts: null
++    onAboutToShow: {
++        if (!__parts) {
++            __parts = partsComponent.createObject(control);
++        }
++    }
+ 
+     x: parent ? Math.round((parent.width - implicitWidth) / 2) : 0
+     y: -implicitHeight - 3
+@@ -38,87 +47,100 @@ T.ToolTip {
+ 
+     margins: Kirigami.Units.smallSpacing
+ 
+-    topPadding: backgroundItem.margins.top
+-    leftPadding: backgroundItem.margins.left
+-    rightPadding: backgroundItem.margins.right
+-    bottomPadding: backgroundItem.margins.bottom
++    topPadding: __parts?.frame.margins.top ?? 0
++    leftPadding: __parts?.frame.margins.left ?? 0
++    rightPadding: __parts?.frame.margins.right ?? 0
++    bottomPadding: __parts?.frame.margins.bottom ?? 0
+ 
+-    enter: Transition {
+-        NumberAnimation {
+-            property: "opacity"
+-            from: 0.0
+-            to: 1.0
+-            duration: Kirigami.Units.longDuration
+-            easing.type: Easing.OutCubic
+-        }
+-    }
+-
+-    exit: Transition {
+-        NumberAnimation {
+-            property: "opacity"
+-            from: 1.0
+-            to: 0.0
+-            duration: Kirigami.Units.longDuration
+-            easing.type: Easing.OutCubic
+-        }
+-    }
++    enter: __parts?.enter ?? null
++    exit: __parts?.exit ?? null
+ 
+     closePolicy: T.Popup.CloseOnEscape | T.Popup.CloseOnPressOutsideParent | T.Popup.CloseOnReleaseOutsideParent
+ 
+     contentItem: Item {
+-        implicitWidth: Math.min(label.maxTextLength, label.contentWidth)
+-        implicitHeight: label.implicitHeight
+-
+-        Label {
+-            id: label
+-
+-            // This value is basically arbitrary. It just looks nice.
+-            readonly property double maxTextLength: Kirigami.Units.gridUnit * 14
+-
+-            // Strip out ampersands right before non-whitespace characters, i.e.
+-            // those used to determine the alt key shortcut
+-            text: control.text.replace(/&(?=[^\s&])/g, "")
+-            wrapMode: Text.Wrap
+-            font: control.font
+-
+-            Kirigami.Theme.colorSet: Kirigami.Theme.Tooltip
+-            Kirigami.Theme.inherit: false
+-
+-            // ensure that long text actually gets wrapped
+-            onLineLaidOut: (line) => {
+-                if (line.implicitWidth > maxTextLength) {
+-                    line.width = maxTextLength
+-                }
+-            }
+-        }
++        id: labelArea
++        implicitWidth: control.__parts ? Math.min(control.__parts.label.maxTextLength, control.__parts.label.contentWidth) : 0
++        implicitHeight: control.__parts?.label.implicitHeight ?? 0
+     }
+ 
+     background: Item {
+-        implicitHeight: Kirigami.Units.gridUnit + backgroundItem.margins.top + backgroundItem.margins.bottom
+-        implicitWidth: Kirigami.Units.gridUnit + backgroundItem.margins.left + backgroundItem.margins.right
++        id: frameArea
++        implicitHeight: control.__parts ? Kirigami.Units.gridUnit + control.__parts.frame.margins.top + control.__parts.frame.margins.bottom : 0
++        implicitWidth: control.__parts ? Kirigami.Units.gridUnit + control.__parts.frame.margins.left + control.__parts.frame.margins.right : 0
++    }
+ 
+-        KSvg.FrameSvgItem {
+-            anchors {
+-                fill: parent
+-                topMargin: -margins.top
+-                leftMargin: -margins.left
+-                rightMargin: -margins.right
+-                bottomMargin: -margins.bottom
++    Component {
++        id: partsComponent
++
++        QtObject {
++            readonly property Transition enter: Transition {
++                NumberAnimation {
++                    property: "opacity"
++                    from: 0.0
++                    to: 1.0
++                    duration: Kirigami.Units.longDuration
++                    easing.type: Easing.OutCubic
++                }
+             }
+-            imagePath: "solid/widgets/tooltip"
+-            prefix: "shadow"
+-            Kirigami.Theme.colorSet: Kirigami.Theme.Tooltip
+-            Kirigami.Theme.inherit: false
+-        }
+ 
+-        KSvg.FrameSvgItem {
+-            id: backgroundItem
+-            anchors.fill: parent
+-            // Because the transparent one doesn't match the appearance of all
+-            // other ones
+-            imagePath: "solid/widgets/tooltip"
+-            Kirigami.Theme.colorSet: Kirigami.Theme.Tooltip
+-            Kirigami.Theme.inherit: false
++            readonly property Transition exit: Transition {
++                NumberAnimation {
++                    property: "opacity"
++                    from: 1.0
++                    to: 0.0
++                    duration: Kirigami.Units.longDuration
++                    easing.type: Easing.OutCubic
++                }
++            }
++
++            readonly property Label label: Label {
++                parent: labelArea
++
++                // This value is basically arbitrary. It just looks nice.
++                readonly property double maxTextLength: Kirigami.Units.gridUnit * 14
++
++                // Strip out ampersands right before non-whitespace characters, i.e.
++                // those used to determine the alt key shortcut
++                text: control.text.replace(/&(?=[^\s&])/g, "")
++                textFormat: control.textFormat
++                wrapMode: Text.Wrap
++                font: control.font
++
++                Kirigami.Theme.colorSet: Kirigami.Theme.Tooltip
++                Kirigami.Theme.inherit: false
++
++                // ensure that long text actually gets wrapped
++                onLineLaidOut: (line) => {
++                    if (line.implicitWidth > maxTextLength) {
++                        line.width = maxTextLength
++                    }
++                }
++            }
++
++            readonly property KSvg.FrameSvgItem shadow: KSvg.FrameSvgItem {
++                parent: frameArea
++                anchors {
++                    fill: parent
++                    topMargin: -margins.top
++                    leftMargin: -margins.left
++                    rightMargin: -margins.right
++                    bottomMargin: -margins.bottom
++                }
++                imagePath: "solid/widgets/tooltip"
++                prefix: "shadow"
++                Kirigami.Theme.colorSet: Kirigami.Theme.Tooltip
++                Kirigami.Theme.inherit: false
++            }
++
++            readonly property KSvg.FrameSvgItem frame: KSvg.FrameSvgItem {
++                parent: frameArea
++                anchors.fill: parent
++                // Because the transparent one doesn't match the appearance of all
++                // other ones
++                imagePath: "solid/widgets/tooltip"
++                Kirigami.Theme.colorSet: Kirigami.Theme.Tooltip
++                Kirigami.Theme.inherit: false
++            }
+         }
+     }
+ }
+diff --git a/src/declarativeimports/plasmacomponents3/private/ButtonContent.qml b/src/declarativeimports/plasmacomponents3/private/ButtonContent.qml
+index fb36bc6c824dc38e7af22bece5b1c143c6f9731c..08f996c30c6058e8d804525ae05dd48eb31140ae 100644
+--- a/src/declarativeimports/plasmacomponents3/private/ButtonContent.qml
++++ b/src/declarativeimports/plasmacomponents3/private/ButtonContent.qml
+@@ -11,79 +11,102 @@ import org.kde.ksvg as KSvg
+ import org.kde.kirigami as Kirigami
+ import "../" as PlasmaComponents
+ 
+-RowLayout {
++Loader {
+     id: root
+ 
+     required property string labelText
+     required property T.Button button
+ 
+-    readonly property bool usingFocusBackground: !button.flat && buttonSvg.hasElement("hint-focus-highlighted-background") && button.visualFocus && !(button.pressed || button.checked)
++    readonly property bool usingFocusBackground: !button.flat && button.visualFocus && !(button.pressed || button.checked) && PlasmaComponents.SharedSvgs.button.hasElement("hint-focus-highlighted-background")
+     readonly property int defaultIconSize: button.flat ? Kirigami.Units.iconSizes.smallMedium : Kirigami.Units.iconSizes.small
+ 
+     // Can't rely on the transient Item::visible property
+-    readonly property bool iconVisible: icon.source.toString() !== "" && button.display !== T.Button.TextOnly
+-    readonly property bool labelVisible: labelText !== "" && root.button.display !== T.Button.IconOnly
++    readonly property bool iconVisible: iconSource.toString() !== "" && button.display !== T.Button.TextOnly
++    readonly property bool labelVisible: labelText !== "" && button.display !== T.Button.IconOnly
++    readonly property var iconSource: button.icon.name !== "" ? button.icon.name : button.icon.source
+ 
+-    spacing: button.spacing
++    // Most buttons only have an icon, which doesn't need the layouts
++    sourceComponent: labelVisible ? iconAndLabel : iconOnly
+ 
+-    GridLayout {
+-        Layout.fillWidth: true
+-        Layout.fillHeight: true
+-        Layout.alignment: Qt.AlignCenter
+-        columns: root.button.display == T.Button.TextBesideIcon ? 2 : 1
+-        rowSpacing: root.button.spacing
+-        columnSpacing: rowSpacing
++    Component {
++        id: iconOnly
+ 
+-        Kirigami.Icon {
+-            id: icon
++        Item {
++            implicitWidth: root.iconVisible ? icon.implicitWidth : 0
++            implicitHeight: root.iconVisible ? icon.implicitHeight : 0
+ 
+-            Layout.alignment: Qt.AlignCenter
+-
+-            Layout.fillWidth: root.button.display !== T.Button.TextBesideIcon || root.labelText === ""
+-            Layout.fillHeight: true
+-
+-            Layout.minimumWidth: Math.min(root.width, root.height, implicitWidth)
+-            Layout.minimumHeight: Math.min(root.width, root.height, implicitHeight)
+-
+-            Layout.maximumWidth: root.button.icon.width > 0 ? root.button.icon.width : Number.POSITIVE_INFINITY
+-            Layout.maximumHeight: root.button.icon.height > 0 ? root.button.icon.height : Number.POSITIVE_INFINITY
+-
+-            implicitWidth: root.button.icon.width > 0 ? root.button.icon.width : root.defaultIconSize
+-            implicitHeight: root.button.icon.height > 0 ? root.button.icon.height : root.defaultIconSize
+-            visible: root.iconVisible
+-            source: root.button.icon.name !== "" ? root.button.icon.name : root.button.icon.source
+-            color: root.button.icon.color
+-            selected: root.usingFocusBackground
+-        }
+-        PlasmaComponents.Label {
+-            id: label
+-            Layout.fillWidth: true
+-            Layout.fillHeight: true
+-            visible: root.labelVisible
+-            text: root.labelText
+-            font: root.button.font
+-            color: root.usingFocusBackground ? Kirigami.Theme.highlightedTextColor : Kirigami.Theme.textColor
+-            horizontalAlignment: root.button.display !== T.Button.TextUnderIcon && root.iconVisible ? Text.AlignLeft : Text.AlignHCenter
+-            verticalAlignment: Text.AlignVCenter
+-            elide: Text.ElideRight
+-        }
+-    }
+-    Loader {
+-        active: root.button.Accessible.role === Accessible.ButtonMenu && root.labelVisible
+-        visible: active
+-
+-        Layout.preferredWidth: Kirigami.Units.iconSizes.small
+-        Layout.preferredHeight: Layout.preferredWidth
+-        Layout.alignment: Qt.AlignCenter
+-
+-        sourceComponent: KSvg.SvgItem {
+-            imagePath: "widgets/arrows"
+-            elementId: "down-arrow"
++            Kirigami.Icon {
++                id: icon
++                anchors.centerIn: parent
++                width: root.button.icon.width > 0 ? Math.min(parent.width, root.button.icon.width) : parent.width
++                height: root.button.icon.height > 0 ? Math.min(parent.height, root.button.icon.height) : parent.height
++                implicitWidth: root.button.icon.width > 0 ? root.button.icon.width : root.defaultIconSize
++                implicitHeight: root.button.icon.height > 0 ? root.button.icon.height : root.defaultIconSize
++                visible: root.iconVisible
++                source: root.iconSource
++                color: root.button.icon.color
++                selected: root.usingFocusBackground
++            }
+         }
+     }
+ 
+-    KSvg.Svg {
+-        id: buttonSvg
+-        imagePath: "widgets/button"
++    Component {
++        id: iconAndLabel
++
++        RowLayout {
++            spacing: root.button.spacing
++
++            GridLayout {
++                Layout.fillWidth: true
++                Layout.fillHeight: true
++                Layout.alignment: Qt.AlignCenter
++                columns: root.button.display == T.Button.TextBesideIcon ? 2 : 1
++                rowSpacing: root.button.spacing
++                columnSpacing: rowSpacing
++
++                Kirigami.Icon {
++                    Layout.alignment: Qt.AlignCenter
++
++                    Layout.fillWidth: root.button.display !== T.Button.TextBesideIcon
++                    Layout.fillHeight: true
++
++                    Layout.minimumWidth: Math.min(root.width, root.height, implicitWidth)
++                    Layout.minimumHeight: Math.min(root.width, root.height, implicitHeight)
++
++                    Layout.maximumWidth: root.button.icon.width > 0 ? root.button.icon.width : Number.POSITIVE_INFINITY
++                    Layout.maximumHeight: root.button.icon.height > 0 ? root.button.icon.height : Number.POSITIVE_INFINITY
++
++                    implicitWidth: root.button.icon.width > 0 ? root.button.icon.width : root.defaultIconSize
++                    implicitHeight: root.button.icon.height > 0 ? root.button.icon.height : root.defaultIconSize
++                    visible: root.iconVisible
++                    source: root.iconSource
++                    color: root.button.icon.color
++                    selected: root.usingFocusBackground
++                }
++                PlasmaComponents.Label {
++                    Layout.fillWidth: true
++                    Layout.fillHeight: true
++                    text: root.labelText
++                    font: root.button.font
++                    color: root.usingFocusBackground ? Kirigami.Theme.highlightedTextColor : Kirigami.Theme.textColor
++                    horizontalAlignment: root.button.display !== T.Button.TextUnderIcon && root.iconVisible ? Text.AlignLeft : Text.AlignHCenter
++                    verticalAlignment: Text.AlignVCenter
++                    elide: Text.ElideRight
++                }
++            }
++            Loader {
++                active: root.button.Accessible.role === Accessible.ButtonMenu
++                visible: active
++
++                Layout.preferredWidth: Kirigami.Units.iconSizes.small
++                Layout.preferredHeight: Layout.preferredWidth
++                Layout.alignment: Qt.AlignCenter
++
++                sourceComponent: KSvg.SvgItem {
++                    imagePath: "widgets/arrows"
++                    elementId: "down-arrow"
++                }
++            }
++        }
+     }
+ }
+diff --git a/src/declarativeimports/plasmacomponents3/private/FlatButtonBackground.qml b/src/declarativeimports/plasmacomponents3/private/FlatButtonBackground.qml
+index 21cdbcd09881ffd3f79f067f0f8ecabbe849697e..9715406a9a4df9418c47b54ddd2ea513db5c651c 100644
+--- a/src/declarativeimports/plasmacomponents3/private/FlatButtonBackground.qml
++++ b/src/declarativeimports/plasmacomponents3/private/FlatButtonBackground.qml
+@@ -20,31 +20,6 @@ Item {
+     property real bottomMargin: surfaceHover.margins.bottom
+     property string usedPrefix: surfaceHover.usedPrefix
+ 
+-    StateLoader {
+-        id: shadowLoader
+-        anchors.fill: parent
+-        needed: !(root.checked || root.pressed) && root.usedPrefix === "normal"
+-        sourceComponent: Item {
+-            ButtonShadow {
+-                anchors.fill: parent
+-                showShadow: shadowLoader.shown
+-            }
+-        }
+-    }
+-
+-    StateLoader {
+-        id: focusLoader
+-        anchors.fill: parent
+-        needed: root.focused && !root.pressed
+-        sourceComponent: Item {
+-            ButtonFocus {
+-                anchors.fill: parent
+-                showFocus: focusLoader.shown
+-                flat: true
+-            }
+-        }
+-    }
+-
+     // TODO: Maybe add a way to customize the look of normal state flat buttons with "toolbutton-normal"?
+     // TODO: Maybe add a way to customize the background of focused flat buttons with "toolbutton-focus-background"?
+     // TODO KF6: "flat" would be a more logical name than "toolbutton" since toolbuttons can be non-flat.
+@@ -61,17 +36,43 @@ Item {
+         visible: root.hovered
+     }
+ 
++    // Everything else is only visible in some states, which most of the many buttons of a desktop are never in
+     StateLoader {
+-        id: surfacePressed
++        id: loader
++
++        readonly property bool showPressed: root.checked || root.pressed
++        readonly property bool showFocus: root.focused && !root.pressed
++        readonly property bool showShadow: !showPressed && root.usedPrefix === "normal"
++
+         anchors.fill: parent
+-        needed: root.checked || root.pressed
+-        sourceComponent: KSvg.FrameSvgItem {
+-            imagePath: "widgets/button"
+-            prefix: ["toolbutton-pressed", "pressed"]
+-            opacity: surfacePressed.shown ? 1 : 0
+-            Behavior on opacity {
+-                enabled: Kirigami.Units.shortDuration > 0
+-                NumberAnimation { duration: Kirigami.Units.shortDuration; easing.type: Easing.OutQuad }
++        needed: showPressed || showFocus || showShadow
++        sourceComponent: Item {
++            // Below surfaceHover
++            Item {
++                parent: root
++                z: -1
++                anchors.fill: parent
++
++                ButtonShadow {
++                    anchors.fill: parent
++                    showShadow: loader.shown && loader.showShadow
++                }
++                ButtonFocus {
++                    anchors.fill: parent
++                    showFocus: loader.shown && loader.showFocus
++                    flat: true
++                }
++            }
++
++            KSvg.FrameSvgItem {
++                anchors.fill: parent
++                imagePath: "widgets/button"
++                prefix: ["toolbutton-pressed", "pressed"]
++                opacity: loader.shown && loader.showPressed ? 1 : 0
++                Behavior on opacity {
++                    enabled: Kirigami.Units.shortDuration > 0
++                    NumberAnimation { duration: Kirigami.Units.shortDuration; easing.type: Easing.OutQuad }
++                }
+             }
+         }
+     }
+diff --git a/src/declarativeimports/plasmacomponents3/private/RaisedButtonBackground.qml b/src/declarativeimports/plasmacomponents3/private/RaisedButtonBackground.qml
+index 638449c414a6004edbffa8d20aa11e80c7145645..883a1164d2eb6e7f934d54f10401966ea4d875f4 100644
+--- a/src/declarativeimports/plasmacomponents3/private/RaisedButtonBackground.qml
++++ b/src/declarativeimports/plasmacomponents3/private/RaisedButtonBackground.qml
+@@ -15,10 +15,10 @@ Item {
+     required property bool focused
+ 
+     readonly property bool showPressed: checked || pressed
+-    readonly property bool showFocused: focused && (surfaceFocused.item as KSvg.FrameSvgItem)?.usedPrefix === "focus-background"
++    readonly property bool showFocused: focused && loader.item?.surfaceFocused.usedPrefix === "focus-background"
+ 
+     // The item whose margins and prefix apply: the ones of the other states only exist once they have been needed
+-    readonly property KSvg.FrameSvgItem surface: ((showPressed ? surfacePressed.item : (showFocused ? surfaceFocused.item : null)) as KSvg.FrameSvgItem) ?? surfaceNormal
++    readonly property KSvg.FrameSvgItem surface: (showPressed ? loader.item?.surfacePressed : (showFocused ? loader.item?.surfaceFocused : null)) ?? surfaceNormal
+     property var margins: surface.margins
+     property real leftMargin: margins.left
+     property real topMargin: margins.top
+@@ -38,60 +38,50 @@ Item {
+         prefix:  "normal"
+     }
+ 
+-    // Intentionally lower than surfacePressed, surfaceFocused
++    // Everything else is only visible in some states, which most of the many buttons of a desktop are never in
+     StateLoader {
+-        id: focusLoader
++        id: loader
+         anchors.fill: parent
+-        needed: root.focused && !root.pressed
++        needed: root.focused || root.hovered || root.showPressed
+         sourceComponent: Item {
++            property alias surfacePressed: surfacePressed
++            property alias surfaceFocused: surfaceFocused
++
++            // Intentionally lower than surfacePressed, surfaceFocused
+             ButtonFocus {
+                 anchors.fill: parent
+-                showFocus: focusLoader.shown
++                showFocus: loader.shown && root.focused && !root.pressed
+             }
+-        }
+-    }
+ 
+-    // Intentionally lower than surfacePressed and surfaceFocused
+-    StateLoader {
+-        id: hoverLoader
+-        anchors.fill: parent
+-        needed: root.hovered && !root.pressed
+-        sourceComponent: Item {
++            // Intentionally lower than surfacePressed and surfaceFocused
+             ButtonHover {
+                 anchors.fill: parent
+-                showHover: hoverLoader.shown
++                showHover: loader.shown && root.hovered && !root.pressed
++            }
++
++            KSvg.FrameSvgItem {
++                id: surfacePressed
++                anchors.fill: parent
++                imagePath: "widgets/button"
++                prefix: "pressed"
++                opacity: loader.shown && root.showPressed ? 1 : 0
++                Behavior on opacity {
++                    enabled: Kirigami.Units.shortDuration > 0
++                    OpacityAnimator { duration: Kirigami.Units.shortDuration; easing.type: Easing.OutQuad }
++                }
++            }
++
++            KSvg.FrameSvgItem {
++                id: surfaceFocused
++                anchors.fill: parent
++                imagePath: "widgets/button"
++                prefix: ["focus-background", "normal"]
++                opacity: loader.shown && root.showFocused ? 1 : 0
++                Behavior on opacity {
++                    enabled: Kirigami.Units.shortDuration > 0
++                    OpacityAnimator { duration: Kirigami.Units.shortDuration; easing.type: Easing.OutQuad }
++                }
+             }
+         }
+     }
+-
+-    StateLoader {
+-        id: surfacePressed
+-        anchors.fill: parent
+-        needed: root.showPressed
+-        sourceComponent: KSvg.FrameSvgItem {
+-            imagePath: "widgets/button"
+-            prefix: "pressed"
+-            opacity: surfacePressed.shown ? 1 : 0
+-            Behavior on opacity {
+-                enabled: Kirigami.Units.shortDuration > 0
+-                OpacityAnimator { duration: Kirigami.Units.shortDuration; easing.type: Easing.OutQuad }
+-            }
+-        }
+-    }
+-
+-    StateLoader {
+-        id: surfaceFocused
+-        anchors.fill: parent
+-        needed: root.focused
+-        sourceComponent: KSvg.FrameSvgItem {
+-            imagePath: "widgets/button"
+-            prefix: ["focus-background", "normal"]
+-            opacity: root.showFocused && surfaceFocused.shown ? 1 : 0
+-            Behavior on opacity {
+-                enabled: Kirigami.Units.shortDuration > 0
+-                OpacityAnimator { duration: Kirigami.Units.shortDuration; easing.type: Easing.OutQuad }
+-            }
+-        }
+-    }
+-
+ }
+diff --git a/src/declarativeimports/plasmacomponents3/private/SharedSvgs.qml b/src/declarativeimports/plasmacomponents3/private/SharedSvgs.qml
+new file mode 100644
+index 0000000000000000000000000000000000000000..88c99a960305c40648b8c4c3056649c0d0bcd71c
+--- /dev/null
++++ b/src/declarativeimports/plasmacomponents3/private/SharedSvgs.qml
+@@ -0,0 +1,20 @@
++/*
++ * SPDX-FileCopyrightText: 2026 Niccolò Venerandi <niccolo@venerandi.com>
++ * SPDX-License-Identifier: LGPL-2.0-or-later
++ */
++
++pragma Singleton
++
++import QtQuick
++import org.kde.ksvg as KSvg
++//NOTE: importing PlasmaCore is necessary in order to make KSvg load the current Plasma Theme
++import org.kde.plasma.core as PlasmaCore
++
++/*
++ * Images that controls look for elements in. There can be hundreds of controls, so they don't have one each.
++ */
++QtObject {
++    readonly property KSvg.Svg button: KSvg.Svg {
++        imagePath: "widgets/button"
++    }
++}
+

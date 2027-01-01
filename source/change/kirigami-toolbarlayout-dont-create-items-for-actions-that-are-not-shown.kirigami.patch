@@ -1,0 +1,247 @@
+From 8b0a9e75172422d1b0241de19352c8c95e1d8b62 Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Sun, 27 Dec 2026 10:53:25 +0000
+Subject: [PATCH] ToolBarLayout: Don't create items for actions that are not shown
+
+ToolBarLayout created two buttons for every action, one with text and one with
+only the icon, also for those that are invisible or always hidden. These only
+ever show up in the menu of the more button, which has its own items.
+
+Create the items once the action can be shown. Since that can now happen in
+any order, put them in the order of the actions. Before, the tab order was
+reversed when the items were created right away.
+
+This saves 1.3 MB in Plasma System Monitor.
+---
+diff --git a/autotests/tst_actiontoolbar.qml b/autotests/tst_actiontoolbar.qml
+index 75dbb9d9ac5a7221ccff0cec100f0215f24ad291..f8209265000d8febb682c00dc5b8127b2fafe120 100644
+--- a/autotests/tst_actiontoolbar.qml
++++ b/autotests/tst_actiontoolbar.qml
+@@ -311,6 +311,55 @@ TestCase {
+         compare(s.height, 100)
+     }
+ 
++    Component {
++        id: hiddenActions
++
++        Kirigami.ActionToolBar {
++            property alias invisibleAction: invisibleAction
++            property alias hiddenAction: hiddenAction
++
++            actions: [
++                Kirigami.Action { text: "A" },
++                Kirigami.Action { id: invisibleAction; text: "B"; visible: false },
++                Kirigami.Action { text: "C" },
++                Kirigami.Action { id: hiddenAction; text: "D"; displayHint: Kirigami.DisplayHint.AlwaysHide },
++                Kirigami.Action { text: "E" }
++            ]
++        }
++    }
++
++    // The actions that have items, in tab order. Every action has two items: full and icon only
++    function actionsWithItems(toolbar) {
++        return Array.from(toolbar.contentItem.children)
++            .map(item => item.Kirigami.ToolBarLayout.action?.text)
++            .filter((text, index, texts) => text && text !== texts[index - 1])
++            .join("")
++    }
++
++    function test_hiddenActions() {
++        const toolbar = createTemporaryObject(hiddenActions, testCase, {width: testCase.width})
++        verify(toolbar)
++        tryVerify(() => toolbar.visibleWidth > 0)
++
++        // Actions that are not shown don't need items
++        compare(actionsWithItems(toolbar), "ACE")
++        compare(toolbar.contentItem.hiddenActions.length, 1)
++        compare(toolbar.contentItem.hiddenActions[0], toolbar.hiddenAction)
++
++        // They get them once they are shown, in the right place
++        const width = toolbar.visibleWidth
++        toolbar.invisibleAction.visible = true
++        tryVerify(() => toolbar.visibleWidth > width)
++        compare(actionsWithItems(toolbar), "ABCE")
++
++        toolbar.hiddenAction.displayHint = Kirigami.DisplayHint.NoPreference
++        tryCompare(toolbar.contentItem.hiddenActions, "length", 0)
++        compare(actionsWithItems(toolbar), "ABCDE")
++
++        toolbar.invisibleAction.visible = false
++        tryVerify(() => !toolbar.contentItem.children.some(item => item.visible && item.Kirigami.ToolBarLayout.action === toolbar.invisibleAction))
++    }
++
+     Component {
+         id: toolbarComponent
+         Kirigami.ToolBarLayout {
+diff --git a/src/layouts/toolbarlayout.cpp b/src/layouts/toolbarlayout.cpp
+index b714926fd57260b237437b3e0083bacdbffbf821..7a21ad8c4f1d1ba73adbcc4c8da84cd85c48f8d7 100644
+--- a/src/layouts/toolbarlayout.cpp
++++ b/src/layouts/toolbarlayout.cpp
+@@ -54,6 +54,7 @@ public:
+     void performLayout();
+     QList<ToolBarLayoutDelegate *> createDelegates();
+     ToolBarLayoutDelegate *createDelegate(QObject *action);
++    void createItems(ToolBarLayoutDelegate *delegate);
+     qreal layoutStart(qreal layoutWidth);
+     void maybeHideDelegate(int index, qreal &currentWidth, qreal totalWidth);
+ 
+@@ -427,8 +428,8 @@ void ToolBarLayoutPrivate::calculateImplicitSize()
+     sortedDelegates = createDelegates();
+ 
+     bool ready = std::all_of(delegates.cbegin(), delegates.cend(), [](const std::pair<QObject *const, std::unique_ptr<ToolBarLayoutDelegate>> &entry) {
+-        // If the delegate wants to always be hidden we don't care if it's still loading
+-        return entry.second->isReady() || entry.second->isHidden();
++        // If the delegate isn't going to be shown we don't care if it's still loading
++        return entry.second->isReady() || !entry.second->canBeShown();
+     });
+     if (!ready || !moreButtonInstance) {
+         return;
+@@ -525,8 +526,8 @@ void ToolBarLayoutPrivate::performLayout()
+     }
+ 
+     bool ready = std::all_of(delegates.cbegin(), delegates.cend(), [](const std::pair<QObject *const, std::unique_ptr<ToolBarLayoutDelegate>> &entry) {
+-        // If the delegate wants to always be hidden we don't care if it's still loading
+-        return entry.second->isReady() || entry.second->isHidden();
++        // If the delegate isn't going to be shown we don't care if it's still loading
++        return entry.second->isReady() || !entry.second->canBeShown();
+     });
+     if (!ready) {
+         // Don't continue to layout if all delegates aren't ready yet
+@@ -629,6 +630,13 @@ QList<ToolBarLayoutDelegate *> ToolBarLayoutPrivate::createDelegates()
+         }
+     }
+ 
++    for (auto delegate : std::as_const(result)) {
++        // Hidden actions only show up in the menu of the more button, so don't create items for them
++        if (!delegate->hasItems() && delegate->canBeShown()) {
++            createItems(delegate);
++        }
++    }
++
+     if (!moreButtonInstance && moreButton) {
+         moreButtonInstance = qobject_cast<QQuickItem *>(
+             moreButton->createWithInitialProperties({{u"parent"_s, QVariant::fromValue(q)}, {u"visible"_s, false}}, qmlContext(moreButton)));
+@@ -649,6 +657,15 @@ QList<ToolBarLayoutDelegate *> ToolBarLayoutPrivate::createDelegates()
+ 
+ ToolBarLayoutDelegate *ToolBarLayoutPrivate::createDelegate(QObject *action)
+ {
++    auto result = new ToolBarLayoutDelegate(q);
++    result->setAction(action);
++    return result;
++}
++
++void ToolBarLayoutPrivate::createItems(ToolBarLayoutDelegate *delegate)
++{
++    QObject *action = delegate->action();
++
+     QQmlComponent *fullComponent = nullptr;
+     auto displayComponent = action->property("displayComponent");
+     if (displayComponent.isValid()) {
+@@ -664,25 +681,27 @@ ToolBarLayoutDelegate *ToolBarLayoutPrivate::createDelegate(QObject *action)
+         fullComponent = separatorDelegate;
+     }
+ 
+-    auto result = new ToolBarLayoutDelegate(q);
+-    result->setAction(action);
+-    result->createItems(fullComponent, iconDelegate, groupedDelegate, [this, action](QQuickItem *newItem) {
++    delegate->createItems(fullComponent, iconDelegate, groupedDelegate, [this, action](QQuickItem *newItem) {
+         newItem->setParentItem(q);
+         newItem->setParent(q);
+         auto attached = static_cast<ToolBarLayoutAttached *>(qmlAttachedPropertiesObject<ToolBarLayout>(newItem, true));
+         attached->setAction(action);
+ 
+-        if (!q->childItems().isEmpty() && q->childItems().first() != newItem) {
+-            // Due to asynchronous item creation, we end up creating the last item
+-            // first. So move items before previously inserted items to ensure
+-            // we have a more sensible tab order.
+-            // Note that this will be incorrect if we end up completing in random
+-            // order.
+-            newItem->stackBefore(q->childItems().first());
++        // Items can be created in any order, for example when an action becomes visible later.
++        // Put them before the items of the next actions to have a sensible tab order.
++        const auto index = actions.indexOf(action);
++        const auto items = q->childItems();
++        for (auto item : items) {
++            if (item == newItem) {
++                continue;
++            }
++            const auto itemAttached = static_cast<ToolBarLayoutAttached *>(qmlAttachedPropertiesObject<ToolBarLayout>(item, false));
++            if (item == moreButtonInstance || (itemAttached && actions.indexOf(itemAttached->action()) > index)) {
++                newItem->stackBefore(item);
++                break;
++            }
+         }
+     });
+-
+-    return result;
+ }
+ 
+ qreal ToolBarLayoutPrivate::layoutStart(qreal layoutWidth)
+diff --git a/src/layouts/toolbarlayoutdelegate.cpp b/src/layouts/toolbarlayoutdelegate.cpp
+index 160c28773bc654a36ffbf8501d451692b6085b81..879fecc7f23f56bc9080c3b55016f8a0bb8a9697 100644
+--- a/src/layouts/toolbarlayoutdelegate.cpp
++++ b/src/layouts/toolbarlayoutdelegate.cpp
+@@ -126,6 +126,8 @@ void ToolBarLayoutDelegate::createItems(QQmlComponent *fullComponent,
+                                         QQmlComponent *groupedComponent,
+                                         std::function<void(QQuickItem *)> callback)
+ {
++    m_hasItems = true;
++
+     if (DisplayHint::isDisplayHintSet(m_displayHint, DisplayHint::ShowAsGroup)) {
+         fullComponent = groupedComponent;
+         iconComponent = groupedComponent;
+@@ -189,11 +191,16 @@ void ToolBarLayoutDelegate::createItems(QQmlComponent *fullComponent,
+ 
+     // If we are in a visible parent and the action doesn't want to always be hidden, create it immadiately,
+     // in order to not have a frame be drawn with an empty toolbar
+-    if (m_parent->isVisible() && isActionVisible() && !isHidden()) {
++    if (m_parent->isVisible() && canBeShown()) {
+         forceCompletion();
+     }
+ }
+ 
++bool ToolBarLayoutDelegate::hasItems() const
++{
++    return m_hasItems;
++}
++
+ bool ToolBarLayoutDelegate::isReady() const
+ {
+     return m_ready;
+@@ -209,6 +216,11 @@ bool ToolBarLayoutDelegate::isHidden() const
+     return DisplayHint::isDisplayHintSet(m_displayHint, DisplayHint::AlwaysHide);
+ }
+ 
++bool ToolBarLayoutDelegate::canBeShown() const
++{
++    return isActionVisible() && !isHidden();
++}
++
+ bool ToolBarLayoutDelegate::isIconOnly() const
+ {
+     return DisplayHint::isDisplayHintSet(m_displayHint, DisplayHint::IconOnly);
+diff --git a/src/layouts/toolbarlayoutdelegate.h b/src/layouts/toolbarlayoutdelegate.h
+index bf3fe0191aca5744662e1dec33b22a7950a5dacf..1a2f07c5ca879ffddc4c4db9c5b39cd48802b3b3 100644
+--- a/src/layouts/toolbarlayoutdelegate.h
++++ b/src/layouts/toolbarlayoutdelegate.h
+@@ -56,9 +56,11 @@ public:
+     void setAction(QObject *action);
+     void createItems(QQmlComponent *fullComponent, QQmlComponent *iconComponent, QQmlComponent *groupedComponent, std::function<void(QQuickItem *)> callback);
+ 
++    bool hasItems() const;
+     bool isReady() const;
+     bool isActionVisible() const;
+     bool isHidden() const;
++    bool canBeShown() const;
+     bool isIconOnly() const;
+     bool isKeepVisible() const;
+ 
+@@ -106,6 +108,7 @@ private:
+     ToolBarDelegateIncubator *m_iconIncubator = nullptr;
+     ToolBarDelegateIncubator *m_groupedIncubator = nullptr;
+     DisplayHint::DisplayHints m_displayHint = DisplayHint::NoPreference;
++    bool m_hasItems = false;
+     bool m_ready = false;
+     bool m_actionVisible = true;
+     bool m_fullVisible = false;
+

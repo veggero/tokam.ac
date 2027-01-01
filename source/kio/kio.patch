@@ -274,6 +274,118 @@ index 5e4ac4def5a74b48e3cab2eb45c1473c68c97278..1ec57c41645af60376ce008088ced3bd
      /*!
       * Clear the recent document menu of all entries.
       */
+diff --git a/src/core/scheduler.cpp b/src/core/scheduler.cpp
+index 003602686d7a1309c1b9667816584ca89221bc8e..e45d10f698657b5c886acef077a49b5716b4c659 100644
+--- a/src/core/scheduler.cpp
++++ b/src/core/scheduler.cpp
+@@ -27,6 +27,9 @@
+ 
+ // Workers may be idle for a certain time (3 minutes) before they are killed.
+ static const int s_idleWorkerLifetime = 3 * 60;
++// Workers of local protocols have no connection that is worth keeping. Neither have workers without
++// a host, like those for thumbnails, but one of them stays longer so that the next job starts right away.
++static const int s_idleLocalWorkerLifetime = 10;
+ 
+ using namespace KIO;
+ 
+@@ -120,7 +123,8 @@ Scheduler *scheduler()
+ 
+ ////////////////////////////
+ 
+-WorkerManager::WorkerManager()
++WorkerManager::WorkerManager(int idleWorkerLifetime)
++    : m_idleWorkerLifetime(idleWorkerLifetime)
+ {
+     m_grimTimer.setSingleShot(true);
+     connect(&m_grimTimer, &QTimer::timeout, this, &WorkerManager::grimReaper);
+@@ -183,10 +187,16 @@ QList<Worker *> WorkerManager::allWorkers() const
+     return m_idleWorkers.values();
+ }
+ 
++int WorkerManager::lifetimeWithoutHost() const
++{
++    return m_idleWorkers.count(QString()) > 1 ? s_idleLocalWorkerLifetime : m_idleWorkerLifetime;
++}
++
+ void WorkerManager::scheduleGrimReaper()
+ {
+-    if (!m_grimTimer.isActive()) {
+-        m_grimTimer.start((s_idleWorkerLifetime / 2) * 1000);
++    const int interval = (lifetimeWithoutHost() / 2) * 1000;
++    if (!m_grimTimer.isActive() || m_grimTimer.remainingTime() > interval) {
++        m_grimTimer.start(interval);
+     }
+ }
+ 
+@@ -196,7 +206,7 @@ void WorkerManager::grimReaper()
+     QMultiHash<QString, Worker *>::Iterator it = m_idleWorkers.begin();
+     while (it != m_idleWorkers.end()) {
+         Worker *worker = it.value();
+-        if (worker->idleTime() >= s_idleWorkerLifetime) {
++        if (worker->idleTime() >= (it.key().isEmpty() ? lifetimeWithoutHost() : m_idleWorkerLifetime)) {
+             it = m_idleWorkers.erase(it);
+             if (worker->job()) {
+                 // qDebug() << "Idle worker" << worker << "still has job" << worker->job();
+@@ -314,8 +324,9 @@ static void verifyRunningJobsCount(const std::unordered_map<QString, HostQueue>
+ #endif
+ }
+ 
+-ProtoQueue::ProtoQueue(int maxWorkers, int maxWorkersPerHost)
+-    : m_maxConnectionsPerHost(maxWorkersPerHost ? maxWorkersPerHost : maxWorkers)
++ProtoQueue::ProtoQueue(int maxWorkers, int maxWorkersPerHost, int idleWorkerLifetime)
++    : m_workerManager(idleWorkerLifetime)
++    , m_maxConnectionsPerHost(maxWorkersPerHost ? maxWorkersPerHost : maxWorkers)
+     , m_maxConnectionsTotal(qMax(maxWorkers, maxWorkersPerHost))
+     , m_runningJobsCount(0)
+ 
+@@ -864,7 +875,8 @@ ProtoQueue *SchedulerPrivate::protoQ(const QString &protocol, const QString &hos
+             maxWorkersPerHost = KProtocolInfo::maxWorkersPerHost(protocol);
+         }
+         // Never allow maxWorkersPerHost to exceed maxWorkers.
+-        pq = new ProtoQueue(maxWorkers, qMin(maxWorkers, maxWorkersPerHost));
++        const bool isLocal = KProtocolInfo::protocolClass(protocol) == QLatin1String(":local");
++        pq = new ProtoQueue(maxWorkers, qMin(maxWorkers, maxWorkersPerHost), isLocal ? s_idleLocalWorkerLifetime : s_idleWorkerLifetime);
+         m_protocols.insert(protocol, pq);
+     }
+     return pq;
+diff --git a/src/core/scheduler_p.h b/src/core/scheduler_p.h
+index ff2fb08006147e113ce47632090ba07656a3cdd2..a742a5ddb70346036b5b423d5858133052e6a77a 100644
+--- a/src/core/scheduler_p.h
++++ b/src/core/scheduler_p.h
+@@ -21,7 +21,7 @@ class WorkerManager : public QObject
+ {
+     Q_OBJECT
+ public:
+-    WorkerManager();
++    explicit WorkerManager(int idleWorkerLifetime);
+     ~WorkerManager() override;
+     void returnWorker(KIO::Worker *worker);
+     // pick suitable worker for job and return it, return null if no worker found.
+@@ -34,6 +34,7 @@ public:
+     QList<KIO::Worker *> allWorkers() const;
+ 
+ private:
++    int lifetimeWithoutHost() const;
+     void scheduleGrimReaper();
+ 
+ private Q_SLOTS:
+@@ -42,6 +43,7 @@ private Q_SLOTS:
+ private:
+     QMultiHash<QString, KIO::Worker *> m_idleWorkers;
+     QTimer m_grimTimer;
++    const int m_idleWorkerLifetime; // in seconds
+ };
+ 
+ class HostQueue
+@@ -109,7 +111,7 @@ class ProtoQueue : public QObject
+ {
+     Q_OBJECT
+ public:
+-    ProtoQueue(int maxWorkers, int maxWorkersPerHost);
++    ProtoQueue(int maxWorkers, int maxWorkersPerHost, int idleWorkerLifetime);
+     ~ProtoQueue() override;
+ 
+     void queueJob(KIO::SimpleJob *job);
 diff --git a/src/filewidgets/CMakeLists.txt b/src/filewidgets/CMakeLists.txt
 index 8dce9dadd5d4d4637018cde22cd48428524a70a9..544453816af65f7cdefe4608294758dc5c3e6e60 100644
 --- a/src/filewidgets/CMakeLists.txt
@@ -1367,7 +1479,7 @@ index 248703314e3fc152755336b55511915db29e5edb..e8c7c8f6e259c42c3e73b07b4e3dd9c2
      int efd = eventfd(0, EFD_CLOEXEC);
      m_process->setChildProcessModifier([efd, oldModifier]() {
 diff --git a/src/gui/systemd/systemdprocessrunner.cpp b/src/gui/systemd/systemdprocessrunner.cpp
-index f4aa4ff06c16eef2de0198ec26ba75fc78fefeb2..bb6ba694ef4fc6de26916dbaeb2dda5eb70f2f8c 100644
+index f4aa4ff06c16eef2de0198ec26ba75fc78fefeb2..137e48a2b10d677288a56514aedf5e5276b54fd6 100644
 --- a/src/gui/systemd/systemdprocessrunner.cpp
 +++ b/src/gui/systemd/systemdprocessrunner.cpp
 @@ -93,6 +93,8 @@ bool SystemdProcessRunner::waitForStarted(int timeout)
@@ -1379,6 +1491,31 @@ index f4aa4ff06c16eef2de0198ec26ba75fc78fefeb2..bb6ba694ef4fc6de26916dbaeb2dda5e
      auto allowedBySystemd = [](const QChar c) {
          return c.isDigit() || c.isLetter() || c == u'_';
      };
+@@ -116,8 +118,24 @@ static QStringList escapeArguments(const QStringList &in)
+     return escaped;
+ }
+ 
++// Many applications ask the desktop portal for settings while they start. Start it together with the first application,
++// so that it doesn't have to wait for the portal, and a session without applications doesn't need to run it.
++static void startDesktopPortal()
++{
++    static bool started = false;
++    if (started) {
++        return;
++    }
++    started = true;
++    auto message = QDBusMessage::createMethodCall(u"org.freedesktop.DBus"_s, u"/org/freedesktop/DBus"_s, u"org.freedesktop.DBus"_s, u"StartServiceByName"_s);
++    message << u"org.freedesktop.portal.Desktop"_s << 0u;
++    QDBusConnection::sessionBus().send(message);
++}
++
+ void SystemdProcessRunner::startProcess()
+ {
++    startDesktopPortal();
++
+     // As specified in "XDG standardization for applications" in https://systemd.io/DESKTOP_ENVIRONMENTS/
+     m_serviceName = QStringLiteral("app-%1@%2.service").arg(escapeUnitName(resolveServiceAlias()), QUuid::createUuid().toString(QUuid::Id128));
+ 
 diff --git a/src/kioworkers/http/http.cpp b/src/kioworkers/http/http.cpp
 index 3567a8d61412bafe5b782da9c4b99f815193d9b1..8995c4b5e63985291a5ab66dbfc8101616f41452 100644
 --- a/src/kioworkers/http/http.cpp
@@ -1693,3 +1830,1006 @@ index 5adce0e57f33722fc03085607c3220bc9bd8637c..45a2b897cf5207b1dd81c531849da226
  
      QVBoxLayout *topLayout = new QVBoxLayout(this);
  
+diff --git a/startup-sections.txt b/startup-sections.txt
+new file mode 100644
+index 0000000000000000000000000000000000000000..d138add5ca9f201427a44b601fdaa192464db88b
+--- /dev/null
++++ b/startup-sections.txt
+@@ -0,0 +1,997 @@
++# SPDX-FileCopyrightText: None
++# SPDX-License-Identifier: CC0-1.0
++#
++# Used until the Plasma desktop is idle after login, see KDECompilerSettings in extra-cmake-modules
++.text._Z10qDeleteAllIN5QHashI7QStringP20KProtocolInfoPrivateE14const_iteratorEEvT_S6_
++.text._Z10qDeleteAllIN5QHashI7QStringP20KProtocolInfoPrivateE14const_iteratorEEvT_S6_.*
++.text._Z13comparesEqualRK7QStringS1_
++.text._Z18KIO_CORE_DIRLISTERv
++.text._Z19KIO_CORE_CONNECTIONv
++.text._Z8KIO_COREv
++.text._ZL10cleanupUrlRK4QUrl
++.text._ZL10emitSignalRK7QStringRK5QListI8QVariantE
++.text._ZL10emitSignalRK7QStringRK5QListI8QVariantE.*
++.text._ZL14createUDSEntryRK7QStringiPKcRK10QByteArrayRN3KIO8UDSEntryE6QFlagsINS7_10StatDetailEES1_
++.text._ZL14sharedMimeTypeRK7QString
++.text._ZL16schedulerPrivatev
++.text._ZL21registerJobUiDelegatev
++.text._ZL6configv
++.text._ZL7seenKeyRKN3KIO8UDSEntryERK7QString
++.text._ZN10KDirLister10jobStartedEPN3KIO7ListJobE
++.text._ZN10KDirListerC1EP7QObject
++.text._ZN10KDirListerC2EP7QObject
++.text._ZN10KDirListerD0Ev
++.text._ZN10KDirListerD1Ev
++.text._ZN10KDirListerD2Ev
++.text._ZN10KDirListerD2Ev.*
++.text._ZN10KIOPrivate19iconForStandardPathERK7QString
++.text._ZN10KIOPrivate19sendTerminateSignalEx
++.text._ZN10QMultiHashI7QStringPN3KIO6WorkerEE14emplace_helperIJRKS3_EEENS4_8iteratorEOS0_DpOT_
++.text._ZN10QMultiHashI7QStringPN3KIO6WorkerEE5beginEv
++.text._ZN10QMultiHashI7QStringPN3KIO6WorkerEE5beginEv.*
++.text._ZN10QMultiHashI7QStringPN3KIO6WorkerEE5eraseENS4_14const_iteratorE
++.text._ZN10QMultiHashI7QStringPN3KIO6WorkerEE6detachEv
++.text._ZN11KMountPoint18currentMountPointsE6QFlagsINS_17DetailsNeededFlagEE
++.text._ZN11KMountPoint24currentMountPointForPathERK7QString
++.text._ZN11KMountPoint28currentMountPointForUniqueIdEy
++.text._ZN11KMountPoint4ListC1Ev
++.text._ZN11KMountPoint4ListC2Ev
++.text._ZN11KMountPointD1Ev
++.text._ZN11KMountPointD2Ev
++.text._ZN12FileProtocol14getStatDetailsEv
++.text._ZN12FileProtocol19fileSystemFreeSpaceERK4QUrl
++.text._ZN12FileProtocol19isLocalFileSameHostERK4QUrl
++.text._ZN12FileProtocol24localFileWithoutHostnameERK4QUrl
++.text._ZN12FileProtocol7listDirERK4QUrl
++.text._ZN12KNewFileMenu18qt_static_metacallEP7QObjectN11QMetaObject4CallEiPPv
++.text._ZN12KNewFileMenu26setNewFolderShortcutActionEP7QAction
++.text._ZN12KNewFileMenu8setModalEb
++.text._ZN12KNewFileMenuC1EP7QObject
++.text._ZN12KNewFileMenuC2EP7QObject
++.text._ZN12QHashPrivate4DataINS_4NodeI4QUrl32KCoreDirListerCacheDirectoryDataEEE8detachedEPS5_
++.text._ZN12QHashPrivate4DataINS_4NodeI4QUrlPN19KCoreDirListerCache7DirItemEEEE12findOrInsertIS2_EENS7_15InsertionResultERKT_
++.text._ZN12QHashPrivate4DataINS_4NodeI7QString15QHashDummyValueEEE13allocateSpansEm
++.text._ZN12QHashPrivate4DataINS_4NodeI7QStringPN3KIO10ProtoQueueEEEE12findOrInsertIS2_EENS7_15InsertionResultERKT_
++.text._ZN12QHashPrivate4DataINS_4NodeIPN3KIO9SimpleJobE15QHashDummyValueEEE13allocateSpansEm
++.text._ZN12QHashPrivate4SpanINS_4NodeI4QUrl32KCoreDirListerCacheDirectoryDataEEE10addStorageEv
++.text._ZN13KFileItemListC1Ev
++.text._ZN13KFileItemListC2Ev
++.text._ZN13KProtocolInfo10maxWorkersERK7QString
++.text._ZN13KProtocolInfo13protocolClassERK7QString
++.text._ZN13KProtocolInfo15isKnownProtocolERK7QStringb
++.text._ZN13KProtocolInfo16archiveMimetypesERK7QString
++.text._ZN13KProtocolInfo17maxWorkersPerHostERK7QString
++.text._ZN13KProtocolInfo4execERK7QString
++.text._ZN13KProtocolInfo6configERK7QString
++.text._ZN14KCoreDirLister10jobStartedEPN3KIO7ListJobE
++.text._ZN14KCoreDirLister13processedSizeEy
++.text._ZN14KCoreDirLister13setAutoUpdateEb
++.text._ZN14KCoreDirLister14setDirOnlyModeEb
++.text._ZN14KCoreDirLister18qt_static_metacallEP7QObjectN11QMetaObject4CallEiPPv
++.text._ZN14KCoreDirLister18setShowHiddenFilesEb
++.text._ZN14KCoreDirLister19listingDirCompletedERK4QUrl
++.text._ZN14KCoreDirLister19setDelayedMimeTypesEb
++.text._ZN14KCoreDirLister27setAutoErrorHandlingEnabledEb
++.text._ZN14KCoreDirLister4stopEv
++.text._ZN14KCoreDirLister5clearEv
++.text._ZN14KCoreDirLister7openUrlERK4QUrl6QFlagsINS_11OpenUrlFlagEE
++.text._ZN14KCoreDirLister7startedERK4QUrl
++.text._ZN14KCoreDirLister9completedEv
++.text._ZN14KCoreDirListerC1EP7QObject
++.text._ZN14KCoreDirListerC2EP7QObject
++.text._ZN14KCoreDirListerD1Ev
++.text._ZN14KCoreDirListerD2Ev
++.text._ZN14KPluginFactory14createInstanceI20TrashDirNotifyModule7QObjectEEPS2_P7QWidgetS3_RK15KPluginMetaDataRK5QListI8QVariantE
++.text._ZN14KPluginFactory14createInstanceI21RemoteDirNotifyModule7QObjectEEPS2_P7QWidgetS3_RK15KPluginMetaDataRK5QListI8QVariantE
++.text._ZN14KUrlAuthorized18authorizeUrlActionERK7QStringRK4QUrlS5_
++.text._ZN14TrashDirNotify16slotTrashChangedEv
++.text._ZN14TrashDirNotify29updateWatchedTrashDirectoriesEv
++.text._ZN14TrashDirNotifyC1Ev
++.text._ZN14TrashDirNotifyC2Ev
++.text._ZN15KFileCopyToMenuC1EP7QWidget
++.text._ZN15KFileCopyToMenuC2EP7QWidget
++.text._ZN15KFilePlacesItem11setBookmarkERK9KBookmark
++.text._ZN15KFilePlacesItem16updateDeviceInfoERK7QString
++.text._ZN15KFilePlacesItem18qt_static_metacallEP7QObjectN11QMetaObject4CallEiPPv
++.text._ZN15KFilePlacesItem20createDeviceBookmarkEP16KBookmarkManagerRKN5Solid6DeviceE
++.text._ZN15KFilePlacesItem22onAccessibilityChangedEb
++.text._ZN15KFilePlacesItemC1EP16KBookmarkManagerRK7QStringS4_P16KFilePlacesModel
++.text._ZN15KFilePlacesItemC2EP16KBookmarkManagerRK7QStringS4_P16KFilePlacesModel
++.text._ZN15KFilePlacesItemD0Ev
++.text._ZN15KFilePlacesItemD1Ev
++.text._ZN15KFilePlacesItemD2Ev
++.text._ZN15RemoteDirNotifyC1Ev
++.text._ZN15RemoteDirNotifyC2Ev
++.text._ZN16KDirModelPrivate12_k_slotClearEv
++.text._ZN16KDirModelPrivate16_k_slotCompletedERK4QUrl
++.text._ZN16KFileItemPrivate12readUDSEntryEb
++.text._ZN16KFilePlacesModel12convertedUrlERK4QUrl
++.text._ZN16KFilePlacesModel8reloadedEv
++.text._ZN16KFilePlacesModelC1EP7QObject
++.text._ZN16KFilePlacesModelC2EP7QObject
++.text._ZN16KIOPluginFactory12createWorkerERK10QByteArrayS2_
++.text._ZN16KIOPluginFactoryD0Ev
++.text._ZN16KProtocolManager8entryMapERK7QString
++.text._ZN17QArrayDataPointerI15KPluginMetaDataE17reallocateAndGrowEN10QArrayData14GrowthPositionExPS1_
++.text._ZN17QArrayDataPointerI28QExplicitlySharedDataPointerI11KMountPointEE17reallocateAndGrowEN10QArrayData14GrowthPositionExPS3_
++.text._ZN17QArrayDataPointerI4QUrlE13detachAndGrowEN10QArrayData14GrowthPositionExPPKS0_PS1_
++.text._ZN17QArrayDataPointerI4QUrlE17reallocateAndGrowEN10QArrayData14GrowthPositionExPS1_
++.text._ZN17QArrayDataPointerI4QUrlED1Ev
++.text._ZN17QArrayDataPointerI4QUrlED2Ev
++.text._ZN17QArrayDataPointerI7QStringE17reallocateAndGrowEN10QArrayData14GrowthPositionExPS1_
++.text._ZN17QArrayDataPointerI7QStringED1Ev
++.text._ZN17QArrayDataPointerI7QStringED2Ev
++.text._ZN17QArrayDataPointerI9KFileItemE17reallocateAndGrowEN10QArrayData14GrowthPositionExPS1_
++.text._ZN17QArrayDataPointerI9KFileItemE6detachEPS1_
++.text._ZN17QArrayDataPointerI9KFileItemE6detachEPS1_.*
++.text._ZN17QArrayDataPointerI9KFileItemED1Ev
++.text._ZN17QArrayDataPointerI9KFileItemED2Ev
++.text._ZN17QArrayDataPointerIDsED1Ev
++.text._ZN17QArrayDataPointerIDsED2Ev
++.text._ZN17QArrayDataPointerIN13KProtocolInfo10ExtraFieldEE17reallocateAndGrowEN10QArrayData14GrowthPositionExPS2_
++.text._ZN17QArrayDataPointerIN3KIO4TaskEE17reallocateAndGrowEN10QArrayData14GrowthPositionExPS2_
++.text._ZN17QArrayDataPointerIN3KIO8UDSEntryEE13detachAndGrowEN10QArrayData14GrowthPositionExPPKS1_PS2_
++.text._ZN17QArrayDataPointerIN3KIO8UDSEntryEE17reallocateAndGrowEN10QArrayData14GrowthPositionExPS2_
++.text._ZN17QArrayDataPointerIN3KIO8UDSEntryEED1Ev
++.text._ZN17QArrayDataPointerIN3KIO8UDSEntryEED2Ev
++.text._ZN17QArrayDataPointerIP14KCoreDirListerE17reallocateAndGrowEN10QArrayData14GrowthPositionExPS2_
++.text._ZN17QArrayDataPointerIP14KCoreDirListerED1Ev
++.text._ZN17QArrayDataPointerIP14KCoreDirListerED2Ev
++.text._ZN17QArrayDataPointerIP15KFilePlacesItemE17reallocateAndGrowEN10QArrayData14GrowthPositionExPS2_
++.text._ZN17QArrayDataPointerIP15KFilePlacesItemE6detachEPS2_
++.text._ZN17QArrayDataPointerIP15KFilePlacesItemE6detachEPS2_.*
++.text._ZN17QArrayDataPointerIPN21KCoreDirListerPrivate14CachedItemsJobEE17reallocateAndGrowEN10QArrayData14GrowthPositionExPS3_
++.text._ZN18KDynamicJobTrackerC1EP7QObject
++.text._ZN18KDynamicJobTrackerC2EP7QObject
++.text._ZN18KMountPointPrivate18currentMountPointsE6QFlagsIN11KMountPoint17DetailsNeededFlagEEb
++.text._ZN18KMountPointPrivate22resolveGvfsMountPointsERN11KMountPoint4ListE
++.text._ZN18KMountPointPrivate9statMountEyPb
++.text._ZN19KCoreDirListerCache10forgetDirsEP14KCoreDirLister
++.text._ZN19KCoreDirListerCache10slotResultEP4KJob
++.text._ZN19KCoreDirListerCache11checkUpdateERK4QUrl
++.text._ZN19KCoreDirListerCache11slotEntriesEPN3KIO3JobERK5QListINS0_8UDSEntryEE
++.text._ZN19KCoreDirListerCache13createListJobERK4QUrl6QFlagsIN3KIO10StatDetailEE
++.text._ZN19KCoreDirListerCache13setAutoUpdateEP14KCoreDirListerb
++.text._ZN19KCoreDirListerCache14slotFilesAddedERK7QString
++.text._ZN19KCoreDirListerCache15updateDirectoryERK4QUrl
++.text._ZN19KCoreDirListerCache16slotFilesChangedERK5QListI7QStringE
++.text._ZN19KCoreDirListerCache16slotUpdateResultEP4KJob
++.text._ZN19KCoreDirListerCache17slotUpdateEntriesEPN3KIO3JobERK5QListINS0_8UDSEntryEE
++.text._ZN19KCoreDirListerCache18emitItemsFromCacheEPN21KCoreDirListerPrivate14CachedItemsJobEP14KCoreDirListerRK4QUrlbb
++.text._ZN19KCoreDirListerCache20forgetCachedItemsJobEPN21KCoreDirListerPrivate14CachedItemsJobEP14KCoreDirListerRK4QUrl
++.text._ZN19KCoreDirListerCache21itemsAddedInDirectoryERK4QUrl
++.text._ZN19KCoreDirListerCache21processPendingUpdatesEv
++.text._ZN19KCoreDirListerCache4stopEP14KCoreDirListerb
++.text._ZN19KCoreDirListerCache6joburlEPN3KIO7ListJobE
++.text._ZN19KCoreDirListerCache7DirItem13incAutoUpdateEv
++.text._ZN19KCoreDirListerCache7DirItem13incAutoUpdateEv.*
++.text._ZN19KCoreDirListerCache7DirItem17insertSortedItemsERK13KFileItemList
++.text._ZN19KCoreDirListerCache7listDirEP14KCoreDirListerRK4QUrlbb
++.text._ZN19KCoreDirListerCache9jobForUrlERK4QUrlPN3KIO7ListJobE
++.text._ZN19KCoreDirListerCacheC1Ev
++.text._ZN19KCoreDirListerCacheC2Ev
++.text._ZN20KProtocolInfoFactory12findProtocolERK7QStringb
++.text._ZN20KProtocolInfoFactory4selfEv
++.text._ZN20KProtocolInfoFactory9fillCacheEv
++.text._ZN20KProtocolInfoFactory9fillCacheEv.*
++.text._ZN20KProtocolInfoPrivateC1ERK7QStringS2_RK11QJsonObject
++.text._ZN20KProtocolInfoPrivateC2ERK7QStringS2_RK11QJsonObject
++.text._ZN21KCoreDirListerPrivate10connectJobEPN3KIO7ListJobE
++.text._ZN21KCoreDirListerPrivate11addNewItemsERK4QUrlRK5QListI9KFileItemE
++.text._ZN21KCoreDirListerPrivate14CachedItemsJob4doneEv
++.text._ZN21KCoreDirListerPrivate14CachedItemsJobC1EP14KCoreDirListerRK4QUrlb
++.text._ZN21KCoreDirListerPrivate14CachedItemsJobC2EP14KCoreDirListerRK4QUrlb
++.text._ZN21KCoreDirListerPrivate14CachedItemsJobD0Ev
++.text._ZN21KCoreDirListerPrivate9emitItemsEv
++.text._ZN21KFilePreviewGenerator15setPreviewShownEb
++.text._ZN21KFilePreviewGenerator17setEnabledPluginsERK5QListI7QStringE
++.text._ZN21KFilePreviewGeneratorC1EP20KAbstractViewAdapterP19QAbstractProxyModel
++.text._ZN21KFilePreviewGeneratorC2EP20KAbstractViewAdapterP19QAbstractProxyModel
++.text._ZN22trashdirnotify_factory11qt_metacastEPKc
++.text._ZN23KFilePlacesModelPrivate14initDeviceListEv
++.text._ZN23KFilePlacesModelPrivate15reloadBookmarksEv
++.text._ZN23KFilePlacesModelPrivate16loadBookmarkListEv
++.text._ZN23KFilePlacesModelPrivateC1EP16KFilePlacesModel
++.text._ZN23KFilePlacesModelPrivateC2EP16KFilePlacesModel
++.text._ZN23KProtocolManagerPrivateC1Ev
++.text._ZN23KProtocolManagerPrivateC2Ev
++.text._ZN23remotedirnotify_factory11qt_metacastEPKc
++.text._ZN25KIOFileUndoManagerAdaptorC1EPN3KIO22FileUndoManagerPrivateE
++.text._ZN25KIOFileUndoManagerAdaptorC2EPN3KIO22FileUndoManagerPrivateE
++.text._ZN25OrgKdeKDirNotifyInterface10FilesAddedERK7QString
++.text._ZN25OrgKdeKDirNotifyInterface11qt_metacallEN11QMetaObject4CallEiPPv
++.text._ZN25OrgKdeKDirNotifyInterface11qt_metacastEPKc
++.text._ZN25OrgKdeKDirNotifyInterface12FilesChangedERK5QListI7QStringE
++.text._ZN25OrgKdeKDirNotifyInterface12FilesRemovedERK5QListI7QStringE
++.text._ZN25OrgKdeKDirNotifyInterface14emitFilesAddedERK4QUrl
++.text._ZN25OrgKdeKDirNotifyInterface16emitFilesChangedERK5QListI4QUrlE
++.text._ZN25OrgKdeKDirNotifyInterface16emitFilesRemovedERK5QListI4QUrlE
++.text._ZN25OrgKdeKDirNotifyInterface16enteredDirectoryERK7QString
++.text._ZN25OrgKdeKDirNotifyInterface18qt_static_metacallEP7QObjectN11QMetaObject4CallEiPPv
++.text._ZN25OrgKdeKDirNotifyInterface20emitEnteredDirectoryERK4QUrl
++.text._ZN25OrgKdeKDirNotifyInterfaceC1ERK7QStringS2_RK15QDBusConnectionP7QObject
++.text._ZN25OrgKdeKDirNotifyInterfaceC2ERK7QStringS2_RK15QDBusConnectionP7QObject
++.text._ZN28KFilePreviewGeneratorPrivateC1EP21KFilePreviewGeneratorP20KAbstractViewAdapterP18QAbstractItemModel
++.text._ZN28KFilePreviewGeneratorPrivateC2EP21KFilePreviewGeneratorP20KAbstractViewAdapterP18QAbstractItemModel
++.text._ZN32KCoreDirListerCacheDirectoryData32moveListersWithoutCachedItemsJobERK4QUrl
++.text._ZN3KIO10Connection10setBackendESt10unique_ptrINS_17ConnectionBackendESt14default_deleteIS2_EE
++.text._ZN3KIO10Connection11setReadModeENS0_8ReadModeE
++.text._ZN3KIO10Connection18qt_static_metacallEP7QObjectN11QMetaObject4CallEiPPv
++.text._ZN3KIO10Connection19waitForIncomingTaskEi
++.text._ZN3KIO10Connection4readEPiR10QByteArrayPSt7variantIJSt9monostateS2_jy7QString4QUrlNS_8UDSEntryE5QListIS8_ENS_8MetaDataENS_9TaskErrorEEE
++.text._ZN3KIO10Connection4sendEiRK10QByteArray
++.text._ZN3KIO10Connection4sendEiRKSt7variantIJSt9monostate10QByteArrayjy7QString4QUrlNS_8UDSEntryE5QListIS6_ENS_8MetaDataENS_9TaskErrorEEE
++.text._ZN3KIO10Connection5closeEv
++.text._ZN3KIO10Connection7sendnowEiRK10QByteArray
++.text._ZN3KIO10Connection7sendnowEiRKSt7variantIJSt9monostate10QByteArrayjy7QString4QUrlNS_8UDSEntryE5QListIS6_ENS_8MetaDataENS_9TaskErrorEEE
++.text._ZN3KIO10ConnectionC1ENS0_4TypeEP7QObject
++.text._ZN3KIO10ConnectionC2ENS0_4TypeEP7QObject
++.text._ZN3KIO10ConnectionD0Ev
++.text._ZN3KIO10ConnectionD1Ev
++.text._ZN3KIO10ConnectionD2Ev
++.text._ZN3KIO10JobPrivateD1Ev
++.text._ZN3KIO10JobPrivateD2Ev
++.text._ZN3KIO10PreviewJob14defaultPluginsEv
++.text._ZN3KIO10PreviewJob16availablePluginsEv
++.text._ZN3KIO10ProtoQueue12createWorkerERK7QStringPNS_9SimpleJobERK4QUrl
++.text._ZN3KIO10ProtoQueue8queueJobEPNS_9SimpleJobE
++.text._ZN3KIO10ProtoQueue9removeJobEPNS_9SimpleJobE
++.text._ZN3KIO10ProtoQueue9startAJobEv
++.text._ZN3KIO10ProtoQueue9startAJobEv.*
++.text._ZN3KIO10ProtoQueueC1Eiii
++.text._ZN3KIO10ProtoQueueC2Eiii
++.text._ZN3KIO10WorkerBase11setMetaDataERK7QStringS3_
++.text._ZN3KIO10WorkerBase9listEntryEONS_8UDSEntryE
++.text._ZN3KIO10WorkerBaseC1ERK10QByteArrayS3_S3_
++.text._ZN3KIO10WorkerBaseC2ERK10QByteArrayS3_S3_
++.text._ZN3KIO10WorkerBaseD1Ev
++.text._ZN3KIO10WorkerBaseD2Ev
++.text._ZN3KIO12WorkerConfig10configDataERK7QStringS3_
++.text._ZN3KIO12WorkerConfig4selfEv
++.text._ZN3KIO12WorkerResult4passEv
++.text._ZN3KIO12WorkerResultD1Ev
++.text._ZN3KIO12WorkerResultD2Ev
++.text._ZN3KIO12WorkerThread3runEv
++.text._ZN3KIO12WorkerThread5abortEv
++.text._ZN3KIO12WorkerThreadC1EP7QObjectPNS_13WorkerFactoryESt10unique_ptrINS_23ThreadConnectionBackendESt14default_deleteIS6_EEP13QPluginLoader
++.text._ZN3KIO12WorkerThreadC2EP7QObjectPNS_13WorkerFactoryESt10unique_ptrINS_23ThreadConnectionBackendESt14default_deleteIS6_EEP13QPluginLoader
++.text._ZN3KIO12WorkerThreadD0Ev
++.text._ZN3KIO12WorkerThreadD1Ev
++.text._ZN3KIO12WorkerThreadD2Ev
++.text._ZN3KIO13JobUiDelegateC1E6QFlagsIN14KJobUiDelegate4FlagEEP7QWidgetRK5QListIP7QObjectE
++.text._ZN3KIO13JobUiDelegateC2E6QFlagsIN14KJobUiDelegate4FlagEEP7QWidgetRK5QListIP7QObjectE
++.text._ZN3KIO13JobUiDelegateD1Ev
++.text._ZN3KIO13JobUiDelegateD2Ev
++.text._ZN3KIO13JobUiDelegateD2Ev.*
++.text._ZN3KIO13WorkerFactoryC1EP7QObject
++.text._ZN3KIO13WorkerFactoryC2EP7QObject
++.text._ZN3KIO13WorkerManager10grimReaperEv
++.text._ZN3KIO13WorkerManager12returnWorkerEPNS_6WorkerE
++.text._ZN3KIO13WorkerManager16takeWorkerForJobEPNS_9SimpleJobE
++.text._ZN3KIO13setJobTrackerEP20KJobTrackerInterface
++.text._ZN3KIO14FilePreviewJob20loadAvailablePluginsEv
++.text._ZN3KIO14FilePreviewJob20standardThumbnailersEv
++.text._ZN3KIO14ListJobPrivate12maybeRecurseERK5QListINS_8UDSEntryEE
++.text._ZN3KIO14ListJobPrivate20filterAndEmitEntriesERK5QListINS_8UDSEntryEE
++.text._ZN3KIO14ListJobPrivate5startEPNS_6WorkerE
++.text._ZN3KIO14ListJobPrivateD0Ev
++.text._ZN3KIO14decodeFileNameERK7QString
++.text._ZN3KIO15FileUndoManager11UiInterfaceC1Ev
++.text._ZN3KIO15FileUndoManager11UiInterfaceC2Ev
++.text._ZN3KIO15FileUndoManager18qt_static_metacallEP7QObjectN11QMetaObject4CallEiPPv
++.text._ZN3KIO15FileUndoManager4selfEv
++.text._ZN3KIO15UDSEntryPrivate4loadER11QDataStream
++.text._ZN3KIO15WorkerInterface18qt_static_metacallEP7QObjectN11QMetaObject4CallEiPPv
++.text._ZN3KIO15WorkerInterface8dispatchEiRK10QByteArray
++.text._ZN3KIO15WorkerInterface8dispatchEv
++.text._ZN3KIO15WorkerInterfaceC1EP7QObject
++.text._ZN3KIO15WorkerInterfaceC2EP7QObject
++.text._ZN3KIO15WorkerInterfaceD1Ev
++.text._ZN3KIO15WorkerInterfaceD2Ev
++.text._ZN3KIO16ConnectionServer13newConnectionEv
++.text._ZN3KIO16ConnectionServer15listenForRemoteEv
++.text._ZN3KIO16ConnectionServer18qt_static_metacallEP7QObjectN11QMetaObject4CallEiPPv
++.text._ZN3KIO16ConnectionServer24setNextPendingConnectionEPNS_10ConnectionE
++.text._ZN3KIO16ConnectionServerC1EP7QObject
++.text._ZN3KIO16ConnectionServerC2EP7QObject
++.text._ZN3KIO16ConnectionServerD0Ev
++.text._ZN3KIO16SchedulerPrivate11jobFinishedEPNS_9SimpleJobEPNS_6WorkerE
++.text._ZN3KIO16SchedulerPrivate11setupWorkerEPNS_6WorkerERK4QUrlRK7QStringbPKNS_8MetaDataE
++.text._ZN3KIO16SchedulerPrivate16heldWorkerForJobEPNS_9SimpleJobE
++.text._ZN3KIO16SchedulerPrivate5doJobEPNS_9SimpleJobE
++.text._ZN3KIO16SchedulerPrivate6protoQERK7QStringS3_
++.text._ZN3KIO16SimpleJobPrivate10workerDoneEv
++.text._ZN3KIO16SimpleJobPrivate13simpleJobInitEv
++.text._ZN3KIO16SimpleJobPrivate17slotProcessedSizeEy
++.text._ZN3KIO16SimpleJobPrivate5startEPNS_6WorkerE
++.text._ZN3KIO16SlaveBasePrivate13rebuildConfigEv
++.text._ZN3KIO17ConnectionBackend11sendPayloadEiRKSt7variantIJSt9monostate10QByteArrayjy7QString4QUrlNS_8UDSEntryE5QListIS6_ENS_8MetaDataENS_9TaskErrorEEE
++.text._ZN3KIO17ConnectionBackend12disconnectedEv
++.text._ZN3KIO17ConnectionBackend15commandReceivedERKNS_4TaskE
++.text._ZN3KIO17ConnectionBackend18qt_static_metacallEP7QObjectN11QMetaObject4CallEiPPv
++.text._ZN3KIO17ConnectionPrivate10setBackendESt10unique_ptrINS_17ConnectionBackendESt14default_deleteIS2_EE
++.text._ZN3KIO17ConnectionPrivate15commandReceivedERKNS_4TaskE
++.text._ZN3KIO17ConnectionPrivate7dequeueEv
++.text._ZN3KIO19WorkerConfigPrivate16readGlobalConfigEv
++.text._ZN3KIO19WorkerConfigPrivate18findProtocolConfigERK7QString
++.text._ZN3KIO19WorkerConfigPrivate18readProtocolConfigERK7QString
++.text._ZN3KIO19fileSystemFreeSpaceERK4QUrl
++.text._ZN3KIO20JobUiDelegateFactoryC1Ev
++.text._ZN3KIO20JobUiDelegateFactoryC2Ev
++.text._ZN3KIO21WorkerSlaveBaseBridge12virtual_hookEiPv
++.text._ZN3KIO21WorkerSlaveBaseBridge7listDirERK4QUrl
++.text._ZN3KIO21WorkerSlaveBaseBridge7setHostERK7QStringtS3_S3_
++.text._ZN3KIO22AskUserActionInterfaceC1EP7QObject
++.text._ZN3KIO22AskUserActionInterfaceC2EP7QObject
++.text._ZN3KIO22AskUserActionInterfaceD1Ev
++.text._ZN3KIO22AskUserActionInterfaceD2Ev
++.text._ZN3KIO22FileSystemFreeSpaceJob12slotFinishedEv
++.text._ZN3KIO22FileSystemFreeSpaceJobD0Ev
++.text._ZN3KIO22FileSystemFreeSpaceJobD1Ev
++.text._ZN3KIO22FileSystemFreeSpaceJobD2Ev
++.text._ZN3KIO22FileSystemFreeSpaceJobD2Ev.*
++.text._ZN3KIO22FileUndoManagerPrivateC1EPNS_15FileUndoManagerE
++.text._ZN3KIO22FileUndoManagerPrivateC2EPNS_15FileUndoManagerE
++.text._ZN3KIO22JobUiDelegateExtensionC1Ev
++.text._ZN3KIO22JobUiDelegateExtensionC2Ev
++.text._ZN3KIO22JobUiDelegateExtensionD1Ev
++.text._ZN3KIO22JobUiDelegateExtensionD2Ev
++.text._ZN3KIO22WidgetsOpenWithHandlerC1EP7QObject
++.text._ZN3KIO22WidgetsOpenWithHandlerC2EP7QObject
++.text._ZN3KIO23SocketConnectionBackend11sendCommandEiRK10QByteArray
++.text._ZN3KIO23SocketConnectionBackend12setSuspendedEb
++.text._ZN3KIO23SocketConnectionBackend13newConnectionEv
++.text._ZN3KIO23SocketConnectionBackend15listenForRemoteEv
++.text._ZN3KIO23SocketConnectionBackend15socketReadyReadEv
++.text._ZN3KIO23SocketConnectionBackend18qt_static_metacallEP7QObjectN11QMetaObject4CallEiPPv
++.text._ZN3KIO23SocketConnectionBackend18socketDisconnectedEv
++.text._ZN3KIO23SocketConnectionBackend21nextPendingConnectionEv
++.text._ZN3KIO23SocketConnectionBackend5closeEv
++.text._ZN3KIO23SocketConnectionBackendC1EP7QObject
++.text._ZN3KIO23SocketConnectionBackendC2EP7QObject
++.text._ZN3KIO23SocketConnectionBackendD0Ev
++.text._ZN3KIO23ThreadConnectionBackend10createPairEv
++.text._ZN3KIO23ThreadConnectionBackend10emitQueuedERNS0_9DirectionE
++.text._ZN3KIO23ThreadConnectionBackend11sendCommandEiRK10QByteArray
++.text._ZN3KIO23ThreadConnectionBackend11sendPayloadEiRKSt7variantIJSt9monostate10QByteArrayjy7QString4QUrlNS_8UDSEntryE5QListIS6_ENS_8MetaDataENS_9TaskErrorEEE
++.text._ZN3KIO23ThreadConnectionBackend12setSuspendedEb
++.text._ZN3KIO23ThreadConnectionBackend13drainIncomingEv
++.text._ZN3KIO23ThreadConnectionBackend19waitForIncomingTaskEi
++.text._ZN3KIO23ThreadConnectionBackend5closeEv
++.text._ZN3KIO23ThreadConnectionBackend9queueTaskEONS_4TaskE
++.text._ZN3KIO23ThreadConnectionBackendD0Ev
++.text._ZN3KIO23ThreadConnectionBackendD1Ev
++.text._ZN3KIO23ThreadConnectionBackendD2Ev
++.text._ZN3KIO24OpenWithHandlerInterfaceC1EP7QObject
++.text._ZN3KIO24OpenWithHandlerInterfaceC2EP7QObject
++.text._ZN3KIO24OpenWithHandlerInterfaceD1Ev
++.text._ZN3KIO24OpenWithHandlerInterfaceD2Ev
++.text._ZN3KIO26OpenOrExecuteFileInterfaceC1EP7QObject
++.text._ZN3KIO26OpenOrExecuteFileInterfaceC2EP7QObject
++.text._ZN3KIO26OpenOrExecuteFileInterfaceD1Ev
++.text._ZN3KIO26OpenOrExecuteFileInterfaceD2Ev
++.text._ZN3KIO26createDefaultJobUiDelegateEv
++.text._ZN3KIO27WidgetsAskUserActionHandlerC1EP7QObject
++.text._ZN3KIO27WidgetsAskUserActionHandlerC2EP7QObject
++.text._ZN3KIO27WidgetsAskUserActionHandlerD0Ev
++.text._ZN3KIO27WidgetsAskUserActionHandlerD1Ev
++.text._ZN3KIO27WidgetsAskUserActionHandlerD2Ev
++.text._ZN3KIO27WidgetsAskUserActionHandlerD2Ev.*
++.text._ZN3KIO27defaultJobUiDelegateFactoryEv
++.text._ZN3KIO29FileSystemFreeSpaceJobPrivate5startEPNS_6WorkerE
++.text._ZN3KIO29FileSystemFreeSpaceJobPrivateD0Ev
++.text._ZN3KIO29defaultJobUiDelegateExtensionEv
++.text._ZN3KIO30WidgetsUntrustedProgramHandlerC1EP7QObject
++.text._ZN3KIO30WidgetsUntrustedProgramHandlerC2EP7QObject
++.text._ZN3KIO30WidgetsUntrustedProgramHandlerD0Ev
++.text._ZN3KIO30setDefaultJobUiDelegateFactoryEPNS_20JobUiDelegateFactoryE
++.text._ZN3KIO31WidgetsOpenOrExecuteFileHandlerC1EP7QObject
++.text._ZN3KIO31WidgetsOpenOrExecuteFileHandlerC2EP7QObject
++.text._ZN3KIO31WidgetsOpenOrExecuteFileHandlerD0Ev
++.text._ZN3KIO32UntrustedProgramHandlerInterfaceC1EP7QObject
++.text._ZN3KIO32UntrustedProgramHandlerInterfaceC2EP7QObject
++.text._ZN3KIO32UntrustedProgramHandlerInterfaceD1Ev
++.text._ZN3KIO32UntrustedProgramHandlerInterfaceD2Ev
++.text._ZN3KIO32setDefaultJobUiDelegateExtensionEPNS_22JobUiDelegateExtensionE
++.text._ZN3KIO3Job11addMetaDataERK7QStringS3_
++.text._ZN3KIO3Job13queryMetaDataERK7QString
++.text._ZN3KIO3JobC1ERNS_10JobPrivateE
++.text._ZN3KIO3JobC2ERNS_10JobPrivateE
++.text._ZN3KIO3JobD1Ev
++.text._ZN3KIO3JobD2Ev
++.text._ZN3KIO3JobD2Ev.*
++.text._ZN3KIO6Worker11setProtocolERK7QString
++.text._ZN3KIO6Worker12createWorkerERK7QStringRK4QUrlRiRS1_
++.text._ZN3KIO6Worker18qt_static_metacallEP7QObjectN11QMetaObject4CallEiPPv
++.text._ZN3KIO6Worker20wireThreadConnectionEPS0_
++.text._ZN3KIO6Worker22createConnectionServerEv
++.text._ZN3KIO6Worker4killEv
++.text._ZN3KIO6Worker4sendEiRKSt7variantIJSt9monostate10QByteArrayjy7QString4QUrlNS_8UDSEntryE5QListIS6_ENS_8MetaDataENS_9TaskErrorEEE
++.text._ZN3KIO6Worker5derefEv
++.text._ZN3KIO6Worker5derefEv.*
++.text._ZN3KIO6Worker6acceptEv
++.text._ZN3KIO6Worker6setJobEPNS_9SimpleJobE
++.text._ZN3KIO6Worker7setHostERK7QStringtS3_S3_
++.text._ZN3KIO6Worker7setIdleEv
++.text._ZN3KIO6Worker8gotInputEv
++.text._ZN3KIO6Worker9setConfigERKNS_8MetaDataE
++.text._ZN3KIO7ListJob10setDetailsE6QFlagsINS_10StatDetailEE
++.text._ZN3KIO7ListJob12slotFinishedEv
++.text._ZN3KIO7ListJob18qt_static_metacallEP7QObjectN11QMetaObject4CallEiPPv
++.text._ZN3KIO7ListJob7entriesEPNS_3JobERK5QListINS_8UDSEntryEE
++.text._ZN3KIO7ListJobD0Ev
++.text._ZN3KIO7ListJobD1Ev
++.text._ZN3KIO7ListJobD2Ev
++.text._ZN3KIO7ListJobD2Ev.*
++.text._ZN3KIO7carriedI4QUrlEET_RSt7variantIJSt9monostate10QByteArrayjy7QStringS1_NS_8UDSEntryE5QListIS7_ENS_8MetaDataENS_9TaskErrorEEER11QDataStream
++.text._ZN3KIO7listDirERK4QUrl6QFlagsINS_7JobFlagEES3_INS_7ListJob8ListFlagEE
++.text._ZN3KIO8MetaDatapLERK4QMapI7QStringS2_E
++.text._ZN3KIO8MetaDatapLERK4QMapI7QStringS2_E.*
++.text._ZN3KIO8UDSEntry10fastInsertEjRK7QString
++.text._ZN3KIO8UDSEntry10fastInsertEjx
++.text._ZN3KIO8UDSEntry14reserveNumbersEi
++.text._ZN3KIO8UDSEntry14reserveStringsEi
++.text._ZN3KIO8UDSEntry7replaceEjx
++.text._ZN3KIO8UDSEntryC1EOS0_
++.text._ZN3KIO8UDSEntryC1ERKS0_
++.text._ZN3KIO8UDSEntryC1Ev
++.text._ZN3KIO8UDSEntryC2EOS0_
++.text._ZN3KIO8UDSEntryC2ERKS0_
++.text._ZN3KIO8UDSEntryC2Ev
++.text._ZN3KIO8UDSEntryD1Ev
++.text._ZN3KIO8UDSEntryD2Ev
++.text._ZN3KIO9HostQueue16takeFirstInQueueEv
++.text._ZN3KIO9HostQueue9removeJobEPNS_9SimpleJobE
++.text._ZN3KIO9Scheduler11jobFinishedEPNS_9SimpleJobEPNS_6WorkerE
++.text._ZN3KIO9Scheduler5doJobEPNS_9SimpleJobE
++.text._ZN3KIO9SchedulerC1Ev
++.text._ZN3KIO9SchedulerC2Ev
++.text._ZN3KIO9SimpleJob12slotFinishedEv
++.text._ZN3KIO9SimpleJob12slotMetaDataERKNS_8MetaDataE
++.text._ZN3KIO9SimpleJob12slotMetaDataERKNS_8MetaDataE.*
++.text._ZN3KIO9SimpleJobC1ERNS_16SimpleJobPrivateE
++.text._ZN3KIO9SimpleJobC2ERNS_16SimpleJobPrivateE
++.text._ZN3KIO9SimpleJobD1Ev
++.text._ZN3KIO9SimpleJobD2Ev
++.text._ZN3KIO9SimpleJobD2Ev.*
++.text._ZN3KIO9SlaveBase11listEntriesERK5QListINS_8UDSEntryEE
++.text._ZN3KIO9SlaveBase11setMetaDataERK7QStringS3_
++.text._ZN3KIO9SlaveBase12dispatchLoopEv
++.text._ZN3KIO9SlaveBase14setRunInThreadEb
++.text._ZN3KIO9SlaveBase20setConnectionBackendESt10unique_ptrINS_17ConnectionBackendESt14default_deleteIS2_EE
++.text._ZN3KIO9SlaveBase4exitEv
++.text._ZN3KIO9SlaveBase4sendEiRK10QByteArray
++.text._ZN3KIO9SlaveBase4sendEiRKSt7variantIJSt9monostate10QByteArrayjy7QString4QUrlNS_8UDSEntryE5QListIS6_ENS_8MetaDataENS_9TaskErrorEEE
++.text._ZN3KIO9SlaveBase8dispatchEiRK10QByteArray
++.text._ZN3KIO9SlaveBase8finishedEv
++.text._ZN3KIO9SlaveBase9listEntryEONS_8UDSEntryE
++.text._ZN3KIO9SlaveBaseC1ERK10QByteArraySt10unique_ptrINS_17ConnectionBackendESt14default_deleteIS5_EE
++.text._ZN3KIO9SlaveBaseC2ERK10QByteArraySt10unique_ptrINS_17ConnectionBackendESt14default_deleteIS5_EE
++.text._ZN3KIO9SlaveBaseD1Ev
++.text._ZN3KIO9SlaveBaseD2Ev
++.text._ZN4QMapI7QStringS0_E6insertERKS0_S3_
++.text._ZN4QMapI7QStringS0_E6insertERKS0_S3_.*
++.text._ZN4QMapIPN3KIO7ListJobE5QListINS0_8UDSEntryEEE6removeERKS2_
++.text._ZN4QMapIPN3KIO7ListJobE5QListINS0_8UDSEntryEEE6removeERKS2_.*
++.text._ZN4QMapIPN3KIO7ListJobEN21KCoreDirListerPrivate7JobDataEE6removeERKS2_
++.text._ZN4QMapIPN3KIO7ListJobEN21KCoreDirListerPrivate7JobDataEE6removeERKS2_.*
++.text._ZN4QMapIPN3KIO7ListJobEN21KCoreDirListerPrivate7JobDataEEixERKS2_
++.text._ZN4QMapIy7QStringE6insertERKyRKS0_
++.text._ZN4QMapIy7QStringE6insertERKyRKS0_.*
++.text._ZN5QHashI4QUrl32KCoreDirListerCacheDirectoryDataE15tryEmplace_implIRKS0_JEEENS2_16TryEmplaceResultEOT_DpOT0_
++.text._ZN5QHashI4QUrl32KCoreDirListerCacheDirectoryDataE8findImplIS0_EENS2_8iteratorERKT_
++.text._ZN5QHashI4QUrl32KCoreDirListerCacheDirectoryDataEixERKS0_
++.text._ZN5QHashI4QUrlPN19KCoreDirListerCache7DirItemEE7emplaceIJRKS3_EEENS4_8iteratorERKS0_DpOT_
++.text._ZN5QHashI4QUrlPN19KCoreDirListerCache7DirItemEE7emplaceIJRKS3_EEENS4_8iteratorERKS0_DpOT_.*
++.text._ZN5QHashI7QString15QHashDummyValueE14emplace_helperIJS1_EEENS2_8iteratorEOS0_DpOT_
++.text._ZN5QHashI7QString15QHashDummyValueE14emplace_helperIJS1_EEENS2_8iteratorEOS0_DpOT_.*
++.text._ZN5QHashI7QStringP20KProtocolInfoPrivateE14emplace_helperIJS2_EEENS3_8iteratorEOS0_DpOT_
++.text._ZN5QHashI7QStringP20KProtocolInfoPrivateE14emplace_helperIJS2_EEENS3_8iteratorEOS0_DpOT_.*
++.text._ZN5QHashIPN3KIO12WorkerThreadE15QHashDummyValueE14emplace_helperIJS3_EEENS4_8iteratorEOS2_DpOT_
++.text._ZN5QHashIPN3KIO12WorkerThreadE15QHashDummyValueE14emplace_helperIJS3_EEENS4_8iteratorEOS2_DpOT_.*
++.text._ZN5QHashIPN3KIO9SimpleJobE15QHashDummyValueE14emplace_helperIJS3_EEENS4_8iteratorEOS2_DpOT_
++.text._ZN5QHashIPN3KIO9SimpleJobE15QHashDummyValueE14emplace_helperIJS3_EEENS4_8iteratorEOS2_DpOT_.*
++.text._ZN5QListI4QUrlE7reserveEx
++.text._ZN5QListIN3KIO8UDSEntryEE7reserveEx
++.text._ZN5QListIP14KCoreDirListerE11emplaceBackIJRS1_EEES4_DpOT_
++.text._ZN5QListIP14KCoreDirListerE11emplaceBackIJRS1_EEES4_DpOT_.*
++.text._ZN5QListIP15KFilePlacesItemE5eraseENS2_14const_iteratorES3_
++.text._ZN6QCacheI4QUrlN19KCoreDirListerCache7DirItemEE4takeERKS0_
++.text._ZN6QCacheIy28QExplicitlySharedDataPointerI11KMountPointEE6insertERKyPS2_x
++.text._ZN6QCacheIy28QExplicitlySharedDataPointerI11KMountPointEE6insertERKyPS2_x.*
++.text._ZN9KDirModel12setDirListerEP10KDirLister
++.text._ZN9KDirModel15setDropsAllowedE6QFlagsINS_16DropsAllowedFlagEE
++.text._ZN9KDirModel18qt_static_metacallEP7QObjectN11QMetaObject4CallEiPPv
++.text._ZN9KDirModelC1EP7QObject
++.text._ZN9KDirModelC2EP7QObject
++.text._ZN9KFileItemC1ERK4QUrlRK7QStringj
++.text._ZN9KFileItemC1ERKN3KIO8UDSEntryERK4QUrlbb
++.text._ZN9KFileItemC1ERKS_
++.text._ZN9KFileItemC1Ev
++.text._ZN9KFileItemC2ERK4QUrlRK7QStringj
++.text._ZN9KFileItemC2ERKN3KIO8UDSEntryERK4QUrlbb
++.text._ZN9KFileItemC2ERKS_
++.text._ZN9KFileItemC2Ev
++.text._ZN9KFileItemD1Ev
++.text._ZN9KFileItemD2Ev
++.text._ZN9KFileItemaSEOS_
++.text._ZN9KFileItemaSERKS_
++.text._ZN9QtPrivate15QCallableObjectIM19KCoreDirListerCacheFvP4KJobENS_4ListIJS3_EEEvE4implEiPNS_15QSlotObjectBaseEP7QObjectPPvPb
++.text._ZN9QtPrivate15QCallableObjectIM19KCoreDirListerCacheFvPN3KIO3JobERK4QUrlENS_4ListIJS4_S7_EEEvE4implEiPNS_15QSlotObjectBaseEP7QObjectPPvPb
++.text._ZN9QtPrivate15QCallableObjectIM19KCoreDirListerCacheFvPN3KIO3JobERK5QListINS2_8UDSEntryEEENS_4ListIJS4_S9_EEEvE4implEiPNS_15QSlotObjectBaseEP7QObjectPPvPb
++.text._ZN9QtPrivate15QCallableObjectIM19KCoreDirListerCacheFvRK5QListI7QStringEENS_4ListIJS6_EEEvE4implEiPNS_15QSlotObjectBaseEP7QObjectPPvPb
++.text._ZN9QtPrivate15QCallableObjectIM19KCoreDirListerCacheFvRK7QStringENS_4ListIJS4_EEEvE4implEiPNS_15QSlotObjectBaseEP7QObjectPPvPb
++.text._ZN9QtPrivate15QCallableObjectIM7QObjectFvvENS_4ListIJEEEvE4implEiPNS_15QSlotObjectBaseEPS1_PPvPb
++.text._ZN9QtPrivate15QCallableObjectIMN21KCoreDirListerPrivate14CachedItemsJobEFvvENS_4ListIJEEEvE4implEiPNS_15QSlotObjectBaseEP7QObjectPPvPb
++.text._ZN9QtPrivate15QCallableObjectIMN3KIO10ProtoQueueEFvvENS_4ListIJEEEvE4implEiPNS_15QSlotObjectBaseEP7QObjectPPvPb
++.text._ZN9QtPrivate15QCallableObjectIMN3KIO13WorkerManagerEFvvENS_4ListIJEEEvE4implEiPNS_15QSlotObjectBaseEP7QObjectPPvPb
++.text._ZN9QtPrivate15QCallableObjectIMN3KIO15WorkerInterfaceEFvvENS_4ListIJEEEvE4implEiPNS_15QSlotObjectBaseEP7QObjectPPvPb
++.text._ZN9QtPrivate15QCallableObjectIMN3KIO16ConnectionServerEFvvENS_4ListIJEEEvE4implEiPNS_15QSlotObjectBaseEP7QObjectPPvPb
++.text._ZN9QtPrivate15QCallableObjectIMN3KIO23SocketConnectionBackendEFvvENS_4ListIJEEEvE4implEiPNS_15QSlotObjectBaseEP7QObjectPPvPb
++.text._ZN9QtPrivate15QCallableObjectIMN3KIO23ThreadConnectionBackendEFvvENS_4ListIJEEEvE4implEiPNS_15QSlotObjectBaseEP7QObjectPPvPb
++.text._ZN9QtPrivate15QCallableObjectIMN3KIO6WorkerEFvvENS_4ListIJEEEvE4implEiPNS_15QSlotObjectBaseEP7QObjectPPvPb
++.text._ZN9QtPrivate15QCallableObjectIMN3KIO9SimpleJobEFvRK7QStringENS_4ListIJS5_EEEvE4implEiPNS_15QSlotObjectBaseEP7QObjectPPvPb
++.text._ZN9QtPrivate15QCallableObjectIMN3KIO9SimpleJobEFvRKNS1_8MetaDataEENS_4ListIJS5_EEEvE4implEiPNS_15QSlotObjectBaseEP7QObjectPPvPb
++.text._ZN9QtPrivate15QCallableObjectIMN3KIO9SimpleJobEFviRK7QStringENS_4ListIJiS5_EEEvE4implEiPNS_15QSlotObjectBaseEP7QObjectPPvPb
++.text._ZN9QtPrivate15QCallableObjectIMN3KIO9SimpleJobEFvvENS_4ListIJEEEvE4implEiPNS_15QSlotObjectBaseEP7QObjectPPvPb
++.text._ZN9QtPrivate15QCallableObjectIZN12_GLOBAL__N_118WorkerThreadReaper3addEPN3KIO12WorkerThreadEEUlvE_NS_4ListIJEEEvE4implEiPNS_15QSlotObjectBaseEP7QObjectPPvPb
++.text._ZN9QtPrivate15QCallableObjectIZN16KFilePlacesModelC4EP7QObjectEUlvE0_NS_4ListIJEEEvE4implEiPNS_15QSlotObjectBaseES3_PPvPb
++.text._ZN9QtPrivate15QCallableObjectIZN21KCoreDirListerPrivate10connectJobEPN3KIO7ListJobEEUlP4KJobRK7QStringE_NS_4ListIJS6_S9_EEEvE4implEiPNS_15QSlotObjectBaseEP7QObjectPPvPb
++.text._ZN9QtPrivate15QCallableObjectIZN21KCoreDirListerPrivate10connectJobEPN3KIO7ListJobEEUlP4KJobmE_NS_4ListIJS6_mEEEvE4implEiPNS_15QSlotObjectBaseEP7QObjectPPvPb
++.text._ZN9QtPrivate15QCallableObjectIZN21KCoreDirListerPrivate10connectJobEPN3KIO7ListJobEEUlP4KJobyE0_NS_4ListIJS6_yEEEvE4implEiPNS_15QSlotObjectBaseEP7QObjectPPvPb
++.text._ZN9QtPrivate15QCallableObjectIZN21KCoreDirListerPrivate10connectJobEPN3KIO7ListJobEEUlP4KJobyE1_NS_4ListIJS6_mEEEvE4implEiPNS_15QSlotObjectBaseEP7QObjectPPvPb
++.text._ZN9QtPrivate15QCallableObjectIZN21KCoreDirListerPrivate10connectJobEPN3KIO7ListJobEEUlP4KJobyE_NS_4ListIJS6_yEEEvE4implEiPNS_15QSlotObjectBaseEP7QObjectPPvPb
++.text._ZN9QtPrivate15QCallableObjectIZN23KFilePlacesModelPrivate16loadBookmarkListEvEUlRK7QStringRK5QListIiEE_NS_4ListIJS4_S8_EEEvE4implEiPNS_15QSlotObjectBaseEP7QObjectPPvPb
++.text._ZN9QtPrivate15QCallableObjectIZN3KIO10Connection4readEPiR10QByteArrayPSt7variantIJSt9monostateS4_jy7QString4QUrlNS1_8UDSEntryE5QListISA_ENS1_8MetaDataENS1_9TaskErrorEEEEUlvE_NS_4ListIJEEEvE4implEiPNS_15QSlotObjectBaseEP7QObjectPPvPb
++.text._ZN9QtPrivate15QCallableObjectIZN3KIO10ProtoQueue12createWorkerERK7QStringPNS1_9SimpleJobERK4QUrlEUlPNS1_6WorkerEE_NS_4ListIJSC_EEEvE4implEiPNS_15QSlotObjectBaseEP7QObjectPPvPb
++.text._ZN9QtPrivate15QCallableObjectIZN3KIO14ListJobPrivate5startEPNS1_6WorkerEEUl5QListINS1_8UDSEntryEEE_NS_4ListIJRKS7_EEEvE4implEiPNS_15QSlotObjectBaseEP7QObjectPPvPb
++.text._ZN9QtPrivate15QCallableObjectIZN3KIO14ListJobPrivate5startEPNS1_6WorkerEEUlRK4QUrlE_NS_4ListIJS7_EEEvE4implEiPNS_15QSlotObjectBaseEP7QObjectPPvPb
++.text._ZN9QtPrivate15QCallableObjectIZN3KIO14ListJobPrivate5startEPNS1_6WorkerEEUlyE_NS_4ListIJyEEEvE4implEiPNS_15QSlotObjectBaseEP7QObjectPPvPb
++.text._ZN9QtPrivate15QCallableObjectIZN3KIO16SimpleJobPrivate5startEPNS1_6WorkerEEUlRK7QStringE_NS_4ListIJS7_EEEvE4implEiPNS_15QSlotObjectBaseEP7QObjectPPvPb
++.text._ZN9QtPrivate15QCallableObjectIZN3KIO16SimpleJobPrivate5startEPNS1_6WorkerEEUlmE_NS_4ListIJmEEEvE4implEiPNS_15QSlotObjectBaseEP7QObjectPPvPb
++.text._ZN9QtPrivate15QCallableObjectIZN3KIO16SimpleJobPrivate5startEPNS1_6WorkerEEUlvE_NS_4ListIJEEEvE4implEiPNS_15QSlotObjectBaseEP7QObjectPPvPb
++.text._ZN9QtPrivate15QCallableObjectIZN3KIO16SimpleJobPrivate5startEPNS1_6WorkerEEUlyE0_NS_4ListIJyEEEvE4implEiPNS_15QSlotObjectBaseEP7QObjectPPvPb
++.text._ZN9QtPrivate15QCallableObjectIZN3KIO16SimpleJobPrivate5startEPNS1_6WorkerEEUlyE_NS_4ListIJyEEEvE4implEiPNS_15QSlotObjectBaseEP7QObjectPPvPb
++.text._ZN9QtPrivate15QCallableObjectIZN3KIO17ConnectionPrivate10setBackendESt10unique_ptrINS1_17ConnectionBackendESt14default_deleteIS4_EEEUlRKNS1_4TaskEE_NS_4ListIJSA_EEEvE4implEiPNS_15QSlotObjectBaseEP7QObjectPPvPb
++.text._ZN9QtPrivate15QCallableObjectIZN3KIO17ConnectionPrivate10setBackendESt10unique_ptrINS1_17ConnectionBackendESt14default_deleteIS4_EEEUlvE_NS_4ListIJEEEvE4implEiPNS_15QSlotObjectBaseEP7QObjectPPvPb
++.text._ZN9QtPrivate15QCallableObjectIZN3KIO17ConnectionPrivate15commandReceivedERKNS1_4TaskEEUlvE_NS_4ListIJEEEvE4implEiPNS_15QSlotObjectBaseEP7QObjectPPvPb
++.text._ZN9QtPrivate15QCallableObjectIZN9KDirModel12setDirListerEP10KDirListerEUlRK13KFileItemListE_NS_4ListIJS6_EEEvE4implEiPNS_15QSlotObjectBaseEP7QObjectPPvPb
++.text._ZN9QtPrivate15QCallableObjectIZN9KDirModel12setDirListerEP10KDirListerEUlRK4QUrlE_NS_4ListIJS6_EEEvE4implEiPNS_15QSlotObjectBaseEP7QObjectPPvPb
++.text._ZN9QtPrivate15QCallableObjectIZN9KDirModel12setDirListerEP10KDirListerEUlRK4QUrlRK13KFileItemListE_NS_4ListIJS6_S9_EEEvE4implEiPNS_15QSlotObjectBaseEP7QObjectPPvPb
++.text._ZN9QtPrivate15QCallableObjectIZN9KDirModel12setDirListerEP10KDirListerEUlRK4QUrlS6_E_NS_4ListIJS6_S6_EEEvE4implEiPNS_15QSlotObjectBaseEP7QObjectPPvPb
++.text._ZN9QtPrivate15QCallableObjectIZN9KDirModel12setDirListerEP10KDirListerEUlRK5QListISt4pairI9KFileItemS6_EEE_NS_4ListIJSA_EEEvE4implEiPNS_15QSlotObjectBaseEP7QObjectPPvPb
++.text._ZN9QtPrivate15QCallableObjectIZN9KDirModel12setDirListerEP10KDirListerEUlvE_NS_4ListIJEEEvE4implEiPNS_15QSlotObjectBaseEP7QObjectPPvPb
++.text._ZN9QtPrivate16QGenericArrayOpsIN13KProtocolInfo10ExtraFieldEE7emplaceIJS2_EEEvxDpOT_
++.text._ZN9QtPrivate16QGenericArrayOpsIN3KIO4TaskEE7emplaceIJS2_EEEvxDpOT_
++.text._ZN9QtPrivate16QMovableArrayOpsI28QExplicitlySharedDataPointerI11KMountPointEE7emplaceIJRKS3_EEEvxDpOT_
++.text._ZN9QtPrivate16QMovableArrayOpsI4QUrlE7emplaceIJRKS1_EEEvxDpOT_
++.text._ZN9QtPrivate16QMovableArrayOpsIN3KIO8UDSEntryEE7emplaceIJRKS2_EEEvxDpOT_
++.text._ZN9QtPrivate24readAssociativeContainerI4QMapI7QStringS2_EEER11QDataStreamS5_RT_
++.text._ZN9QtPrivate24readAssociativeContainerI4QMapI7QStringS2_EEER11QDataStreamS5_RT_.*
++.text._ZN9QtPrivate30QExplicitlySharedDataPointerV2I8QMapDataISt3mapI7QStringS3_St4lessIS3_ESaISt4pairIKS3_S3_EEEEED1Ev
++.text._ZN9QtPrivate30QExplicitlySharedDataPointerV2I8QMapDataISt3mapI7QStringS3_St4lessIS3_ESaISt4pairIKS3_S3_EEEEED2Ev
++.text._ZN9QtPrivate30QExplicitlySharedDataPointerV2I8QMapDataISt3mapIiPN3KIO9HostQueueESt4lessIiESaISt4pairIKiS5_EEEEE5resetEPSD_
++.text._ZN9QtPrivate30QExplicitlySharedDataPointerV2I8QMapDataISt3mapIiPN3KIO9SimpleJobESt4lessIiESaISt4pairIKiS5_EEEEE5resetEPSD_
++.text._ZN9QtPrivate30q_relocate_overlap_n_left_moveIPN3KIO4TaskExEEvT_T0_S4_
++.text._ZN9QtPrivate8RefCount5derefEv
++.text._ZN9TrashImpl25createTrashInfrastructureEyRK7QString
++.text._ZN9TrashImpl4initEv
++.text._ZN9TrashImplC1Ev
++.text._ZN9TrashImplC2Ev
++.text._ZNK11KMountPoint10isPseudoFsEv
++.text._ZNK11KMountPoint10mountPointEv
++.text._ZNK11KMountPoint11isOnNetworkEv
++.text._ZNK11KMountPoint12probablySlowEv
++.text._ZNK11KMountPoint13isEncryptedFsEv
++.text._ZNK11KMountPoint17isOnRemoteStorageEv
++.text._ZNK11KMountPoint8deviceIdEv
++.text._ZNK11KMountPoint9mountTypeEv
++.text._ZNK12KConfigGroup9readEntryIbEET_PKcRKS1_
++.text._ZNK12KNewFileMenu10metaObjectEv
++.text._ZNK12QHashPrivate4DataINS_4NodeI4QUrlPN19KCoreDirListerCache7DirItemEEEE18findBucketWithHashIS2_EENS7_6BucketERKT_m
++.text._ZNK12QHashPrivate4DataINS_4NodeI4QUrlPN19KCoreDirListerCache7DirItemEEEE8findNodeIS2_EEPS6_RKT_
++.text._ZNK12QHashPrivate4DataINS_9MultiNodeI7QStringPN3KIO6WorkerEEEE18findBucketWithHashIS2_EENS7_6BucketERKT_m
++.text._ZNK13KFileItemList7urlListEv
++.text._ZNK14KCoreDirLister10isFinishedEv
++.text._ZNK14KCoreDirLister11itemsForDirERK4QUrlNS_10WhichItemsE
++.text._ZNK14KCoreDirLister27requestMimeTypeWhileListingEv
++.text._ZNK14KCoreDirLister29requestSizeOnDiskWhileListingEv
++.text._ZNK14KCoreDirLister3urlEv
++.text._ZNK14KCoreDirLister5itemsENS_10WhichItemsE
++.text._ZNK14KCoreDirLister8rootItemEv
++.text._ZNK14TrashDirNotify26trashFilesDirForMountPointERK28QExplicitlySharedDataPointerI11KMountPointE
++.text._ZNK15KFilePlacesItem10deviceDataEi
++.text._ZNK15KFilePlacesItem2idEv
++.text._ZNK15KFilePlacesItem4dataEi
++.text._ZNK15KFilePlacesItem8bookmarkEv
++.text._ZNK15KFilePlacesItem8isDeviceEv
++.text._ZNK15KFilePlacesItem8isHiddenEv
++.text._ZNK15KFilePlacesItem9groupTypeEv
++.text._ZNK16KDirModelPrivate10nodeForUrlERK4QUrl
++.text._ZNK16KDirModelPrivate10urlForNodeEP13KDirModelNode
++.text._ZNK16KFileItemPrivate4initEv
++.text._ZNK16KFileItemPrivate6isSlowEv
++.text._ZNK16KFilePlacesModel10metaObjectEv
++.text._ZNK16KFilePlacesModel11closestItemERK4QUrl
++.text._ZNK16KFilePlacesModel11columnCountERK11QModelIndex
++.text._ZNK16KFilePlacesModel13isGroupHiddenENS_9GroupTypeE
++.text._ZNK16KFilePlacesModel13isGroupHiddenERK11QModelIndex
++.text._ZNK16KFilePlacesModel3urlERK11QModelIndex
++.text._ZNK16KFilePlacesModel4dataERK11QModelIndexi
++.text._ZNK16KFilePlacesModel4dataERK11QModelIndexi.*
++.text._ZNK16KFilePlacesModel4textERK11QModelIndex
++.text._ZNK16KFilePlacesModel5indexEiiRK11QModelIndex
++.text._ZNK16KFilePlacesModel5indexEiiRK11QModelIndex.*
++.text._ZNK16KFilePlacesModel8isHiddenERK11QModelIndex
++.text._ZNK16KFilePlacesModel8rowCountERK11QModelIndex
++.text._ZNK16KFilePlacesModel8rowCountERK11QModelIndex.*
++.text._ZNK16KFilePlacesModel9groupTypeERK11QModelIndex
++.text._ZNK16KIOPluginFactory10metaObjectEv
++.text._ZNK19KCoreDirListerCache13dirItemForUrlERK4QUrl
++.text._ZNK19KCoreDirListerCache27directoriesForCanonicalPathERK4QUrl
++.text._ZNK19KCoreDirListerCache9findByUrlEPK14KCoreDirListerRK4QUrl
++.text._ZNK19KCoreDirListerCache9findByUrlEPK14KCoreDirListerRK4QUrl.*
++.text._ZNK20TrashDirNotifyModule10metaObjectEv
++.text._ZNK21KCoreDirListerPrivate20cachedItemsJobForUrlERK4QUrl
++.text._ZNK21KFilePreviewGenerator10metaObjectEv
++.text._ZNK21RemoteDirNotifyModule10metaObjectEv
++.text._ZNK23KFilePlacesModelPrivate10isBalooUrlERK4QUrl
++.text._ZNK25KIOFileUndoManagerAdaptor10metaObjectEv
++.text._ZNK25OrgKdeKDirNotifyInterface10metaObjectEv
++.text._ZNK32KCoreDirListerCacheDirectoryData15listersByStatusE12ListerStatus
++.text._ZNK32KCoreDirListerCacheDirectoryData15listersByStatusE12ListerStatus.*
++.text._ZNK3KIO10Connection10metaObjectEv
++.text._ZNK3KIO10Connection11isConnectedEv
++.text._ZNK3KIO10Connection16hasTaskAvailableEv
++.text._ZNK3KIO10WorkerBase8metaDataERK7QString
++.text._ZNK3KIO10WorkerBase9wasKilledEv
++.text._ZNK3KIO12WorkerResult7successEv
++.text._ZNK3KIO12WorkerThread10metaObjectEv
++.text._ZNK3KIO13WorkerManager19lifetimeWithoutHostEv
++.text._ZNK3KIO15FileUndoManager10metaObjectEv
++.text._ZNK3KIO15FileUndoManager15isUndoAvailableEv
++.text._ZNK3KIO16ConnectionServer10metaObjectEv
++.text._ZNK3KIO16ConnectionServer11isListeningEv
++.text._ZNK3KIO16ConnectionServer7addressEv
++.text._ZNK3KIO22FileSystemFreeSpaceJob10metaObjectEv
++.text._ZNK3KIO22FileSystemFreeSpaceJob13availableSizeEv
++.text._ZNK3KIO22FileSystemFreeSpaceJob4sizeEv
++.text._ZNK3KIO22FileUndoManagerPrivate10metaObjectEv
++.text._ZNK3KIO23SocketConnectionBackend10metaObjectEv
++.text._ZNK3KIO23ThreadConnectionBackend10metaObjectEv
++.text._ZNK3KIO6Worker10metaObjectEv
++.text._ZNK3KIO6Worker3jobEv
++.text._ZNK3KIO6Worker4hostEv
++.text._ZNK3KIO6Worker4portEv
++.text._ZNK3KIO6Worker4userEv
++.text._ZNK3KIO6Worker6passwdEv
++.text._ZNK3KIO6Worker7isAliveEv
++.text._ZNK3KIO6Worker8idleTimeEv
++.text._ZNK3KIO7ListJob10metaObjectEv
++.text._ZNK3KIO8UDSEntry11numberValueEjx
++.text._ZNK3KIO8UDSEntry11stringValueEj
++.text._ZNK3KIO8UDSEntry5countEv
++.text._ZNK3KIO9Scheduler10metaObjectEv
++.text._ZNK3KIO9SimpleJob3urlEv
++.text._ZNK3KIO9SlaveBase8metaDataERK7QString
++.text._ZNK3KIO9SlaveBase9wasKilledEv
++.text._ZNK9KDirModel10metaObjectEv
++.text._ZNK9KDirModel11columnCountERK11QModelIndex
++.text._ZNK9KDirModel11columnCountERK11QModelIndex.*
++.text._ZNK9KDirModel8rowCountERK11QModelIndex
++.text._ZNK9KDirModel9dirListerEv
++.text._ZNK9KFileItem14isMostLocalUrlEv
++.text._ZNK9KFileItem15currentMimeTypeEv
++.text._ZNK9KFileItem16isFinalIconKnownEv
++.text._ZNK9KFileItem17determineMimeTypeEv
++.text._ZNK9KFileItem3urlEv
++.text._ZNK9KFileItem4nameEb
++.text._ZNK9KFileItem5entryEv
++.text._ZNK9KFileItem5isDirEv
++.text._ZNK9KFileItem6isNullEv
++.text._ZNK9KFileItem8iconNameEv
++.text._ZNK9KFileItem9localPathEv
++.text._ZNK9TrashImpl18homeTrashDirectoryEv
++.text._ZNK9TrashImpl18trashForMountPointERK7QStringb
++.text._ZNK9TrashImpl27trashDirectoryForMountPointERK7QString
++.text._ZNK9TrashImpl7testDirERK7QString
++.text._ZNKSt10_HashtableI7QStringSt4pairIKS0_N3KIO9HostQueueEESaIS5_ENSt8__detail10_Select1stESt8equal_toIS0_ESt4hashIS0_ENS7_18_Mod_range_hashingENS7_20_Default_ranged_hashENS7_20_Prime_rehash_policyENS7_17_Hashtable_traitsILb0ELb0ELb1EEEE22_M_find_before_node_trIS0_EEPNS7_15_Hash_node_baseEmRKT_m
++.text._ZNKSt10_HashtableI7QStringSt4pairIKS0_N3KIO9HostQueueEESaIS5_ENSt8__detail10_Select1stESt8equal_toIS0_ESt4hashIS0_ENS7_18_Mod_range_hashingENS7_20_Default_ranged_hashENS7_20_Prime_rehash_policyENS7_17_Hashtable_traitsILb0ELb0ELb1EEEE22_M_find_before_node_trIS0_EEPNS7_15_Hash_node_baseEmRKT_m.*
++.text._ZNKSt8_Rb_treeI7QStringSt4pairIKS0_S0_ESt10_Select1stIS3_ESt4lessIS0_ESaIS3_EE4findERS2_
++.text._ZNSt10_HashtableI7QStringSt4pairIKS0_N3KIO9HostQueueEESaIS5_ENSt8__detail10_Select1stESt8equal_toIS0_ESt4hashIS0_ENS7_18_Mod_range_hashingENS7_20_Default_ranged_hashENS7_20_Prime_rehash_policyENS7_17_Hashtable_traitsILb0ELb0ELb1EEEE21_M_insert_unique_nodeEmmPNS7_10_Hash_nodeIS5_Lb0EEEm
++.text._ZNSt10_HashtableIP14KCoreDirListerSt4pairIKS1_12ListerStatusESaIS5_ENSt8__detail10_Select1stESt8equal_toIS1_ESt4hashIS1_ENS7_18_Mod_range_hashingENS7_20_Default_ranged_hashENS7_20_Prime_rehash_policyENS7_17_Hashtable_traitsILb0ELb0ELb1EEEE21_M_insert_unique_nodeEmmPNS7_10_Hash_nodeIS5_Lb0EEEm
++.text._ZNSt13unordered_mapIP14KCoreDirLister12ListerStatusSt4hashIS1_ESt8equal_toIS1_ESaISt4pairIKS1_S2_EEE16insert_or_assignIRS2_EES7_INSt8__detail14_Node_iteratorIS9_Lb0ELb0EEEbERS8_OT_
++.text._ZNSt13unordered_mapIP14KCoreDirLister12ListerStatusSt4hashIS1_ESt8equal_toIS1_ESaISt4pairIKS1_S2_EEE16insert_or_assignIRS2_EES7_INSt8__detail14_Node_iteratorIS9_Lb0ELb0EEEbERS8_OT_.*
++.text._ZNSt8_Rb_treeI7QStringS0_St9_IdentityIS0_ESt4lessIS0_ESaIS0_EE8_M_eraseEPSt13_Rb_tree_nodeIS0_E
++.text._ZNSt8_Rb_treeI7QStringS0_St9_IdentityIS0_ESt4lessIS0_ESaIS0_EE8_M_eraseEPSt13_Rb_tree_nodeIS0_E.*
++.text._ZNSt8_Rb_treeI7QStringSt4pairIKS0_8QVariantESt10_Select1stIS4_ESt4lessIS0_ESaIS4_EE24_M_get_insert_unique_posERS2_
++.text._ZNSt8_Rb_treeI7QStringSt4pairIKS0_8QVariantESt10_Select1stIS4_ESt4lessIS0_ESaIS4_EE29_M_get_insert_hint_unique_posESt23_Rb_tree_const_iteratorIS4_ERS2_
++.text._ZNSt8_Rb_treeI7QStringSt4pairIKS0_8QVariantESt10_Select1stIS4_ESt4lessIS0_ESaIS4_EE8_M_eraseEPSt13_Rb_tree_nodeIS4_E
++.text._ZNSt8_Rb_treeI7QStringSt4pairIKS0_8QVariantESt10_Select1stIS4_ESt4lessIS0_ESaIS4_EE8_M_eraseEPSt13_Rb_tree_nodeIS4_E.*
++.text._ZNSt8_Rb_treeI7QStringSt4pairIKS0_S0_ESt10_Select1stIS3_ESt4lessIS0_ESaIS3_EE24_M_get_insert_unique_posERS2_
++.text._ZNSt8_Rb_treeI7QStringSt4pairIKS0_S0_ESt10_Select1stIS3_ESt4lessIS0_ESaIS3_EE29_M_get_insert_hint_unique_posESt23_Rb_tree_const_iteratorIS3_ERS2_
++.text._ZNSt8_Rb_treeI7QStringSt4pairIKS0_S0_ESt10_Select1stIS3_ESt4lessIS0_ESaIS3_EE8_M_eraseEPSt13_Rb_tree_nodeIS3_E
++.text._ZNSt8_Rb_treeI7QStringSt4pairIKS0_S0_ESt10_Select1stIS3_ESt4lessIS0_ESaIS3_EE8_M_eraseEPSt13_Rb_tree_nodeIS3_E.*
++.text._ZNSt8_Rb_treeIP14KCoreDirListerS1_St9_IdentityIS1_ESt4lessIS1_ESaIS1_EE8_M_eraseEPSt13_Rb_tree_nodeIS1_E
++.text._ZNSt8_Rb_treeIP14KCoreDirListerS1_St9_IdentityIS1_ESt4lessIS1_ESaIS1_EE8_M_eraseEPSt13_Rb_tree_nodeIS1_E.*
++.text._ZNSt8_Rb_treeIPN3KIO7ListJobESt4pairIKS2_5QListINS0_8UDSEntryEEESt10_Select1stIS8_ESt4lessIS2_ESaIS8_EE24_M_get_insert_unique_posERS4_
++.text._ZNSt8_Rb_treeIPN3KIO7ListJobESt4pairIKS2_5QListINS0_8UDSEntryEEESt10_Select1stIS8_ESt4lessIS2_ESaIS8_EE24_M_get_insert_unique_posERS4_.*
++.text._ZNSt8_Rb_treeIPN3KIO7ListJobESt4pairIKS2_5QListINS0_8UDSEntryEEESt10_Select1stIS8_ESt4lessIS2_ESaIS8_EE29_M_get_insert_hint_unique_posESt23_Rb_tree_const_iteratorIS8_ERS4_
++.text._ZNSt8_Rb_treeIPN3KIO7ListJobESt4pairIKS2_5QListINS0_8UDSEntryEEESt10_Select1stIS8_ESt4lessIS2_ESaIS8_EE29_M_get_insert_hint_unique_posESt23_Rb_tree_const_iteratorIS8_ERS4_.*
++.text._ZNSt8_Rb_treeIPN3KIO7ListJobESt4pairIKS2_N21KCoreDirListerPrivate7JobDataEESt10_Select1stIS7_ESt4lessIS2_ESaIS7_EE24_M_get_insert_unique_posERS4_
++.text._ZNSt8_Rb_treeIPN3KIO7ListJobESt4pairIKS2_N21KCoreDirListerPrivate7JobDataEESt10_Select1stIS7_ESt4lessIS2_ESaIS7_EE24_M_get_insert_unique_posERS4_.*
++.text._ZNSt8_Rb_treeIPN3KIO7ListJobESt4pairIKS2_N21KCoreDirListerPrivate7JobDataEESt10_Select1stIS7_ESt4lessIS2_ESaIS7_EE29_M_get_insert_hint_unique_posESt23_Rb_tree_const_iteratorIS7_ERS4_
++.text._ZNSt8_Rb_treeIPN3KIO7ListJobESt4pairIKS2_N21KCoreDirListerPrivate7JobDataEESt10_Select1stIS7_ESt4lessIS2_ESaIS7_EE29_M_get_insert_hint_unique_posESt23_Rb_tree_const_iteratorIS7_ERS4_.*
++.text._ZNSt8_Rb_treeIiSt4pairIKiPN3KIO9HostQueueEESt10_Select1stIS5_ESt4lessIiESaIS5_EE29_M_get_insert_hint_unique_posESt23_Rb_tree_const_iteratorIS5_ERS1_
++.text._ZNSt8_Rb_treeIiSt4pairIKiPN3KIO9HostQueueEESt10_Select1stIS5_ESt4lessIiESaIS5_EE29_M_get_insert_hint_unique_posESt23_Rb_tree_const_iteratorIS5_ERS1_.*
++.text._ZNSt8_Rb_treeIiSt4pairIKiPN3KIO9HostQueueEESt10_Select1stIS5_ESt4lessIiESaIS5_EE8_M_eraseEPSt13_Rb_tree_nodeIS5_E
++.text._ZNSt8_Rb_treeIiSt4pairIKiPN3KIO9HostQueueEESt10_Select1stIS5_ESt4lessIiESaIS5_EE8_M_eraseEPSt13_Rb_tree_nodeIS5_E.*
++.text._ZNSt8_Rb_treeIiSt4pairIKiPN3KIO9SimpleJobEESt10_Select1stIS5_ESt4lessIiESaIS5_EE29_M_get_insert_hint_unique_posESt23_Rb_tree_const_iteratorIS5_ERS1_
++.text._ZNSt8_Rb_treeIiSt4pairIKiPN3KIO9SimpleJobEESt10_Select1stIS5_ESt4lessIiESaIS5_EE29_M_get_insert_hint_unique_posESt23_Rb_tree_const_iteratorIS5_ERS1_.*
++.text._ZNSt8_Rb_treeIiSt4pairIKiPN3KIO9SimpleJobEESt10_Select1stIS5_ESt4lessIiESaIS5_EE8_M_eraseEPSt13_Rb_tree_nodeIS5_E
++.text._ZNSt8_Rb_treeIiSt4pairIKiPN3KIO9SimpleJobEESt10_Select1stIS5_ESt4lessIiESaIS5_EE8_M_eraseEPSt13_Rb_tree_nodeIS5_E.*
++.text._ZNSt8_Rb_treeIySt4pairIKy7QStringESt10_Select1stIS3_ESt4lessIyESaIS3_EE29_M_get_insert_hint_unique_posESt23_Rb_tree_const_iteratorIS3_ERS1_
++.text._ZNSt8_Rb_treeIySt4pairIKy7QStringESt10_Select1stIS3_ESt4lessIyESaIS3_EE29_M_get_insert_hint_unique_posESt23_Rb_tree_const_iteratorIS3_ERS1_.*
++.text._ZNSt8__detail9_Map_baseI7QStringSt4pairIKS1_N3KIO9HostQueueEESaIS6_ENS_10_Select1stESt8equal_toIS1_ESt4hashIS1_ENS_18_Mod_range_hashingENS_20_Default_ranged_hashENS_20_Prime_rehash_policyENS_17_Hashtable_traitsILb0ELb0ELb1EEELb1EEixEOS1_
++.text._ZNSt8__detail9_Map_baseI7QStringSt4pairIKS1_N3KIO9HostQueueEESaIS6_ENS_10_Select1stESt8equal_toIS1_ESt4hashIS1_ENS_18_Mod_range_hashingENS_20_Default_ranged_hashENS_20_Prime_rehash_policyENS_17_Hashtable_traitsILb0ELb0ELb1EEELb1EEixERS3_
++.text._ZSt10__do_visitINSt8__detail9__variant20__variant_idx_cookieEZNS1_17_Copy_assign_baseILb0EJSt9monostate10QByteArrayjy7QString4QUrlN3KIO8UDSEntryE5QListIS9_ENS8_8MetaDataENS8_9TaskErrorEEEaSERKSE_EUlOT_T0_E_JRKSt7variantIJS4_S5_jyS6_S7_S9_SB_SC_SD_EEEEDcOSJ_DpOT1_
++.text._ZSt10__do_visitINSt8__detail9__variant20__variant_idx_cookieEZNS1_17_Move_assign_baseILb0EJSt9monostate10QByteArrayjy7QString4QUrlN3KIO8UDSEntryE5QListIS9_ENS8_8MetaDataENS8_9TaskErrorEEEaSEOSE_EUlOT_T0_E_JRSt7variantIJS4_S5_jyS6_S7_S9_SB_SC_SD_EEEEDcOSI_DpOT1_
++.text._ZSt10__do_visitIvZNSt8__detail9__variant16_Variant_storageILb0EJSt9monostate10QByteArrayjy7QString4QUrlN3KIO8UDSEntryE5QListIS8_ENS7_8MetaDataENS7_9TaskErrorEEE8_M_resetEvEUlOT_E_JRSt7variantIJS3_S4_jyS5_S6_S8_SA_SB_SC_EEEEDcOT0_DpOT1_
++.text._ZSt10__do_visitIvZNSt8__detail9__variant16_Variant_storageILb0EJSt9monostate10QByteArrayjy7QString4QUrlN3KIO8UDSEntryE5QListIS8_ENS7_8MetaDataENS7_9TaskErrorEEE8_M_resetEvEUlOT_E_JRSt7variantIJS3_S4_jyS5_S6_S8_SA_SB_SC_EEEEDcOT0_DpOT1_.*
++.text._ZSt16__merge_adaptiveIN5QListIP15KFilePlacesItemE8iteratorExPS2_ZN23KFilePlacesModelPrivate16loadBookmarkListEvEUlS2_S2_E_EvT_S8_S8_T0_S9_T1_T2_
++.text._ZSt16__merge_adaptiveIN5QListIP15KFilePlacesItemE8iteratorExPS2_ZN23KFilePlacesModelPrivate16loadBookmarkListEvEUlS2_S2_E_EvT_S8_S8_T0_S9_T1_T2_.*
++.text._ZSt24__merge_sort_with_bufferIN5QListIP15KFilePlacesItemE8iteratorEPS2_ZN23KFilePlacesModelPrivate16loadBookmarkListEvEUlS2_S2_E_EvT_S8_T0_T1_
++.text._ZSt24__merge_sort_with_bufferIN5QListIP15KFilePlacesItemE8iteratorEPS2_ZN23KFilePlacesModelPrivate16loadBookmarkListEvEUlS2_S2_E_EvT_S8_T0_T1_.*
++.text._ZThn16_N12FileProtocol19fileSystemFreeSpaceERK4QUrl
++.text._ZThn16_N12FileProtocol7listDirERK4QUrl
++.text._ZThn16_N12FileProtocolD0Ev
++.text._ZrsR11QDataStreamRN3KIO8UDSEntryE
++.text.qt_plugin_instance
++.rodata.CSWTCH.*
++.rodata._Z18KIO_CORE_DIRLISTERv.str1.1
++.rodata._Z19KIO_CORE_CONNECTIONv.str1.1
++.rodata._Z8KIO_COREv.str1.1
++.rodata._ZL10cleanupUrlRK4QUrl.str2.2
++.rodata._ZL10emitSignalRK7QStringRK5QListI8QVariantE.constprop.0.str1.1
++.rodata._ZL10emitSignalRK7QStringRK5QListI8QVariantE.constprop.0.str2.2
++.rodata._ZL14createUDSEntryRK7QStringiPKcRK10QByteArrayRN3KIO8UDSEntryE6QFlagsINS7_10StatDetailEES1_.str1.1
++.rodata._ZL14createUDSEntryRK7QStringiPKcRK10QByteArrayRN3KIO8UDSEntryE6QFlagsINS7_10StatDetailEES1_.str2.8
++.rodata._ZL16qt_resource_name
++.rodata._ZL18qt_resource_struct
++.rodata._ZL6configv.str2.2
++.rodata._ZN10KDirLister32qt_staticMetaObjectStaticContentIN12_GLOBAL__N_129qt_meta_tag_ZN10KDirListerE_tEEE
++.rodata._ZN12FileProtocol14getStatDetailsEv.str2.2
++.rodata._ZN12FileProtocol19fileSystemFreeSpaceERK4QUrl.str2.2
++.rodata._ZN12FileProtocol19isLocalFileSameHostERK4QUrl.str1.1
++.rodata._ZN12FileProtocol7listDirERK4QUrl.str1.1
++.rodata._ZN12FileProtocol7listDirERK4QUrl.str2.2
++.rodata._ZN12FileProtocol7listDirERK4QUrl.str2.8
++.rodata._ZN12KNewFileMenu18qt_static_metacallEP7QObjectN11QMetaObject4CallEiPPv
++.rodata._ZN12KNewFileMenu32qt_staticMetaObjectStaticContentIN12_GLOBAL__N_131qt_meta_tag_ZN12KNewFileMenuE_tEEE
++.rodata._ZN12KNewFileMenuC2EP7QObject.str1.1
++.rodata._ZN12KNewFileMenuC2EP7QObject.str2.2
++.rodata._ZN13KProtocolInfo6configERK7QString.str2.2
++.rodata._ZN14KCoreDirLister18qt_static_metacallEP7QObjectN11QMetaObject4CallEiPPv
++.rodata._ZN14KCoreDirLister32qt_staticMetaObjectStaticContentIN12_GLOBAL__N_133qt_meta_tag_ZN14KCoreDirListerE_tEEE
++.rodata._ZN14KCoreDirListerC2EP7QObject.str1.1
++.rodata._ZN14KCoreDirListerD2Ev.str1.1
++.rodata._ZN14TrashDirNotify16slotTrashChangedEv.str2.2
++.rodata._ZN14TrashDirNotifyC2Ev.str1.8
++.rodata._ZN15KFilePlacesItem11setBookmarkERK9KBookmark
++.rodata._ZN15KFilePlacesItem11setBookmarkERK9KBookmark.str1.1
++.rodata._ZN15KFilePlacesItem11setBookmarkERK9KBookmark.str1.8
++.rodata._ZN15KFilePlacesItem11setBookmarkERK9KBookmark.str2.2
++.rodata._ZN15KFilePlacesItem16updateDeviceInfoERK7QString.str2.2
++.rodata._ZN15KFilePlacesItem22onAccessibilityChangedEb.str1.1
++.rodata._ZN15KFilePlacesItem22onAccessibilityChangedEb.str2.2
++.rodata._ZN15KFilePlacesItem32qt_staticMetaObjectStaticContentIN12_GLOBAL__N_134qt_meta_tag_ZN15KFilePlacesItemE_tEEE
++.rodata._ZN15KFilePlacesItemC2EP16KBookmarkManagerRK7QStringS4_P16KFilePlacesModel.str1.1
++.rodata._ZN15KFilePlacesItemC2EP16KBookmarkManagerRK7QStringS4_P16KFilePlacesModel.str2.2
++.rodata._ZN15RemoteDirNotifyC2Ev.str2.2
++.rodata._ZN16KFileItemPrivate12readUDSEntryEb.str1.1
++.rodata._ZN16KFileItemPrivate12readUDSEntryEb.str2.2
++.rodata._ZN16KFilePlacesModel12convertedUrlERK4QUrl.str1.1
++.rodata._ZN16KFilePlacesModel12convertedUrlERK4QUrl.str2.2
++.rodata._ZN16KFilePlacesModel32qt_staticMetaObjectStaticContentIN12_GLOBAL__N_135qt_meta_tag_ZN16KFilePlacesModelE_tEEE
++.rodata._ZN16KFilePlacesModelC2EP7QObject.str1.1
++.rodata._ZN16KFilePlacesModelC2EP7QObject.str1.8
++.rodata._ZN16KFilePlacesModelC2EP7QObject.str2.2
++.rodata._ZN16KFilePlacesModelC2EP7QObject.str2.8
++.rodata._ZN16KIOPluginFactory12createWorkerERK10QByteArrayS2_.str1.1
++.rodata._ZN16KIOPluginFactory12createWorkerERK10QByteArrayS2_.str1.8
++.rodata._ZN17QArrayDataPointerIN3KIO4TaskEE17reallocateAndGrowEN10QArrayData14GrowthPositionExPS2_
++.rodata._ZN18KMountPointPrivate22resolveGvfsMountPointsERN11KMountPoint4ListE.str1.1
++.rodata._ZN18KMountPointPrivate9statMountEyPb.str1.1
++.rodata._ZN19KCoreDirListerCache10forgetDirsEP14KCoreDirLister.str1.1
++.rodata._ZN19KCoreDirListerCache10slotResultEP4KJob.str1.1
++.rodata._ZN19KCoreDirListerCache10slotResultEP4KJob.str1.8
++.rodata._ZN19KCoreDirListerCache11checkUpdateERK4QUrl.str1.1
++.rodata._ZN19KCoreDirListerCache11slotEntriesEPN3KIO3JobERK5QListINS0_8UDSEntryEE.str1.1
++.rodata._ZN19KCoreDirListerCache11slotEntriesEPN3KIO3JobERK5QListINS0_8UDSEntryEE.str1.8
++.rodata._ZN19KCoreDirListerCache15updateDirectoryERK4QUrl.str1.1
++.rodata._ZN19KCoreDirListerCache16slotFilesChangedERK5QListI7QStringE.str1.1
++.rodata._ZN19KCoreDirListerCache16slotUpdateResultEP4KJob.str1.1
++.rodata._ZN19KCoreDirListerCache16slotUpdateResultEP4KJob.str1.8
++.rodata._ZN19KCoreDirListerCache18emitItemsFromCacheEPN21KCoreDirListerPrivate14CachedItemsJobEP14KCoreDirListerRK4QUrlbb.str1.1
++.rodata._ZN19KCoreDirListerCache20forgetCachedItemsJobEPN21KCoreDirListerPrivate14CachedItemsJobEP14KCoreDirListerRK4QUrl.str1.1
++.rodata._ZN19KCoreDirListerCache20forgetCachedItemsJobEPN21KCoreDirListerPrivate14CachedItemsJobEP14KCoreDirListerRK4QUrl.str1.8
++.rodata._ZN19KCoreDirListerCache4stopEP14KCoreDirListerb.str1.1
++.rodata._ZN19KCoreDirListerCache6joburlEPN3KIO7ListJobE.str1.1
++.rodata._ZN19KCoreDirListerCache7listDirEP14KCoreDirListerRK4QUrlbb.str1.1
++.rodata._ZN20KProtocolInfoFactory12findProtocolERK7QStringb.str1.8
++.rodata._ZN20KProtocolInfoFactory9fillCacheEv.part.0.str1.1
++.rodata._ZN20KProtocolInfoFactory9fillCacheEv.part.0.str2.2
++.rodata._ZN20KProtocolInfoFactory9fillCacheEv.part.0.str2.8
++.rodata._ZN20KProtocolInfoPrivateC2ERK7QStringS2_RK11QJsonObject.str1.1
++.rodata._ZN20KProtocolInfoPrivateC2ERK7QStringS2_RK11QJsonObject.str1.8
++.rodata._ZN20KProtocolInfoPrivateC2ERK7QStringS2_RK11QJsonObject.str2.2
++.rodata._ZN20KProtocolInfoPrivateC2ERK7QStringS2_RK11QJsonObject.str2.8
++.rodata._ZN20TrashDirNotifyModule32qt_staticMetaObjectStaticContentIN12_GLOBAL__N_139qt_meta_tag_ZN20TrashDirNotifyModuleE_tEEE
++.rodata._ZN21KCoreDirListerPrivate14CachedItemsJobC2EP14KCoreDirListerRK4QUrlb.str1.1
++.rodata._ZN21KCoreDirListerPrivate14CachedItemsJobC2EP14KCoreDirListerRK4QUrlb.str1.8
++.rodata._ZN21KFilePreviewGenerator32qt_staticMetaObjectStaticContentIN12_GLOBAL__N_140qt_meta_tag_ZN21KFilePreviewGeneratorE_tEEE
++.rodata._ZN21RemoteDirNotifyModule32qt_staticMetaObjectStaticContentIN12_GLOBAL__N_140qt_meta_tag_ZN21RemoteDirNotifyModuleE_tEEE
++.rodata._ZN22trashdirnotify_factory11qt_metacastEPKc.str1.1
++.rodata._ZN22trashdirnotify_factory32qt_staticMetaObjectStaticContentIN12_GLOBAL__N_141qt_meta_tag_ZN22trashdirnotify_factoryE_tEEE
++.rodata._ZN23KFilePlacesModelPrivate16loadBookmarkListEv.str2.2
++.rodata._ZN23KFilePlacesModelPrivateC2EP16KFilePlacesModel.str1.1
++.rodata._ZN23KFilePlacesModelPrivateC2EP16KFilePlacesModel.str2.2
++.rodata._ZN23remotedirnotify_factory11qt_metacastEPKc.str1.1
++.rodata._ZN23remotedirnotify_factory32qt_staticMetaObjectStaticContentIN12_GLOBAL__N_142qt_meta_tag_ZN23remotedirnotify_factoryE_tEEE
++.rodata._ZN25KIOFileUndoManagerAdaptor32qt_staticMetaObjectStaticContentIN12_GLOBAL__N_144qt_meta_tag_ZN25KIOFileUndoManagerAdaptorE_tEEE
++.rodata._ZN25OrgKdeKDirNotifyInterface14emitFilesAddedERK4QUrl.str2.2
++.rodata._ZN25OrgKdeKDirNotifyInterface16emitFilesChangedERK5QListI4QUrlE.str2.2
++.rodata._ZN25OrgKdeKDirNotifyInterface16emitFilesRemovedERK5QListI4QUrlE.str2.2
++.rodata._ZN25OrgKdeKDirNotifyInterface18qt_static_metacallEP7QObjectN11QMetaObject4CallEiPPv
++.rodata._ZN25OrgKdeKDirNotifyInterface20emitEnteredDirectoryERK4QUrl.str2.8
++.rodata._ZN25OrgKdeKDirNotifyInterface32qt_staticMetaObjectStaticContentIN12_GLOBAL__N_144qt_meta_tag_ZN25OrgKdeKDirNotifyInterfaceE_tEEE
++.rodata._ZN28KFilePreviewGeneratorPrivateC2EP21KFilePreviewGeneratorP20KAbstractViewAdapterP18QAbstractItemModel.str1.1
++.rodata._ZN28KFilePreviewGeneratorPrivateC2EP21KFilePreviewGeneratorP20KAbstractViewAdapterP18QAbstractItemModel.str2.2
++.rodata._ZN28KFilePreviewGeneratorPrivateC2EP21KFilePreviewGeneratorP20KAbstractViewAdapterP18QAbstractItemModel.str2.8
++.rodata._ZN32KCoreDirListerCacheDirectoryData32moveListersWithoutCachedItemsJobERK4QUrl.str1.1
++.rodata._ZN32KCoreDirListerCacheDirectoryData32moveListersWithoutCachedItemsJobERK4QUrl.str1.8
++.rodata._ZN3KIO10Connection32qt_staticMetaObjectStaticContentIN12_GLOBAL__N_133qt_meta_tag_ZN3KIO10ConnectionE_tEEE
++.rodata._ZN3KIO10Connection4readEPiR10QByteArrayPSt7variantIJSt9monostateS2_jy7QString4QUrlNS_8UDSEntryE5QListIS8_ENS_8MetaDataENS_9TaskErrorEEE
++.rodata._ZN3KIO10Connection4sendEiRK10QByteArray
++.rodata._ZN3KIO10Connection4sendEiRKSt7variantIJSt9monostate10QByteArrayjy7QString4QUrlNS_8UDSEntryE5QListIS6_ENS_8MetaDataENS_9TaskErrorEEE
++.rodata._ZN3KIO10Connection4sendEiRKSt7variantIJSt9monostate10QByteArrayjy7QString4QUrlNS_8UDSEntryE5QListIS6_ENS_8MetaDataENS_9TaskErrorEEE.str1.8
++.rodata._ZN3KIO10Connection5closeEv
++.rodata._ZN3KIO10Connection7sendnowEiRK10QByteArray.str1.8
++.rodata._ZN3KIO10Connection7sendnowEiRKSt7variantIJSt9monostate10QByteArrayjy7QString4QUrlNS_8UDSEntryE5QListIS6_ENS_8MetaDataENS_9TaskErrorEEE.str1.8
++.rodata._ZN3KIO10ConnectionD0Ev
++.rodata._ZN3KIO10ConnectionD2Ev
++.rodata._ZN3KIO10PreviewJob14defaultPluginsEv.str2.2
++.rodata._ZN3KIO10ProtoQueue12createWorkerERK7QStringPNS_9SimpleJobERK4QUrl.str1.1
++.rodata._ZN3KIO12WorkerThread32qt_staticMetaObjectStaticContentIN12_GLOBAL__N_135qt_meta_tag_ZN3KIO12WorkerThreadE_tEEE
++.rodata._ZN3KIO12WorkerThread3runEv.str1.1
++.rodata._ZN3KIO14FilePreviewJob20loadAvailablePluginsEv.str2.8
++.rodata._ZN3KIO14FilePreviewJob20standardThumbnailersEv.str1.1
++.rodata._ZN3KIO14FilePreviewJob20standardThumbnailersEv.str2.2
++.rodata._ZN3KIO14FilePreviewJob20standardThumbnailersEv.str2.8
++.rodata._ZN3KIO14ListJobPrivate12maybeRecurseERK5QListINS_8UDSEntryEE
++.rodata._ZN3KIO14ListJobPrivate12maybeRecurseERK5QListINS_8UDSEntryEE.str1.1
++.rodata._ZN3KIO14ListJobPrivate5startEPNS_6WorkerE.str2.2
++.rodata._ZN3KIO14ListJobPrivateD0Ev
++.rodata._ZN3KIO15FileUndoManager18qt_static_metacallEP7QObjectN11QMetaObject4CallEiPPv
++.rodata._ZN3KIO15FileUndoManager32qt_staticMetaObjectStaticContentIN12_GLOBAL__N_138qt_meta_tag_ZN3KIO15FileUndoManagerE_tEEE
++.rodata._ZN3KIO15WorkerInterface18qt_static_metacallEP7QObjectN11QMetaObject4CallEiPPv
++.rodata._ZN3KIO15WorkerInterface32qt_staticMetaObjectStaticContentIN12_GLOBAL__N_138qt_meta_tag_ZN3KIO15WorkerInterfaceE_tEEE
++.rodata._ZN3KIO15WorkerInterface8dispatchEiRK10QByteArray
++.rodata._ZN3KIO15WorkerInterface8dispatchEiRK10QByteArray.str1.1
++.rodata._ZN3KIO15WorkerInterface8dispatchEiRK10QByteArray.str1.8
++.rodata._ZN3KIO15WorkerInterface8dispatchEiRK10QByteArray.str2.8
++.rodata._ZN3KIO15WorkerInterfaceD2Ev
++.rodata._ZN3KIO16ConnectionServer15listenForRemoteEv.str1.8
++.rodata._ZN3KIO16ConnectionServer32qt_staticMetaObjectStaticContentIN12_GLOBAL__N_139qt_meta_tag_ZN3KIO16ConnectionServerE_tEEE
++.rodata._ZN3KIO16SchedulerPrivate16heldWorkerForJobEPNS_9SimpleJobE.str2.2
++.rodata._ZN3KIO16SchedulerPrivate6protoQERK7QStringS3_.str1.1
++.rodata._ZN3KIO16SchedulerPrivate6protoQERK7QStringS3_.str2.2
++.rodata._ZN3KIO16SimpleJobPrivate13simpleJobInitEv.str1.1
++.rodata._ZN3KIO16SimpleJobPrivate5startEPNS_6WorkerE
++.rodata._ZN3KIO16SimpleJobPrivate5startEPNS_6WorkerE.str1.1
++.rodata._ZN3KIO16SimpleJobPrivate5startEPNS_6WorkerE.str2.2
++.rodata._ZN3KIO17ConnectionBackend11sendPayloadEiRKSt7variantIJSt9monostate10QByteArrayjy7QString4QUrlNS_8UDSEntryE5QListIS6_ENS_8MetaDataENS_9TaskErrorEEE
++.rodata._ZN3KIO17ConnectionBackend32qt_staticMetaObjectStaticContentIN12_GLOBAL__N_140qt_meta_tag_ZN3KIO17ConnectionBackendE_tEEE
++.rodata._ZN3KIO17ConnectionPrivate15commandReceivedERKNS_4TaskE
++.rodata._ZN3KIO17ConnectionPrivate7dequeueEv
++.rodata._ZN3KIO19WorkerConfigPrivate16readGlobalConfigEv.str2.2
++.rodata._ZN3KIO19fileSystemFreeSpaceERK4QUrl
++.rodata._ZN3KIO22FileSystemFreeSpaceJob12slotFinishedEv.str1.1
++.rodata._ZN3KIO22FileSystemFreeSpaceJob12slotFinishedEv.str1.8
++.rodata._ZN3KIO22FileSystemFreeSpaceJob12slotFinishedEv.str2.2
++.rodata._ZN3KIO22FileSystemFreeSpaceJob32qt_staticMetaObjectStaticContentIN12_GLOBAL__N_145qt_meta_tag_ZN3KIO22FileSystemFreeSpaceJobE_tEEE
++.rodata._ZN3KIO22FileUndoManagerPrivate32qt_staticMetaObjectStaticContentIN12_GLOBAL__N_145qt_meta_tag_ZN3KIO22FileUndoManagerPrivateE_tEEE
++.rodata._ZN3KIO22FileUndoManagerPrivateC2EPNS_15FileUndoManagerE.str1.1
++.rodata._ZN3KIO22FileUndoManagerPrivateC2EPNS_15FileUndoManagerE.str1.8
++.rodata._ZN3KIO22FileUndoManagerPrivateC2EPNS_15FileUndoManagerE.str2.2
++.rodata._ZN3KIO22FileUndoManagerPrivateC2EPNS_15FileUndoManagerE.str2.8
++.rodata._ZN3KIO23SocketConnectionBackend11sendCommandEiRK10QByteArray.str1.1
++.rodata._ZN3KIO23SocketConnectionBackend11sendCommandEiRK10QByteArray.str1.8
++.rodata._ZN3KIO23SocketConnectionBackend15listenForRemoteEv.str1.1
++.rodata._ZN3KIO23SocketConnectionBackend15listenForRemoteEv.str1.8
++.rodata._ZN3KIO23SocketConnectionBackend15listenForRemoteEv.str2.2
++.rodata._ZN3KIO23SocketConnectionBackend15listenForRemoteEv.str2.8
++.rodata._ZN3KIO23SocketConnectionBackend15socketReadyReadEv
++.rodata._ZN3KIO23SocketConnectionBackend15socketReadyReadEv.str1.1
++.rodata._ZN3KIO23SocketConnectionBackend15socketReadyReadEv.str1.8
++.rodata._ZN3KIO23SocketConnectionBackend21nextPendingConnectionEv.str1.1
++.rodata._ZN3KIO23SocketConnectionBackend32qt_staticMetaObjectStaticContentIN12_GLOBAL__N_146qt_meta_tag_ZN3KIO23SocketConnectionBackendE_tEEE
++.rodata._ZN3KIO23SocketConnectionBackendD0Ev
++.rodata._ZN3KIO23ThreadConnectionBackend10createPairEv
++.rodata._ZN3KIO23ThreadConnectionBackend10emitQueuedERNS0_9DirectionE
++.rodata._ZN3KIO23ThreadConnectionBackend11sendCommandEiRK10QByteArray
++.rodata._ZN3KIO23ThreadConnectionBackend11sendPayloadEiRKSt7variantIJSt9monostate10QByteArrayjy7QString4QUrlNS_8UDSEntryE5QListIS6_ENS_8MetaDataENS_9TaskErrorEEE
++.rodata._ZN3KIO23ThreadConnectionBackendD2Ev
++.rodata._ZN3KIO29FileSystemFreeSpaceJobPrivateD0Ev
++.rodata._ZN3KIO3Job32qt_staticMetaObjectStaticContentIN12_GLOBAL__N_125qt_meta_tag_ZN3KIO3JobE_tEEE
++.rodata._ZN3KIO6Worker12createWorkerERK7QStringRK4QUrlRiRS1_.str1.1
++.rodata._ZN3KIO6Worker12createWorkerERK7QStringRK4QUrlRiRS1_.str1.8
++.rodata._ZN3KIO6Worker12createWorkerERK7QStringRK4QUrlRiRS1_.str2.2
++.rodata._ZN3KIO6Worker22createConnectionServerEv.str1.8
++.rodata._ZN3KIO6Worker32qt_staticMetaObjectStaticContentIN12_GLOBAL__N_128qt_meta_tag_ZN3KIO6WorkerE_tEEE
++.rodata._ZN3KIO6Worker4killEv.str1.1
++.rodata._ZN3KIO7DropJob32qt_staticMetaObjectStaticContentIN12_GLOBAL__N_129qt_meta_tag_ZN3KIO7DropJobE_tEEE
++.rodata._ZN3KIO7ListJob10setDetailsE6QFlagsINS_10StatDetailEE.str2.2
++.rodata._ZN3KIO7ListJob12slotFinishedEv
++.rodata._ZN3KIO7ListJob12slotFinishedEv.str1.1
++.rodata._ZN3KIO7ListJob12slotFinishedEv.str2.8
++.rodata._ZN3KIO7ListJob18qt_static_metacallEP7QObjectN11QMetaObject4CallEiPPv
++.rodata._ZN3KIO7ListJob32qt_staticMetaObjectStaticContentIN12_GLOBAL__N_129qt_meta_tag_ZN3KIO7ListJobE_tEEE
++.rodata._ZN3KIO7listDirERK4QUrl6QFlagsINS_7JobFlagEES3_INS_7ListJob8ListFlagEE
++.rodata._ZN3KIO9Scheduler32qt_staticMetaObjectStaticContentIN12_GLOBAL__N_131qt_meta_tag_ZN3KIO9SchedulerE_tEEE
++.rodata._ZN3KIO9SchedulerC2Ev.str1.8
++.rodata._ZN3KIO9SchedulerC2Ev.str2.2
++.rodata._ZN3KIO9SchedulerC2Ev.str2.8
++.rodata._ZN3KIO9SimpleJob32qt_staticMetaObjectStaticContentIN12_GLOBAL__N_131qt_meta_tag_ZN3KIO9SimpleJobE_tEEE
++.rodata._ZN3KIO9SlaveBase11listEntriesERK5QListINS_8UDSEntryEE
++.rodata._ZN3KIO9SlaveBase8dispatchEiRK10QByteArray
++.rodata._ZN3KIO9SlaveBase8dispatchEiRK10QByteArray.str1.1
++.rodata._ZN3KIO9SlaveBase8finishedEv.str1.1
++.rodata._ZN3KIO9SlaveBase8finishedEv.str1.8
++.rodata._ZN3KIO9SlaveBase8finishedEv.str2.2
++.rodata._ZN3KIO9SlaveBase9listEntryEONS_8UDSEntryE.str1.8
++.rodata._ZN3KIO9SlaveBaseC2ERK10QByteArraySt10unique_ptrINS_17ConnectionBackendESt14default_deleteIS5_EE.str1.1
++.rodata._ZN3KIO9SlaveBaseC2ERK10QByteArraySt10unique_ptrINS_17ConnectionBackendESt14default_deleteIS5_EE.str1.8
++.rodata._ZN3KIO9SlaveBaseC2ERK10QByteArraySt10unique_ptrINS_17ConnectionBackendESt14default_deleteIS5_EE.str2.2
++.rodata._ZN9KDirModel18qt_static_metacallEP7QObjectN11QMetaObject4CallEiPPv
++.rodata._ZN9KDirModel32qt_staticMetaObjectStaticContentIN12_GLOBAL__N_127qt_meta_tag_ZN9KDirModelE_tEEE
++.rodata._ZN9QtPrivate15QCallableObjectIZN3KIO17ConnectionPrivate15commandReceivedERKNS1_4TaskEEUlvE_NS_4ListIJEEEvE4implEiPNS_15QSlotObjectBaseEP7QObjectPPvPb
++.rodata._ZN9QtPrivate16QGenericArrayOpsIN3KIO4TaskEE7emplaceIJS2_EEEvxDpOT_
++.rodata._ZN9QtPrivate16QMetaTypeForTypeI12QDBusMessageE4nameE
++.rodata._ZN9QtPrivate16QMetaTypeForTypeI20TrashDirNotifyModuleE4nameE
++.rodata._ZN9QtPrivate16QMetaTypeForTypeI21KFilePreviewGeneratorE4nameE
++.rodata._ZN9QtPrivate16QMetaTypeForTypeI21RemoteDirNotifyModuleE4nameE
++.rodata._ZN9QtPrivate16QMetaTypeForTypeI22trashdirnotify_factoryE4nameE
++.rodata._ZN9QtPrivate16QMetaTypeForTypeI23remotedirnotify_factoryE4nameE
++.rodata._ZN9QtPrivate16QMetaTypeForTypeI25KIOFileUndoManagerAdaptorE4nameE
++.rodata._ZN9QtPrivate16QMetaTypeForTypeI25OrgKdeKDirNotifyInterfaceE4nameE
++.rodata._ZN9QtPrivate16QMetaTypeForTypeIP4KJobE4nameE
++.rodata._ZN9QtPrivate30q_relocate_overlap_n_left_moveIPN3KIO4TaskExEEvT_T0_S4_
++.rodata._ZN9TrashImpl4initEv.str1.1
++.rodata._ZN9TrashImplC2Ev.str1.8
++.rodata._ZN9TrashImplC2Ev.str2.2
++.rodata._ZNK11KMountPoint13isEncryptedFsEv.str1.1
++.rodata._ZNK11KMountPoint17isOnRemoteStorageEv.str1.1
++.rodata._ZNK14TrashDirNotify26trashFilesDirForMountPointERK28QExplicitlySharedDataPointerI11KMountPointE.str1.1
++.rodata._ZNK15KFilePlacesItem10deviceDataEi.str1.1
++.rodata._ZNK15KFilePlacesItem10deviceDataEi.str1.8
++.rodata._ZNK15KFilePlacesItem10deviceDataEi.str2.2
++.rodata._ZNK15KFilePlacesItem10deviceDataEi.str2.8
++.rodata._ZNK15KFilePlacesItem2idEv.str2.2
++.rodata._ZNK15KFilePlacesItem8isDeviceEv.str2.2
++.rodata._ZNK15KFilePlacesItem8isHiddenEv.str2.2
++.rodata._ZNK16KFileItemPrivate4initEv.str1.1
++.rodata._ZNK16KFileItemPrivate4initEv.str2.8
++.rodata._ZNK16KFilePlacesModel13isGroupHiddenENS_9GroupTypeE
++.rodata._ZNK16KFilePlacesModel13isGroupHiddenENS_9GroupTypeE.str1.1
++.rodata._ZNK19KCoreDirListerCache27directoriesForCanonicalPathERK4QUrl.str1.1
++.rodata._ZNK23KFilePlacesModelPrivate10isBalooUrlERK4QUrl.str1.1
++.rodata._ZNK9KFileItem5isDirEv.str2.8
++.rodata._ZNK9KFileItem8iconNameEv.str1.1
++.rodata._ZNK9KFileItem8iconNameEv.str2.2
++.rodata._ZNK9KFileItem8iconNameEv.str2.8
++.rodata._ZNK9TrashImpl18trashForMountPointERK7QStringb.str1.1
++.rodata._ZNK9TrashImpl18trashForMountPointERK7QStringb.str1.8
++.rodata._ZNK9TrashImpl7testDirERK7QString.str1.1
++.rodata._ZNK9TrashImpl7testDirERK7QString.str2.2
++.rodata._ZSt10__do_visitIvZNSt8__detail9__variant16_Variant_storageILb0EJSt9monostate10QByteArrayjy7QString4QUrlN3KIO8UDSEntryE5QListIS8_ENS7_8MetaDataENS7_9TaskErrorEEE8_M_resetEvEUlOT_E_JRSt7variantIJS3_S4_jyS5_S6_S8_SA_SB_SC_EEEEDcOT0_DpOT1_.isra.0

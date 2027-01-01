@@ -1,0 +1,136 @@
+From 264df8240b4afc3f78f372fb04b535dfcf16a1f8 Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Sat, 26 Dec 2026 19:45:15 +0000
+Subject: [PATCH] appmenu: Don't load Qt Quick into kded
+
+The kded module used libPlasmaQuick only to position a popup on Wayland,
+which made kded6 load Qt Quick and its dependencies in every session. It
+is a few requests of the plasma shell protocol, so do them here.
+---
+diff --git a/appmenu/CMakeLists.txt b/appmenu/CMakeLists.txt
+index 8fdf0ebde7de8106e82e1ec7abdc5d69371db219..947427cc8f05d2ab3cf1aaa4bb3e2bbed3f7a81e 100644
+--- a/appmenu/CMakeLists.txt
++++ b/appmenu/CMakeLists.txt
+@@ -59,7 +59,6 @@ target_link_libraries(appmenu
+     KF6::WindowSystem
+     Wayland::Client
+     PkgConfig::XKBCommon
+-    Plasma::PlasmaQuick
+     dbusmenuqt
+     gmenudbusmenuproxy_common
+ )
+diff --git a/appmenu/appmenu.cpp b/appmenu/appmenu.cpp
+index 0d95236e87cfc17ff45295566a7f0da06895af77..4263cf5725d401b51a9b94da41d2d686f6e10c93 100644
+--- a/appmenu/appmenu.cpp
++++ b/appmenu/appmenu.cpp
+@@ -24,11 +24,13 @@
+ #include <QMenu>
+ #include <QPainter>
+ #include <QRasterWindow>
++#include <QWaylandClientExtensionTemplate>
+ #include <private/qwaylanddisplay_p.h>
+ #include <private/qwaylandinputdevice_p.h>
+ #include <private/qwaylandwindow_p.h>
++#include <qpa/qplatformwindow_p.h>
+ 
+-#include <PlasmaQuick/PlasmaShellWaylandIntegration>
++#include "qwayland-plasma-shell.h"
+ 
+ #include <kpluginfactory.h>
+ 
+@@ -38,11 +40,22 @@
+ 
+ K_PLUGIN_FACTORY_WITH_JSON(AppMenuFactory, "appmenu.json", registerPlugin<AppMenuModule>();)
+ 
++class PlasmaShell : public QWaylandClientExtensionTemplate<PlasmaShell>, public QtWayland::org_kde_plasma_shell
++{
++public:
++    PlasmaShell()
++        : QWaylandClientExtensionTemplate<PlasmaShell>(8)
++    {
++        initialize();
++    }
++};
++
++// An invisible window with the ToolTip role. Doesn't use PlasmaShellWaylandIntegration because that would load Qt Quick into kded
+ class ToplevelWindow : public QRasterWindow
+ {
+ public:
+-    ToplevelWindow(QWindow *parent = nullptr)
+-        : QRasterWindow(parent)
++    ToplevelWindow(const QPoint &position)
++        : m_position(position)
+     {
+         QSurfaceFormat format;
+         format.setRedBufferSize(8);
+@@ -50,14 +63,52 @@ public:
+         format.setBlueBufferSize(8);
+         format.setAlphaBufferSize(8);
+         setFormat(format);
++        setFlag(Qt::FramelessWindowHint);
++        setProperty("_q_showWithoutActivating", true);
++
++        create();
++        if (auto window = nativeInterface<QNativeInterface::Private::QWaylandWindow>()) {
++            connect(window, &QNativeInterface::Private::QWaylandWindow::surfaceCreated, this, &ToplevelWindow::createPlasmaSurface);
++            connect(window, &QNativeInterface::Private::QWaylandWindow::surfaceDestroyed, this, &ToplevelWindow::destroyPlasmaSurface);
++            if (window->surface()) {
++                createPlasmaSurface();
++            }
++        }
++    }
++    ~ToplevelWindow() override
++    {
++        destroyPlasmaSurface();
+     }
+-    ~ToplevelWindow() = default;
+ 
+ private:
++    void createPlasmaSurface()
++    {
++        static PlasmaShell shell;
++        if (!shell.isActive()) {
++            return;
++        }
++        destroyPlasmaSurface();
++        m_surface.init(shell.get_surface(nativeInterface<QNativeInterface::Private::QWaylandWindow>()->surface()));
++        m_surface.set_position(m_position.x(), m_position.y());
++        m_surface.set_role(QtWayland::org_kde_plasma_surface::role_tooltip);
++        m_surface.set_skip_switcher(true);
++        m_surface.set_skip_taskbar(true);
++    }
++
++    void destroyPlasmaSurface()
++    {
++        if (m_surface.isInitialized()) {
++            m_surface.destroy();
++        }
++    }
++
+     void paintEvent(QPaintEvent *) override
+     {
+         QPainter(this).fillRect(geometry(), Qt::transparent);
+     }
++
++    QtWayland::org_kde_plasma_surface m_surface;
++    QPoint m_position;
+ };
+ 
+ AppMenuModule::AppMenuModule(QObject *parent, const QList<QVariant> &)
+@@ -208,14 +259,10 @@ void AppMenuModule::slotShowMenu(int x, int y, const QString &serviceName, const
+             // to have the expected UX of an menu. By using the ToolTip role it cannot receive
+             // focus which is important because some apps misbehave when they dont have focus when
+             // a menu is triggered
+-            auto toplevelWindow = new ToplevelWindow;
+-            toplevelWindow->setFlag(Qt::FramelessWindowHint);
++            auto toplevelWindow = new ToplevelWindow({x - 1, y - 1});
+             toplevelWindow->QObject::setParent(menu);
+             toplevelWindow->setGeometry(QRect(screenRect.topLeft(), QSize(1, 1)));
+ 
+-            auto integration = PlasmaShellWaylandIntegration::get(toplevelWindow);
+-            integration->setRole(QtWayland::org_kde_plasma_surface::role_tooltip);
+-            integration->setPosition({x - 1, y - 1});
+             toplevelWindow->show();
+             connect(m_menu, &QMenu::aboutToShow, toplevelWindow, [toplevelWindow, this] {
+                 m_menu->windowHandle()->setTransientParent(toplevelWindow);
+

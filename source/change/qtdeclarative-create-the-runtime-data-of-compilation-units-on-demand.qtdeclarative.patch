@@ -1,0 +1,1745 @@
+From 83a2b25023c6945d76fe80ac2af24cd07fb192f7 Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Sun, 27 Dec 2026 04:13:41 +0000
+Subject: [PATCH] Create the runtime data of compilation units on demand
+
+Each QML component creates the strings, lookups and functions of all its
+expressions in memory when it's instantiated for the first time, but many
+of those are never used: handlers that don't run, bindings that are
+compiled to C++, parts that aren't loaded.
+
+Create each of them the first time it's needed. The lookups are allocated
+in blocks of eight, and the functions compiled ahead of time are found
+with a binary search. In plasmashell this saves about 0.4 MB of heap, and
+0.9 MB of the 3.9 MB of live JavaScript memory.
+---
+diff --git a/src/qml/compat/removed_api.cpp b/src/qml/compat/removed_api.cpp
+index 05d941889b0dafc98e4c81fe6bfcfa840843d71d..9adc481456da7d1f015bd9c8c534e7ea776cc8a2 100644
+--- a/src/qml/compat/removed_api.cpp
++++ b/src/qml/compat/removed_api.cpp
+@@ -33,7 +33,7 @@ bool QJSEngine::convertV2(const QJSValue &value, int type, void *ptr)
+ bool QQmlPrivate::AOTCompiledContext::getEnumLookup(uint index, int *target) const
+ {
+     using namespace QQmlPrivate;
+-    QV4::Lookup *lookup = compilationUnit->runtimeLookups + index;
++    QV4::Lookup *lookup = compilationUnit->runtimeLookup(index);
+     auto mt = QMetaType(lookup->qmlEnumValueLookup.metaType);
+     QVariant buffer(mt);
+     getEnumLookup(index, buffer.data());
+@@ -51,14 +51,14 @@ bool QQmlPrivate::AOTCompiledContext::getEnumLookup(uint index, int *target) con
+ bool QQmlPrivate::AOTCompiledContext::callObjectPropertyLookup(
+         uint index, QObject *object, void **args, const QMetaType *types, int argc) const
+ {
+-    QV4::Lookup *lookup = compilationUnit->runtimeLookups + index;
++    QV4::Lookup *lookup = compilationUnit->runtimeLookup(index);
+     QV4::Scope scope(engine->handle());
+     QV4::ScopedValue thisObject(scope, QV4::QObjectWrapper::wrap(scope.engine, object));
+     QV4::ScopedFunctionObject function(scope, lookup->getter(engine->handle(), thisObject));
+     if (!function) {
+         scope.engine->throwTypeError(
+                 QStringLiteral("Property '%1' of object [object Object] is not a function")
+-                        .arg(compilationUnit->runtimeStrings[lookup->nameIndex]->toQString()));
++                        .arg(compilationUnit->runtimeString(lookup->nameIndex)->toQString()));
+         return false;
+     }
+ 
+@@ -76,7 +76,7 @@ void QQmlPrivate::AOTCompiledContext::initCallObjectPropertyLookup(uint index) c
+ bool QQmlPrivate::AOTCompiledContext::callQmlContextPropertyLookup(
+         uint index, void **args, const QMetaType *types, int argc) const
+ {
+-    QV4::Lookup *lookup = compilationUnit->runtimeLookups + index;
++    QV4::Lookup *lookup = compilationUnit->runtimeLookup(index);
+     QV4::Scope scope(engine->handle());
+     QV4::ScopedValue thisObject(scope);
+     QV4::ScopedFunctionObject function(
+@@ -84,7 +84,7 @@ bool QQmlPrivate::AOTCompiledContext::callQmlContextPropertyLookup(
+     if (!function) {
+         scope.engine->throwTypeError(
+                 QStringLiteral("Property '%1' of object [null] is not a function").arg(
+-                        compilationUnit->runtimeStrings[lookup->nameIndex]->toQString()));
++                        compilationUnit->runtimeString(lookup->nameIndex)->toQString()));
+         return false;
+     }
+ 
+@@ -101,7 +101,7 @@ void QQmlPrivate::AOTCompiledContext::initCallQmlContextPropertyLookup(uint inde
+ 
+ bool QQmlPrivate::AOTCompiledContext::loadGlobalLookup(uint index, void *target, QMetaType type) const
+ {
+-    QV4::Lookup *lookup = compilationUnit->runtimeLookups + index;
++    QV4::Lookup *lookup = compilationUnit->runtimeLookup(index);
+     QV4::Scope scope(engine->handle());
+     QV4::ScopedValue v(scope, lookup->globalGetter(engine->handle()));
+     if (!QV4::ExecutionEngine::metaTypeFromJS(
+@@ -131,13 +131,13 @@ QVariant QQmlPrivate::AOTCompiledContext::constructValueType(
+ bool QQmlPrivate::AOTCompiledContext::callGlobalLookup(
+         uint index, void **args, const QMetaType *types, int argc) const
+ {
+-    QV4::Lookup *lookup = compilationUnit->runtimeLookups + index;
++    QV4::Lookup *lookup = compilationUnit->runtimeLookup(index);
+     QV4::Scope scope(engine->handle());
+     QV4::ScopedFunctionObject function(scope, lookup->globalGetter(scope.engine));
+     if (!function) {
+         scope.engine->throwTypeError(
+                 QStringLiteral("Property '%1' of object [null] is not a function")
+-                        .arg(compilationUnit->runtimeStrings[lookup->nameIndex]->toQString()));
++                        .arg(compilationUnit->runtimeString(lookup->nameIndex)->toQString()));
+         return false;
+     }
+ 
+diff --git a/src/qml/jit/qv4baselinejit.cpp b/src/qml/jit/qv4baselinejit.cpp
+index abea5435a630908ad9126f033c5cf6da2f4e014c..de678301677c16301c5e22689dcaa457e0d73a17 100644
+--- a/src/qml/jit/qv4baselinejit.cpp
++++ b/src/qml/jit/qv4baselinejit.cpp
+@@ -143,6 +143,7 @@ void BaselineJIT::generate_StoreScopedLocal(int scope, int index)
+ 
+ void BaselineJIT::generate_LoadRuntimeString(int stringId)
+ {
++    function->runtimeString(stringId); // Make sure it exists
+     as->loadString(stringId);
+ }
+ 
+diff --git a/src/qml/jsruntime/qv4engine.cpp b/src/qml/jsruntime/qv4engine.cpp
+index 57ac773f269bdf4c084612d848c7a9fe056406c4..1c11ab92b7ea9dc45bcdda28787a0ba6c61d78ff 100644
+--- a/src/qml/jsruntime/qv4engine.cpp
++++ b/src/qml/jsruntime/qv4engine.cpp
+@@ -2249,7 +2249,7 @@ ExecutionEngine::Module ExecutionEngine::registerNativeModule(
+     ScopedObject object(scope, value);
+     for (uint i = 0, end = unitData->localExportEntryTableSize; i < end; ++i) {
+         const CompiledData::ExportEntry *localExport = exportEntries + i;
+-        ScopedString localName(scope, newModule->runtimeStrings[localExport->localName]);
++        ScopedString localName(scope, newModule->runtimeString(localExport->localName));
+         const uint index
+                 = context->internalClass()->indexOfValueOrGetter(localName->toPropertyKey());
+         QV4::Heap::CallContext *cc = context->d();
+diff --git a/src/qml/jsruntime/qv4executablecompilationunit.cpp b/src/qml/jsruntime/qv4executablecompilationunit.cpp
+index 9987c8d6b18d4e2cbd2695e0b4730a3ffab0d8a4..03e250ecf41b01019f0c7f0eb66f38156649e7da 100644
+--- a/src/qml/jsruntime/qv4executablecompilationunit.cpp
++++ b/src/qml/jsruntime/qv4executablecompilationunit.cpp
+@@ -91,10 +91,9 @@ void ExecutableCompilationUnit::populate()
+     Q_ASSERT(!runtimeStrings);
+     Q_ASSERT(engine);
+     Q_ASSERT(data);
+-    const quint32 stringCount = totalStringCount();
+-    runtimeStrings = (QV4::Heap::String **)calloc(stringCount, sizeof(QV4::Heap::String*));
+-    for (uint i = 0; i < stringCount; ++i)
+-        runtimeStrings[i] = engine->newString(stringAt(i));
++    // At least one element: a non-null array means that the unit is populated
++    runtimeStrings = (QV4::Heap::String **)calloc(
++            qMax(totalStringCount(), 1u), sizeof(QV4::Heap::String *));
+ 
+     runtimeRegularExpressions
+             = new QV4::Value[data->regexpTableSize];
+@@ -106,27 +105,8 @@ void ExecutableCompilationUnit::populate()
+                 engine, stringAt(re->stringIndex()), flags);
+     }
+ 
+-    if (data->lookupTableSize) {
+-        runtimeLookups = new QV4::Lookup[data->lookupTableSize];
+-        memset(runtimeLookups, 0, data->lookupTableSize * sizeof(QV4::Lookup));
+-        const CompiledData::Lookup *compiledLookups = data->lookupTable();
+-        for (uint i = 0; i < data->lookupTableSize; ++i) {
+-            QV4::Lookup *l = runtimeLookups + i;
+-
+-            CompiledData::Lookup::Type type
+-                    = CompiledData::Lookup::Type(uint(compiledLookups[i].type()));
+-            if (type == CompiledData::Lookup::Type_Getter)
+-                l->call = Lookup::Call::GetterGeneric;
+-            else if (type == CompiledData::Lookup::Type_Setter)
+-                l->call = Lookup::Call::SetterGeneric;
+-            else if (type == CompiledData::Lookup::Type_GlobalGetter)
+-                l->call = Lookup::Call::GlobalGetterGeneric;
+-            else if (type == CompiledData::Lookup::Type_QmlContextPropertyGetter)
+-                l->call = Lookup::Call::ContextGetterGeneric;
+-            l->forCall = compiledLookups[i].mode() == CompiledData::Lookup::Mode_ForCall;
+-            l->nameIndex = compiledLookups[i].nameIndex();
+-        }
+-    }
++    if (data->lookupTableSize)
++        runtimeLookupBlocks = new QV4::Lookup *[lookupBlockCount()]();
+ 
+     if (data->jsClassTableSize) {
+         runtimeClasses
+@@ -143,7 +123,7 @@ void ExecutableCompilationUnit::populate()
+                 runtimeClasses[i]
+                         = runtimeClasses[i]->addMember(
+                                 engine->identifierTable->asPropertyKey(
+-                                        runtimeStrings[member->nameOffset()]),
++                                        runtimeString(member->nameOffset())),
+                                 member->isAccessor()
+                                         ? QV4::Attr_Accessor
+                                         : QV4::Attr_Data);
+@@ -176,25 +156,10 @@ void ExecutableCompilationUnit::populate()
+     bool ignoreAotCompiledFunctions = staticIgnoreAotCompiledFunctions
+             || !validateCULookupSignatures();
+ 
+-    const QQmlPrivate::AOTCompiledFunction *aotFunction
+-            = ignoreAotCompiledFunctions ? nullptr : m_compilationUnit->aotCompiledFunctions;
+-
+-    auto advanceAotFunction = [&](int i) -> const QQmlPrivate::AOTCompiledFunction * {
+-        if (aotFunction) {
+-            if (aotFunction->functionPtr) {
+-                if (aotFunction->functionIndex == i)
+-                    return aotFunction++;
+-            } else {
+-                aotFunction = nullptr;
+-            }
+-        }
+-        return nullptr;
+-    };
+-
+-    for (int i = 0 ;i < runtimeFunctions.size(); ++i) {
+-        const QV4::CompiledData::Function *compiledFunction = data->functionAt(i);
+-        runtimeFunctions[i] = QV4::Function::create(engine, this, compiledFunction,
+-                                                    advanceAotFunction(i));
++    if (!ignoreAotCompiledFunctions && m_compilationUnit->aotCompiledFunctions) {
++        m_aotFunctions = m_compilationUnit->aotCompiledFunctions;
++        while (m_aotFunctions[m_aotFunctionCount].functionPtr)
++            ++m_aotFunctionCount;
+     }
+ 
+     Scope scope(engine);
+@@ -209,7 +174,7 @@ void ExecutableCompilationUnit::populate()
+         const quint32_le *localsIndices = compiledBlock->localsTable();
+         for (quint32 j = 0; j < compiledBlock->nLocals; ++j)
+             ic = ic->addMember(
+-                    engine->identifierTable->asPropertyKey(runtimeStrings[localsIndices[j]]),
++                    engine->identifierTable->asPropertyKey(runtimeString(localsIndices[j])),
+                     Attr_NotConfigurable);
+         runtimeBlocks[i] = ic->d();
+     }
+@@ -220,16 +185,73 @@ void ExecutableCompilationUnit::populate()
+         dumpConstantTable(constants, data->constantTableSize);
+         qDebug() << "=== String table";
+         for (uint i = 0, end = totalStringCount(); i < end; ++i)
+-            qDebug() << "    " << i << ":" << runtimeStrings[i]->toQString();
++            qDebug() << "    " << i << ":" << runtimeString(i)->toQString();
+         qDebug() << "=== Closure table";
+         for (uint i = 0; i < data->functionTableSize; ++i)
+-            qDebug() << "    " << i << ":" << runtimeFunctions[i]->name()->toQString();
++            qDebug() << "    " << i << ":" << runtimeFunction(i)->name()->toQString();
+         qDebug() << "root function at index "
+                  << (data->indexOfRootFunction != -1
+                              ? data->indexOfRootFunction : 0);
+     }
+ }
+ 
++Heap::String *CompilationUnitRuntimeData::createRuntimeString(uint index) const
++{
++    const auto unit = static_cast<const ExecutableCompilationUnit *>(this);
++    ExecutionEngine *engine = unit->engine;
++    Heap::String *string = engine->newString(unit->stringAt(index));
++
++    // The unit may already have been marked if the gc is running
++    WriteBarrier::markCustom(engine, [string](MarkStack *markStack) { string->mark(markStack); });
++    return runtimeStrings[index] = string;
++}
++
++Lookup *ExecutableCompilationUnit::createRuntimeLookups(uint block) const
++{
++    QV4::Lookup *lookups = new QV4::Lookup[LookupsPerBlock];
++    memset(lookups, 0, LookupsPerBlock * sizeof(QV4::Lookup));
++
++    const CompiledData::Unit *data = m_compilationUnit->data;
++    const uint first = block * LookupsPerBlock;
++    const uint count = qMin(uint(data->lookupTableSize) - first, LookupsPerBlock);
++    const CompiledData::Lookup *compiledLookups = data->lookupTable() + first;
++    for (uint i = 0; i < count; ++i) {
++        QV4::Lookup *l = lookups + i;
++
++        CompiledData::Lookup::Type type
++                = CompiledData::Lookup::Type(uint(compiledLookups[i].type()));
++        if (type == CompiledData::Lookup::Type_Getter)
++            l->call = Lookup::Call::GetterGeneric;
++        else if (type == CompiledData::Lookup::Type_Setter)
++            l->call = Lookup::Call::SetterGeneric;
++        else if (type == CompiledData::Lookup::Type_GlobalGetter)
++            l->call = Lookup::Call::GlobalGetterGeneric;
++        else if (type == CompiledData::Lookup::Type_QmlContextPropertyGetter)
++            l->call = Lookup::Call::ContextGetterGeneric;
++        l->forCall = compiledLookups[i].mode() == CompiledData::Lookup::Mode_ForCall;
++        l->nameIndex = compiledLookups[i].nameIndex();
++    }
++
++    return runtimeLookupBlocks[block] = lookups;
++}
++
++Function *ExecutableCompilationUnit::createRuntimeFunction(qsizetype index) const
++{
++    // The AOT compiled functions are sorted by index
++    const auto end = m_aotFunctions + m_aotFunctionCount;
++    auto aotFunction = std::lower_bound(
++            m_aotFunctions, end, index,
++            [](const QQmlPrivate::AOTCompiledFunction &function, qsizetype index) {
++        return function.functionIndex < index;
++    });
++    if (aotFunction == end || aotFunction->functionIndex != index)
++        aotFunction = nullptr;
++
++    return runtimeFunctions[index] = QV4::Function::create(
++                   engine, const_cast<ExecutableCompilationUnit *>(this),
++                   m_compilationUnit->data->functionAt(index), aotFunction);
++}
++
+ Heap::Object *ExecutableCompilationUnit::templateObjectAt(int index) const
+ {
+     const CompiledData::Unit *data = m_compilationUnit->data;
+@@ -250,9 +272,9 @@ Heap::Object *ExecutableCompilationUnit::templateObjectAt(int index) const
+     Scoped<ArrayObject> raw(scope, engine->newArrayObject(t->size));
+     ScopedValue s(scope);
+     for (uint i = 0; i < t->size; ++i) {
+-        s = runtimeStrings[t->stringIndexAt(i)];
++        s = runtimeString(t->stringIndexAt(i));
+         a->arraySet(i, s);
+-        s = runtimeStrings[t->rawStringIndexAt(i)];
++        s = runtimeString(t->rawStringIndexAt(i));
+         raw->arraySet(i, s);
+     }
+ 
+@@ -269,18 +291,26 @@ void ExecutableCompilationUnit::clear()
+     delete [] imports;
+     imports = nullptr;
+ 
+-    if (runtimeLookups) {
+-        const uint lookupTableSize = unitData()->lookupTableSize;
+-        for (uint i = 0; i < lookupTableSize; ++i)
+-            runtimeLookups[i].releasePropertyCache();
++    if (runtimeLookupBlocks) {
++        for (uint i = 0, end = lookupBlockCount(); i < end; ++i) {
++            if (QV4::Lookup *block = runtimeLookupBlocks[i]) {
++                for (uint j = 0; j < LookupsPerBlock; ++j)
++                    block[j].releasePropertyCache();
++                delete [] block;
++            }
++        }
+     }
+ 
+-    delete [] runtimeLookups;
+-    runtimeLookups = nullptr;
++    delete [] runtimeLookupBlocks;
++    runtimeLookupBlocks = nullptr;
+ 
+-    for (QV4::Function *f : std::as_const(runtimeFunctions))
+-        f->destroy();
++    for (QV4::Function *f : std::as_const(runtimeFunctions)) {
++        if (f)
++            f->destroy();
++    }
+     runtimeFunctions.clear();
++    m_aotFunctions = nullptr;
++    m_aotFunctionCount = 0;
+ 
+     free(runtimeStrings);
+     runtimeStrings = nullptr;
+@@ -323,9 +353,13 @@ void ExecutableCompilationUnit::markObjects(QV4::MarkStack *markStack) const
+         if (o)
+             o->mark(markStack);
+ 
+-    if (runtimeLookups) {
+-        for (uint i = 0; i < data->lookupTableSize; ++i)
+-            runtimeLookups[i].markObjects(markStack);
++    if (runtimeLookupBlocks) {
++        for (uint i = 0, end = lookupBlockCount(); i < end; ++i) {
++            if (QV4::Lookup *block = runtimeLookupBlocks[i]) {
++                for (uint j = 0; j < LookupsPerBlock; ++j)
++                    block[j].markObjects(markStack);
++            }
++        }
+     }
+ 
+     if (Heap::Base *v = m_valueOrModule.heapObject())
+@@ -339,7 +373,7 @@ IdentifierHash ExecutableCompilationUnit::createNamedObjectsPerComponent(int com
+     const quint32_le *namedObjectIndexPtr = component->namedObjectsInComponentTable();
+     for (quint32 i = 0; i < component->nNamedObjectsInComponent; ++i, ++namedObjectIndexPtr) {
+         const CompiledData::Object *namedObject = objectAt(*namedObjectIndexPtr);
+-        namedObjectCache.add(runtimeStrings[namedObject->idNameIndex], namedObject->objectId());
++        namedObjectCache.add(runtimeString(namedObject->idNameIndex), namedObject->objectId());
+     }
+     Q_ASSERT(namedObjectCache.isValid());
+     return *namedObjectsPerComponentCache.insert(componentObjectIndex, namedObjectCache);
+@@ -392,7 +426,7 @@ Heap::Module *ExecutableCompilationUnit::instantiate()
+     }
+     for (uint i = 0; i < importCount; ++i) {
+         const CompiledData::ImportEntry &entry = data->importEntryTable()[i];
+-        importName = runtimeStrings[entry.importName];
++        importName = runtimeString(entry.importName);
+ 
+         if (const auto module = dependentModule(urlAt(entry.moduleRequest))) {
+             const Value *valuePtr = module->resolveExport(importName);
+@@ -420,7 +454,7 @@ Heap::Module *ExecutableCompilationUnit::instantiate()
+     for (uint i = 0; i < data->indirectExportEntryTableSize; ++i) {
+         const CompiledData::ExportEntry &entry = data->indirectExportEntryTable()[i];
+         if (auto module = dependentModule(urlAt(entry.moduleRequest))) {
+-            ScopedString importName(scope, runtimeStrings[entry.importName]);
++            ScopedString importName(scope, runtimeString(entry.importName));
+             if (!module->resolveExport(importName)) {
+                 throwReferenceError(entry, importName->toQString());
+                 return nullptr;
+@@ -456,7 +490,7 @@ const Value *ExecutableCompilationUnit::resolveExportRecursively(
+ 
+     if (auto localExport = lookupNameInExportTable(
+                 data->localExportEntryTable(), data->localExportEntryTableSize, exportName)) {
+-        ScopedString localName(scope, runtimeStrings[localExport->localName]);
++        ScopedString localName(scope, runtimeString(localExport->localName));
+         uint index = module()->scope->internalClass->indexOfValueOrGetter(localName->toPropertyKey());
+         if (index == UINT_MAX)
+             return nullptr;
+@@ -468,7 +502,7 @@ const Value *ExecutableCompilationUnit::resolveExportRecursively(
+     if (auto indirectExport = lookupNameInExportTable(
+                 data->indirectExportEntryTable(), data->indirectExportEntryTableSize, exportName)) {
+         if (auto module = dependentModule(urlAt(indirectExport->moduleRequest))) {
+-            ScopedString importName(scope, runtimeStrings[indirectExport->importName]);
++            ScopedString importName(scope, runtimeString(indirectExport->importName));
+             return module->resolveExportRecursively(importName, resolveSet);
+         }
+         return nullptr;
+diff --git a/src/qml/jsruntime/qv4executablecompilationunit_p.h b/src/qml/jsruntime/qv4executablecompilationunit_p.h
+index 951a445c3bee6ae4b5e29fec2733b9bbbfd9d67e..2e6285dcea484d61be6a7458446ffc59696f5be1 100644
+--- a/src/qml/jsruntime/qv4executablecompilationunit_p.h
++++ b/src/qml/jsruntime/qv4executablecompilationunit_p.h
+@@ -39,7 +39,8 @@ class CompilationUnitMapper;
+ 
+ struct CompilationUnitRuntimeData
+ {
+-    Heap::String **runtimeStrings = nullptr; // Array
++    // Array. The strings are created when they're needed, use runtimeString() to access them.
++    Heap::String **runtimeStrings = nullptr;
+ 
+     // pointers either to data->constants() or little-endian memory copy.
+     // We keep this member twice so that the JIT can access it via standard layout.
+@@ -49,10 +50,23 @@ struct CompilationUnitRuntimeData
+     Heap::InternalClass **runtimeClasses = nullptr;
+     const StaticValue **imports = nullptr;
+ 
+-    QV4::Lookup *runtimeLookups = nullptr;
+-    QList<QV4::Function *> runtimeFunctions;
++    // Many functions in a compilation unit are never executed. So, the lookups are allocated in
++    // blocks, and the functions are created, only once runtimeLookup() and runtimeFunction()
++    // are called for them.
++    static constexpr uint LookupsPerBlock = 8;
++    QV4::Lookup **runtimeLookupBlocks = nullptr;
++    mutable QList<QV4::Function *> runtimeFunctions;
+     QList<QV4::Heap::InternalClass *> runtimeBlocks;
+     mutable QList<QV4::Heap::Object *> templateObjects;
++
++    Heap::String *runtimeString(uint index) const
++    {
++        Heap::String *string = runtimeStrings[index];
++        return Q_LIKELY(string) ? string : createRuntimeString(index);
++    }
++
++private:
++    Q_QML_EXPORT Q_NEVER_INLINE Heap::String *createRuntimeString(uint index) const;
+ };
+ 
+ static_assert(std::is_standard_layout_v<CompilationUnitRuntimeData>);
+@@ -74,6 +88,14 @@ public:
+ 
+     ExecutionEngine *engine = nullptr;
+ 
++    inline QV4::Lookup *runtimeLookup(uint index) const; // in qv4lookup_p.h
++
++    QV4::Function *runtimeFunction(qsizetype index) const
++    {
++        QV4::Function *function = runtimeFunctions.at(index);
++        return Q_LIKELY(function) ? function : createRuntimeFunction(index);
++    }
++
+     QString finalUrlString() const { return m_compilationUnit->finalUrlString(); }
+     QString fileName() const { return m_compilationUnit->fileName(); }
+ 
+@@ -227,7 +249,7 @@ public:
+ 
+         const auto *data = unitData();
+         return data->indexOfRootFunction != -1
+-                ? runtimeFunctions[data->indexOfRootFunction]
++                ? runtimeFunction(data->indexOfRootFunction)
+                 : nullptr;
+     }
+ 
+@@ -255,6 +277,9 @@ protected:
+     quint32 totalStringCount() const
+     { return unitData()->stringTableSize; }
+ 
++    uint lookupBlockCount() const
++    { return (unitData()->lookupTableSize + LookupsPerBlock - 1) / LookupsPerBlock; }
++
+ private:
+     friend struct ExecutionEngine;
+ 
+@@ -283,6 +308,13 @@ private:
+ 
+     QUrl urlAt(int index) const { return QUrl(stringAt(index)); }
+ 
++    Q_NEVER_INLINE QV4::Lookup *createRuntimeLookups(uint block) const;
++    Q_NEVER_INLINE QV4::Function *createRuntimeFunction(qsizetype index) const;
++
++    // The part of m_compilationUnit->aotCompiledFunctions that can be used
++    const QQmlPrivate::AOTCompiledFunction *m_aotFunctions = nullptr;
++    qsizetype m_aotFunctionCount = 0;
++
+     Q_NEVER_INLINE IdentifierHash createNamedObjectsPerComponent(int componentObjectIndex);
+     const CompiledData::ExportEntry *lookupNameInExportTable(
+             const CompiledData::ExportEntry *firstExportEntry, int tableSize,
+diff --git a/src/qml/jsruntime/qv4function.cpp b/src/qml/jsruntime/qv4function.cpp
+index 3d3b353ae58361d3fc502385a4588106f0eb8f07..3acd4597d2d5303bc4dfd91ebd70cc153f320700 100644
+--- a/src/qml/jsruntime/qv4function.cpp
++++ b/src/qml/jsruntime/qv4function.cpp
+@@ -116,13 +116,13 @@ Function::Function(ExecutionEngine *engine, ExecutableCompilationUnit *unit,
+     // first locals
+     const quint32_le *localsIndices = compiledFunction->localsTable();
+     for (quint32 i = 0; i < compiledFunction->nLocals; ++i)
+-        ic = ic->addMember(engine->identifierTable->asPropertyKey(compilationUnit->runtimeStrings[localsIndices[i]]), Attr_NotConfigurable);
++        ic = ic->addMember(engine->identifierTable->asPropertyKey(compilationUnit->runtimeString(localsIndices[i])), Attr_NotConfigurable);
+ 
+     const CompiledData::Parameter *formalsIndices = compiledFunction->formalsTable();
+     bool enforceJsTypes = !unit->ignoresFunctionSignature();
+ 
+     for (quint32 i = 0; i < compiledFunction->nFormals; ++i) {
+-        ic = ic->addMember(engine->identifierTable->asPropertyKey(compilationUnit->runtimeStrings[formalsIndices[i].nameIndex]), Attr_NotConfigurable);
++        ic = ic->addMember(engine->identifierTable->asPropertyKey(compilationUnit->runtimeString(formalsIndices[i].nameIndex)), Attr_NotConfigurable);
+         if (enforceJsTypes && !isSpecificType(formalsIndices[i].type))
+             enforceJsTypes = false;
+     }
+@@ -292,7 +292,7 @@ void Function::updateInternalClass(ExecutionEngine *engine, const QList<QByteArr
+     const quint32_le *localsIndices = compiledFunction->localsTable();
+     for (quint32 i = 0; i < compiledFunction->nLocals; ++i) {
+         ic = ic->addMember(
+-                engine->identifierTable->asPropertyKey(compilationUnit->runtimeStrings[localsIndices[i]]),
++                engine->identifierTable->asPropertyKey(compilationUnit->runtimeString(localsIndices[i])),
+                 Attr_NotConfigurable);
+     }
+ 
+diff --git a/src/qml/jsruntime/qv4function_p.h b/src/qml/jsruntime/qv4function_p.h
+index a73be5c2afae9b4c804211bc7cb9bafe98d289ae..1474e5abe3fa741dd51de7a25096524548ba4d07 100644
+--- a/src/qml/jsruntime/qv4function_p.h
++++ b/src/qml/jsruntime/qv4function_p.h
+@@ -67,7 +67,7 @@ public:
+ 
+     QV4::Heap::String *runtimeString(uint i) const
+     {
+-        return compilationUnit->runtimeStrings[i];
++        return compilationUnit->runtimeString(i);
+     }
+ 
+     bool call(QObject *thisObject, void **a, const QMetaType *types, int argc,
+@@ -131,7 +131,7 @@ public:
+     {
+         if (compiledFunction->nestedFunctionIndex == std::numeric_limits<uint32_t>::max())
+             return nullptr;
+-        return executableCompilationUnit()->runtimeFunctions[compiledFunction->nestedFunctionIndex];
++        return executableCompilationUnit()->runtimeFunction(compiledFunction->nestedFunctionIndex);
+     }
+ 
+     bool isJittable() const { return kind != Function::AotCompiled && !isGenerator(); }
+diff --git a/src/qml/jsruntime/qv4lookup.cpp b/src/qml/jsruntime/qv4lookup.cpp
+index 858f9fff7b5dab3c0296f921d17064ab58f6f10a..59571b3ccfaa40ce59b44762c2834cec39a28388 100644
+--- a/src/qml/jsruntime/qv4lookup.cpp
++++ b/src/qml/jsruntime/qv4lookup.cpp
+@@ -51,7 +51,7 @@ ReturnedValue Lookup::resolvePrimitiveGetter(ExecutionEngine *engine, const Valu
+     case Value::Undefined_Type:
+     case Value::Null_Type: {
+         Scope scope(engine);
+-        ScopedString name(scope, engine->currentStackFrame->v4Function->compilationUnit->runtimeStrings[nameIndex]);
++        ScopedString name(scope, engine->currentStackFrame->v4Function->compilationUnit->runtimeString(nameIndex));
+         const QString message = QStringLiteral("Cannot read property '%1' of %2").arg(name->toQString())
+             .arg(QLatin1String(primitiveLookup.type == Value::Undefined_Type ? "undefined" : "null"));
+         return engine->throwTypeError(message);
+@@ -65,7 +65,7 @@ ReturnedValue Lookup::resolvePrimitiveGetter(ExecutionEngine *engine, const Valu
+         primitiveLookup.proto.set(engine, static_cast<const Managed &>(object).internalClass()->prototype);
+         Q_ASSERT(primitiveLookup.proto);
+         Scope scope(engine);
+-        ScopedString name(scope, engine->currentStackFrame->v4Function->compilationUnit->runtimeStrings[nameIndex]);
++        ScopedString name(scope, engine->currentStackFrame->v4Function->compilationUnit->runtimeString(nameIndex));
+         if (object.isString() && name->equals(engine->id_length())) {
+             // special case, as the property is on the object itself
+             call = Call::GetterStringLength;
+@@ -78,7 +78,7 @@ ReturnedValue Lookup::resolvePrimitiveGetter(ExecutionEngine *engine, const Valu
+         primitiveLookup.proto.set(engine, engine->numberPrototype()->d());
+     }
+ 
+-    PropertyKey name = engine->identifierTable->asPropertyKey(engine->currentStackFrame->v4Function->compilationUnit->runtimeStrings[nameIndex]);
++    PropertyKey name = engine->identifierTable->asPropertyKey(engine->currentStackFrame->v4Function->compilationUnit->runtimeString(nameIndex));
+     protoLookup.protoId = primitiveLookup.proto->internalClass->protoId;
+     resolveProtoGetter(name, primitiveLookup.proto);
+ 
+@@ -102,7 +102,7 @@ ReturnedValue Lookup::resolveGlobalGetter(ExecutionEngine *engine)
+     Q_ASSERT(engine->isInitialized);
+ 
+     Object *o = engine->globalObject;
+-    PropertyKey name = engine->identifierTable->asPropertyKey(engine->currentStackFrame->v4Function->compilationUnit->runtimeStrings[nameIndex]);
++    PropertyKey name = engine->identifierTable->asPropertyKey(engine->currentStackFrame->v4Function->compilationUnit->runtimeString(nameIndex));
+     protoLookup.protoId = o->internalClass()->protoId;
+     resolveProtoGetter(name, o->d());
+ 
+@@ -116,7 +116,7 @@ ReturnedValue Lookup::resolveGlobalGetter(ExecutionEngine *engine)
+     default:
+         call = Call::GlobalGetterGeneric;
+         Scope scope(engine);
+-        ScopedString n(scope, engine->currentStackFrame->v4Function->compilationUnit->runtimeStrings[nameIndex]);
++        ScopedString n(scope, engine->currentStackFrame->v4Function->compilationUnit->runtimeString(nameIndex));
+         return engine->throwReferenceError(n);
+     }
+ 
+@@ -238,7 +238,7 @@ ReturnedValue Lookup::getterFallback(Lookup *lookup, ExecutionEngine *engine, co
+     QV4::ScopedObject o(scope, object.toObject(scope.engine));
+     if (!o)
+         return Encode::undefined();
+-    ScopedString name(scope, engine->currentStackFrame->v4Function->compilationUnit->runtimeStrings[lookup->nameIndex]);
++    ScopedString name(scope, engine->currentStackFrame->v4Function->compilationUnit->runtimeString(lookup->nameIndex));
+     return o->get(name);
+ }
+ 
+@@ -477,7 +477,7 @@ ReturnedValue Lookup::getterFallbackMethod(Lookup *lookup, ExecutionEngine *engi
+     Scope scope(engine);
+     ScopedString name(
+             scope,
+-            engine->currentStackFrame->v4Function->compilationUnit->runtimeStrings[lookup->nameIndex]);
++            engine->currentStackFrame->v4Function->compilationUnit->runtimeString(lookup->nameIndex));
+ 
+     QQmlPropertyData local;
+     const QQmlPropertyData *property = QQmlPropertyCache::property(
+@@ -622,7 +622,7 @@ bool Lookup::setterGeneric(Lookup *lookup, ExecutionEngine *engine, Value &objec
+     ScopedObject o(scope, RuntimeHelpers::convertToObject(scope.engine, object));
+     if (!o) // type error
+         return false;
+-    ScopedString name(scope, engine->currentStackFrame->v4Function->compilationUnit->runtimeStrings[lookup->nameIndex]);
++    ScopedString name(scope, engine->currentStackFrame->v4Function->compilationUnit->runtimeString(lookup->nameIndex));
+     return o->put(name, value);
+ }
+ 
+@@ -666,7 +666,7 @@ bool Lookup::setterFallback(Lookup *lookup, ExecutionEngine *engine, Value &obje
+     if (!o)
+         return false;
+ 
+-    ScopedString name(scope, engine->currentStackFrame->v4Function->compilationUnit->runtimeStrings[lookup->nameIndex]);
++    ScopedString name(scope, engine->currentStackFrame->v4Function->compilationUnit->runtimeString(lookup->nameIndex));
+     return o->put(name, value);
+ }
+ 
+diff --git a/src/qml/jsruntime/qv4lookup_p.h b/src/qml/jsruntime/qv4lookup_p.h
+index 0d5c55b200d54e9fb29f7df7ba661a0e4ce12f23..c834cf6eb0a086a8b550b6793aeff40b79286e7b 100644
+--- a/src/qml/jsruntime/qv4lookup_p.h
++++ b/src/qml/jsruntime/qv4lookup_p.h
+@@ -16,6 +16,7 @@
+ //
+ 
+ #include "qv4engine_p.h"
++#include "qv4executablecompilationunit_p.h"
+ #include "qv4object_p.h"
+ #include "qv4internalclass_p.h"
+ #include "qv4qmlcontext_p.h"
+@@ -453,6 +454,14 @@ struct Q_QML_EXPORT Lookup {
+ 
+ Q_STATIC_ASSERT(std::is_standard_layout<Lookup>::value);
+ 
++Lookup *ExecutableCompilationUnit::runtimeLookup(uint index) const
++{
++    Lookup *block = runtimeLookupBlocks[index / LookupsPerBlock];
++    if (Q_UNLIKELY(!block))
++        block = createRuntimeLookups(index / LookupsPerBlock);
++    return block + index % LookupsPerBlock;
++}
++
+ inline void setupQObjectLookup(
+         Lookup *lookup, const QQmlData *ddata, const QQmlPropertyData *propertyData)
+ {
+diff --git a/src/qml/jsruntime/qv4module.cpp b/src/qml/jsruntime/qv4module.cpp
+index 16d38ee0b3d8441ce48bfe9b5890695a705affc3..a8f03d813bc3c13cd20fe2e2f3efe4a25966e210 100644
+--- a/src/qml/jsruntime/qv4module.cpp
++++ b/src/qml/jsruntime/qv4module.cpp
+@@ -27,7 +27,7 @@ void Heap::Module::init(ExecutionEngine *engine, ExecutableCompilationUnit *modu
+     unit = moduleUnit;
+     self.set(engine, this);
+ 
+-    Function *moduleFunction = unit->runtimeFunctions[unit->unitData()->indexOfRootFunction];
++    Function *moduleFunction = unit->runtimeFunction(unit->unitData()->indexOfRootFunction);
+ 
+     const uint locals = moduleFunction->compiledFunction->nLocals;
+     const size_t requiredMemory = sizeof(QV4::CallContext::Data) - sizeof(Value) + sizeof(Value) * locals;
+@@ -54,7 +54,7 @@ void Heap::Module::init(ExecutionEngine *engine, ExecutableCompilationUnit *modu
+ 
+         for (uint i = 0; i < unit->unitData()->importEntryTableSize; ++i) {
+             const CompiledData::ImportEntry &import = unit->unitData()->importEntryTable()[i];
+-            ic = ic->addMember(engine->identifierTable->asPropertyKey(unit->runtimeStrings[import.localName]), Attr_NotConfigurable);
++            ic = ic->addMember(engine->identifierTable->asPropertyKey(unit->runtimeString(import.localName)), Attr_NotConfigurable);
+         }
+         scope->internalClass.set(engine, ic->d());
+     }
+@@ -77,7 +77,7 @@ void Module::evaluate()
+     unit->evaluateModuleRequests();
+ 
+     ExecutionEngine *v4 = engine();
+-    Function *moduleFunction = unit->runtimeFunctions[unit->unitData()->indexOfRootFunction];
++    Function *moduleFunction = unit->runtimeFunction(unit->unitData()->indexOfRootFunction);
+     JSTypesStackFrame frame;
+     frame.init(moduleFunction, nullptr, 0);
+     frame.setupJSFrame(v4->jsStackTop, Value::undefinedValue(), d()->scope,
+diff --git a/src/qml/jsruntime/qv4object.cpp b/src/qml/jsruntime/qv4object.cpp
+index 2ee9c80dbf3c6b77dbd1e51da3cd41263e67b346..33aff11400facf57efff5a9facd2bc73c6b57840 100644
+--- a/src/qml/jsruntime/qv4object.cpp
++++ b/src/qml/jsruntime/qv4object.cpp
+@@ -749,7 +749,7 @@ ReturnedValue Object::virtualResolveLookupGetter(const Object *object, Execution
+     Q_ASSERT(engine->isInitialized);
+ 
+     Heap::Object *obj = object->d();
+-    PropertyKey name = engine->identifierTable->asPropertyKey(engine->currentStackFrame->v4Function->compilationUnit->runtimeStrings[lookup->nameIndex]);
++    PropertyKey name = engine->identifierTable->asPropertyKey(engine->currentStackFrame->v4Function->compilationUnit->runtimeString(lookup->nameIndex));
+     if (object->as<QV4::ProxyObject>()) {
+         // proxies invalidate assumptions that we normally maek in lookups
+         // so we always need to use the fallback path
+@@ -793,7 +793,7 @@ bool Object::virtualResolveLookupSetter(Object *object, ExecutionEngine *engine,
+     Q_ASSERT(engine->isInitialized);
+ 
+     Scope scope(engine);
+-    ScopedString name(scope, scope.engine->currentStackFrame->v4Function->compilationUnit->runtimeStrings[lookup->nameIndex]);
++    ScopedString name(scope, scope.engine->currentStackFrame->v4Function->compilationUnit->runtimeString(lookup->nameIndex));
+ 
+     Heap::InternalClass *c = object->internalClass();
+     PropertyKey key = name->toPropertyKey();
+diff --git a/src/qml/jsruntime/qv4qmlcontext.cpp b/src/qml/jsruntime/qv4qmlcontext.cpp
+index 5ebf11108ec6dadccf247cebd58a316fe94e239b..a9fcac4e9a53f4adddf686c81f6fab3dd223a219 100644
+--- a/src/qml/jsruntime/qv4qmlcontext.cpp
++++ b/src/qml/jsruntime/qv4qmlcontext.cpp
+@@ -500,7 +500,7 @@ ReturnedValue QQmlContextWrapper::resolveQmlContextPropertyLookupGetter(Lookup *
+     Scope scope(engine);
+     auto *func = engine->currentStackFrame->v4Function;
+     ScopedPropertyKey name(scope, engine->identifierTable->asPropertyKey(
+-                            func->compilationUnit->runtimeStrings[l->nameIndex]));
++                            func->compilationUnit->runtimeString(l->nameIndex)));
+ 
+     // Special hack for bounded signal expressions, where the parameters of signals are injected
+     // into the handler expression through the locals of the call context. So for onClicked: { ... }
+@@ -637,7 +637,7 @@ static ReturnedValue revertObjectMethodLookup(Lookup *l, ExecutionEngine *engine
+ static ReturnedValue throwLostObjectReferenceError(Lookup *l, ExecutionEngine *engine)
+ {
+     return engine->throwReferenceError(
+-            engine->currentStackFrame->v4Function->compilationUnit->runtimeStrings[l->nameIndex]
++            engine->currentStackFrame->v4Function->compilationUnit->runtimeString(l->nameIndex)
+                     ->toQString());
+ }
+ 
+@@ -769,7 +769,7 @@ ReturnedValue QQmlContextWrapper::lookupInParentContextHierarchy(Lookup *l, Exec
+     QQmlEnginePrivate *ep = QQmlEnginePrivate::get(engine->qmlEngine());
+ 
+     PropertyKey id =engine->identifierTable->asPropertyKey(engine->currentStackFrame->v4Function->compilationUnit->
+-                                                           runtimeStrings[l->nameIndex]);
++                                                           runtimeString(l->nameIndex));
+     ScopedString name(scope, id.asStringOrSymbol());
+ 
+     ScopedValue result(scope);
+diff --git a/src/qml/jsruntime/qv4qobjectwrapper.cpp b/src/qml/jsruntime/qv4qobjectwrapper.cpp
+index 07565a028cb21627fcdf3544e18b2ad8995f82a4..77fa3711e63fc175a7131d8123d2188749b3b2b3 100644
+--- a/src/qml/jsruntime/qv4qobjectwrapper.cpp
++++ b/src/qml/jsruntime/qv4qobjectwrapper.cpp
+@@ -1109,7 +1109,7 @@ ReturnedValue QObjectWrapper::virtualResolveLookupGetter(const Object *object, E
+ {
+     // Keep this code in sync with ::getQmlProperty
+     PropertyKey id = engine->identifierTable->asPropertyKey(engine->currentStackFrame->v4Function->compilationUnit->
+-                                                            runtimeStrings[lookup->nameIndex]);
++                                                            runtimeString(lookup->nameIndex));
+     if (!id.isString())
+         return Object::virtualResolveLookupGetter(object, engine, lookup);
+     Scope scope(engine);
+diff --git a/src/qml/jsruntime/qv4runtime.cpp b/src/qml/jsruntime/qv4runtime.cpp
+index 713acbcaf36e7a44703bdf381586e3b8321e9a66..5edec0deaf2db8cf4ca4e886ae0d55b229c355ea 100644
+--- a/src/qml/jsruntime/qv4runtime.cpp
++++ b/src/qml/jsruntime/qv4runtime.cpp
+@@ -189,7 +189,7 @@ void RuntimeCounters::count(const char *func, uint tag1, uint tag2)
+ 
+ static QV4::Lookup *runtimeLookup(Function *f, uint i)
+ {
+-    return f->executableCompilationUnit()->runtimeLookups + i;
++    return f->executableCompilationUnit()->runtimeLookup(i);
+ }
+ 
+ void RuntimeHelpers::numberToString(QString *result, double num, int radix)
+@@ -283,7 +283,7 @@ void RuntimeHelpers::numberToString(QString *result, double num, int radix)
+ ReturnedValue Runtime::Closure::call(ExecutionEngine *engine, int functionId)
+ {
+     QV4::Function *clos = engine->currentStackFrame->v4Function->executableCompilationUnit()
+-                                  ->runtimeFunctions[functionId];
++                                  ->runtimeFunction(functionId);
+     Q_ASSERT(clos);
+     ExecutionContext *current = engine->currentContext();
+     Scope s(engine);
+@@ -341,7 +341,7 @@ ReturnedValue Runtime::DeleteProperty::call(ExecutionEngine *engine, QV4::Functi
+ Bool Runtime::DeleteName_NoThrow::call(ExecutionEngine *engine, int nameIndex)
+ {
+     Scope scope(engine);
+-    ScopedString name(scope, engine->currentStackFrame->v4Function->compilationUnit->runtimeStrings[nameIndex]);
++    ScopedString name(scope, engine->currentStackFrame->v4Function->compilationUnit->runtimeString(nameIndex));
+     return engine->currentContext()->deleteProperty(name);
+ }
+ 
+@@ -697,7 +697,7 @@ void Runtime::StoreProperty::call(ExecutionEngine *engine, const Value &object,
+ {
+     Scope scope(engine);
+     QV4::Function *v4Function = engine->currentStackFrame->v4Function;
+-    ScopedString name(scope, v4Function->compilationUnit->runtimeStrings[nameIndex]);
++    ScopedString name(scope, v4Function->compilationUnit->runtimeString(nameIndex));
+     ScopedObject o(scope, object);
+     if (!o) {
+         if (v4Function->isStrict()) {
+@@ -1044,7 +1044,7 @@ ReturnedValue Runtime::DestructureRestElement::call(ExecutionEngine *engine, con
+ void Runtime::StoreNameSloppy::call(ExecutionEngine *engine, int nameIndex, const Value &value)
+ {
+     Scope scope(engine);
+-    ScopedString name(scope, engine->currentStackFrame->v4Function->compilationUnit->runtimeStrings[nameIndex]);
++    ScopedString name(scope, engine->currentStackFrame->v4Function->compilationUnit->runtimeString(nameIndex));
+     ExecutionContext::Error e = engine->currentContext()->setProperty(name, value);
+ 
+     if (e == ExecutionContext::RangeError)
+@@ -1054,7 +1054,7 @@ void Runtime::StoreNameSloppy::call(ExecutionEngine *engine, int nameIndex, cons
+ void Runtime::StoreNameStrict::call(ExecutionEngine *engine, int nameIndex, const Value &value)
+ {
+     Scope scope(engine);
+-    ScopedString name(scope, engine->currentStackFrame->v4Function->compilationUnit->runtimeStrings[nameIndex]);
++    ScopedString name(scope, engine->currentStackFrame->v4Function->compilationUnit->runtimeString(nameIndex));
+     ExecutionContext::Error e = engine->currentContext()->setProperty(name, value);
+     if (e == ExecutionContext::TypeError)
+         engine->throwTypeError();
+@@ -1065,7 +1065,7 @@ void Runtime::StoreNameStrict::call(ExecutionEngine *engine, int nameIndex, cons
+ ReturnedValue Runtime::LoadProperty::call(ExecutionEngine *engine, const Value &object, int nameIndex)
+ {
+     Scope scope(engine);
+-    ScopedString name(scope, engine->currentStackFrame->v4Function->compilationUnit->runtimeStrings[nameIndex]);
++    ScopedString name(scope, engine->currentStackFrame->v4Function->compilationUnit->runtimeString(nameIndex));
+ 
+     ScopedObject o(scope, object);
+     if (o)
+@@ -1086,7 +1086,7 @@ ReturnedValue Runtime::LoadProperty::call(ExecutionEngine *engine, const Value &
+ ReturnedValue Runtime::LoadName::call(ExecutionEngine *engine, int nameIndex)
+ {
+     Scope scope(engine);
+-    ScopedString name(scope, engine->currentStackFrame->v4Function->compilationUnit->runtimeStrings[nameIndex]);
++    ScopedString name(scope, engine->currentStackFrame->v4Function->compilationUnit->runtimeString(nameIndex));
+     return engine->currentContext()->getProperty(name);
+ }
+ 
+@@ -1213,7 +1213,7 @@ ReturnedValue Runtime::GetLookup::call(ExecutionEngine *engine, Function *f, con
+ 
+     if (base.isNullOrUndefined()) {
+         const QString message = QStringLiteral("Cannot read property '%1' of %2")
+-                .arg(f->compilationUnit->runtimeStrings[l->nameIndex]->toQString(),
++                .arg(f->compilationUnit->runtimeString(l->nameIndex)->toQString(),
+                      base.toQStringNoThrow());
+         return engine->throwTypeError(message);
+     }
+@@ -1465,7 +1465,7 @@ ReturnedValue Runtime::CallGlobalLookup::call(ExecutionEngine *engine, uint inde
+     Value thisObject = Value::undefinedValue();
+     if (!function.isFunctionObject()) {
+         return throwPropertyIsNotAFunctionTypeError(engine, &thisObject,
+-                                                    engine->currentStackFrame->v4Function->compilationUnit->runtimeStrings[l->nameIndex]->toQString());
++                                                    engine->currentStackFrame->v4Function->compilationUnit->runtimeString(l->nameIndex)->toQString());
+     }
+ 
+     return checkedResult(engine, static_cast<FunctionObject &>(function).call(
+@@ -1481,7 +1481,7 @@ ReturnedValue Runtime::CallQmlContextPropertyLookup::call(ExecutionEngine *engin
+     Value function = Value::fromReturnedValue(l->contextGetter(engine, thisObject));
+     if (!function.isFunctionObject()) {
+         return throwPropertyIsNotAFunctionTypeError(engine, thisObject,
+-                                                    engine->currentStackFrame->v4Function->compilationUnit->runtimeStrings[l->nameIndex]->toQString());
++                                                    engine->currentStackFrame->v4Function->compilationUnit->runtimeString(l->nameIndex)->toQString());
+     }
+ 
+     return checkedResult(engine, static_cast<FunctionObject &>(function).call(
+@@ -1511,7 +1511,7 @@ ReturnedValue Runtime::CallName::call(ExecutionEngine *engine, int nameIndex, Va
+ {
+     Scope scope(engine);
+     ScopedValue thisObject(scope);
+-    ScopedString name(scope, engine->currentStackFrame->v4Function->compilationUnit->runtimeStrings[nameIndex]);
++    ScopedString name(scope, engine->currentStackFrame->v4Function->compilationUnit->runtimeString(nameIndex));
+ 
+     ScopedFunctionObject f(scope, engine->currentContext()->getPropertyAndBase(name, thisObject));
+     if (engine->hasException)
+@@ -1520,7 +1520,7 @@ ReturnedValue Runtime::CallName::call(ExecutionEngine *engine, int nameIndex, Va
+     if (!f) {
+         return throwPropertyIsNotAFunctionTypeError(
+                 engine, thisObject, engine->currentStackFrame->v4Function->compilationUnit
+-                                            ->runtimeStrings[nameIndex]->toQString());
++                                            ->runtimeString(nameIndex)->toQString());
+     }
+ 
+     return checkedResult(engine, f->call(thisObject, argv, argc));
+@@ -1532,7 +1532,7 @@ ReturnedValue Runtime::CallProperty::call(ExecutionEngine *engine, const Value &
+     Scope scope(engine);
+     ScopedString name(
+             scope,
+-            engine->currentStackFrame->v4Function->compilationUnit->runtimeStrings[nameIndex]);
++            engine->currentStackFrame->v4Function->compilationUnit->runtimeString(nameIndex));
+     ScopedObject lookupObject(scope, base);
+ 
+     if (!lookupObject) {
+@@ -1575,7 +1575,7 @@ ReturnedValue Runtime::CallPropertyLookup::call(ExecutionEngine *engine, const V
+     if (base.isNullOrUndefined()) {
+         const QString message = QStringLiteral("Cannot call method '%1' of %2")
+                 .arg(engine->currentStackFrame->v4Function->compilationUnit
+-                             ->runtimeStrings[l->nameIndex]->toQString(),
++                             ->runtimeString(l->nameIndex)->toQString(),
+                      base.toQStringNoThrow());
+         return engine->throwTypeError(message);
+     }
+@@ -1591,7 +1591,7 @@ ReturnedValue Runtime::CallPropertyLookup::call(ExecutionEngine *engine, const V
+ 
+     const QString message = QStringLiteral("Property '%1' of object %2 is not a function")
+                                     .arg(engine->currentStackFrame->v4Function->compilationUnit
+-                                                 ->runtimeStrings[l->nameIndex]
++                                                 ->runtimeString(l->nameIndex)
+                                                  ->toQString(),
+                                          base.toQStringNoThrow());
+     return engine->throwTypeError(message);
+@@ -1771,7 +1771,7 @@ ReturnedValue Runtime::TypeofValue::call(ExecutionEngine *engine, const Value &v
+ QV4::ReturnedValue Runtime::TypeofName::call(ExecutionEngine *engine, int nameIndex)
+ {
+     Scope scope(engine);
+-    ScopedString name(scope, engine->currentStackFrame->v4Function->compilationUnit->runtimeStrings[nameIndex]);
++    ScopedString name(scope, engine->currentStackFrame->v4Function->compilationUnit->runtimeString(nameIndex));
+     ScopedValue prop(scope, engine->currentContext()->getProperty(name));
+     // typeof doesn't throw. clear any possible exception
+     scope.engine->hasException = false;
+@@ -1802,7 +1802,7 @@ ReturnedValue Runtime::PushWithContext::call(ExecutionEngine *engine, const Valu
+ void Runtime::PushCatchContext::call(ExecutionEngine *engine, int blockIndex, int exceptionVarNameIndex)
+ {
+     Q_ASSERT(engine->currentStackFrame->isJSTypesFrame());
+-    auto name = engine->currentStackFrame->v4Function->compilationUnit->runtimeStrings[exceptionVarNameIndex];
++    auto name = engine->currentStackFrame->v4Function->compilationUnit->runtimeString(exceptionVarNameIndex);
+     static_cast<JSTypesStackFrame *>(engine->currentStackFrame)->jsFrame->context
+             = ExecutionContext::newCatchContext(engine->currentStackFrame, blockIndex, name)->asReturnedValue();
+ }
+@@ -1845,7 +1845,7 @@ void Runtime::PopScriptContext::call(ExecutionEngine *engine)
+ void Runtime::ThrowReferenceError::call(ExecutionEngine *engine, int nameIndex)
+ {
+     Scope scope(engine);
+-    ScopedString name(scope, engine->currentStackFrame->v4Function->compilationUnit->runtimeStrings[nameIndex]);
++    ScopedString name(scope, engine->currentStackFrame->v4Function->compilationUnit->runtimeString(nameIndex));
+     engine->throwReferenceError(name);
+ }
+ 
+@@ -1885,7 +1885,7 @@ ReturnedValue Runtime::ConvertThisToObject::call(ExecutionEngine *engine, const
+ void Runtime::DeclareVar::call(ExecutionEngine *engine, Bool deletable, int nameIndex)
+ {
+     Scope scope(engine);
+-    ScopedString name(scope, engine->currentStackFrame->v4Function->compilationUnit->runtimeStrings[nameIndex]);
++    ScopedString name(scope, engine->currentStackFrame->v4Function->compilationUnit->runtimeString(nameIndex));
+     engine->currentContext()->createMutableBinding(name, deletable);
+ }
+ 
+@@ -1927,7 +1927,7 @@ ReturnedValue Runtime::ObjectLiteral::call(ExecutionEngine *engine, int classId,
+             Q_ASSERT(args[2].isInteger());
+             int functionId = args[2].integerValue();
+             QV4::Function *clos = engine->currentStackFrame->v4Function->executableCompilationUnit()
+-                                          ->runtimeFunctions[functionId];
++                                          ->runtimeFunction(functionId);
+             Q_ASSERT(clos);
+ 
+             PropertyKey::FunctionNamePrefix prefix = PropertyKey::None;
+@@ -2000,7 +2000,7 @@ ReturnedValue Runtime::CreateClass::call(ExecutionEngine *engine, int classIndex
+     ExecutionContext *current = engine->currentContext();
+ 
+     ScopedFunctionObject constructor(scope);
+-    QV4::Function *f = cls->constructorFunction != UINT_MAX ? unit->runtimeFunctions[cls->constructorFunction] : nullptr;
++    QV4::Function *f = cls->constructorFunction != UINT_MAX ? unit->runtimeFunction(cls->constructorFunction) : nullptr;
+     constructor = FunctionObject::createConstructorFunction(current, f, proto, !superClass.isEmpty())->asReturnedValue();
+     constructor->setPrototypeUnchecked(constructorParent);
+     Value argCount = Value::fromInt32(f ? f->nFormals : 0);
+@@ -2010,7 +2010,7 @@ ReturnedValue Runtime::CreateClass::call(ExecutionEngine *engine, int classIndex
+ 
+     ScopedString name(scope);
+     if (cls->nameIndex != UINT_MAX) {
+-        name = unit->runtimeStrings[cls->nameIndex];
++        name = unit->runtimeString(cls->nameIndex);
+         constructor->defineReadonlyConfigurableProperty(engine->id_name(), name);
+     }
+ 
+@@ -2030,10 +2030,10 @@ ReturnedValue Runtime::CreateClass::call(ExecutionEngine *engine, int classIndex
+                 return Encode::undefined();
+             ++computedNames;
+         } else {
+-            name = unit->runtimeStrings[methods[i].name];
++            name = unit->runtimeString(methods[i].name);
+             propertyName = name->toPropertyKey();
+         }
+-        QV4::Function *f = unit->runtimeFunctions[methods[i].function];
++        QV4::Function *f = unit->runtimeFunction(methods[i].function);
+         Q_ASSERT(f);
+         PropertyKey::FunctionNamePrefix prefix = PropertyKey::None;
+         if (methods[i].type == CompiledData::Method::Getter)
+diff --git a/src/qml/jsruntime/qv4vme_moth.cpp b/src/qml/jsruntime/qv4vme_moth.cpp
+index ffbb52f737266663ed061651f11d9a0d620d5d33..96d2ae14b6bb6477ebe2f4b699fbb9219e7777a9 100644
+--- a/src/qml/jsruntime/qv4vme_moth.cpp
++++ b/src/qml/jsruntime/qv4vme_moth.cpp
+@@ -585,7 +585,7 @@ QV4::ReturnedValue VME::interpret(JSTypesStackFrame *frame, ExecutionEngine *eng
+     MOTH_END_INSTR(StoreScopedLocal)
+ 
+     MOTH_BEGIN_INSTR(LoadRuntimeString)
+-        acc = function->compilationUnit->runtimeStrings[stringId]->asReturnedValue();
++        acc = function->compilationUnit->runtimeString(stringId)->asReturnedValue();
+     MOTH_END_INSTR(LoadRuntimeString)
+ 
+     MOTH_BEGIN_INSTR(MoveRegExp)
+@@ -604,14 +604,14 @@ QV4::ReturnedValue VME::interpret(JSTypesStackFrame *frame, ExecutionEngine *eng
+ 
+     MOTH_BEGIN_INSTR(LoadGlobalLookup)
+         STORE_IP();
+-        QV4::Lookup *l = function->executableCompilationUnit()->runtimeLookups + index;
++        QV4::Lookup *l = function->executableCompilationUnit()->runtimeLookup(index);
+         acc = l->globalGetter(engine);
+         CHECK_EXCEPTION;
+     MOTH_END_INSTR(LoadGlobalLookup)
+ 
+     MOTH_BEGIN_INSTR(LoadQmlContextPropertyLookup)
+         STORE_IP();
+-        QV4::Lookup *l = function->executableCompilationUnit()->runtimeLookups + index;
++        QV4::Lookup *l = function->executableCompilationUnit()->runtimeLookup(index);
+         acc = l->contextGetter(engine, nullptr);
+         CHECK_EXCEPTION;
+     MOTH_END_INSTR(LoadQmlContextPropertyLookup)
+@@ -667,13 +667,13 @@ QV4::ReturnedValue VME::interpret(JSTypesStackFrame *frame, ExecutionEngine *eng
+         STORE_IP();
+         STORE_ACC();
+ 
+-        QV4::Lookup *l = function->executableCompilationUnit()->runtimeLookups + index;
++        QV4::Lookup *l = function->executableCompilationUnit()->runtimeLookup(index);
+ 
+         if (accumulator.isNullOrUndefined()) {
+             const QString message =
+                     QStringLiteral("Cannot read property '%1' of %2")
+                             .arg(engine->currentStackFrame->v4Function->compilationUnit
+-                                         ->runtimeStrings[l->nameIndex]
++                                         ->runtimeString(l->nameIndex)
+                                          ->toQString(),
+                                  accumulator.toQStringNoThrow());
+             acc = engine->throwTypeError(message);
+@@ -688,7 +688,7 @@ QV4::ReturnedValue VME::interpret(JSTypesStackFrame *frame, ExecutionEngine *eng
+         STORE_IP();
+         STORE_ACC();
+ 
+-        QV4::Lookup *l = function->executableCompilationUnit()->runtimeLookups + index;
++        QV4::Lookup *l = function->executableCompilationUnit()->runtimeLookup(index);
+ 
+         if (accumulator.isNullOrUndefined()) {
+             code += offset;
+@@ -708,7 +708,7 @@ QV4::ReturnedValue VME::interpret(JSTypesStackFrame *frame, ExecutionEngine *eng
+     MOTH_BEGIN_INSTR(SetLookup)
+         STORE_IP();
+         STORE_ACC();
+-        QV4::Lookup *l = function->executableCompilationUnit()->runtimeLookups + index;
++        QV4::Lookup *l = function->executableCompilationUnit()->runtimeLookup(index);
+         if (!l->setter(engine, STACK_VALUE(base), accumulator) && function->isStrict())
+             engine->throwTypeError();
+         CHECK_EXCEPTION;
+@@ -790,13 +790,13 @@ QV4::ReturnedValue VME::interpret(JSTypesStackFrame *frame, ExecutionEngine *eng
+ 
+     MOTH_BEGIN_INSTR(CallPropertyLookup)
+         STORE_IP();
+-        Lookup *l = function->executableCompilationUnit()->runtimeLookups + lookupIndex;
++        Lookup *l = function->executableCompilationUnit()->runtimeLookup(lookupIndex);
+ 
+         if (STACK_VALUE(base).isNullOrUndefined()) {
+             const QString message =
+                     QStringLiteral("Cannot call method '%1' of %2")
+                             .arg(engine->currentStackFrame->v4Function->compilationUnit
+-                                         ->runtimeStrings[l->nameIndex]
++                                         ->runtimeString(l->nameIndex)
+                                          ->toQString(),
+                                  STACK_VALUE(base).toQStringNoThrow());
+             acc = engine->throwTypeError(message);
+@@ -814,7 +814,7 @@ QV4::ReturnedValue VME::interpret(JSTypesStackFrame *frame, ExecutionEngine *eng
+             const QString message =
+                     QStringLiteral("Property '%1' of object %2 is not a function")
+                             .arg(engine->currentStackFrame->v4Function->compilationUnit
+-                                         ->runtimeStrings[l->nameIndex]
++                                         ->runtimeString(l->nameIndex)
+                                          ->toQString(),
+                                  STACK_VALUE(base).toQStringNoThrow());
+             acc = engine->throwTypeError(message);
+diff --git a/src/qml/qml/qqml.cpp b/src/qml/qml/qqml.cpp
+index 3919ba00ec53acc21c13f7585d6c15fc02796120..93845c5c877fab1a9159a5f4026f06f08740afc0 100644
+--- a/src/qml/qml/qqml.cpp
++++ b/src/qml/qml/qqml.cpp
+@@ -1721,7 +1721,7 @@ static ObjectLookupResult initObjectLookup(
+ {
+     QV4::Scope scope(aotContext->engine->handle());
+     QV4::PropertyKey id = scope.engine->identifierTable->asPropertyKey(
+-                aotContext->compilationUnit->runtimeStrings[lookup->nameIndex]);
++                aotContext->compilationUnit->runtimeString(lookup->nameIndex));
+ 
+     Q_ASSERT(id.isString());
+ 
+@@ -1789,7 +1789,7 @@ void initObjectLookup(const AOTCompiledContext *aotContext, uint index, QObject
+         return;
+     }
+ 
+-    QV4::Lookup *lookup = aotContext->compilationUnit->runtimeLookups + index;
++    QV4::Lookup *lookup = aotContext->compilationUnit->runtimeLookup(index);
+     switch (initObjectLookup<FallbackCall>(aotContext, lookup, object)) {
+     case ObjectLookupResult::Object:
+         lookup->call = ObjectCall;
+@@ -1813,7 +1813,7 @@ static void initValueLookup(
+         const QMetaObject *metaObject)
+ {
+     Q_ASSERT(metaObject);
+-    const QByteArray name = compilationUnit->runtimeStrings[lookup->nameIndex]->toQString().toUtf8();
++    const QByteArray name = compilationUnit->runtimeString(lookup->nameIndex)->toQString().toUtf8();
+     int coreIndex = metaObject->indexOfProperty(name.constData());
+     QMetaType lookupType = metaObject->property(coreIndex).metaType();
+ 
+@@ -1830,7 +1830,7 @@ bool AOTCompiledContext::captureLookup(uint index, QObject *object) const
+     if (!object)
+         return false;
+ 
+-    QV4::Lookup *lookup = compilationUnit->runtimeLookups + index;
++    QV4::Lookup *lookup = compilationUnit->runtimeLookup(index);
+     switch (lookup->call) {
+     case QV4::Lookup::Call::GetterSingletonProperty:
+     case QV4::Lookup::Call::GetterQObjectProperty: {
+@@ -1856,7 +1856,7 @@ bool AOTCompiledContext::captureLookup(uint index, QObject *object) const
+ 
+ bool AOTCompiledContext::captureQmlContextPropertyLookup(uint index) const
+ {
+-    QV4::Lookup *lookup = compilationUnit->runtimeLookups + index;
++    QV4::Lookup *lookup = compilationUnit->runtimeLookup(index);
+     switch (lookup->call) {
+     case QV4::Lookup::Call::ContextGetterScopeObjectProperty: {
+         const QQmlPropertyData *property = lookup->qobjectLookup.propertyData;
+@@ -1895,7 +1895,7 @@ QString AOTCompiledContext::translationContext() const
+ 
+ QMetaType AOTCompiledContext::lookupResultMetaType(uint index) const
+ {
+-    QV4::Lookup *lookup = compilationUnit->runtimeLookups + index;
++    QV4::Lookup *lookup = compilationUnit->runtimeLookup(index);
+     switch (lookup->call) {
+     case QV4::Lookup::Call::ContextGetterScopeObjectProperty:
+     case QV4::Lookup::Call::GetterSingletonProperty:
+@@ -2051,7 +2051,7 @@ void AOTCompiledContext::storeNameSloppy(uint nameIndex, void *value, QMetaType
+ QJSValue AOTCompiledContext::javaScriptGlobalProperty(uint nameIndex) const
+ {
+     QV4::Scope scope(engine->handle());
+-    QV4::ScopedString name(scope, compilationUnit->runtimeStrings[nameIndex]);
++    QV4::ScopedString name(scope, compilationUnit->runtimeString(nameIndex));
+     QV4::ScopedObject global(scope, scope.engine->globalObject);
+     return QJSValuePrivate::fromReturnedValue(global->get(name->toPropertyKey()));
+ }
+@@ -2266,13 +2266,13 @@ static void throwIsNotAFunctionError(
+ {
+     aotContext->engine->handle()->throwTypeError(
+             QStringLiteral("Property '%1' of object %2 is not a function").arg(
+-                    aotContext->compilationUnit->runtimeStrings[lookup->nameIndex]->toQString(),
++                    aotContext->compilationUnit->runtimeString(lookup->nameIndex)->toQString(),
+                     object));
+ };
+ 
+ bool AOTCompiledContext::callQmlContextPropertyLookup(uint index, void **args, int argc) const
+ {
+-    QV4::Lookup *lookup = compilationUnit->runtimeLookups + index;
++    QV4::Lookup *lookup = compilationUnit->runtimeLookup(index);
+ 
+     if (lookup->call == QV4::Lookup::Call::ContextGetterScopeObjectMethod)
+         return callQObjectMethod(engine->handle(), lookup, qmlScopeObject, args, argc);
+@@ -2348,7 +2348,7 @@ void AOTCompiledContext::initCallQmlContextPropertyLookup(uint index, int relati
+         return;
+     }
+ 
+-    QV4::Lookup *lookup = compilationUnit->runtimeLookups + index;
++    QV4::Lookup *lookup = compilationUnit->runtimeLookup(index);
+     QV4::Scope scope(engine->handle());
+     QV4::ScopedValue thisObject(scope);
+     QV4::ScopedFunctionObject function(
+@@ -2373,7 +2373,7 @@ void AOTCompiledContext::initCallQmlContextPropertyLookup(uint index, int relati
+ 
+ bool AOTCompiledContext::loadContextIdLookup(uint index, void *target) const
+ {
+-    QV4::Lookup *lookup = compilationUnit->runtimeLookups + index;
++    QV4::Lookup *lookup = compilationUnit->runtimeLookup(index);
+     int objectId = -1;
+     QQmlContextData *context = nullptr;
+     Q_ASSERT(qmlContext);
+@@ -2385,7 +2385,7 @@ bool AOTCompiledContext::loadContextIdLookup(uint index, void *target) const
+         break;
+     case QV4::Lookup::Call::ContextGetterIdObjectInParentContext: {
+         QV4::Scope scope(engine->handle());
+-        QV4::ScopedString name(scope, compilationUnit->runtimeStrings[lookup->nameIndex]);
++        QV4::ScopedString name(scope, compilationUnit->runtimeString(lookup->nameIndex));
+         for (context = qmlContext; context; context = context->parent().data()) {
+             objectId = context->propertyIndex(name->d());
+             if (objectId != -1 && objectId < context->numIdValues())
+@@ -2409,9 +2409,9 @@ bool AOTCompiledContext::loadContextIdLookup(uint index, void *target) const
+ void AOTCompiledContext::initLoadContextIdLookup(uint index) const
+ {
+     Q_ASSERT(!engine->hasError());
+-    QV4::Lookup *lookup = compilationUnit->runtimeLookups + index;
++    QV4::Lookup *lookup = compilationUnit->runtimeLookup(index);
+     QV4::Scope scope(engine->handle());
+-    QV4::ScopedString name(scope, compilationUnit->runtimeStrings[lookup->nameIndex]);
++    QV4::ScopedString name(scope, compilationUnit->runtimeString(lookup->nameIndex));
+     const QQmlRefPointer<QQmlContextData> ownContext = qmlContext;
+     for (auto context = ownContext; context; context = context->parent()) {
+         const int propertyIdx = context->propertyIndex(name->d());
+@@ -2434,11 +2434,11 @@ void AOTCompiledContext::initLoadContextIdLookup(uint index) const
+ bool AOTCompiledContext::callObjectPropertyLookup(
+         uint index, QObject *object, void **args, int argc) const
+ {
+-    QV4::Lookup *lookup = compilationUnit->runtimeLookups + index;
++    QV4::Lookup *lookup = compilationUnit->runtimeLookup(index);
+ 
+     if (!object) {
+         engine->handle()->throwTypeError(QStringLiteral("Cannot call method '%1' of null")
+-                .arg(compilationUnit->runtimeStrings[lookup->nameIndex]->toQString()));
++                .arg(compilationUnit->runtimeString(lookup->nameIndex)->toQString()));
+         return false;
+     }
+ 
+@@ -2484,7 +2484,7 @@ void AOTCompiledContext::initCallObjectPropertyLookupAsVariant(uint index, QObje
+         return;
+     }
+ 
+-    QV4::Lookup *lookup = compilationUnit->runtimeLookups + index;
++    QV4::Lookup *lookup = compilationUnit->runtimeLookup(index);
+     QV4::Scope scope(engine->handle());
+ 
+     const auto *ddata = QQmlData::get(object, false);
+@@ -2519,7 +2519,7 @@ void AOTCompiledContext::initCallObjectPropertyLookup(
+         return;
+     }
+ 
+-    QV4::Lookup *lookup = compilationUnit->runtimeLookups + index;
++    QV4::Lookup *lookup = compilationUnit->runtimeLookup(index);
+     QV4::Scope scope(engine->handle());
+ 
+     const auto *ddata = QQmlData::get(object, false);
+@@ -2547,7 +2547,7 @@ void AOTCompiledContext::initCallObjectPropertyLookup(
+ 
+ bool AOTCompiledContext::loadGlobalLookup(uint index, void *target) const
+ {
+-    QV4::Lookup *lookup = compilationUnit->runtimeLookups + index;
++    QV4::Lookup *lookup = compilationUnit->runtimeLookup(index);
+     if (!lookup->protoLookup.metaType)
+         return false;
+     QV4::Scope scope(engine->handle());
+@@ -2568,17 +2568,17 @@ void AOTCompiledContext::initLoadGlobalLookup(uint index, QMetaType type) const
+         return;
+     }
+ 
+-    QV4::Lookup *lookup = compilationUnit->runtimeLookups + index;
++    QV4::Lookup *lookup = compilationUnit->runtimeLookup(index);
+     lookup->protoLookup.metaType = type.iface();
+ }
+ 
+ bool AOTCompiledContext::loadScopeObjectPropertyLookup(uint index, void *target) const
+ {
+-    QV4::Lookup *lookup = compilationUnit->runtimeLookups + index;
++    QV4::Lookup *lookup = compilationUnit->runtimeLookup(index);
+ 
+     if (!qmlScopeObject) {
+         engine->handle()->throwReferenceError(
+-                compilationUnit->runtimeStrings[lookup->nameIndex]->toQString());
++                compilationUnit->runtimeString(lookup->nameIndex)->toQString());
+         return false;
+     }
+ 
+@@ -2601,7 +2601,7 @@ bool AOTCompiledContext::loadScopeObjectPropertyLookup(uint index, void *target)
+     case PropertyResult::Deleted:
+         engine->handle()->throwTypeError(
+                     QStringLiteral("Cannot read property '%1' of null")
+-                    .arg(compilationUnit->runtimeStrings[lookup->nameIndex]->toQString()));
++                    .arg(compilationUnit->runtimeString(lookup->nameIndex)->toQString()));
+         return false;
+     case PropertyResult::OK:
+         return true;
+@@ -2612,7 +2612,7 @@ bool AOTCompiledContext::loadScopeObjectPropertyLookup(uint index, void *target)
+ 
+ bool AOTCompiledContext::writeBackScopeObjectPropertyLookup(uint index, void *source) const
+ {
+-    QV4::Lookup *lookup = compilationUnit->runtimeLookups + index;
++    QV4::Lookup *lookup = compilationUnit->runtimeLookup(index);
+ 
+     PropertyResult result = PropertyResult::NeedsInit;
+     switch (lookup->call) {
+@@ -2650,7 +2650,7 @@ void AOTCompiledContext::initLoadScopeObjectPropertyLookup(uint index) const
+ 
+ bool AOTCompiledContext::loadSingletonLookup(uint index, void *target) const
+ {
+-    QV4::Lookup *lookup = compilationUnit->runtimeLookups + index;
++    QV4::Lookup *lookup = compilationUnit->runtimeLookup(index);
+     QV4::Scope scope(engine->handle());
+ 
+     if (lookup->call == QV4::Lookup::Call::ContextGetterSingleton) {
+@@ -2676,7 +2676,7 @@ static void initTypeWrapperLookup(
+     Q_ASSERT(!context->engine->hasError());
+     if (importNamespace != AOTCompiledContext::InvalidStringId) {
+         QV4::Scope scope(context->engine->handle());
+-        QV4::ScopedString import(scope, context->compilationUnit->runtimeStrings[importNamespace]);
++        QV4::ScopedString import(scope, context->compilationUnit->runtimeString(importNamespace));
+ 
+         QQmlTypeLoader *typeLoader = scope.engine->typeLoader();
+         Q_ASSERT(typeLoader);
+@@ -2717,7 +2717,7 @@ static void initTypeWrapperLookup(
+                           "but is not a singleton anymore."
+                         : "%1 was not a singleton at compile time, "
+                           "but is a singleton now.")
+-                    .arg(context->compilationUnit->runtimeStrings[lookup->nameIndex]->toQString());
++                    .arg(context->compilationUnit->runtimeString(lookup->nameIndex)->toQString());
+             v4->throwTypeError(error);
+         }
+     }
+@@ -2725,13 +2725,13 @@ static void initTypeWrapperLookup(
+ 
+ void AOTCompiledContext::initLoadSingletonLookup(uint index, uint importNamespace) const
+ {
+-    QV4::Lookup *lookup = compilationUnit->runtimeLookups + index;
++    QV4::Lookup *lookup = compilationUnit->runtimeLookup(index);
+     initTypeWrapperLookup<QV4::Lookup::Call::ContextGetterSingleton>(this, lookup, importNamespace);
+ }
+ 
+ bool AOTCompiledContext::loadAttachedLookup(uint index, QObject *object, void *target) const
+ {
+-    QV4::Lookup *lookup = compilationUnit->runtimeLookups + index;
++    QV4::Lookup *lookup = compilationUnit->runtimeLookup(index);
+     if (lookup->call != QV4::Lookup::Call::GetterQObjectAttached)
+         return false;
+ 
+@@ -2746,15 +2746,15 @@ bool AOTCompiledContext::loadAttachedLookup(uint index, QObject *object, void *t
+ void AOTCompiledContext::initLoadAttachedLookup(
+         uint index, uint importNamespace, QObject *object) const
+ {
+-    QV4::Lookup *lookup = compilationUnit->runtimeLookups + index;
++    QV4::Lookup *lookup = compilationUnit->runtimeLookup(index);
+     QV4::Scope scope(engine->handle());
+-    QV4::ScopedString name(scope, compilationUnit->runtimeStrings[lookup->nameIndex]);
++    QV4::ScopedString name(scope, compilationUnit->runtimeString(lookup->nameIndex));
+ 
+     QQmlType type;
+     QQmlTypeLoader *typeLoader = scope.engine->typeLoader();
+     Q_ASSERT(typeLoader);
+     if (importNamespace != InvalidStringId) {
+-        QV4::ScopedString import(scope, compilationUnit->runtimeStrings[importNamespace]);
++        QV4::ScopedString import(scope, compilationUnit->runtimeString(importNamespace));
+         if (const QQmlImportRef *importRef
+                 = qmlContext->imports()->query(import, typeLoader).importNamespace) {
+             type = qmlContext->imports()->query(name, importRef, typeLoader).type;
+@@ -2778,7 +2778,7 @@ void AOTCompiledContext::initLoadAttachedLookup(
+ 
+ bool AOTCompiledContext::loadTypeLookup(uint index, void *target) const
+ {
+-    QV4::Lookup *lookup = compilationUnit->runtimeLookups + index;
++    QV4::Lookup *lookup = compilationUnit->runtimeLookup(index);
+     if (lookup->call != QV4::Lookup::Call::ContextGetterType)
+         return false;
+ 
+@@ -2793,17 +2793,17 @@ bool AOTCompiledContext::loadTypeLookup(uint index, void *target) const
+ 
+ void AOTCompiledContext::initLoadTypeLookup(uint index, uint importNamespace) const
+ {
+-    QV4::Lookup *lookup = compilationUnit->runtimeLookups + index;
++    QV4::Lookup *lookup = compilationUnit->runtimeLookup(index);
+     initTypeWrapperLookup<QV4::Lookup::Call::ContextGetterType>(this, lookup, importNamespace);
+ }
+ 
+ bool AOTCompiledContext::getObjectLookup(uint index, QObject *object, void *target) const
+ {
+-    QV4::Lookup *lookup = compilationUnit->runtimeLookups + index;
++    QV4::Lookup *lookup = compilationUnit->runtimeLookup(index);
+     const auto doThrow = [&]() {
+         engine->handle()->throwTypeError(
+                     QStringLiteral("Cannot read property '%1' of null")
+-                    .arg(compilationUnit->runtimeStrings[lookup->nameIndex]->toQString()));
++                    .arg(compilationUnit->runtimeString(lookup->nameIndex)->toQString()));
+         return false;
+     };
+ 
+@@ -2841,7 +2841,7 @@ bool AOTCompiledContext::getObjectLookup(uint index, QObject *object, void *targ
+ 
+ bool AOTCompiledContext::writeBackObjectLookup(uint index, QObject *object, void *source) const
+ {
+-    QV4::Lookup *lookup = compilationUnit->runtimeLookups + index;
++    QV4::Lookup *lookup = compilationUnit->runtimeLookup(index);
+     if (!object)
+         return true;
+ 
+@@ -2893,7 +2893,7 @@ bool AOTCompiledContext::getValueLookup(uint index, void *value, void *target) c
+ {
+     Q_ASSERT(value);
+ 
+-    QV4::Lookup *lookup = compilationUnit->runtimeLookups + index;
++    QV4::Lookup *lookup = compilationUnit->runtimeLookup(index);
+     if (lookup->call != QV4::Lookup::Call::GetterValueTypeProperty)
+         return false;
+ 
+@@ -2912,7 +2912,7 @@ bool AOTCompiledContext::writeBackValueLookup(uint index, void *value, void *sou
+ {
+     Q_ASSERT(value);
+ 
+-    QV4::Lookup *lookup = compilationUnit->runtimeLookups + index;
++    QV4::Lookup *lookup = compilationUnit->runtimeLookup(index);
+     if (lookup->call != QV4::Lookup::Call::GetterValueTypeProperty)
+         return false;
+ 
+@@ -2930,14 +2930,14 @@ bool AOTCompiledContext::writeBackValueLookup(uint index, void *value, void *sou
+ void AOTCompiledContext::initGetValueLookup(uint index, const QMetaObject *metaObject) const
+ {
+     Q_ASSERT(!engine->hasError());
+-    QV4::Lookup *lookup = compilationUnit->runtimeLookups + index;
++    QV4::Lookup *lookup = compilationUnit->runtimeLookup(index);
+     initValueLookup(lookup, compilationUnit, metaObject);
+     lookup->call = QV4::Lookup::Call::GetterValueTypeProperty;
+ }
+ 
+ bool AOTCompiledContext::getEnumLookup(uint index, void *target) const
+ {
+-    QV4::Lookup *lookup = compilationUnit->runtimeLookups + index;
++    QV4::Lookup *lookup = compilationUnit->runtimeLookup(index);
+     if (lookup->call != QV4::Lookup::Call::GetterEnumValue)
+         return false;
+     const bool isUnsigned
+@@ -2980,7 +2980,7 @@ void AOTCompiledContext::initGetEnumLookup(
+         const char *enumerator, const char *enumValue) const
+ {
+     Q_ASSERT(!engine->hasError());
+-    QV4::Lookup *lookup = compilationUnit->runtimeLookups + index;
++    QV4::Lookup *lookup = compilationUnit->runtimeLookup(index);
+     if (!metaObject) {
+         engine->handle()->throwTypeError(
+                     QStringLiteral("Cannot read property '%1' of undefined")
+@@ -3005,7 +3005,7 @@ bool AOTCompiledContext::setObjectLookup(uint index, QObject *object, void *valu
+     if (!object)
+         return doThrow();
+ 
+-    QV4::Lookup *lookup = compilationUnit->runtimeLookups + index;
++    QV4::Lookup *lookup = compilationUnit->runtimeLookup(index);
+     PropertyResult result = PropertyResult::NeedsInit;
+     switch (lookup->call) {
+     case QV4::Lookup::Call::SetterQObjectProperty:
+@@ -3113,7 +3113,7 @@ static PropertyResult storeValueAsVariant(
+ bool AOTCompiledContext::setValueLookup(
+         uint index, void *target, void *value) const
+ {
+-    QV4::Lookup *lookup = compilationUnit->runtimeLookups + index;
++    QV4::Lookup *lookup = compilationUnit->runtimeLookup(index);
+     if (lookup->call != QV4::Lookup::Call::SetterValueTypeProperty)
+         return false;
+ 
+@@ -3146,7 +3146,7 @@ void initValueLookup(
+         return;
+     }
+ 
+-    QV4::Lookup *lookup = aotContext->compilationUnit->runtimeLookups + index;
++    QV4::Lookup *lookup = aotContext->compilationUnit->runtimeLookup(index);
+     initValueLookup(lookup, aotContext->compilationUnit, metaObject);
+     lookup->call = QV4::Lookup::Call::SetterValueTypeProperty;
+     lookup->asVariant = (Type == LookupType::Variant);
+@@ -3167,7 +3167,7 @@ bool AOTCompiledContext::callValueLookup(uint index, void *target, void **args,
+ {
+     Q_UNUSED(argc);
+ 
+-    QV4::Lookup *lookup = compilationUnit->runtimeLookups + index;
++    QV4::Lookup *lookup = compilationUnit->runtimeLookup(index);
+     if (lookup->call != QV4::Lookup::Call::GetterValueTypeProperty)
+         return false;
+ 
+@@ -3187,7 +3187,7 @@ void AOTCompiledContext::initCallValueLookup(
+         uint index, const QMetaObject *metaObject, int relativeMethodIndex) const
+ {
+     Q_ASSERT(!engine->hasError());
+-    QV4::Lookup *lookup = compilationUnit->runtimeLookups + index;
++    QV4::Lookup *lookup = compilationUnit->runtimeLookup(index);
+     Q_ASSERT(metaObject);
+ 
+     const int absoluteMethodIndex = relativeMethodIndex + metaObject->methodOffset();
+diff --git a/src/qml/qml/qqmlbinding.cpp b/src/qml/qml/qqmlbinding.cpp
+index f67ba32f4e31b14d2dd0623a5db6a8885e765015..9240e661d015f081f203c98f54792fdaebed4e36 100644
+--- a/src/qml/qml/qqmlbinding.cpp
++++ b/src/qml/qml/qqmlbinding.cpp
+@@ -53,7 +53,7 @@ QQmlBinding *QQmlBinding::create(const QQmlPropertyData *property, const QQmlScr
+     if (engine && ctxtdata && !ctxtdata->urlString().isEmpty() && ctxtdata->typeCompilationUnit()) {
+         url = ctxtdata->urlString();
+         if (scriptPrivate->bindingId != QQmlBinding::Invalid)
+-            runtimeFunction = ctxtdata->typeCompilationUnit()->runtimeFunctions.at(scriptPrivate->bindingId);
++            runtimeFunction = ctxtdata->typeCompilationUnit()->runtimeFunction(scriptPrivate->bindingId);
+     }
+ 
+     b->setNotifyOnValueChanged(true);
+diff --git a/src/qml/qml/qqmlengine.cpp b/src/qml/qml/qqmlengine.cpp
+index bc0b655f42e7ea48ffaabf47b2ff1a2a98ae739a..ca04056fbc409759ec28caaee2c0df8bd147a4c2 100644
+--- a/src/qml/qml/qqmlengine.cpp
++++ b/src/qml/qml/qqmlengine.cpp
+@@ -1555,7 +1555,7 @@ void QQmlEnginePrivate::executeRuntimeFunction(const QV4::ExecutableCompilationU
+     QQmlData *ddata = QQmlData::get(thisObject);
+     Q_ASSERT(ddata && ddata->context);
+ 
+-    QV4::Function *function = unit->runtimeFunctions[functionIndex];
++    QV4::Function *function = unit->runtimeFunction(functionIndex);
+     Q_ASSERT(function);
+     Q_ASSERT(function->compiledFunction);
+ 
+diff --git a/src/qml/qml/qqmlexpression.cpp b/src/qml/qml/qqmlexpression.cpp
+index 71c603b73cdb43380cd3625cf22287bffc050f6b..e08a16c4d97a2ff3535baed559aa0c704c03d901 100644
+--- a/src/qml/qml/qqmlexpression.cpp
++++ b/src/qml/qml/qqmlexpression.cpp
+@@ -134,7 +134,7 @@ QQmlExpression::QQmlExpression(const QQmlScriptString &script, QQmlContext *ctxt
+             d->column = scriptPrivate->columnNumber;
+ 
+             if (scriptPrivate->bindingId != QQmlBinding::Invalid)
+-                runtimeFunction = ctxtdata->typeCompilationUnit()->runtimeFunctions.at(scriptPrivate->bindingId);
++                runtimeFunction = ctxtdata->typeCompilationUnit()->runtimeFunction(scriptPrivate->bindingId);
+         }
+     }
+ 
+diff --git a/src/qml/qml/qqmlobjectcreator.cpp b/src/qml/qml/qqmlobjectcreator.cpp
+index 4823f7ae0bdb2b320d2049d6d6cdbb42814f94a0..de108f090cbc769f74ae65e4916108702890e5db 100644
+--- a/src/qml/qml/qqmlobjectcreator.cpp
++++ b/src/qml/qml/qqmlobjectcreator.cpp
+@@ -1077,7 +1077,7 @@ bool QQmlObjectCreator::setPropertyBinding(const QQmlPropertyData *bindingProper
+     if (bindingType == QV4::CompiledData::Binding::Type_Script || binding->isTranslationBinding()) {
+         if (bindingFlags & QV4::CompiledData::Binding::IsSignalHandlerExpression
+             || bindingFlags & QV4::CompiledData::Binding::IsPropertyObserver) {
+-            QV4::Function *runtimeFunction = compilationUnit->runtimeFunctions[binding->value.compiledScriptIndex];
++            QV4::Function *runtimeFunction = compilationUnit->runtimeFunction(binding->value.compiledScriptIndex);
+             int signalIndex = _propertyCache->methodIndexToSignalIndex(bindingProperty->coreIndex());
+             QQmlBoundSignalExpression *expr = new QQmlBoundSignalExpression(
+                         _bindingTarget, signalIndex, context,
+@@ -1112,7 +1112,7 @@ bool QQmlObjectCreator::setPropertyBinding(const QQmlPropertyData *bindingProper
+             if (binding->isTranslationBinding()) {
+                 qmlBinding = QQmlTranslationPropertyBinding::create(bindingProperty, compilationUnit, binding);
+             } else {
+-                QV4::Function *runtimeFunction = compilationUnit->runtimeFunctions[binding->value.compiledScriptIndex];
++                QV4::Function *runtimeFunction = compilationUnit->runtimeFunction(binding->value.compiledScriptIndex);
+                 QQmlPropertyIndex index(bindingProperty->coreIndex(), -1);
+                 qmlBinding = QQmlPropertyBinding::create(bindingProperty, runtimeFunction, _scopeObject, context, currentQmlContext(), _bindingTarget, index);
+             }
+@@ -1137,7 +1137,7 @@ bool QQmlObjectCreator::setPropertyBinding(const QQmlPropertyData *bindingProper
+                 qmlBinding = QQmlBinding::createTranslationBinding(
+                             compilationUnit, binding, _scopeObject, context);
+             } else {
+-                QV4::Function *runtimeFunction = compilationUnit->runtimeFunctions[binding->value.compiledScriptIndex];
++                QV4::Function *runtimeFunction = compilationUnit->runtimeFunction(binding->value.compiledScriptIndex);
+                 qmlBinding = QQmlBinding::create(targetProperty, runtimeFunction, _scopeObject,
+                                                  context, currentQmlContext());
+             }
+@@ -1347,7 +1347,7 @@ void QQmlObjectCreator::setupFunctions()
+ 
+     const quint32_le *functionIdx = _compiledObject->functionOffsetTable();
+     for (quint32 i = 0; i < _compiledObject->nFunctions; ++i, ++functionIdx) {
+-        QV4::Function *runtimeFunction = compilationUnit->runtimeFunctions[*functionIdx];
++        QV4::Function *runtimeFunction = compilationUnit->runtimeFunction(*functionIdx);
+         const QString name = runtimeFunction->name()->toQString();
+ 
+         const QQmlPropertyData *property = _propertyCache->property(name, _qobject, context);
+diff --git a/src/qml/qml/qqmlpropertybinding.cpp b/src/qml/qml/qqmlpropertybinding.cpp
+index ad58d2d7fdfc55081dc65404794a055e7decbfe3..5ddc4b555a7608df841adc4c1350ba95dc0ac890 100644
+--- a/src/qml/qml/qqmlpropertybinding.cpp
++++ b/src/qml/qml/qqmlpropertybinding.cpp
+@@ -82,7 +82,7 @@ QUntypedPropertyBinding QQmlPropertyBinding::createFromScriptString(const QQmlPr
+     if (engine && ctxtdata && !ctxtdata->urlString().isEmpty() && ctxtdata->typeCompilationUnit()) {
+         url = ctxtdata->urlString();
+         if (scriptPrivate->bindingId != QQmlBinding::Invalid)
+-            runtimeFunction = ctxtdata->typeCompilationUnit()->runtimeFunctions.at(scriptPrivate->bindingId);
++            runtimeFunction = ctxtdata->typeCompilationUnit()->runtimeFunction(scriptPrivate->bindingId);
+     }
+     // Do we actually have a function in the script string? If not, this becomes createCodeFromString
+     if (!runtimeFunction)
+diff --git a/src/qml/qml/qqmltypewrapper.cpp b/src/qml/qml/qqmltypewrapper.cpp
+index 1f9f8f2491e397ae0672b12c436149fe0a5228e5..1f74d21509617fbc8cf877d41e8f149c519af63a 100644
+--- a/src/qml/qml/qqmltypewrapper.cpp
++++ b/src/qml/qml/qqmltypewrapper.cpp
+@@ -639,7 +639,7 @@ ReturnedValue QQmlTypeWrapper::virtualInstanceOf(const Object *typeObject, const
+ ReturnedValue QQmlTypeWrapper::virtualResolveLookupGetter(const Object *object, ExecutionEngine *engine, Lookup *lookup)
+ {
+     // Keep this code in sync with ::virtualGet
+-    PropertyKey id = engine->identifierTable->asPropertyKey(engine->currentStackFrame->v4Function->compilationUnit->runtimeStrings[lookup->nameIndex]);
++    PropertyKey id = engine->identifierTable->asPropertyKey(engine->currentStackFrame->v4Function->compilationUnit->runtimeString(lookup->nameIndex));
+     if (!id.isString())
+         return Object::virtualResolveLookupGetter(object, engine, lookup);
+     Scope scope(engine);
+diff --git a/src/qml/qml/qqmlvaluetypewrapper.cpp b/src/qml/qml/qqmlvaluetypewrapper.cpp
+index 66a4606d3da5eef9cbfc746319b93b59db3d774f..fae52d05f31edd4dd0f1166e323ee487f05e4549 100644
+--- a/src/qml/qml/qqmlvaluetypewrapper.cpp
++++ b/src/qml/qml/qqmlvaluetypewrapper.cpp
+@@ -627,7 +627,7 @@ ReturnedValue QQmlValueTypeWrapper::virtualResolveLookupGetter(const Object *obj
+                                                                Lookup *lookup)
+ {
+     PropertyKey id = engine->identifierTable->asPropertyKey(engine->currentStackFrame->v4Function->compilationUnit->
+-                                                            runtimeStrings[lookup->nameIndex]);
++                                                            runtimeString(lookup->nameIndex));
+     if (!id.isString())
+         return Object::virtualResolveLookupGetter(object, engine, lookup);
+ 
+diff --git a/src/qml/qmltc/supportlibrary/qqmlcppbinding.cpp b/src/qml/qmltc/supportlibrary/qqmlcppbinding.cpp
+index 6c47d8f84006a2dbc9063b37116616783e9439c0..6b1bb4ad91940fd63783a92e7cd6ad6b9d0d2d35 100644
+--- a/src/qml/qmltc/supportlibrary/qqmlcppbinding.cpp
++++ b/src/qml/qmltc/supportlibrary/qqmlcppbinding.cpp
+@@ -45,7 +45,9 @@ QQmlCppBinding::createBindingForBindable(const QV4::ExecutableCompilationUnit *u
+ {
+     Q_UNUSED(propertyName);
+ 
+-    QV4::Function *v4Function = unit->runtimeFunctions.value(functionIndex, nullptr);
++    QV4::Function *v4Function = functionIndex < unit->runtimeFunctions.size()
++            ? unit->runtimeFunction(functionIndex)
++            : nullptr;
+     if (!v4Function) {
+         // TODO: align with existing logging of such
+         qCritical() << "invalid JavaScript function index (internal error)";
+@@ -79,7 +81,9 @@ void QQmlCppBinding::createBindingForNonBindable(const QV4::ExecutableCompilatio
+ {
+     Q_UNUSED(propertyName);
+ 
+-    QV4::Function *v4Function = unit->runtimeFunctions.value(functionIndex, nullptr);
++    QV4::Function *v4Function = functionIndex < unit->runtimeFunctions.size()
++            ? unit->runtimeFunction(functionIndex)
++            : nullptr;
+     if (!v4Function) {
+         // TODO: align with existing logging of such
+         qCritical() << "invalid JavaScript function index (internal error)";
+diff --git a/src/qmlmeta/types/qqmlbind.cpp b/src/qmlmeta/types/qqmlbind.cpp
+index 3a3af4b7c01c13a5fa8cfddd83b50df0de05d111..b6ecbb22b0593a0508367a833d4302e97187c4ec 100644
+--- a/src/qmlmeta/types/qqmlbind.cpp
++++ b/src/qmlmeta/types/qqmlbind.cpp
+@@ -977,7 +977,7 @@ static QQmlAnyBinding createBinding(
+                 scope, QV4::QmlContext::create(
+                                scope.engine->rootContext(), contextData, scopeObject));
+         return QQmlAnyBinding::createFromFunction(
+-                prop, compilationUnit->runtimeFunctions.at(id), scopeObject, contextData,
++                prop, compilationUnit->runtimeFunction(id), scopeObject, contextData,
+                 qmlCtxt);
+     }
+     default:
+@@ -1140,7 +1140,7 @@ void QQmlBindPrivate::decodeBinding(
+     case QV4::CompiledData::Binding::Type_String:
+         setVariant(QV4::PersistentValue(
+                 compilationUnit->engine,
+-                compilationUnit->runtimeStrings[binding->stringIndex]->asReturnedValue()));
++                compilationUnit->runtimeString(binding->stringIndex)->asReturnedValue()));
+         break;
+     case QV4::CompiledData::Binding::Type_Number:
+         setVariant(QV4::PersistentValue(
+diff --git a/src/qmlmeta/types/qqmlconnections.cpp b/src/qmlmeta/types/qqmlconnections.cpp
+index cd871ed77144f4fe7ab1c9f60b70d746ae0733c8..ad2ff3a448f1b259418c95469e50dea9b2ed9e65 100644
+--- a/src/qmlmeta/types/qqmlconnections.cpp
++++ b/src/qmlmeta/types/qqmlconnections.cpp
+@@ -467,7 +467,7 @@ void QQmlConnections::connectSignalsToBindings()
+                 new QQmlBoundSignal(target, signalIndex, this, qmlEngine(this));
+             signal->setEnabled(d->enabled);
+ 
+-            auto f = d->compilationUnit->runtimeFunctions[binding->value.compiledScriptIndex];
++            auto f = d->compilationUnit->runtimeFunction(binding->value.compiledScriptIndex);
+             QQmlBoundSignalExpression *expression =
+                     ctxtdata ? new QQmlBoundSignalExpression(target, signalIndex, ctxtdata, this, f)
+                              : nullptr;
+diff --git a/src/qmlmodels/qqmllistmodel.cpp b/src/qmlmodels/qqmllistmodel.cpp
+index 916472cabeede4a9b9df5158729a86bfb28c0eed..a65ba5681b69daf2a30bdbd0044297ad526bb298 100644
+--- a/src/qmlmodels/qqmllistmodel.cpp
++++ b/src/qmlmodels/qqmllistmodel.cpp
+@@ -2959,7 +2959,7 @@ bool QQmlListModelParser::applyProperty(
+ 
+                 // for now we do not provide a context object; data from the ListElement must be passed to the function
+                 QV4::ScopedContext context(scope, QV4::QmlContext::create(v4->rootContext(), QQmlContextData::get(qmlContext(model->m_modelCache)), nullptr));
+-                QV4::ScopedFunctionObject function(scope, QV4::FunctionObject::createScriptFunction(context, compilationUnit->runtimeFunctions[id]));
++                QV4::ScopedFunctionObject function(scope, QV4::FunctionObject::createScriptFunction(context, compilationUnit->runtimeFunction(id)));
+ 
+                 QJSValue v;
+                 QV4::ScopedValue result(scope, function->call(v4->globalObject, nullptr, 0));
+diff --git a/src/qmlpreview/qqmlpreviewbindingpatchcontext.cpp b/src/qmlpreview/qqmlpreviewbindingpatchcontext.cpp
+index 9edb98e0d3c05653809a67320ca210af7a815cb9..73100c211ca7f4b1654cdf9b3ce4a25adf3cea2f 100644
+--- a/src/qmlpreview/qqmlpreviewbindingpatchcontext.cpp
++++ b/src/qmlpreview/qqmlpreviewbindingpatchcontext.cpp
+@@ -44,7 +44,7 @@ static bool functionBelongsToObject(const QV4::Function *f,
+                 return true;
+             break;
+         case QV4::CompiledData::Binding::Type_Script:
+-            if (cu->runtimeFunctions[binding->value.compiledScriptIndex] == f)
++            if (cu->runtimeFunction(binding->value.compiledScriptIndex) == f)
+                 return true;
+         default:
+             break;
+diff --git a/src/qmlpreview/qqmlpreviewobjectpatch.cpp b/src/qmlpreview/qqmlpreviewobjectpatch.cpp
+index 2811312edfe7a746b1e5d7805be1e92c52255890..9cbf3ca0ff56ea2e3ae2b83343c4a583c504236c 100644
+--- a/src/qmlpreview/qqmlpreviewobjectpatch.cpp
++++ b/src/qmlpreview/qqmlpreviewobjectpatch.cpp
+@@ -854,7 +854,7 @@ static void refreshVmeMethods(const std::vector<QObject *> &objects,
+ 
+             const quint32_le *functionIdx = obj->functionOffsetTable();
+             for (quint32 i = 0; i < obj->nFunctions; ++i, ++functionIdx) {
+-                QV4::Function *runtimeFunction = cu->runtimeFunctions[*functionIdx];
++                QV4::Function *runtimeFunction = cu->runtimeFunction(*functionIdx);
+                 const QString name = runtimeFunction->name()->toQString();
+ 
+                 const QQmlPropertyData *property = cache->property(name, object, context);
+@@ -1035,7 +1035,7 @@ translateExpressionFunction(QQmlJavaScriptExpression *expr,
+     if (newUnit) {
+         const qsizetype index = oldUnit->runtimeFunctions.indexOf(f);
+         if (index >= 0 && index < newUnit->runtimeFunctions.size())
+-            expr->setFunction(newUnit->runtimeFunctions[index]);
++            expr->setFunction(newUnit->runtimeFunction(index));
+     } else {
+         expr->setFunction(nullptr);
+         return false;
+diff --git a/src/quick/util/qquickpropertychanges.cpp b/src/quick/util/qquickpropertychanges.cpp
+index e82449fd9e4a4109b8c8099c43a145c5380d24f1..2d9ee0605adda6edd6a90b012679d12b38685c4b 100644
+--- a/src/quick/util/qquickpropertychanges.cpp
++++ b/src/quick/util/qquickpropertychanges.cpp
+@@ -281,7 +281,7 @@ void QQuickPropertyChangesPrivate::decodeBinding(const QString &propertyPrefix,
+                         new QQmlBoundSignalExpression(
+                             prop.object(), QQmlPropertyPrivate::get(prop)->signalIndex(),
+                             QQmlContextData::get(qmlContext(q)), prop.object(),
+-                            compilationUnit->runtimeFunctions.at(binding->value.compiledScriptIndex)));
++                            compilationUnit->runtimeFunction(binding->value.compiledScriptIndex)));
+             signalReplacements << handler;
+             return;
+         }
+@@ -485,7 +485,7 @@ QQuickPropertyChanges::ActionList QQuickPropertyChanges::actions()
+                 if (e.binding && e.binding->isTranslationBinding()) {
+                     newBinding.reset(QQmlBinding::createTranslationBinding(d->compilationUnit, e.binding, object(), context));
+                 } else if (e.id != QQmlBinding::Invalid) {
+-                    newBinding.reset(QQmlBinding::create(&QQmlPropertyPrivate::get(prop)->core, d->compilationUnit->runtimeFunctions.at(e.id), object(), context, qmlCtxt));
++                    newBinding.reset(QQmlBinding::create(&QQmlPropertyPrivate::get(prop)->core, d->compilationUnit->runtimeFunction(e.id), object(), context, qmlCtxt));
+                 } else {
+                     newBinding.reset(QQmlBinding::create(&QQmlPropertyPrivate::get(prop)->core, e.expression, object(), context, e.url.toString(), e.line));
+                 }
+@@ -496,7 +496,7 @@ QQuickPropertyChanges::ActionList QQuickPropertyChanges::actions()
+                     newBinding = QQmlAnyBinding::createTranslationBinding(prop, d->compilationUnit, e.binding, object(), context);
+                 } else if (e.id != QQmlBinding::Invalid) {
+                     newBinding = QQmlAnyBinding::createFromFunction(prop,
+-                                                                       d->compilationUnit->runtimeFunctions.at(e.id),
++                                                                       d->compilationUnit->runtimeFunction(e.id),
+                                                                        object(), context, qmlCtxt);
+                 } else {
+                     newBinding = QQmlAnyBinding::createFromCodeString(prop, e.expression, object(), context, e.url.toString(), e.line);
+diff --git a/tests/auto/qml/qjsengine/tst_qjsengine.cpp b/tests/auto/qml/qjsengine/tst_qjsengine.cpp
+index 3e846589f58121bc7ef93caa5207883bbe2d84b1..78d013a07477c9b0029fdb296f069fdd506f5cdf 100644
+--- a/tests/auto/qml/qjsengine/tst_qjsengine.cpp
++++ b/tests/auto/qml/qjsengine/tst_qjsengine.cpp
+@@ -6363,7 +6363,7 @@ void tst_QJSEngine::functionCtorGeneratedCUIsNotCollectedByGc()
+     auto *function = QJSValuePrivate::asManagedType<QV4::JavaScriptFunctionObject>(&sumFunc);
+     auto *cu = function->d()->function->executableCompilationUnit();
+     QVERIFY(cu->runtimeStrings); // should exist for "Hello"
+-    QVERIFY(cu->runtimeStrings[0]->isMarked());
++    QVERIFY(cu->runtimeString(0)->isMarked());
+     while (sm->state != QV4::GCState::Invalid) {
+         QV4::GCStateInfo& stateInfo = sm->stateInfoMap[int(sm->state)];
+         sm->state = stateInfo.execute(sm, sm->stateData);
+diff --git a/tests/auto/qml/qmltc_manual/tst_qmltc_manual.cpp b/tests/auto/qml/qmltc_manual/tst_qmltc_manual.cpp
+index 6e41ff3baaec88ef1514bdb2dac76a6d6071dad5..554fe14274af429870ee2148557cf6e3b1526b07 100644
+--- a/tests/auto/qml/qmltc_manual/tst_qmltc_manual.cpp
++++ b/tests/auto/qml/qmltc_manual/tst_qmltc_manual.cpp
+@@ -553,7 +553,7 @@ inline QV4::Function *getRuntimeFunction(QQmlEngine *engine, const QUrl &url, qs
+     QQmlEnginePrivate *priv = QQmlEnginePrivate::get(engine);
+     Q_ASSERT(priv);
+     const auto unit = priv->compilationUnitFromUrl(url);
+-    return unit->runtimeFunctions.value(index, nullptr);
++    return index < unit->runtimeFunctions.size() ? unit->runtimeFunction(index) : nullptr;
+ }
+ 
+ // test utility that sets up the binding call arguments
+diff --git a/tests/auto/qml/qqmllanguage/testtypes.cpp b/tests/auto/qml/qqmllanguage/testtypes.cpp
+index 724d8437eddd2294ac9716992374c0e5bfe3f55d..ff62554327c27e172dfc8d55ddcd374ecfb23e7c 100644
+--- a/tests/auto/qml/qqmllanguage/testtypes.cpp
++++ b/tests/auto/qml/qqmllanguage/testtypes.cpp
+@@ -261,7 +261,7 @@ void CustomBinding::componentComplete()
+         QV4::Scope scope(qmlEngine(this)->handle());
+         QV4::Scoped<QV4::QmlContext> qmlContext(scope, QV4::QmlContext::create(scope.engine->rootContext(), context, m_target));
+         QQmlBinding *qmlBinding = QQmlBinding::create(&QQmlPropertyPrivate::get(property)->core,
+-                                                      compilationUnit->runtimeFunctions[bindingId], m_target, context, qmlContext);
++                                                      compilationUnit->runtimeFunction(bindingId), m_target, context, qmlContext);
+         qmlBinding->setTarget(property);
+         QQmlPropertyPrivate::setBinding(property, qmlBinding);
+     }
+

@@ -1,0 +1,235 @@
+From b20f286c222739164fb480bfd0938a3c8728bf40 Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Sat, 26 Dec 2026 19:57:14 +0000
+Subject: [PATCH] Only keep the signals with endpoints in QQmlNotifyList
+
+The array was indexed by signal, so a single binding on a property with
+a high index, as in any item or control, needed space for all the
+signals before it. The array of signals that have endpoints is short.
+---
+diff --git a/src/qml/qml/qqmldata.cpp b/src/qml/qml/qqmldata.cpp
+index 1f09dd8cad8be6a72fbd3b36754e6e490df4bcfb..f44ffd16b12956bc95f751d1e6f2c1727c4274e4 100644
+--- a/src/qml/qml/qqmldata.cpp
++++ b/src/qml/qml/qqmldata.cpp
+@@ -276,19 +276,8 @@ void QQmlData::addNotify(int index, QQmlNotifierEndpoint *endpoint)
+     list->connectionMask.storeRelaxed(
+             list->connectionMask.loadRelaxed() | (1ULL << quint64(index % 64)));
+ 
+-    if (index < list->notifiesSize) {
+-        endpoint->next = list->notifies[index];
+-        if (endpoint->next) endpoint->next->prev = &endpoint->next;
+-        endpoint->prev = &list->notifies[index];
+-        list->notifies[index] = endpoint;
+-    } else {
+-        list->maximumTodoIndex = qMax(int(list->maximumTodoIndex), index);
+-
+-        endpoint->next = list->todo;
+-        if (endpoint->next) endpoint->next->prev = &endpoint->next;
+-        endpoint->prev = &list->todo;
+-        list->todo = endpoint;
+-    }
++    QQmlNotifyList::Entry *entry = list->entry(index);
++    QQmlNotifyList::prepend(entry ? &entry->endpoints : &list->todo, endpoint);
+ }
+ 
+ void QQmlData::disconnectNotifiers(QQmlData::DeleteNotifyList doDelete)
+@@ -298,7 +287,7 @@ void QQmlData::disconnectNotifiers(QQmlData::DeleteNotifyList doDelete)
+         while (QQmlNotifierEndpoint *todo = list->todo)
+             todo->disconnect();
+         for (int ii = 0; ii < list->notifiesSize; ++ii) {
+-            while (QQmlNotifierEndpoint *ep = list->notifies[ii])
++            while (QQmlNotifierEndpoint *ep = list->notifies[ii].endpoints)
+                 ep->disconnect();
+         }
+         free(list->notifies);
+@@ -314,7 +303,6 @@ void QQmlData::disconnectNotifiers(QQmlData::DeleteNotifyList doDelete)
+             // signal is falsely reported as connected. Signal connectedness across threads
+             // is not quite deterministic anyway.
+             list->connectionMask.storeRelaxed(0);
+-            list->maximumTodoIndex = 0;
+             list->notifiesSize = 0;
+             list->notifies = nullptr;
+ 
+diff --git a/src/qml/qml/qqmldata_p.h b/src/qml/qml/qqmldata_p.h
+index 5cc09e5792cb1aa28daacb16dcde72c3e7ca3d4d..8a0d2da28e5a8f3b1b569d6338acbdeaf9cd88c6 100644
+--- a/src/qml/qml/qqmldata_p.h
++++ b/src/qml/qml/qqmldata_p.h
+@@ -345,16 +345,13 @@ QQmlNotifierEndpoint *QQmlData::notify(int index) const
+     if (!list || !isIndexInConnectionMask(list->connectionMask.loadRelaxed(), index))
+         return nullptr;
+ 
+-    if (index < list->notifiesSize)
+-        return list->notifies[index];
+-
+-    if (index <= list->maximumTodoIndex) {
++    const QQmlNotifyList::Entry *entry = list->entry(index);
++    if (!entry && list->todo) {
+         list->layout();
+-        if (index < list->notifiesSize)
+-            return list->notifies[index];
++        entry = list->entry(index);
+     }
+ 
+-    return nullptr;
++    return entry ? entry->endpoints : nullptr;
+ }
+ 
+ /*
+diff --git a/src/qml/qml/qqmlnotifylist_p.h b/src/qml/qml/qqmlnotifylist_p.h
+index d9f9b231cd0b768d722d62166c7cb5b5b157cbc0..7d1e8b9135bf783ab70d0f0697293faef3f650b8 100644
+--- a/src/qml/qml/qqmlnotifylist_p.h
++++ b/src/qml/qml/qqmlnotifylist_p.h
+@@ -18,74 +18,91 @@
+ 
+ #include <private/qqmlnotifierendpoint_p.h>
+ 
++#include <QtCore/qvarlengtharray.h>
++
++#include <algorithm>
++
+ QT_BEGIN_NAMESPACE
+ 
+ class QQmlNotifyList
+ {
+ public:
++    // Only signals that have, or had, endpoints get an entry.
++    struct Entry
++    {
++        QQmlNotifierEndpoint *endpoints;
++        int signalIndex;
++    };
++
+     QAtomicInteger<quint64> connectionMask;
++    // Endpoints without an entry in notifies. They get one when a signal is emitted.
+     QQmlNotifierEndpoint *todo = nullptr;
+-    QQmlNotifierEndpoint **notifies = nullptr;
+-    quint16 maximumTodoIndex = 0;
+-    quint16 notifiesSize = 0;
++    Entry *notifies = nullptr;
++    int notifiesSize = 0;
++
++    inline Entry *entry(int signalIndex) const;
++    static inline void prepend(QQmlNotifierEndpoint **list, QQmlNotifierEndpoint *endpoint);
++    static int signalIndex(const QQmlNotifierEndpoint *endpoint)
++    {
++        return qMin(endpoint->sourceSignal, 0xFFFF - 1);
++    }
+ 
+     void layout();
+-
+-private:
+-    void layout(QQmlNotifierEndpoint *endpoint);
+ };
+ 
+-inline void QQmlNotifyList::layout(QQmlNotifierEndpoint *endpoint)
++inline QQmlNotifyList::Entry *QQmlNotifyList::entry(int signalIndex) const
+ {
+-    // Add a temporary sentinel at beginning of list. This will be overwritten
+-    // when the end point is inserted into the notifies further down.
+-    endpoint->prev = nullptr;
+-
+-    while (endpoint->next) {
+-        Q_ASSERT(reinterpret_cast<QQmlNotifierEndpoint *>(endpoint->next->prev) == endpoint);
+-        endpoint = endpoint->next;
++    for (Entry *it = notifies, *end = notifies + notifiesSize; it != end; ++it) {
++        if (it->signalIndex == signalIndex)
++            return it;
+     }
++    return nullptr;
++}
+ 
+-    while (endpoint) {
+-        QQmlNotifierEndpoint *ep = (QQmlNotifierEndpoint *) endpoint->prev;
+-
+-        int index = endpoint->sourceSignal;
+-        index = qMin(index, 0xFFFF - 1);
+-
+-        endpoint->next = notifies[index];
+-        if (endpoint->next) endpoint->next->prev = &endpoint->next;
+-        endpoint->prev = &notifies[index];
+-        notifies[index] = endpoint;
+-
+-        endpoint = ep;
+-    }
++inline void QQmlNotifyList::prepend(QQmlNotifierEndpoint **list, QQmlNotifierEndpoint *endpoint)
++{
++    endpoint->next = *list;
++    if (endpoint->next)
++        endpoint->next->prev = &endpoint->next;
++    endpoint->prev = list;
++    *list = endpoint;
+ }
+ 
+ inline void QQmlNotifyList::layout()
+ {
+-    Q_ASSERT(maximumTodoIndex >= notifiesSize);
++    if (!todo)
++        return;
+ 
+-    if (todo) {
+-        QQmlNotifierEndpoint **old = notifies;
+-        const int reallocSize = (maximumTodoIndex + 1) * sizeof(QQmlNotifierEndpoint *);
+-        notifies = (QQmlNotifierEndpoint **)realloc(notifies, reallocSize);
+-        const int memsetSize = (maximumTodoIndex - notifiesSize + 1) *
+-                sizeof(QQmlNotifierEndpoint *);
+-        memset(notifies + notifiesSize, 0, memsetSize);
+-
+-        if (notifies != old) {
+-            for (int ii = 0; ii < notifiesSize; ++ii)
+-                if (notifies[ii])
+-                    notifies[ii]->prev = &notifies[ii];
+-        }
+-
+-        notifiesSize = maximumTodoIndex + 1;
+-
+-        layout(todo);
++    QVarLengthArray<Entry, 32> entries(notifies, notifies + notifiesSize);
++    QQmlNotifierEndpoint *last = nullptr;
++    for (QQmlNotifierEndpoint *endpoint = todo; endpoint; endpoint = endpoint->next) {
++        const int index = signalIndex(endpoint);
++        const bool known = std::any_of(entries.cbegin(), entries.cend(), [index](const Entry &e) {
++            return e.signalIndex == index;
++        });
++        if (!known)
++            entries.append({ nullptr, index });
++        last = endpoint;
+     }
+ 
+-    maximumTodoIndex = 0;
++    notifiesSize = int(entries.size());
++    notifies = static_cast<Entry *>(realloc(notifies, notifiesSize * sizeof(Entry)));
++    for (int i = 0; i < notifiesSize; ++i) {
++        notifies[i] = entries[i];
++        if (notifies[i].endpoints)
++            notifies[i].endpoints->prev = &notifies[i].endpoints;
++    }
++
++    // Prepending the endpoints from last to first retains their order.
++    // Add a temporary sentinel at beginning of list.
++    todo->prev = nullptr;
+     todo = nullptr;
++    while (last) {
++        // All but the first one are preceded by an endpoint, which starts with its next pointer.
++        auto *previous = reinterpret_cast<QQmlNotifierEndpoint *>(last->prev);
++        prepend(&entry(signalIndex(last))->endpoints, last);
++        last = previous;
++    }
+ }
+ 
+ QT_END_NAMESPACE
+diff --git a/src/qmlpreview/qqmlpreviewbindingpatchcontext.cpp b/src/qmlpreview/qqmlpreviewbindingpatchcontext.cpp
+index f89630ce72086055d91018d463666b971e66d2c1..48e8a9472766a058a68f29af1bde5e8c8c13968c 100644
+--- a/src/qmlpreview/qqmlpreviewbindingpatchcontext.cpp
++++ b/src/qmlpreview/qqmlpreviewbindingpatchcontext.cpp
+@@ -409,8 +409,8 @@ void BindingPatchContext::stashExternalState(const std::vector<CompositeLevel> &
+         // we'd miss handlers for signals that were never fired (e.g. clicked()).
+         if (list->todo)
+             list->layout();
+-        for (quint16 i = 0, end = list->notifiesSize; i < end; ++i) {
+-            for (QQmlNotifierEndpoint *ep = list->notifies[i]; ep;) {
++        for (int i = 0, end = list->notifiesSize; i < end; ++i) {
++            for (QQmlNotifierEndpoint *ep = list->notifies[i].endpoints; ep;) {
+                 if (ep->callbackType() != QQmlNotifierEndpoint::QQmlBoundSignal) {
+                     ep = ep->nextEndpoint();
+                     continue;
+

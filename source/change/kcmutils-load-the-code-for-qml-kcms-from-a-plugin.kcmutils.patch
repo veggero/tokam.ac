@@ -1,0 +1,231 @@
+From 1d82d11476c4885b31ac7fb02a7c44c40ef86e60 Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Sun, 27 Dec 2026 11:38:24 +0000
+Subject: [PATCH] Load the code for QML KCMs from a plugin
+
+Applications that use KCMUtils for their settings dialog, like Dolphin, linked
+to Qt Quick through it, although it's only needed once a dialog with a QML KCM
+is opened. Relocating Qt Quick and its libraries costs 0.7 MB of memory in
+every such process, and time at startup.
+
+Move the wrapper of QML KCMs to a plugin that is loaded when a module is
+loaded.
+---
+diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
+index eb3a86dbbe4a414fa7d6d8086c01f6c2f2fcaf75..0253b9c51beeefaada080cbc057e2981b8e5d4cc 100644
+--- a/src/CMakeLists.txt
++++ b/src/CMakeLists.txt
+@@ -21,8 +21,6 @@ add_subdirectory(quick)
+ set(kcmutils_LIB_SRCS
+     kcmoduleloader.cpp
+     kcmoduleloader.h
+-    kcmoduleqml.cpp
+-    kcmoduleqml_p.h
+     kcmultidialog.cpp
+     kcmultidialog.h
+     kcmultidialog_p.h
+@@ -69,9 +67,6 @@ target_link_libraries(KF6KCMUtils
+     KF6KCMUtilsQuick      # QML KCM class
+   PRIVATE
+     kcmutils_proxy_model
+-    Qt6::Qml
+-    Qt6::Quick
+-    Qt6::QuickWidgets
+     KF6::GuiAddons # KIconUtils
+     KF6::I18n
+     KF6::ItemViews       # KWidgetItemDelegate
+@@ -79,6 +74,23 @@ target_link_libraries(KF6KCMUtils
+     kcmutils_logging_STATIC
+ )
+ 
++# A plugin, so that applications don't load Qt Quick before their settings dialog is opened
++kcoreaddons_add_plugin(kcmutilsqmlloader
++    SOURCES
++        kcmoduleqml.cpp
++        kcmoduleqmlloader.cpp
++    INSTALL_NAMESPACE "kf6/kcmutils"
++)
++set_target_properties(kcmutilsqmlloader PROPERTIES OUTPUT_NAME qmlloader)
++target_link_libraries(kcmutilsqmlloader
++    KF6KCMUtils
++    KF6KCMUtilsQuick
++    KF6::I18n
++    Qt6::Quick
++    Qt6::QuickWidgets
++    kcmutils_logging_STATIC
++)
++
+ ecm_generate_headers(KCMUtils_CamelCase_HEADERS
+   HEADER_NAMES
+   KCModuleLoader
+diff --git a/src/kcmoduleloader.cpp b/src/kcmoduleloader.cpp
+index a1669c0204a813e8b968f9f2808e3544b426aabb..f17c916590cf7f3299b3a92d1a4e6a5dbd2937ef 100644
+--- a/src/kcmoduleloader.cpp
++++ b/src/kcmoduleloader.cpp
+@@ -10,8 +10,7 @@
+ 
+ #include "kcmoduleloader.h"
+ #include "kcmoduledata.h"
+-#include "kcmoduleqml_p.h"
+-#include "kquickconfigmoduleloader.h"
++#include "kcmoduleqmlloader_p.h"
+ #include <kcmutils_debug.h>
+ 
+ #include <QJsonArray>
+@@ -24,9 +23,6 @@
+ #include <KLocalizedString>
+ #include <KMessageBox>
+ #include <KPluginFactory>
+-#include <QQmlEngine>
+-
+-#include "quick/kquickconfigmodule.h"
+ 
+ using namespace KCModuleLoader;
+ 
+@@ -87,13 +83,17 @@ KCModule *KCModuleLoader::loadModule(const KPluginMetaData &metaData, QWidget *p
+         return new KCMError(i18n("The module %1 is disabled.", metaData.pluginId()), i18n("The module has been disabled by the system administrator."), parent);
+     }
+ 
+-    const auto qmlKcm = KQuickConfigModuleLoader::loadModule(metaData, parent, args, eng).plugin;
+-    if (qmlKcm) {
+-        if (!qmlKcm->mainUi()) {
+-            return new KCMError(i18n("Error loading QML file."), qmlKcm->errorString(), parent);
++    static const auto qmlLoaderResult = KPluginFactory::instantiatePlugin<QObject>(KPluginMetaData(QStringLiteral("kf6/kcmutils/qmlloader")));
++    if (const auto qmlLoader = qobject_cast<KCModuleQmlLoader *>(qmlLoaderResult.plugin)) {
++        std::optional<QString> qmlError;
++        if (const auto qmlKcm = qmlLoader->loadModule(metaData, parent, args, eng, qmlError)) {
++            return qmlKcm;
+         }
+-        qCDebug(KCMUTILS_LOG) << "loaded KCM" << metaData.fileName();
+-        return new KCModuleQml(qmlKcm, parent);
++        if (qmlError) {
++            return new KCMError(i18n("Error loading QML file."), *qmlError, parent);
++        }
++    } else {
++        qCWarning(KCMUTILS_LOG) << "Could not load the plugin for QML KCMs:" << qmlLoaderResult.errorString;
+     }
+ 
+     const QVariantList pluginArgs = QVariantList(args) << metaData.rawData().value(QLatin1String("X-KDE-KCM-Args")).toArray().toVariantList();
+diff --git a/src/kcmoduleqmlloader.cpp b/src/kcmoduleqmlloader.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..26e730f13640b5ff36940e686055f1c8469f0be4
+--- /dev/null
++++ b/src/kcmoduleqmlloader.cpp
+@@ -0,0 +1,50 @@
++/*
++    SPDX-FileCopyrightText: 2021 Alexander Lohnau <alexander.lohnau@gmx.de>
++    SPDX-FileCopyrightText: 2026 Niccolò Venerandi <niccolo@venerandi.com>
++
++    SPDX-License-Identifier: LGPL-2.0-only
++*/
++
++#include "kcmoduleqml_p.h"
++#include "kcmoduleqmlloader_p.h"
++#include "quick/kquickconfigmodule.h"
++#include "quick/kquickconfigmoduleloader.h"
++
++#include <kcmutils_debug.h>
++
++#include <KPluginFactory>
++#include <QQmlEngine>
++
++class KCModuleQmlLoaderPlugin : public QObject, public KCModuleQmlLoader
++{
++    Q_OBJECT
++    Q_INTERFACES(KCModuleQmlLoader)
++
++public:
++    explicit KCModuleQmlLoaderPlugin(QObject *parent, const QVariantList & = {})
++        : QObject(parent)
++    {
++    }
++
++    KCModule *loadModule(const KPluginMetaData &metaData,
++                         QWidget *parent,
++                         const QVariantList &args,
++                         const std::shared_ptr<QQmlEngine> &engine,
++                         std::optional<QString> &error) override
++    {
++        const auto kcm = KQuickConfigModuleLoader::loadModule(metaData, parent, args, engine).plugin;
++        if (!kcm) {
++            return nullptr;
++        }
++        if (!kcm->mainUi()) {
++            error = kcm->errorString();
++            return nullptr;
++        }
++        qCDebug(KCMUTILS_LOG) << "loaded KCM" << metaData.fileName();
++        return new KCModuleQml(kcm, parent);
++    }
++};
++
++K_PLUGIN_CLASS(KCModuleQmlLoaderPlugin)
++
++#include "kcmoduleqmlloader.moc"
+diff --git a/src/kcmoduleqmlloader_p.h b/src/kcmoduleqmlloader_p.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..f0288237ef9d1199fe42a3d49d8c2b522b67dd4d
+--- /dev/null
++++ b/src/kcmoduleqmlloader_p.h
+@@ -0,0 +1,39 @@
++/*
++    SPDX-FileCopyrightText: 2026 Niccolò Venerandi <niccolo@venerandi.com>
++
++    SPDX-License-Identifier: LGPL-2.0-only
++*/
++
++#ifndef KCMODULEQMLLOADER_P_H
++#define KCMODULEQMLLOADER_P_H
++
++#include <QObject>
++#include <QVariantList>
++
++#include <memory>
++#include <optional>
++
++class KCModule;
++class KPluginMetaData;
++class QQmlEngine;
++
++/*
++ * Loads QML KCMs and puts them in a KCModule. It's a plugin, so that applications which use
++ * KCMUtils for their settings dialog don't load Qt Quick before the dialog is opened.
++ */
++class KCModuleQmlLoader
++{
++public:
++    virtual ~KCModuleQmlLoader() = default;
++
++    // Returns null if it's not a QML KCM, or if its QML file could not be loaded. The error is only set in the second case.
++    virtual KCModule *loadModule(const KPluginMetaData &metaData,
++                                 QWidget *parent,
++                                 const QVariantList &args,
++                                 const std::shared_ptr<QQmlEngine> &engine,
++                                 std::optional<QString> &error) = 0;
++};
++
++Q_DECLARE_INTERFACE(KCModuleQmlLoader, "org.kde.kcmutils.KCModuleQmlLoader")
++
++#endif
+diff --git a/src/kcmultidialog.cpp b/src/kcmultidialog.cpp
+index 3a9c2b5772e6480f277da45c1f1c4d427e77dc7a..daf2a38298e865f2d43c377a55de206cfd741651 100644
+--- a/src/kcmultidialog.cpp
++++ b/src/kcmultidialog.cpp
+@@ -11,7 +11,6 @@
+ 
+ #include "kcmultidialog.h"
+ #include "kcmoduleloader.h"
+-#include "kcmoduleqml_p.h"
+ #include "kcmultidialog_p.h"
+ #include <kcmutils_debug.h>
+ 
+@@ -402,7 +401,7 @@ KPageWidgetItem *KCMultiDialog::addModule(const KPluginMetaData &metaData, const
+     createdModule.item = item;
+     d->modules.append(createdModule);
+ 
+-    if (qobject_cast<KCModuleQml *>(kcm)) {
++    if (kcm->inherits("KCModuleQml")) {
+         item->setHeaderVisible(false);
+     }
+ 
+

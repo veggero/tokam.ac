@@ -1,0 +1,99 @@
+From ec2d55215be5f2b3ccf42a8149698ced0552902f Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Sat, 26 Dec 2026 18:51:52 +0000
+Subject: [PATCH] TabletModeWatcher: Ask KWin directly in a Plasma session
+
+The desktop portal only forwards what KWin says. Asking it activated the portal
+and all of its backends at login, because Plasma itself uses Kirigami. Ask KWin
+in a Plasma session, and keep using the portal in sandboxes and on other
+desktops.
+---
+diff --git a/src/platform/CMakeLists.txt b/src/platform/CMakeLists.txt
+index ba21d1e6fccc16afc6fb968d303093264841569b..bc918516c8700963ec087be519c03115d63a3dd2 100644
+--- a/src/platform/CMakeLists.txt
++++ b/src/platform/CMakeLists.txt
+@@ -54,6 +54,7 @@ set(libkirigami_extra_sources "")
+ if (WITH_DBUS)
+     set_source_files_properties(org.freedesktop.portal.Settings.xml PROPERTIES INCLUDE dbustypes.h)
+     qt_add_dbus_interface(libkirigami_extra_sources org.freedesktop.portal.Settings.xml settings_interface)
++    qt_add_dbus_interface(libkirigami_extra_sources org.kde.KWin.TabletModeManager.xml tabletmodemanager_interface)
+     set(LIBKIRIGAMKI_EXTRA_LIBS Qt6::DBus)
+ endif()
+ 
+diff --git a/src/platform/org.kde.KWin.TabletModeManager.xml b/src/platform/org.kde.KWin.TabletModeManager.xml
+new file mode 100644
+index 0000000000000000000000000000000000000000..3af1ad9223751b17a47ae477de7694eaccb5c25b
+--- /dev/null
++++ b/src/platform/org.kde.KWin.TabletModeManager.xml
+@@ -0,0 +1,18 @@
++<!DOCTYPE node PUBLIC "-//freedesktop//DTD D-BUS Object Introspection 1.0//EN"
++"http://www.freedesktop.org/standards/dbus/1.0/introspect.dtd">
++<!--
++  SPDX-License-Identifier: CC0-1.0
++  SPDX-FileCopyrightText: None
++-->
++<node>
++  <interface name="org.kde.KWin.TabletModeManager">
++    <property name="tabletModeAvailable" type="b" access="read"/>
++    <property name="tabletMode" type="b" access="read"/>
++    <signal name="tabletModeAvailableChanged">
++      <arg name="available" type="b" direction="out"/>
++    </signal>
++    <signal name="tabletModeChanged">
++      <arg name="tabletMode" type="b" direction="out"/>
++    </signal>
++  </interface>
++</node>
+diff --git a/src/platform/tabletmodewatcher.cpp b/src/platform/tabletmodewatcher.cpp
+index f214178f2f3b484e369efb24cfd39fa0cd37d4a3..2250525b07b18d4b5615afd6f8b76b7af17c90ef 100644
+--- a/src/platform/tabletmodewatcher.cpp
++++ b/src/platform/tabletmodewatcher.cpp
+@@ -10,7 +10,9 @@
+ 
+ #if defined(KIRIGAMI_ENABLE_DBUS)
+ #include "settings_interface.h"
++#include "tabletmodemanager_interface.h"
+ #include <QDBusConnection>
++#include <QFileInfo>
+ #endif
+ 
+ using namespace Qt::Literals::StringLiterals;
+@@ -57,6 +59,24 @@ public:
+             isTabletModeAvailable = isTabletMode;
+         } else if (qEnvironmentVariableIsSet("QT_NO_XDG_DESKTOP_PORTAL")) {
+             isTabletMode = false;
++        } else if (canAskKWin()) {
++            // The portal only forwards what KWin says, so don't start it (and its backends) in every session
++            auto kwin = new OrgKdeKWinTabletModeManagerInterface(u"org.kde.KWin"_s, u"/org/kde/KWin"_s, QDBusConnection::sessionBus(), q);
++            QObject::connect(kwin, &OrgKdeKWinTabletModeManagerInterface::tabletModeAvailableChanged, q, &TabletModeWatcher::tabletModeAvailableChanged);
++            QObject::connect(kwin, &OrgKdeKWinTabletModeManagerInterface::tabletModeChanged, q, [this](bool enabled) {
++                setIsTablet(enabled);
++            });
++
++            auto message = QDBusMessage::createMethodCall(kwin->service(), kwin->path(), u"org.freedesktop.DBus.Properties"_s, u"GetAll"_s);
++            message << kwin->interface();
++            auto watcher = new QDBusPendingCallWatcher(QDBusConnection::sessionBus().asyncCall(message), q);
++            QObject::connect(watcher, &QDBusPendingCallWatcher::finished, q, [this, watcher]() {
++                watcher->deleteLater();
++                const QDBusPendingReply<QVariantMap> reply = *watcher;
++                const auto properties = reply.value();
++                Q_EMIT q->tabletModeAvailableChanged(properties[u"tabletModeAvailable"_s].toBool());
++                setIsTablet(properties[u"tabletMode"_s].toBool());
++            });
+         } else {
+             qDBusRegisterMetaType<VariantMapMap>();
+             auto portal = new OrgFreedesktopPortalSettingsInterface(u"org.freedesktop.portal.Desktop"_s,
+@@ -100,6 +120,12 @@ public:
+ #endif
+     }
+     ~TabletModeWatcherPrivate() = default;
++#if defined(KIRIGAMI_ENABLE_DBUS)
++    static bool canAskKWin()
++    {
++        return qEnvironmentVariableIsSet("KDE_FULL_SESSION") && !QFileInfo::exists(u"/.flatpak-info"_s) && !qEnvironmentVariableIsSet("SNAP");
++    }
++#endif
+     void setIsTablet(bool tablet);
+ 
+     TabletModeWatcher *q;
+

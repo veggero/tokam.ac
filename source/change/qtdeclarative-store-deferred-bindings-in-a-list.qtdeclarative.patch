@@ -1,0 +1,179 @@
+From c2caf50c266d2238c0d930b1370bc315a608417d Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Sat, 26 Dec 2026 19:57:15 +0000
+Subject: [PATCH] Store deferred bindings in a list
+
+There are only a few of them for each object, and a QMultiHash needs an
+allocation for each binding and at least one span.
+---
+diff --git a/src/qml/qml/qqmldata.cpp b/src/qml/qml/qqmldata.cpp
+index 7b5f95088a0e3d040d9ad1f2c54092276c234736..b0c907f82c1f3baecb8ff1f59b57f10c06824ad2 100644
+--- a/src/qml/qml/qqmldata.cpp
++++ b/src/qml/qml/qqmldata.cpp
+@@ -230,7 +230,7 @@ void QQmlData::deferData(
+     for (quint32 i = 0; i < compiledObject->nBindings; ++i, ++binding) {
+         const QQmlPropertyData *property = propertyData->at(i);
+         if (binding->hasFlag(QV4::CompiledData::Binding::IsDeferredBinding))
+-            deferData->bindings.insert(property ? property->coreIndex() : -1, binding);
++            deferData->bindings.append({ property ? property->coreIndex() : -1, binding });
+     }
+ 
+     deferredData.append(deferData);
+diff --git a/src/qml/qml/qqmldata_p.h b/src/qml/qml/qqmldata_p.h
+index b4c8e523b80dde2fa5a27b3a75dd2e0304e01556..f54ae9adfdfc3f60c7b57e0d6a5785a8239ca9e4 100644
+--- a/src/qml/qml/qqmldata_p.h
++++ b/src/qml/qml/qqmldata_p.h
+@@ -174,7 +174,12 @@ public:
+         DeferredData();
+         ~DeferredData();
+         unsigned int deferredIdx;
+-        QMultiHash<int, const QV4::CompiledData::Binding *> bindings;
++
++        struct Binding {
++            int propertyIndex;
++            const QV4::CompiledData::Binding *binding;
++        };
++        QList<Binding> bindings;
+ 
+         // Not always the same as the other compilation unit
+         QQmlRefPointer<QV4::ExecutableCompilationUnit> compilationUnit;
+diff --git a/src/qmlmeta/types/qqmlbind.cpp b/src/qmlmeta/types/qqmlbind.cpp
+index c40d668c0631d8eb9d16a90a19028ae5c6193416..3a3af4b7c01c13a5fa8cfddd83b50df0de05d111 100644
+--- a/src/qmlmeta/types/qqmlbind.cpp
++++ b/src/qmlmeta/types/qqmlbind.cpp
+@@ -1236,12 +1236,11 @@ void QQmlBindPrivate::buildBindEntries(QQmlBind *q, QQmlComponentPrivate::Deferr
+     if (data && !data->deferredData.isEmpty()) {
+         QQmlEnginePrivate *ep = QQmlEnginePrivate::get(data->context->engine());
+         for (QQmlData::DeferredData *deferredData : data->deferredData) {
+-            QMultiHash<int, const QV4::CompiledData::Binding *> *bindings = &deferredData->bindings;
++            const auto &bindings = deferredData->bindings;
+             if (deferredState) {
+                 QQmlComponentPrivate::ConstructionState constructionState;
+-                for (auto it = bindings->cbegin(); it != bindings->cend(); ++it)
+-                    decodeBinding(q, QString(), deferredData, *it, &constructionState);
+-
++                for (const auto &binding : bindings)
++                    decodeBinding(q, QString(), deferredData, binding.binding, &constructionState);
+ 
+                 if (constructionState.hasCreator()) {
+                     ++ep->inProgressCreations;
+@@ -1250,8 +1249,8 @@ void QQmlBindPrivate::buildBindEntries(QQmlBind *q, QQmlComponentPrivate::Deferr
+                     deferredState->push_back(std::move(constructionState));
+                 }
+             } else {
+-                for (auto it = bindings->cbegin(); it != bindings->cend(); ++it)
+-                    decodeBinding(q, QString(), deferredData, *it, nullptr);
++                for (const auto &binding : bindings)
++                    decodeBinding(q, QString(), deferredData, binding.binding, nullptr);
+             }
+         }
+ 
+diff --git a/src/quicktemplates/qquickdeferredexecute.cpp b/src/quicktemplates/qquickdeferredexecute.cpp
+index 1ed3c55c3836d53e26f9b02ca705c8442d05b2f9..444cd3e9e7116728110e04b458fee63e6fa8d44b 100644
+--- a/src/quicktemplates/qquickdeferredexecute.cpp
++++ b/src/quicktemplates/qquickdeferredexecute.cpp
+@@ -12,8 +12,6 @@
+ 
+ #include <private/qv4resolvedtypereference_p.h>
+ 
+-#include <deque>
+-
+ QT_BEGIN_NAMESPACE
+ 
+ /*!
+@@ -47,7 +45,9 @@ static void cancelDeferred(QQmlData *ddata, int propertyIndex)
+ {
+     auto dit = ddata->deferredData.rbegin();
+     while (dit != ddata->deferredData.rend()) {
+-        (*dit)->bindings.remove(propertyIndex);
++        (*dit)->bindings.removeIf([propertyIndex](const QQmlData::DeferredData::Binding &binding) {
++            return binding.propertyIndex == propertyIndex;
++        });
+         ++dit;
+     }
+ }
+@@ -76,9 +76,12 @@ static bool beginDeferred(QQmlEnginePrivate *enginePriv, const QQmlProperty &pro
+     for (auto dit = ddata->deferredData.rbegin(); dit != ddata->deferredData.rend(); ++dit) {
+         QQmlData::DeferredData *deferData = *dit;
+ 
++        // The original can change while the bindings are executed.
+         auto bindings = deferData->bindings;
+-        auto range = bindings.equal_range(propertyIndex);
+-        if (range.first == bindings.end())
++        bindings.removeIf([propertyIndex](const QQmlData::DeferredData::Binding &binding) {
++            return binding.propertyIndex != propertyIndex;
++        });
++        if (bindings.isEmpty())
+             continue;
+ 
+         QQmlComponentPrivate::ConstructionState state;
+@@ -90,11 +93,11 @@ static bool beginDeferred(QQmlEnginePrivate *enginePriv, const QQmlProperty &pro
+ 
+         enginePriv->inProgressCreations++;
+ 
+-        std::deque<const QV4::CompiledData::Binding *> reversedBindings;
+-        std::copy(range.first, range.second, std::front_inserter(reversedBindings));
+         state.creator()->beginPopulateDeferred(deferData->context);
+-        for (const QV4::CompiledData::Binding *binding : reversedBindings)
+-            state.creator()->populateDeferredBinding(property, deferData->deferredIdx, binding);
++        for (const auto &binding : std::as_const(bindings)) {
++            state.creator()->populateDeferredBinding(
++                    property, deferData->deferredIdx, binding.binding);
++        }
+         state.creator()->finalizePopulateDeferred();
+         state.appendCreatorErrors();
+ 
+diff --git a/tests/auto/qml/qqmllanguage/tst_qqmllanguage.cpp b/tests/auto/qml/qqmllanguage/tst_qqmllanguage.cpp
+index 81eec4e55578bd29600616ee46e2aa0f1a183b3a..4b79c97358dc2949e73afab645344f4e747bb925 100644
+--- a/tests/auto/qml/qqmllanguage/tst_qqmllanguage.cpp
++++ b/tests/auto/qml/qqmllanguage/tst_qqmllanguage.cpp
+@@ -38,7 +38,6 @@
+ #include <QtQuickTestUtils/private/qmlutils_p.h>
+ #include <QtQuickTestUtils/private/testhttpserver_p.h>
+ 
+-#include <deque>
+ 
+ #if defined(Q_OS_DARWIN)
+ #include <unistd.h>
+@@ -5390,8 +5389,11 @@ static void beginDeferredOnce(QQmlEnginePrivate *enginePriv,
+     for (auto dit = ddata->deferredData.rbegin(); dit != ddata->deferredData.rend(); ++dit) {
+         QQmlData::DeferredData *deferData = *dit;
+ 
+-        auto range = deferData->bindings.equal_range(propertyIndex);
+-        if (range.first == deferData->bindings.end())
++        auto bindings = deferData->bindings;
++        bindings.removeIf([propertyIndex](const QQmlData::DeferredData::Binding &binding) {
++            return binding.propertyIndex != propertyIndex;
++        });
++        if (bindings.isEmpty())
+             continue;
+ 
+         QQmlComponentPrivate::ConstructionState state;
+@@ -5402,11 +5404,11 @@ static void beginDeferredOnce(QQmlEnginePrivate *enginePriv,
+ 
+         enginePriv->inProgressCreations++;
+ 
+-        std::deque<const QV4::CompiledData::Binding *> reversedBindings;
+-        std::copy(range.first, range.second, std::front_inserter(reversedBindings));
+         state.creator()->beginPopulateDeferred(deferData->context);
+-        for (const QV4::CompiledData::Binding *binding: reversedBindings)
+-            state.creator()->populateDeferredBinding(property, deferData->deferredIdx, binding);
++        for (const auto &binding : std::as_const(bindings)) {
++            state.creator()->populateDeferredBinding(
++                    property, deferData->deferredIdx, binding.binding);
++        }
+         state.creator()->finalizePopulateDeferred();
+         state.appendErrors(state.creator()->errors);
+ 
+@@ -5415,7 +5417,9 @@ static void beginDeferredOnce(QQmlEnginePrivate *enginePriv,
+         // Cleanup any remaining deferred bindings for this property, also in inner contexts,
+         // to avoid executing them later and overriding the property that was just populated.
+         while (dit != ddata->deferredData.rend()) {
+-            (*dit)->bindings.remove(propertyIndex);
++            (*dit)->bindings.removeIf([propertyIndex](const QQmlData::DeferredData::Binding &binding) {
++                return binding.propertyIndex == propertyIndex;
++            });
+             ++dit;
+         }
+         break;
+

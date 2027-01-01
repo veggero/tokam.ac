@@ -1,0 +1,271 @@
+From ca69b982a69a55a5e7034a58a0f218f90ce6414e Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Sun, 27 Dec 2026 12:33:23 +0000
+Subject: [PATCH] Share the properties of elements that match the same rules
+
+Each element with different hints, states or ancestors had properties of
+its own, even though most of them match the same rules. These only have one
+set of properties now.
+---
+diff --git a/autotests/TestElementQuery.cpp b/autotests/TestElementQuery.cpp
+index 2f528c7aaaf88c15bd527526b9b7a13d7725698d..9d163f1a558914cffc195ddfb9820c43dbdcbdc9 100644
+--- a/autotests/TestElementQuery.cpp
++++ b/autotests/TestElementQuery.cpp
+@@ -40,6 +40,60 @@ private Q_SLOTS:
+         QVERIFY(!query.properties());
+     }
+ 
++    // Different elements that match the same rules use the same properties.
++    void testSharedProperties()
++    {
++        const auto style = Style::create(std::filesystem::path{"test"}, std::make_unique<EmptyLoader>());
++        const auto addRule = [&style](const SelectorList &selectors, std::optional<QColor> color) {
++            auto properties = std::make_unique<StylePropertyGroup>();
++            properties->setDisplay(std::make_unique<DisplayPropertyGroup>());
++            if (color) {
++                properties->display()->setColor(Color::rgba(color->red(), color->green(), color->blue()));
++            } else {
++                properties->display()->setOpacity(0.5);
++            }
++            const auto rule = StyleRule::create();
++            rule->setSelectors(selectors);
++            rule->setProperties(std::move(properties));
++            style->insert(rule);
++        };
++        addRule({Selector::create<SelectorType::Type>(Identifier{u"button"_s})}, Qt::red);
++        addRule({Selector::create<SelectorType::State>(Element::State::Checked)}, Qt::green);
++        addRule({Selector::create<SelectorType::SubElement>(Identifier{u"text"_s})}, {});
++
++        const auto propertiesFor = [&style](const QList<Element::Ptr> &elements) {
++            ElementQuery query{style};
++            query.setElements(elements);
++            query.execute();
++            return query.properties();
++        };
++        const auto createElement = [](const QString &type, const QString &hint = {}, Element::States states = {}) {
++            const auto element = Element::create();
++            element->setType(type);
++            element->setHints(hint.isEmpty() ? QList<Identifier>{} : QList<Identifier>{hint});
++            element->setStates(states);
++            return element;
++        };
++        const auto text = Element::create();
++        text->setSubElement(u"text"_s);
++
++        const auto button = createElement(u"button"_s);
++        const auto otherButton = createElement(u"button"_s, u"other"_s);
++        const auto checkedButton = createElement(u"button"_s, {}, Element::State::Checked);
++        QVERIFY(propertiesFor({button}));
++        QCOMPARE(propertiesFor({button}), propertiesFor({otherButton}));
++        QCOMPARE(propertiesFor({button}), propertiesFor({createElement(u"window"_s), otherButton}));
++        QCOMPARE_NE(propertiesFor({button}), propertiesFor({checkedButton}));
++
++        // A part inherits the properties of what it is a part of.
++        QCOMPARE(propertiesFor({button, text}), propertiesFor({otherButton, text}));
++        QCOMPARE_NE(propertiesFor({button, text}), propertiesFor({checkedButton, text}));
++        QCOMPARE(propertiesFor({button, text})->display()->color()->toQColor(), QColor(Qt::red));
++        QCOMPARE(propertiesFor({checkedButton, text})->display()->color()->toQColor(), QColor(Qt::green));
++        QVERIFY(!propertiesFor({createElement(u"window"_s)}));
++        QVERIFY(!propertiesFor({text})->display()->color());
++    }
++
+     void testInheritance()
+     {
+         const auto style = Style::create(std::filesystem::path{"test"}, std::make_unique<EmptyLoader>());
+diff --git a/src/ElementQuery.cpp b/src/ElementQuery.cpp
+index c9eab2f5d81d64c3f25ddb19444957125d37eb09..d345c5451cc32b724fdae29a16c877c747755319 100644
+--- a/src/ElementQuery.cpp
++++ b/src/ElementQuery.cpp
+@@ -90,12 +90,21 @@ class Union::ElementQueryPrivate
+ public:
+     std::shared_ptr<Style> style;
+     QList<Element::Ptr> elements;
+-    QList<StyleRule::Ptr> styles;
+-    std::shared_ptr<Properties::StylePropertyGroup> properties = nullptr;
++
++    struct Result {
++        // Elements with the same key have the same properties.
++        std::size_t key = 0;
++        std::shared_ptr<Properties::StylePropertyGroup> properties;
++    };
++    Result result;
+ 
+     // All states of everything in a window need to fit. If not, everything is
+     // matched again whenever the pointer moves across the window.
+-    inline static LruCache<std::size_t, std::shared_ptr<Properties::StylePropertyGroup>, 2000> s_matchesCache;
++    inline static LruCache<std::size_t, Result, 2000> s_matchesCache;
++
++    // Most elements that are not equal still match the same rules, like the same
++    // button in another place. This finds the properties that exist for them.
++    inline static LruCache<std::size_t, std::weak_ptr<Properties::StylePropertyGroup>, 2000> s_propertiesCache;
+ };
+ 
+ ElementQuery::ElementQuery(std::shared_ptr<Style> style)
+@@ -118,66 +127,82 @@ void ElementQuery::setElements(const QList<Element::Ptr> &elements)
+ 
+ bool ElementQuery::execute()
+ {
++    d->result = {};
++
+     if (!d->style) {
+         // Neither the style that was asked for nor the default one is installed.
+         qCInfo(UNION_QUERY) << "There is no style to match" << d->elements;
+-        d->styles.clear();
+-        d->properties = nullptr;
+         return false;
+     }
+ 
+     qCInfo(UNION_QUERY) << "Trying to match" << d->elements;
+ 
+-    auto cacheKey = elementListCacheKey(d->elements, QHashSeed::globalSeed(), {std::size_t(d->style->d->serial)});
++    const auto serial = std::size_t(d->style->d->serial);
++    auto cacheKey = elementListCacheKey(d->elements, QHashSeed::globalSeed(), {serial});
+     if (auto cached = ElementQueryPrivate::s_matchesCache.value(cacheKey); cached) {
+         qCInfo(UNION_QUERY) << "Matched from cache";
+-        d->properties = cached.value();
++        d->result = cached.value();
+         return true;
+     }
+ 
+-    d->styles = d->style->matches(d->elements);
++    const auto rules = d->style->matches(d->elements);
+ 
+-    if (d->styles.isEmpty()) {
++    if (rules.isEmpty()) {
+         qCInfo(UNION_QUERY) << "Did not match any style rules!";
+-        d->properties = nullptr;
+-        ElementQueryPrivate::s_matchesCache.insert(cacheKey, nullptr);
++        ElementQueryPrivate::s_matchesCache.insert(cacheKey, d->result);
+         return false;
+     }
+ 
+     if (UNION_QUERY().isInfoEnabled()) {
+         qCInfo(UNION_QUERY) << "Matched style rules:";
+-        for (const auto &entry : std::as_const(d->styles)) {
++        for (const auto &entry : rules) {
+             qCInfo(UNION_QUERY) << entry;
+         }
+     }
+ 
+-    d->properties = std::make_shared<Properties::StylePropertyGroup>();
+-
+-    for (const auto &style : std::as_const(d->styles)) {
+-        Properties::StylePropertyGroup::resolveProperties(style->properties(), d->properties.get());
+-    }
+-    overrideImages(d->properties->background());
+-    overrideImages(d->properties->border());
+-
++    ElementQuery parentQuery{d->style};
+     if (d->elements.size() > 1 && !d->elements.constLast()->subElement().isEmpty()) {
+-        ElementQuery parentQuery{d->style};
+         parentQuery.setElements(d->elements.first(d->elements.size() - 1));
+-        if (parentQuery.execute() && parentQuery.hasMatches()) {
+-            inheritProperties(parentQuery.properties().get(), d->properties.get());
+-        }
++        parentQuery.execute();
+     }
+ 
+-    ElementQueryPrivate::s_matchesCache.insert(cacheKey, d->properties);
++    d->result.key = qHashMulti(QHashSeed::globalSeed(), serial, parentQuery.d->result.key);
++    for (const auto &rule : rules) {
++        d->result.key = qHashMulti(d->result.key, rule.get());
++    }
++
++    if (const auto existing = ElementQueryPrivate::s_propertiesCache.value(d->result.key)) {
++        d->result.properties = existing->lock();
++    }
++
++    if (!d->result.properties) {
++        d->result.properties = std::make_shared<Properties::StylePropertyGroup>();
++        const auto properties = d->result.properties.get();
++
++        for (const auto &rule : rules) {
++            Properties::StylePropertyGroup::resolveProperties(rule->properties(), properties);
++        }
++        overrideImages(properties->background());
++        overrideImages(properties->border());
++
++        if (parentQuery.hasMatches()) {
++            inheritProperties(parentQuery.properties().get(), properties);
++        }
++
++        ElementQueryPrivate::s_propertiesCache.insert(d->result.key, d->result.properties);
++    }
++
++    ElementQueryPrivate::s_matchesCache.insert(cacheKey, d->result);
+ 
+     return true;
+ }
+ 
+ bool ElementQuery::hasMatches() const
+ {
+-    return bool(d->properties);
++    return bool(d->result.properties);
+ }
+ 
+ StylePropertyGroupPtr ElementQuery::properties() const
+ {
+-    return d->properties;
++    return d->result.properties;
+ }
+diff --git a/src/output/kirigami/PlatformTheme.cpp b/src/output/kirigami/PlatformTheme.cpp
+index d75570dfb251edb08769443c1af7934db8761b3a..734a3c9d1471995814401c1883515a5496849bf9 100644
+--- a/src/output/kirigami/PlatformTheme.cpp
++++ b/src/output/kirigami/PlatformTheme.cpp
+@@ -108,9 +108,6 @@ bool PlatformTheme::eventFilter(QObject *target, QEvent *event)
+     }
+ 
+     if (event->type() == Union::Quick::QuickStyleUpdatedEvent::s_type) {
+-        if (isItemOnlyPressed() != m_itemWasOnlyPressed) {
+-            syncColorSchemeColors();
+-        }
+         // The element can be created after the theme.
+         if (!m_element) {
+             updateElementColors();
+@@ -279,9 +276,16 @@ void PlatformTheme::updateItemDelegate()
+     };
+     if (const auto style = styleOf(m_itemDelegate)) {
+         style->removeEventFilter(this);
++        disconnect(m_itemDelegate, &Union::Quick::QuickElement::updated, this, nullptr);
+     }
+     if (const auto style = styleOf(delegate)) {
+         style->installEventFilter(this);
++        // Its states matter even if the style has the same properties for them.
++        connect(delegate, &Union::Quick::QuickElement::updated, this, [this] {
++            if (isItemOnlyPressed() != m_itemWasOnlyPressed) {
++                syncColorSchemeColors();
++            }
++        });
+     }
+     m_itemDelegate = delegate;
+ }
+diff --git a/src/output/qtwidgets/elements/AbstractElement.cpp b/src/output/qtwidgets/elements/AbstractElement.cpp
+index b688284c7f0a67ce969ba0e4d9a8f1f92a9b60a8..3bbcd26b9740282545bc8faeb5b0c07a1a875d41 100644
+--- a/src/output/qtwidgets/elements/AbstractElement.cpp
++++ b/src/output/qtwidgets/elements/AbstractElement.cpp
+@@ -486,6 +486,11 @@ bool AbstractElement::queryProperties()
+     query.setElements(elements);
+     query.execute();
+ 
++    // Different elements can have the same properties, but the rules for what is in them may differ.
++    if (const auto key = elementListCacheKey(elements); std::exchange(m_pathKey, key) != key) {
++        m_matchChanged = true;
++    }
++
+     if (query.properties() != m_elementProperties.properties()) {
+         m_elementProperties = query.properties();
+         return true;
+diff --git a/src/output/qtwidgets/elements/AbstractElement.h b/src/output/qtwidgets/elements/AbstractElement.h
+index 0de2be525b0fd5c6534dafb533c50089c0082251..3dfc24e912296d250b06d22c8aebec5f1c8ccb48 100644
+--- a/src/output/qtwidgets/elements/AbstractElement.h
++++ b/src/output/qtwidgets/elements/AbstractElement.h
+@@ -293,6 +293,8 @@ private:
+     bool m_changed = true;
+     // Whether something changed that decides which rules match this element.
+     bool m_matchChanged = true;
++    // What was matched the last time, see elementListCacheKey().
++    std::size_t m_pathKey = 0;
+     bool m_layoutDirty = true;
+     mutable bool m_drawing = false;
+     std::optional<bool> m_explicitVisible = std::nullopt;
+

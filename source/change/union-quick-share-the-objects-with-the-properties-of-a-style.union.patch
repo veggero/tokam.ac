@@ -1,0 +1,3441 @@
+From 4739f93a2fc44e4011302096e18a84f3238bd38a Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Mon, 28 Dec 2026 05:42:53 +0000
+Subject: [PATCH] Quick: Share the objects with the properties of a style
+
+QML reads the properties of a style from a tree of objects, and each item had its
+own: the style, the layout, the padding, the display and so on, usually five of
+them. But most items look like others, and the properties behind these objects
+already are the same ones for all of them.
+
+So use the same objects for all styles with the same properties, and tell QML to
+use other ones when the properties change. As nothing in them changes then,
+apart from the colors and what transitions change, bindings also don't need to
+watch every single value.
+
+When the colors change, only tell those that use a color that is a different one.
+---
+diff --git a/autotests/output/quick/TestQuickElement.cpp b/autotests/output/quick/TestQuickElement.cpp
+index 99bd52c71aac3ccdafb888d58d1815a177d81145..7ca7f01411b8fa9fae100e825c882e68eb0587aa 100644
+--- a/autotests/output/quick/TestQuickElement.cpp
++++ b/autotests/output/quick/TestQuickElement.cpp
+@@ -93,6 +93,55 @@ private Q_SLOTS:
+         QTRY_VERIFY(root->property("hasRules").toBool());
+     }
+ 
++    // Items with the same properties read them from the same objects, but only those that change get other ones.
++    void testSharedProperties()
++    {
++        QQmlEngine engine;
++        QQmlComponent component(&engine);
++        component.setData(R"(
++            import QtQuick
++            import org.kde.union.impl as Union
++
++            Item {
++                id: root
++                property string type: "box"
++                property Item first: Item {
++                    Union.Element.type: root.type
++                    opacity: Union.Style.properties.display.opacity ?? 1
++                    readonly property QtObject properties: Union.Style.properties
++                }
++                property Item second: Item {
++                    Union.Element.type: "box"
++                    opacity: Union.Style.properties.display.opacity ?? 1
++                    readonly property QtObject properties: Union.Style.properties
++                }
++            }
++        )"_ba,
++                          QUrl{});
++        std::unique_ptr<QObject> root(component.create());
++        QVERIFY2(root, qPrintable(component.errorString()));
++
++        const auto first = root->property("first").value<QQuickItem *>();
++        const auto second = root->property("second").value<QQuickItem *>();
++        const auto properties = [](QQuickItem *item) {
++            return item->property("properties").value<QObject *>();
++        };
++        const auto sharedProperties = properties(second);
++        QVERIFY(sharedProperties);
++        QCOMPARE(properties(first), sharedProperties);
++        QCOMPARE(first->opacity(), 0.5);
++
++        root->setProperty("type", u"circle"_s);
++        QTRY_COMPARE(first->opacity(), 1.0);
++        QVERIFY(properties(first) != sharedProperties);
++        QCOMPARE(properties(second), sharedProperties);
++        QCOMPARE(second->opacity(), 0.5);
++
++        root->setProperty("type", u"box"_s);
++        QTRY_COMPARE(first->opacity(), 0.5);
++        QCOMPARE(properties(first), sharedProperties);
++    }
++
+     // An item without an element of its own moves to another parent, together with the elements inside of it.
+     void testAncestorChangesParent()
+     {
+diff --git a/src/output/qtquick/plugin/CMakeLists.txt b/src/output/qtquick/plugin/CMakeLists.txt
+index 9843fcea9134503387d6ea91dd95d65f8d8c38c9..396084a4e55bfea3ac3b139674cf7c53d1b885dd 100644
+--- a/src/output/qtquick/plugin/CMakeLists.txt
++++ b/src/output/qtquick/plugin/CMakeLists.txt
+@@ -12,6 +12,8 @@ target_sources(UnionQuickImpl PRIVATE
+     QuickElement.h
+     QuickStyle.cpp
+     QuickStyle.h
++    SharedProperties.cpp
++    SharedProperties.h
+     Types.h
+     Types.cpp
+     StyledRectangle.cpp
+diff --git a/src/output/qtquick/plugin/QuickStyle.cpp b/src/output/qtquick/plugin/QuickStyle.cpp
+index 198f0c5164bbb250f2a29f0683b0e7227372fbb5..54923c0819af62a8d9f56231c79a6aa020f7958c 100644
+--- a/src/output/qtquick/plugin/QuickStyle.cpp
++++ b/src/output/qtquick/plugin/QuickStyle.cpp
+@@ -13,6 +13,7 @@
+ 
+ #include "AncestorWatcher.h"
+ #include "QuickElement.h"
++#include "SharedProperties.h"
+ 
+ using namespace Union;
+ using namespace Union::Quick;
+@@ -58,10 +59,9 @@ StylePropertyGroupQuick *QuickStyle::properties() const
+ {
+     // Only QML uses these. Items like StyledRectangle use styleProperties().
+     if (!m_properties) {
+-        m_properties = std::make_unique<StylePropertyGroupQuick>(const_cast<QuickStyle *>(this));
+-        m_properties->update(m_stylePropertyGroup.get());
++        m_properties = SharedProperties::get(m_engine, m_stylePropertyGroup, colorOverrides());
+     }
+-    return m_properties.get();
++    return m_properties->group();
+ }
+ 
+ TransitionTimings QuickStyle::transitions() const
+@@ -170,8 +170,9 @@ bool QuickStyle::eventFilter(QObject *watched, QEvent *event)
+ void QuickStyle::elementEvent(QEvent *event)
+ {
+     if (event->type() == StyleChangedEvent::s_type) {
++        updateSharedProperties();
+         if (m_properties) {
+-            m_properties->refreshColors();
++            m_properties->group()->refreshColors();
+         }
+ 
+         QuickStyleColorsChangedEvent event;
+@@ -255,18 +256,30 @@ void QuickStyle::setProperties(StylePropertyGroupPtr &&newProperties)
+ {
+     const auto changed = newProperties != m_stylePropertyGroup;
+ 
+-    // Keep a reference to the style property group around so it does not get
+-    // deleted until we are done with it.
+-    if (m_properties) {
+-        m_properties->update(newProperties.get());
+-    }
+     m_stylePropertyGroup = std::move(newProperties);
++    updateSharedProperties();
+ 
+     if (changed) {
+         Q_EMIT transitionsChanged();
+     }
+ }
+ 
++void QuickStyle::updateSharedProperties()
++{
++    if (!m_properties) {
++        return;
++    }
++
++    auto newProperties = SharedProperties::get(m_engine, m_stylePropertyGroup, colorOverrides());
++    if (newProperties == m_properties) {
++        return;
++    }
++
++    // What QML used until now needs to exist until it uses the new ones.
++    const auto previousProperties = std::exchange(m_properties, std::move(newProperties));
++    Q_EMIT propertiesChanged();
++}
++
+ void QuickStyle::updateFromTransition()
+ {
+     auto newProperties = styleProperties();
+@@ -278,9 +291,11 @@ void QuickStyle::updateFromTransition()
+         setProperties(std::move(newProperties));
+     } else if (m_properties) {
+         // The values changed, but the group is the same.
+-        m_properties->refreshColors();
+-        Q_EMIT m_properties->display()->opacityChanged();
+-        Q_EMIT m_properties->display()->scaleChanged();
++        updateSharedProperties();
++        const auto group = m_properties->group();
++        group->refreshColors();
++        Q_EMIT group->display()->opacityChanged();
++        Q_EMIT group->display()->scaleChanged();
+     }
+ 
+     QuickStyleColorsChangedEvent event{true};
+diff --git a/src/output/qtquick/plugin/QuickStyle.h b/src/output/qtquick/plugin/QuickStyle.h
+index 03cbf4f03818bbdcba077785b5d4cef537b53ed6..6493b74e8c7b8c470cdc1cad6d746ca0a80cba46 100644
+--- a/src/output/qtquick/plugin/QuickStyle.h
++++ b/src/output/qtquick/plugin/QuickStyle.h
+@@ -29,6 +29,7 @@ namespace Quick
+ 
+ class AncestorWatcher;
+ class QuickElement;
++class SharedProperties;
+ 
+ /*!
+  * \qmlvaluetype transitionTimings
+@@ -88,8 +89,9 @@ public:
+      *
+      * The properties that should be used to style the attached item.
+      */
+-    Q_PROPERTY(Union::Quick::StylePropertyGroupQuick *properties READ properties CONSTANT)
++    Q_PROPERTY(Union::Quick::StylePropertyGroupQuick *properties READ properties NOTIFY propertiesChanged)
+     StylePropertyGroupQuick *properties() const;
++    Q_SIGNAL void propertiesChanged();
+ 
+     /*!
+      * \qmlattachedproperty transitionTimings Style::transitions
+@@ -167,9 +169,11 @@ private:
+     void update();
+     void updateFromTransition();
+     void setProperties(Union::StylePropertyGroupPtr &&newProperties);
++    void updateSharedProperties();
+     void watchAncestors();
+ 
+-    mutable std::unique_ptr<StylePropertyGroupQuick> m_properties;
++    // Only exists if QML uses it. Others with the same properties have the same one.
++    mutable std::shared_ptr<SharedProperties> m_properties;
+     StylePropertyGroupPtr m_stylePropertyGroup;
+     QPointer<QuickElement> m_element = nullptr;
+     // What sends the events about changes: the element, or the style if there is none.
+diff --git a/src/output/qtquick/plugin/SharedProperties.cpp b/src/output/qtquick/plugin/SharedProperties.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..d3634f8af9d9fcc52d1ebb4fd1ae1d13cef9334e
+--- /dev/null
++++ b/src/output/qtquick/plugin/SharedProperties.cpp
+@@ -0,0 +1,80 @@
++// SPDX-License-Identifier: LGPL-2.1-only OR LGPL-3.0-only OR LicenseRef-KDE-Accepted-LGPL
++// SPDX-FileCopyrightText: 2026 Niccolò Venerandi <niccolo@venerandi.com>
++
++#include "SharedProperties.h"
++
++#include <QHash>
++
++#include <Color.h>
++
++using namespace Union;
++using namespace Union::Quick;
++
++namespace
++{
++struct Key {
++    const QQmlEngine *engine;
++    const Properties::StylePropertyGroup *properties;
++    const ColorSchemeOverrides *colorOverrides;
++
++    bool operator==(const Key &other) const = default;
++};
++
++size_t qHash(const Key &key, size_t seed)
++{
++    return qHashMulti(seed, key.engine, key.properties, key.colorOverrides);
++}
++}
++
++static QHash<Key, std::weak_ptr<SharedProperties>> &sharedProperties()
++{
++    // Items can still be destroyed after everything static is.
++    static auto &shared = *new QHash<Key, std::weak_ptr<SharedProperties>>;
++    return shared;
++}
++
++SharedProperties::SharedProperties(QQmlEngine *engine,
++                                   const StylePropertyGroupPtr &properties,
++                                   const std::shared_ptr<const ColorSchemeOverrides> &colorOverrides)
++    : m_engine(engine)
++    , m_properties(properties)
++    , m_colorOverrides(colorOverrides)
++    , m_group(this, properties.get())
++{
++}
++
++SharedProperties::~SharedProperties()
++{
++    sharedProperties().remove({m_engine, m_properties.get(), m_colorOverrides.get()});
++}
++
++std::shared_ptr<SharedProperties>
++SharedProperties::get(QQmlEngine *engine, const StylePropertyGroupPtr &properties, const std::shared_ptr<const ColorSchemeOverrides> &colorOverrides)
++{
++    auto &shared = sharedProperties()[{engine, properties.get(), colorOverrides.get()}];
++    auto result = shared.lock();
++    if (!result) {
++        result.reset(new SharedProperties(engine, properties, colorOverrides));
++        shared = result;
++    }
++    return result;
++}
++
++StylePropertyGroupQuick *SharedProperties::group()
++{
++    return &m_group;
++}
++
++QQmlEngine *SharedProperties::engine() const
++{
++    return m_engine;
++}
++
++QColor SharedProperties::toQColor(const Color &color) const
++{
++    std::optional<ColorSchemeScope> scope;
++    if (m_colorOverrides) {
++        scope.emplace(m_colorOverrides);
++    }
++    return color.toQColor();
++}
+diff --git a/src/output/qtquick/plugin/SharedProperties.h b/src/output/qtquick/plugin/SharedProperties.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..936a9ac7736e2f4d6a5bbe7700bdb0a2b9e75dd6
+--- /dev/null
++++ b/src/output/qtquick/plugin/SharedProperties.h
+@@ -0,0 +1,58 @@
++// SPDX-License-Identifier: LGPL-2.1-only OR LGPL-3.0-only OR LicenseRef-KDE-Accepted-LGPL
++// SPDX-FileCopyrightText: 2026 Niccolò Venerandi <niccolo@venerandi.com>
++
++#pragma once
++
++#include <memory>
++
++#include <ColorSchemeScope.h>
++#include <Style.h>
++
++#include "properties/StylePropertyGroupQuick.h"
++
++class QQmlEngine;
++
++namespace Union
++{
++class Color;
++
++namespace Quick
++{
++
++/*!
++ * The objects that QML reads the properties of a style from.
++ *
++ * Most items look like many others, so there are a lot less different
++ * properties than there are items. All styles with the same properties use the
++ * same objects.
++ */
++class SharedProperties
++{
++public:
++    ~SharedProperties();
++    Q_DISABLE_COPY_MOVE(SharedProperties)
++
++    /*!
++     * Returns the objects for \a properties, which can be null, with the colors
++     * that are different because of \a colorOverrides.
++     */
++    static std::shared_ptr<SharedProperties>
++    get(QQmlEngine *engine, const StylePropertyGroupPtr &properties, const std::shared_ptr<const ColorSchemeOverrides> &colorOverrides);
++
++    StylePropertyGroupQuick *group();
++
++    QQmlEngine *engine() const;
++    QColor toQColor(const Union::Color &color) const;
++
++private:
++    SharedProperties(QQmlEngine *engine, const StylePropertyGroupPtr &properties, const std::shared_ptr<const ColorSchemeOverrides> &colorOverrides);
++
++    QQmlEngine *const m_engine;
++    // These also need to exist because they are what this is found by.
++    const StylePropertyGroupPtr m_properties;
++    const std::shared_ptr<const ColorSchemeOverrides> m_colorOverrides;
++    StylePropertyGroupQuick m_group;
++};
++
++}
++}
+diff --git a/src/output/qtquick/plugin/properties/AlignmentPropertyGroupQuick.cpp b/src/output/qtquick/plugin/properties/AlignmentPropertyGroupQuick.cpp
+index 2977a5c35d576339c1155f30dff29ab4ea5fb591..d6722ee8acbd4fba730f6b1bc78b36f486076796 100644
+--- a/src/output/qtquick/plugin/properties/AlignmentPropertyGroupQuick.cpp
++++ b/src/output/qtquick/plugin/properties/AlignmentPropertyGroupQuick.cpp
+@@ -8,33 +8,19 @@
+ 
+ #include <QQmlEngine>
+ 
+-#include "QuickStyle.h"
++#include "../SharedProperties.h"
+ 
+ using namespace Union::Properties;
+ using namespace Union::Quick;
+ using namespace Qt::StringLiterals;
+ 
+-AlignmentPropertyGroupQuick::AlignmentPropertyGroupQuick(QuickStyle *style)
++AlignmentPropertyGroupQuick::AlignmentPropertyGroupQuick(const SharedProperties *shared, const AlignmentPropertyGroup *state)
+     : QObject()
+-    , m_style(style)
++    , m_shared(shared)
++    , m_state(state)
+ {
+ }
+ 
+-void AlignmentPropertyGroupQuick::update(AlignmentPropertyGroup *newState)
+-{
+-    if (newState == m_state) {
+-        return;
+-    }
+-
+-    m_state = newState;
+-
+-    Q_EMIT containerChanged();
+-    Q_EMIT horizontalChanged();
+-    Q_EMIT verticalChanged();
+-    Q_EMIT orderChanged();
+-    Q_EMIT updated();
+-}
+-
+ void AlignmentPropertyGroupQuick::refreshColors()
+ {
+ }
+@@ -47,7 +33,7 @@ QJSValue AlignmentPropertyGroupQuick::container() const
+ 
+     auto value = m_state->container();
+     if (value) {
+-        return m_style->engine()->toScriptValue(value.value());
++        return m_shared->engine()->toScriptValue(value.value());
+     }
+ 
+     return QJSValue(QJSValue::UndefinedValue);
+@@ -61,7 +47,7 @@ QJSValue AlignmentPropertyGroupQuick::horizontal() const
+ 
+     auto value = m_state->horizontal();
+     if (value) {
+-        return m_style->engine()->toScriptValue(value.value());
++        return m_shared->engine()->toScriptValue(value.value());
+     }
+ 
+     return QJSValue(QJSValue::UndefinedValue);
+@@ -75,7 +61,7 @@ QJSValue AlignmentPropertyGroupQuick::vertical() const
+ 
+     auto value = m_state->vertical();
+     if (value) {
+-        return m_style->engine()->toScriptValue(value.value());
++        return m_shared->engine()->toScriptValue(value.value());
+     }
+ 
+     return QJSValue(QJSValue::UndefinedValue);
+@@ -89,7 +75,7 @@ QJSValue AlignmentPropertyGroupQuick::order() const
+ 
+     auto value = m_state->order();
+     if (value) {
+-        return m_style->engine()->toScriptValue(value.value());
++        return m_shared->engine()->toScriptValue(value.value());
+     }
+ 
+     return QJSValue(QJSValue::UndefinedValue);
+diff --git a/src/output/qtquick/plugin/properties/AlignmentPropertyGroupQuick.h b/src/output/qtquick/plugin/properties/AlignmentPropertyGroupQuick.h
+index 3f88bc2ec6aa5430a719f58cc2e2d641b116e5b2..33b16490940e1f4a700fea43e9655078420ee6fa 100644
+--- a/src/output/qtquick/plugin/properties/AlignmentPropertyGroupQuick.h
++++ b/src/output/qtquick/plugin/properties/AlignmentPropertyGroupQuick.h
+@@ -7,6 +7,9 @@
+ #pragma once
+ 
+ // clang-format off
++#include <optional>
++
++#include <QColor>
+ #include <QJSValue>
+ #include <QObject>
+ #include <QProperty>
+@@ -22,13 +25,16 @@ namespace Union
+ namespace Quick
+ {
+ 
+-class QuickStyle;
++class SharedProperties;
+ /*!
+  * \qmltype AlignmentPropertyGroupQuick
+  * \inqmlmodule org.kde.union.impl
+  * \ingroup qtquick-properties
+  *
+  * \brief A group object exposing the properties of AlignmentPropertyGroup to QML.
++ *
++ * This is used by all styles that have the same properties, so apart from the
++ * colors and what transitions change nothing in it changes.
+  */
+ class AlignmentPropertyGroupQuick : public QObject
+ {
+@@ -36,10 +42,7 @@ class AlignmentPropertyGroupQuick : public QObject
+     QML_ANONYMOUS
+ 
+ public:
+-    explicit AlignmentPropertyGroupQuick(QuickStyle *style);
+-
+-    void update(Union::Properties::AlignmentPropertyGroup *newState);
+-    Q_SIGNAL void updated();
++    AlignmentPropertyGroupQuick(const SharedProperties *shared, const Union::Properties::AlignmentPropertyGroup *state);
+ 
+     void refreshColors();
+ 
+@@ -48,41 +51,36 @@ public:
+      *
+      * Exposes AlignmentPropertyGroup::container to QML.
+      */
+-    Q_PROPERTY(QJSValue container READ container NOTIFY containerChanged)
++    Q_PROPERTY(QJSValue container READ container CONSTANT)
+     QJSValue container() const;
+-    Q_SIGNAL void containerChanged();
+ 
+     /*!
+      * \qmlproperty Union::Properties::Alignment AlignmentPropertyGroupQuick::horizontal
+      *
+      * Exposes AlignmentPropertyGroup::horizontal to QML.
+      */
+-    Q_PROPERTY(QJSValue horizontal READ horizontal NOTIFY horizontalChanged)
++    Q_PROPERTY(QJSValue horizontal READ horizontal CONSTANT)
+     QJSValue horizontal() const;
+-    Q_SIGNAL void horizontalChanged();
+ 
+     /*!
+      * \qmlproperty Union::Properties::Alignment AlignmentPropertyGroupQuick::vertical
+      *
+      * Exposes AlignmentPropertyGroup::vertical to QML.
+      */
+-    Q_PROPERTY(QJSValue vertical READ vertical NOTIFY verticalChanged)
++    Q_PROPERTY(QJSValue vertical READ vertical CONSTANT)
+     QJSValue vertical() const;
+-    Q_SIGNAL void verticalChanged();
+ 
+     /*!
+      * \qmlproperty int AlignmentPropertyGroupQuick::order
+      *
+      * Exposes AlignmentPropertyGroup::order to QML.
+      */
+-    Q_PROPERTY(QJSValue order READ order NOTIFY orderChanged)
++    Q_PROPERTY(QJSValue order READ order CONSTANT)
+     QJSValue order() const;
+-    Q_SIGNAL void orderChanged();
+ 
+ private:
+-    QuickStyle *m_style = nullptr;
+-
+-    Union::Properties::AlignmentPropertyGroup *m_state = nullptr;
++    const SharedProperties *m_shared;
++    const Union::Properties::AlignmentPropertyGroup *m_state;
+ };
+ 
+ }
+diff --git a/src/output/qtquick/plugin/properties/BackgroundPropertyGroupQuick.cpp b/src/output/qtquick/plugin/properties/BackgroundPropertyGroupQuick.cpp
+index ff5c794842eb37e65e31646d6a3af1c7e4b2feb2..2908db518367357add8126244284d155cc51792a 100644
+--- a/src/output/qtquick/plugin/properties/BackgroundPropertyGroupQuick.cpp
++++ b/src/output/qtquick/plugin/properties/BackgroundPropertyGroupQuick.cpp
+@@ -8,52 +8,51 @@
+ 
+ #include <QQmlEngine>
+ 
+-#include "QuickStyle.h"
++#include "../SharedProperties.h"
+ 
+ using namespace Union::Properties;
+ using namespace Union::Quick;
+ using namespace Qt::StringLiterals;
+ 
+-BackgroundPropertyGroupQuick::BackgroundPropertyGroupQuick(QuickStyle *style)
++BackgroundPropertyGroupQuick::BackgroundPropertyGroupQuick(const SharedProperties *shared, const BackgroundPropertyGroup *state)
+     : QObject()
+-    , m_style(style)
++    , m_shared(shared)
++    , m_state(state)
+ {
+ }
+ 
+-void BackgroundPropertyGroupQuick::update(BackgroundPropertyGroup *newState)
+-{
+-    if (newState == m_state) {
+-        return;
+-    }
+-
+-    m_state = newState;
+-
+-    Q_EMIT colorChanged();
+-    Q_EMIT imagesChanged();
+-    Q_EMIT imageSourceChanged();
+-    Q_EMIT imageMaskColorChanged();
+-    Q_EMIT backdropFilterChanged();
+-    Q_EMIT updated();
+-}
+-
+ void BackgroundPropertyGroupQuick::refreshColors()
+ {
+-    Q_EMIT colorChanged();
+-    Q_EMIT imageMaskColorChanged();
++    // There are many styles that use this, and each of them does this if the colors change.
++    if (const auto newColor = colorValue(); m_color && newColor != *m_color) {
++        m_color = newColor;
++        Q_EMIT colorChanged();
++    }
++    // There are many styles that use this, and each of them does this if the colors change.
++    if (const auto newColor = imageMaskColorValue(); m_imageMaskColor && newColor != *m_imageMaskColor) {
++        m_imageMaskColor = newColor;
++        Q_EMIT imageMaskColorChanged();
++    }
++}
++
++QColor BackgroundPropertyGroupQuick::colorValue() const
++{
++    const auto value = m_state ? m_state->color() : std::nullopt;
++    return value ? m_shared->toQColor(value.value()) : QColor{};
+ }
+ 
+ QJSValue BackgroundPropertyGroupQuick::color() const
+ {
+-    if (!m_state) {
++    if (!m_state || !m_state->color()) {
+         return QJSValue(QJSValue::UndefinedValue);
+     }
+ 
+-    auto value = m_state->color();
+-    if (value) {
+-        return m_style->engine()->toScriptValue(m_style->toQColor(value.value()));
++    const auto value = colorValue();
++    // This stays the previous one if the color changed, until refreshColors() has told everybody.
++    if (!m_color) {
++        m_color = value;
+     }
+-
+-    return QJSValue(QJSValue::UndefinedValue);
++    return m_shared->engine()->toScriptValue(value);
+ }
+ 
+ QJSValue BackgroundPropertyGroupQuick::images() const
+@@ -64,7 +63,7 @@ QJSValue BackgroundPropertyGroupQuick::images() const
+ 
+     auto value = m_state->images();
+     if (value) {
+-        return m_style->engine()->toScriptValue(value.value());
++        return m_shared->engine()->toScriptValue(value.value());
+     }
+ 
+     return QJSValue(QJSValue::UndefinedValue);
+@@ -78,24 +77,30 @@ QJSValue BackgroundPropertyGroupQuick::imageSource() const
+ 
+     auto value = m_state->imageSource();
+     if (value) {
+-        return m_style->engine()->toScriptValue(value.value());
++        return m_shared->engine()->toScriptValue(value.value());
+     }
+ 
+     return QJSValue(QJSValue::UndefinedValue);
+ }
+ 
++QColor BackgroundPropertyGroupQuick::imageMaskColorValue() const
++{
++    const auto value = m_state ? m_state->imageMaskColor() : std::nullopt;
++    return value ? m_shared->toQColor(value.value()) : QColor{};
++}
++
+ QJSValue BackgroundPropertyGroupQuick::imageMaskColor() const
+ {
+-    if (!m_state) {
++    if (!m_state || !m_state->imageMaskColor()) {
+         return QJSValue(QJSValue::UndefinedValue);
+     }
+ 
+-    auto value = m_state->imageMaskColor();
+-    if (value) {
+-        return m_style->engine()->toScriptValue(m_style->toQColor(value.value()));
++    const auto value = imageMaskColorValue();
++    // This stays the previous one if the color changed, until refreshColors() has told everybody.
++    if (!m_imageMaskColor) {
++        m_imageMaskColor = value;
+     }
+-
+-    return QJSValue(QJSValue::UndefinedValue);
++    return m_shared->engine()->toScriptValue(value);
+ }
+ 
+ QJSValue BackgroundPropertyGroupQuick::backdropFilter() const
+@@ -106,7 +111,7 @@ QJSValue BackgroundPropertyGroupQuick::backdropFilter() const
+ 
+     auto value = m_state->backdropFilter();
+     if (value) {
+-        return m_style->engine()->toScriptValue(value.value());
++        return m_shared->engine()->toScriptValue(value.value());
+     }
+ 
+     return QJSValue(QJSValue::UndefinedValue);
+diff --git a/src/output/qtquick/plugin/properties/BackgroundPropertyGroupQuick.h b/src/output/qtquick/plugin/properties/BackgroundPropertyGroupQuick.h
+index 45261654c977dad84e8da5cbea5c8a2b71be7701..7cd737720376bc3d682240a0c00f3b2e27825a59 100644
+--- a/src/output/qtquick/plugin/properties/BackgroundPropertyGroupQuick.h
++++ b/src/output/qtquick/plugin/properties/BackgroundPropertyGroupQuick.h
+@@ -7,6 +7,9 @@
+ #pragma once
+ 
+ // clang-format off
++#include <optional>
++
++#include <QColor>
+ #include <QJSValue>
+ #include <QObject>
+ #include <QProperty>
+@@ -22,13 +25,16 @@ namespace Union
+ namespace Quick
+ {
+ 
+-class QuickStyle;
++class SharedProperties;
+ /*!
+  * \qmltype BackgroundPropertyGroupQuick
+  * \inqmlmodule org.kde.union.impl
+  * \ingroup qtquick-properties
+  *
+  * \brief A group object exposing the properties of BackgroundPropertyGroup to QML.
++ *
++ * This is used by all styles that have the same properties, so apart from the
++ * colors and what transitions change nothing in it changes.
+  */
+ class BackgroundPropertyGroupQuick : public QObject
+ {
+@@ -36,10 +42,7 @@ class BackgroundPropertyGroupQuick : public QObject
+     QML_ANONYMOUS
+ 
+ public:
+-    explicit BackgroundPropertyGroupQuick(QuickStyle *style);
+-
+-    void update(Union::Properties::BackgroundPropertyGroup *newState);
+-    Q_SIGNAL void updated();
++    BackgroundPropertyGroupQuick(const SharedProperties *shared, const Union::Properties::BackgroundPropertyGroup *state);
+ 
+     void refreshColors();
+ 
+@@ -57,18 +60,16 @@ public:
+      *
+      * Exposes BackgroundPropertyGroup::images to QML.
+      */
+-    Q_PROPERTY(QJSValue images READ images NOTIFY imagesChanged)
++    Q_PROPERTY(QJSValue images READ images CONSTANT)
+     QJSValue images() const;
+-    Q_SIGNAL void imagesChanged();
+ 
+     /*!
+      * \qmlproperty std::filesystem::path BackgroundPropertyGroupQuick::imageSource
+      *
+      * Exposes BackgroundPropertyGroup::imageSource to QML.
+      */
+-    Q_PROPERTY(QJSValue imageSource READ imageSource NOTIFY imageSourceChanged)
++    Q_PROPERTY(QJSValue imageSource READ imageSource CONSTANT)
+     QJSValue imageSource() const;
+-    Q_SIGNAL void imageSourceChanged();
+ 
+     /*!
+      * \qmlproperty Union::Color BackgroundPropertyGroupQuick::imageMaskColor
+@@ -84,14 +85,19 @@ public:
+      *
+      * Exposes BackgroundPropertyGroup::backdropFilter to QML.
+      */
+-    Q_PROPERTY(QJSValue backdropFilter READ backdropFilter NOTIFY backdropFilterChanged)
++    Q_PROPERTY(QJSValue backdropFilter READ backdropFilter CONSTANT)
+     QJSValue backdropFilter() const;
+-    Q_SIGNAL void backdropFilterChanged();
+ 
+ private:
+-    QuickStyle *m_style = nullptr;
++    QColor colorValue() const;
++    QColor imageMaskColorValue() const;
+ 
+-    Union::Properties::BackgroundPropertyGroup *m_state = nullptr;
++    const SharedProperties *m_shared;
++    const Union::Properties::BackgroundPropertyGroup *m_state;
++    // What was read last, or nothing if it is not used.
++    mutable std::optional<QColor> m_color;
++    // What was read last, or nothing if it is not used.
++    mutable std::optional<QColor> m_imageMaskColor;
+ };
+ 
+ }
+diff --git a/src/output/qtquick/plugin/properties/BorderPropertyGroupQuick.cpp b/src/output/qtquick/plugin/properties/BorderPropertyGroupQuick.cpp
+index 04957b0e1e1f45224c688a7866acc23750dc1c5e..831f7849cb43b036c7572a2dc31c1788f445bed3 100644
+--- a/src/output/qtquick/plugin/properties/BorderPropertyGroupQuick.cpp
++++ b/src/output/qtquick/plugin/properties/BorderPropertyGroupQuick.cpp
+@@ -8,49 +8,19 @@
+ 
+ #include <QQmlEngine>
+ 
+-#include "QuickStyle.h"
++#include "../SharedProperties.h"
+ 
+ using namespace Union::Properties;
+ using namespace Union::Quick;
+ using namespace Qt::StringLiterals;
+ 
+-BorderPropertyGroupQuick::BorderPropertyGroupQuick(QuickStyle *style)
++BorderPropertyGroupQuick::BorderPropertyGroupQuick(const SharedProperties *shared, const BorderPropertyGroup *state)
+     : QObject()
+-    , m_style(style)
++    , m_shared(shared)
++    , m_state(state)
+ {
+ }
+ 
+-void BorderPropertyGroupQuick::update(BorderPropertyGroup *newState)
+-{
+-    if (newState == m_state) {
+-        return;
+-    }
+-
+-    m_state = newState;
+-
+-    if (m_left) {
+-        m_left->update(newState ? newState->left() : nullptr);
+-    }
+-
+-    if (m_right) {
+-        m_right->update(newState ? newState->right() : nullptr);
+-    }
+-
+-    if (m_top) {
+-        m_top->update(newState ? newState->top() : nullptr);
+-    }
+-
+-    if (m_bottom) {
+-        m_bottom->update(newState ? newState->bottom() : nullptr);
+-    }
+-
+-    Q_EMIT imagesChanged();
+-    Q_EMIT imageWidthChanged();
+-    Q_EMIT imageOpacityChanged();
+-    Q_EMIT imageProximityChanged();
+-    Q_EMIT updated();
+-}
+-
+ void BorderPropertyGroupQuick::refreshColors()
+ {
+     if (m_left) {
+@@ -70,8 +40,7 @@ void BorderPropertyGroupQuick::refreshColors()
+ LinePropertyGroupQuick *BorderPropertyGroupQuick::left() const
+ {
+     if (!m_left) {
+-        m_left = std::make_unique<LinePropertyGroupQuick>(m_style);
+-        m_left->update(m_state ? m_state->left() : nullptr);
++        m_left = std::make_unique<LinePropertyGroupQuick>(m_shared, m_state ? m_state->left() : nullptr);
+     }
+     return m_left.get();
+ }
+@@ -79,8 +48,7 @@ LinePropertyGroupQuick *BorderPropertyGroupQuick::left() const
+ LinePropertyGroupQuick *BorderPropertyGroupQuick::right() const
+ {
+     if (!m_right) {
+-        m_right = std::make_unique<LinePropertyGroupQuick>(m_style);
+-        m_right->update(m_state ? m_state->right() : nullptr);
++        m_right = std::make_unique<LinePropertyGroupQuick>(m_shared, m_state ? m_state->right() : nullptr);
+     }
+     return m_right.get();
+ }
+@@ -88,8 +56,7 @@ LinePropertyGroupQuick *BorderPropertyGroupQuick::right() const
+ LinePropertyGroupQuick *BorderPropertyGroupQuick::top() const
+ {
+     if (!m_top) {
+-        m_top = std::make_unique<LinePropertyGroupQuick>(m_style);
+-        m_top->update(m_state ? m_state->top() : nullptr);
++        m_top = std::make_unique<LinePropertyGroupQuick>(m_shared, m_state ? m_state->top() : nullptr);
+     }
+     return m_top.get();
+ }
+@@ -97,8 +64,7 @@ LinePropertyGroupQuick *BorderPropertyGroupQuick::top() const
+ LinePropertyGroupQuick *BorderPropertyGroupQuick::bottom() const
+ {
+     if (!m_bottom) {
+-        m_bottom = std::make_unique<LinePropertyGroupQuick>(m_style);
+-        m_bottom->update(m_state ? m_state->bottom() : nullptr);
++        m_bottom = std::make_unique<LinePropertyGroupQuick>(m_shared, m_state ? m_state->bottom() : nullptr);
+     }
+     return m_bottom.get();
+ }
+@@ -111,7 +77,7 @@ QJSValue BorderPropertyGroupQuick::images() const
+ 
+     auto value = m_state->images();
+     if (value) {
+-        return m_style->engine()->toScriptValue(value.value());
++        return m_shared->engine()->toScriptValue(value.value());
+     }
+ 
+     return QJSValue(QJSValue::UndefinedValue);
+@@ -125,7 +91,7 @@ QJSValue BorderPropertyGroupQuick::imageWidth() const
+ 
+     auto value = m_state->imageWidth();
+     if (value) {
+-        return m_style->engine()->toScriptValue(value.value());
++        return m_shared->engine()->toScriptValue(value.value());
+     }
+ 
+     return QJSValue(QJSValue::UndefinedValue);
+@@ -139,7 +105,7 @@ QJSValue BorderPropertyGroupQuick::imageOpacity() const
+ 
+     auto value = m_state->imageOpacity();
+     if (value) {
+-        return m_style->engine()->toScriptValue(value.value());
++        return m_shared->engine()->toScriptValue(value.value());
+     }
+ 
+     return QJSValue(QJSValue::UndefinedValue);
+@@ -153,7 +119,7 @@ QJSValue BorderPropertyGroupQuick::imageProximity() const
+ 
+     auto value = m_state->imageProximity();
+     if (value) {
+-        return m_style->engine()->toScriptValue(value.value());
++        return m_shared->engine()->toScriptValue(value.value());
+     }
+ 
+     return QJSValue(QJSValue::UndefinedValue);
+diff --git a/src/output/qtquick/plugin/properties/BorderPropertyGroupQuick.h b/src/output/qtquick/plugin/properties/BorderPropertyGroupQuick.h
+index ca9306c2ff0eeb6adf21025f57335271c001fa84..21005f00eb4873f412ef408cff0ea2f7128689a6 100644
+--- a/src/output/qtquick/plugin/properties/BorderPropertyGroupQuick.h
++++ b/src/output/qtquick/plugin/properties/BorderPropertyGroupQuick.h
+@@ -7,6 +7,9 @@
+ #pragma once
+ 
+ // clang-format off
++#include <optional>
++
++#include <QColor>
+ #include <QJSValue>
+ #include <QObject>
+ #include <QProperty>
+@@ -26,13 +29,16 @@ namespace Union
+ namespace Quick
+ {
+ 
+-class QuickStyle;
++class SharedProperties;
+ /*!
+  * \qmltype BorderPropertyGroupQuick
+  * \inqmlmodule org.kde.union.impl
+  * \ingroup qtquick-properties
+  *
+  * \brief A group object exposing the properties of BorderPropertyGroup to QML.
++ *
++ * This is used by all styles that have the same properties, so apart from the
++ * colors and what transitions change nothing in it changes.
+  */
+ class BorderPropertyGroupQuick : public QObject
+ {
+@@ -40,10 +46,7 @@ class BorderPropertyGroupQuick : public QObject
+     QML_ANONYMOUS
+ 
+ public:
+-    explicit BorderPropertyGroupQuick(QuickStyle *style);
+-
+-    void update(Union::Properties::BorderPropertyGroup *newState);
+-    Q_SIGNAL void updated();
++    BorderPropertyGroupQuick(const SharedProperties *shared, const Union::Properties::BorderPropertyGroup *state);
+ 
+     void refreshColors();
+ 
+@@ -84,47 +87,41 @@ public:
+      *
+      * Exposes BorderPropertyGroup::images to QML.
+      */
+-    Q_PROPERTY(QJSValue images READ images NOTIFY imagesChanged)
++    Q_PROPERTY(QJSValue images READ images CONSTANT)
+     QJSValue images() const;
+-    Q_SIGNAL void imagesChanged();
+ 
+     /*!
+      * \qmlproperty qreal BorderPropertyGroupQuick::imageWidth
+      *
+      * Exposes BorderPropertyGroup::imageWidth to QML.
+      */
+-    Q_PROPERTY(QJSValue imageWidth READ imageWidth NOTIFY imageWidthChanged)
++    Q_PROPERTY(QJSValue imageWidth READ imageWidth CONSTANT)
+     QJSValue imageWidth() const;
+-    Q_SIGNAL void imageWidthChanged();
+ 
+     /*!
+      * \qmlproperty qreal BorderPropertyGroupQuick::imageOpacity
+      *
+      * Exposes BorderPropertyGroup::imageOpacity to QML.
+      */
+-    Q_PROPERTY(QJSValue imageOpacity READ imageOpacity NOTIFY imageOpacityChanged)
++    Q_PROPERTY(QJSValue imageOpacity READ imageOpacity CONSTANT)
+     QJSValue imageOpacity() const;
+-    Q_SIGNAL void imageOpacityChanged();
+ 
+     /*!
+      * \qmlproperty Union::ImageProximityList BorderPropertyGroupQuick::imageProximity
+      *
+      * Exposes BorderPropertyGroup::imageProximity to QML.
+      */
+-    Q_PROPERTY(QJSValue imageProximity READ imageProximity NOTIFY imageProximityChanged)
++    Q_PROPERTY(QJSValue imageProximity READ imageProximity CONSTANT)
+     QJSValue imageProximity() const;
+-    Q_SIGNAL void imageProximityChanged();
+ 
+ private:
+-    QuickStyle *m_style = nullptr;
+-    // Every styled item has all of these groups, but its QML only uses a few of
+-    // them. They are created when they are used.
++    const SharedProperties *m_shared;
++    const Union::Properties::BorderPropertyGroup *m_state;
++    // QML only uses a few of these groups. They are created when they are used.
+     mutable std::unique_ptr<LinePropertyGroupQuick> m_left;
+     mutable std::unique_ptr<LinePropertyGroupQuick> m_right;
+     mutable std::unique_ptr<LinePropertyGroupQuick> m_top;
+     mutable std::unique_ptr<LinePropertyGroupQuick> m_bottom;
+-
+-    Union::Properties::BorderPropertyGroup *m_state = nullptr;
+ };
+ 
+ }
+diff --git a/src/output/qtquick/plugin/properties/CornerPropertyGroupQuick.cpp b/src/output/qtquick/plugin/properties/CornerPropertyGroupQuick.cpp
+index cfbf8126c3393e26c66a343b7d533bdfabb92406..49a6ca7339d4087d355a7d85c50528b027bc0228 100644
+--- a/src/output/qtquick/plugin/properties/CornerPropertyGroupQuick.cpp
++++ b/src/output/qtquick/plugin/properties/CornerPropertyGroupQuick.cpp
+@@ -8,31 +8,19 @@
+ 
+ #include <QQmlEngine>
+ 
+-#include "QuickStyle.h"
++#include "../SharedProperties.h"
+ 
+ using namespace Union::Properties;
+ using namespace Union::Quick;
+ using namespace Qt::StringLiterals;
+ 
+-CornerPropertyGroupQuick::CornerPropertyGroupQuick(QuickStyle *style)
++CornerPropertyGroupQuick::CornerPropertyGroupQuick(const SharedProperties *shared, const CornerPropertyGroup *state)
+     : QObject()
+-    , m_style(style)
++    , m_shared(shared)
++    , m_state(state)
+ {
+ }
+ 
+-void CornerPropertyGroupQuick::update(CornerPropertyGroup *newState)
+-{
+-    if (newState == m_state) {
+-        return;
+-    }
+-
+-    m_state = newState;
+-
+-    Q_EMIT radiusChanged();
+-    Q_EMIT shapeChanged();
+-    Q_EMIT updated();
+-}
+-
+ void CornerPropertyGroupQuick::refreshColors()
+ {
+ }
+@@ -45,7 +33,7 @@ QJSValue CornerPropertyGroupQuick::radius() const
+ 
+     auto value = m_state->radius();
+     if (value) {
+-        return m_style->engine()->toScriptValue(value.value());
++        return m_shared->engine()->toScriptValue(value.value());
+     }
+ 
+     return QJSValue(QJSValue::UndefinedValue);
+@@ -59,7 +47,7 @@ QJSValue CornerPropertyGroupQuick::shape() const
+ 
+     auto value = m_state->shape();
+     if (value) {
+-        return m_style->engine()->toScriptValue(value.value());
++        return m_shared->engine()->toScriptValue(value.value());
+     }
+ 
+     return QJSValue(QJSValue::UndefinedValue);
+diff --git a/src/output/qtquick/plugin/properties/CornerPropertyGroupQuick.h b/src/output/qtquick/plugin/properties/CornerPropertyGroupQuick.h
+index e71c15b22a42fbad34429fefdb164ac23629b9fc..7802d208268699ba6b8b4f58f0117304bb60f2cd 100644
+--- a/src/output/qtquick/plugin/properties/CornerPropertyGroupQuick.h
++++ b/src/output/qtquick/plugin/properties/CornerPropertyGroupQuick.h
+@@ -7,6 +7,9 @@
+ #pragma once
+ 
+ // clang-format off
++#include <optional>
++
++#include <QColor>
+ #include <QJSValue>
+ #include <QObject>
+ #include <QProperty>
+@@ -22,13 +25,16 @@ namespace Union
+ namespace Quick
+ {
+ 
+-class QuickStyle;
++class SharedProperties;
+ /*!
+  * \qmltype CornerPropertyGroupQuick
+  * \inqmlmodule org.kde.union.impl
+  * \ingroup qtquick-properties
+  *
+  * \brief A group object exposing the properties of CornerPropertyGroup to QML.
++ *
++ * This is used by all styles that have the same properties, so apart from the
++ * colors and what transitions change nothing in it changes.
+  */
+ class CornerPropertyGroupQuick : public QObject
+ {
+@@ -36,10 +42,7 @@ class CornerPropertyGroupQuick : public QObject
+     QML_ANONYMOUS
+ 
+ public:
+-    explicit CornerPropertyGroupQuick(QuickStyle *style);
+-
+-    void update(Union::Properties::CornerPropertyGroup *newState);
+-    Q_SIGNAL void updated();
++    CornerPropertyGroupQuick(const SharedProperties *shared, const Union::Properties::CornerPropertyGroup *state);
+ 
+     void refreshColors();
+ 
+@@ -48,23 +51,20 @@ public:
+      *
+      * Exposes CornerPropertyGroup::radius to QML.
+      */
+-    Q_PROPERTY(QJSValue radius READ radius NOTIFY radiusChanged)
++    Q_PROPERTY(QJSValue radius READ radius CONSTANT)
+     QJSValue radius() const;
+-    Q_SIGNAL void radiusChanged();
+ 
+     /*!
+      * \qmlproperty Union::Properties::CornerShape CornerPropertyGroupQuick::shape
+      *
+      * Exposes CornerPropertyGroup::shape to QML.
+      */
+-    Q_PROPERTY(QJSValue shape READ shape NOTIFY shapeChanged)
++    Q_PROPERTY(QJSValue shape READ shape CONSTANT)
+     QJSValue shape() const;
+-    Q_SIGNAL void shapeChanged();
+ 
+ private:
+-    QuickStyle *m_style = nullptr;
+-
+-    Union::Properties::CornerPropertyGroup *m_state = nullptr;
++    const SharedProperties *m_shared;
++    const Union::Properties::CornerPropertyGroup *m_state;
+ };
+ 
+ }
+diff --git a/src/output/qtquick/plugin/properties/CornersPropertyGroupQuick.cpp b/src/output/qtquick/plugin/properties/CornersPropertyGroupQuick.cpp
+index 9dbcf6319e0805b7d4b9f88dcde72ff9c4222135..bc574bb0ce5f1a3826a520fcab933632219c7f10 100644
+--- a/src/output/qtquick/plugin/properties/CornersPropertyGroupQuick.cpp
++++ b/src/output/qtquick/plugin/properties/CornersPropertyGroupQuick.cpp
+@@ -8,45 +8,19 @@
+ 
+ #include <QQmlEngine>
+ 
+-#include "QuickStyle.h"
++#include "../SharedProperties.h"
+ 
+ using namespace Union::Properties;
+ using namespace Union::Quick;
+ using namespace Qt::StringLiterals;
+ 
+-CornersPropertyGroupQuick::CornersPropertyGroupQuick(QuickStyle *style)
++CornersPropertyGroupQuick::CornersPropertyGroupQuick(const SharedProperties *shared, const CornersPropertyGroup *state)
+     : QObject()
+-    , m_style(style)
++    , m_shared(shared)
++    , m_state(state)
+ {
+ }
+ 
+-void CornersPropertyGroupQuick::update(CornersPropertyGroup *newState)
+-{
+-    if (newState == m_state) {
+-        return;
+-    }
+-
+-    m_state = newState;
+-
+-    if (m_topLeft) {
+-        m_topLeft->update(newState ? newState->topLeft() : nullptr);
+-    }
+-
+-    if (m_topRight) {
+-        m_topRight->update(newState ? newState->topRight() : nullptr);
+-    }
+-
+-    if (m_bottomLeft) {
+-        m_bottomLeft->update(newState ? newState->bottomLeft() : nullptr);
+-    }
+-
+-    if (m_bottomRight) {
+-        m_bottomRight->update(newState ? newState->bottomRight() : nullptr);
+-    }
+-
+-    Q_EMIT updated();
+-}
+-
+ void CornersPropertyGroupQuick::refreshColors()
+ {
+     if (m_topLeft) {
+@@ -66,8 +40,7 @@ void CornersPropertyGroupQuick::refreshColors()
+ CornerPropertyGroupQuick *CornersPropertyGroupQuick::topLeft() const
+ {
+     if (!m_topLeft) {
+-        m_topLeft = std::make_unique<CornerPropertyGroupQuick>(m_style);
+-        m_topLeft->update(m_state ? m_state->topLeft() : nullptr);
++        m_topLeft = std::make_unique<CornerPropertyGroupQuick>(m_shared, m_state ? m_state->topLeft() : nullptr);
+     }
+     return m_topLeft.get();
+ }
+@@ -75,8 +48,7 @@ CornerPropertyGroupQuick *CornersPropertyGroupQuick::topLeft() const
+ CornerPropertyGroupQuick *CornersPropertyGroupQuick::topRight() const
+ {
+     if (!m_topRight) {
+-        m_topRight = std::make_unique<CornerPropertyGroupQuick>(m_style);
+-        m_topRight->update(m_state ? m_state->topRight() : nullptr);
++        m_topRight = std::make_unique<CornerPropertyGroupQuick>(m_shared, m_state ? m_state->topRight() : nullptr);
+     }
+     return m_topRight.get();
+ }
+@@ -84,8 +56,7 @@ CornerPropertyGroupQuick *CornersPropertyGroupQuick::topRight() const
+ CornerPropertyGroupQuick *CornersPropertyGroupQuick::bottomLeft() const
+ {
+     if (!m_bottomLeft) {
+-        m_bottomLeft = std::make_unique<CornerPropertyGroupQuick>(m_style);
+-        m_bottomLeft->update(m_state ? m_state->bottomLeft() : nullptr);
++        m_bottomLeft = std::make_unique<CornerPropertyGroupQuick>(m_shared, m_state ? m_state->bottomLeft() : nullptr);
+     }
+     return m_bottomLeft.get();
+ }
+@@ -93,8 +64,7 @@ CornerPropertyGroupQuick *CornersPropertyGroupQuick::bottomLeft() const
+ CornerPropertyGroupQuick *CornersPropertyGroupQuick::bottomRight() const
+ {
+     if (!m_bottomRight) {
+-        m_bottomRight = std::make_unique<CornerPropertyGroupQuick>(m_style);
+-        m_bottomRight->update(m_state ? m_state->bottomRight() : nullptr);
++        m_bottomRight = std::make_unique<CornerPropertyGroupQuick>(m_shared, m_state ? m_state->bottomRight() : nullptr);
+     }
+     return m_bottomRight.get();
+ }
+diff --git a/src/output/qtquick/plugin/properties/CornersPropertyGroupQuick.h b/src/output/qtquick/plugin/properties/CornersPropertyGroupQuick.h
+index 712aa03c894bfa0a9d85639d853b9ab2c3207a04..5d57c6b364a84b797249a359a28f1a7d44ef666b 100644
+--- a/src/output/qtquick/plugin/properties/CornersPropertyGroupQuick.h
++++ b/src/output/qtquick/plugin/properties/CornersPropertyGroupQuick.h
+@@ -7,6 +7,9 @@
+ #pragma once
+ 
+ // clang-format off
++#include <optional>
++
++#include <QColor>
+ #include <QJSValue>
+ #include <QObject>
+ #include <QProperty>
+@@ -26,13 +29,16 @@ namespace Union
+ namespace Quick
+ {
+ 
+-class QuickStyle;
++class SharedProperties;
+ /*!
+  * \qmltype CornersPropertyGroupQuick
+  * \inqmlmodule org.kde.union.impl
+  * \ingroup qtquick-properties
+  *
+  * \brief A group object exposing the properties of CornersPropertyGroup to QML.
++ *
++ * This is used by all styles that have the same properties, so apart from the
++ * colors and what transitions change nothing in it changes.
+  */
+ class CornersPropertyGroupQuick : public QObject
+ {
+@@ -40,10 +46,7 @@ class CornersPropertyGroupQuick : public QObject
+     QML_ANONYMOUS
+ 
+ public:
+-    explicit CornersPropertyGroupQuick(QuickStyle *style);
+-
+-    void update(Union::Properties::CornersPropertyGroup *newState);
+-    Q_SIGNAL void updated();
++    CornersPropertyGroupQuick(const SharedProperties *shared, const Union::Properties::CornersPropertyGroup *state);
+ 
+     void refreshColors();
+ 
+@@ -80,15 +83,13 @@ public:
+     CornerPropertyGroupQuick *bottomRight() const;
+ 
+ private:
+-    QuickStyle *m_style = nullptr;
+-    // Every styled item has all of these groups, but its QML only uses a few of
+-    // them. They are created when they are used.
++    const SharedProperties *m_shared;
++    const Union::Properties::CornersPropertyGroup *m_state;
++    // QML only uses a few of these groups. They are created when they are used.
+     mutable std::unique_ptr<CornerPropertyGroupQuick> m_topLeft;
+     mutable std::unique_ptr<CornerPropertyGroupQuick> m_topRight;
+     mutable std::unique_ptr<CornerPropertyGroupQuick> m_bottomLeft;
+     mutable std::unique_ptr<CornerPropertyGroupQuick> m_bottomRight;
+-
+-    Union::Properties::CornersPropertyGroup *m_state = nullptr;
+ };
+ 
+ }
+diff --git a/src/output/qtquick/plugin/properties/DisplayPropertyGroupQuick.cpp b/src/output/qtquick/plugin/properties/DisplayPropertyGroupQuick.cpp
+index 09ec4f94b1a76450f24662514174754ebb8fd213..7182f4b78ef0c083bba8cfa5d6903b570dc8ba31 100644
+--- a/src/output/qtquick/plugin/properties/DisplayPropertyGroupQuick.cpp
++++ b/src/output/qtquick/plugin/properties/DisplayPropertyGroupQuick.cpp
+@@ -8,39 +8,26 @@
+ 
+ #include <QQmlEngine>
+ 
+-#include "QuickStyle.h"
++#include "../SharedProperties.h"
+ 
+ using namespace Union::Properties;
+ using namespace Union::Quick;
+ using namespace Qt::StringLiterals;
+ 
+-DisplayPropertyGroupQuick::DisplayPropertyGroupQuick(QuickStyle *style)
++DisplayPropertyGroupQuick::DisplayPropertyGroupQuick(const SharedProperties *shared, const DisplayPropertyGroup *state)
+     : QObject()
+-    , m_style(style)
++    , m_shared(shared)
++    , m_state(state)
+ {
+ }
+ 
+-void DisplayPropertyGroupQuick::update(DisplayPropertyGroup *newState)
+-{
+-    if (newState == m_state) {
+-        return;
+-    }
+-
+-    m_state = newState;
+-
+-    Q_EMIT visibleChanged();
+-    Q_EMIT opacityChanged();
+-    Q_EMIT scaleChanged();
+-    Q_EMIT translateXChanged();
+-    Q_EMIT translateYChanged();
+-    Q_EMIT colorChanged();
+-    Q_EMIT transitionsChanged();
+-    Q_EMIT updated();
+-}
+-
+ void DisplayPropertyGroupQuick::refreshColors()
+ {
+-    Q_EMIT colorChanged();
++    // There are many styles that use this, and each of them does this if the colors change.
++    if (const auto newColor = colorValue(); m_color && newColor != *m_color) {
++        m_color = newColor;
++        Q_EMIT colorChanged();
++    }
+ }
+ 
+ QJSValue DisplayPropertyGroupQuick::visible() const
+@@ -51,7 +38,7 @@ QJSValue DisplayPropertyGroupQuick::visible() const
+ 
+     auto value = m_state->visible();
+     if (value) {
+-        return m_style->engine()->toScriptValue(value.value());
++        return m_shared->engine()->toScriptValue(value.value());
+     }
+ 
+     return QJSValue(QJSValue::UndefinedValue);
+@@ -65,7 +52,7 @@ QJSValue DisplayPropertyGroupQuick::opacity() const
+ 
+     auto value = m_state->opacity();
+     if (value) {
+-        return m_style->engine()->toScriptValue(value.value());
++        return m_shared->engine()->toScriptValue(value.value());
+     }
+ 
+     return QJSValue(QJSValue::UndefinedValue);
+@@ -79,7 +66,7 @@ QJSValue DisplayPropertyGroupQuick::scale() const
+ 
+     auto value = m_state->scale();
+     if (value) {
+-        return m_style->engine()->toScriptValue(value.value());
++        return m_shared->engine()->toScriptValue(value.value());
+     }
+ 
+     return QJSValue(QJSValue::UndefinedValue);
+@@ -93,7 +80,7 @@ QJSValue DisplayPropertyGroupQuick::translateX() const
+ 
+     auto value = m_state->translateX();
+     if (value) {
+-        return m_style->engine()->toScriptValue(value.value());
++        return m_shared->engine()->toScriptValue(value.value());
+     }
+ 
+     return QJSValue(QJSValue::UndefinedValue);
+@@ -107,24 +94,30 @@ QJSValue DisplayPropertyGroupQuick::translateY() const
+ 
+     auto value = m_state->translateY();
+     if (value) {
+-        return m_style->engine()->toScriptValue(value.value());
++        return m_shared->engine()->toScriptValue(value.value());
+     }
+ 
+     return QJSValue(QJSValue::UndefinedValue);
+ }
+ 
++QColor DisplayPropertyGroupQuick::colorValue() const
++{
++    const auto value = m_state ? m_state->color() : std::nullopt;
++    return value ? m_shared->toQColor(value.value()) : QColor{};
++}
++
+ QJSValue DisplayPropertyGroupQuick::color() const
+ {
+-    if (!m_state) {
++    if (!m_state || !m_state->color()) {
+         return QJSValue(QJSValue::UndefinedValue);
+     }
+ 
+-    auto value = m_state->color();
+-    if (value) {
+-        return m_style->engine()->toScriptValue(m_style->toQColor(value.value()));
++    const auto value = colorValue();
++    // This stays the previous one if the color changed, until refreshColors() has told everybody.
++    if (!m_color) {
++        m_color = value;
+     }
+-
+-    return QJSValue(QJSValue::UndefinedValue);
++    return m_shared->engine()->toScriptValue(value);
+ }
+ 
+ QJSValue DisplayPropertyGroupQuick::transitions() const
+@@ -135,7 +128,7 @@ QJSValue DisplayPropertyGroupQuick::transitions() const
+ 
+     auto value = m_state->transitions();
+     if (value) {
+-        return m_style->engine()->toScriptValue(value.value());
++        return m_shared->engine()->toScriptValue(value.value());
+     }
+ 
+     return QJSValue(QJSValue::UndefinedValue);
+diff --git a/src/output/qtquick/plugin/properties/DisplayPropertyGroupQuick.h b/src/output/qtquick/plugin/properties/DisplayPropertyGroupQuick.h
+index f9c9d7a4bfa078c04024ffcd70af961807247d4e..3f2f0084c1df72925537b86f7b09fc7e0e1c6a43 100644
+--- a/src/output/qtquick/plugin/properties/DisplayPropertyGroupQuick.h
++++ b/src/output/qtquick/plugin/properties/DisplayPropertyGroupQuick.h
+@@ -7,6 +7,9 @@
+ #pragma once
+ 
+ // clang-format off
++#include <optional>
++
++#include <QColor>
+ #include <QJSValue>
+ #include <QObject>
+ #include <QProperty>
+@@ -22,13 +25,16 @@ namespace Union
+ namespace Quick
+ {
+ 
+-class QuickStyle;
++class SharedProperties;
+ /*!
+  * \qmltype DisplayPropertyGroupQuick
+  * \inqmlmodule org.kde.union.impl
+  * \ingroup qtquick-properties
+  *
+  * \brief A group object exposing the properties of DisplayPropertyGroup to QML.
++ *
++ * This is used by all styles that have the same properties, so apart from the
++ * colors and what transitions change nothing in it changes.
+  */
+ class DisplayPropertyGroupQuick : public QObject
+ {
+@@ -36,10 +42,7 @@ class DisplayPropertyGroupQuick : public QObject
+     QML_ANONYMOUS
+ 
+ public:
+-    explicit DisplayPropertyGroupQuick(QuickStyle *style);
+-
+-    void update(Union::Properties::DisplayPropertyGroup *newState);
+-    Q_SIGNAL void updated();
++    DisplayPropertyGroupQuick(const SharedProperties *shared, const Union::Properties::DisplayPropertyGroup *state);
+ 
+     void refreshColors();
+ 
+@@ -48,9 +51,8 @@ public:
+      *
+      * Exposes DisplayPropertyGroup::visible to QML.
+      */
+-    Q_PROPERTY(QJSValue visible READ visible NOTIFY visibleChanged)
++    Q_PROPERTY(QJSValue visible READ visible CONSTANT)
+     QJSValue visible() const;
+-    Q_SIGNAL void visibleChanged();
+ 
+     /*!
+      * \qmlproperty qreal DisplayPropertyGroupQuick::opacity
+@@ -75,18 +77,16 @@ public:
+      *
+      * Exposes DisplayPropertyGroup::translateX to QML.
+      */
+-    Q_PROPERTY(QJSValue translateX READ translateX NOTIFY translateXChanged)
++    Q_PROPERTY(QJSValue translateX READ translateX CONSTANT)
+     QJSValue translateX() const;
+-    Q_SIGNAL void translateXChanged();
+ 
+     /*!
+      * \qmlproperty Union::Length DisplayPropertyGroupQuick::translateY
+      *
+      * Exposes DisplayPropertyGroup::translateY to QML.
+      */
+-    Q_PROPERTY(QJSValue translateY READ translateY NOTIFY translateYChanged)
++    Q_PROPERTY(QJSValue translateY READ translateY CONSTANT)
+     QJSValue translateY() const;
+-    Q_SIGNAL void translateYChanged();
+ 
+     /*!
+      * \qmlproperty Union::Color DisplayPropertyGroupQuick::color
+@@ -102,14 +102,16 @@ public:
+      *
+      * Exposes DisplayPropertyGroup::transitions to QML.
+      */
+-    Q_PROPERTY(QJSValue transitions READ transitions NOTIFY transitionsChanged)
++    Q_PROPERTY(QJSValue transitions READ transitions CONSTANT)
+     QJSValue transitions() const;
+-    Q_SIGNAL void transitionsChanged();
+ 
+ private:
+-    QuickStyle *m_style = nullptr;
++    QColor colorValue() const;
+ 
+-    Union::Properties::DisplayPropertyGroup *m_state = nullptr;
++    const SharedProperties *m_shared;
++    const Union::Properties::DisplayPropertyGroup *m_state;
++    // What was read last, or nothing if it is not used.
++    mutable std::optional<QColor> m_color;
+ };
+ 
+ }
+diff --git a/src/output/qtquick/plugin/properties/FontPropertyGroupQuick.cpp b/src/output/qtquick/plugin/properties/FontPropertyGroupQuick.cpp
+index ec4297a0a6e44b99b9606b3b6d3d8acb374300fe..f836c486a0656aed77137a55bd729cd0d9090c2d 100644
+--- a/src/output/qtquick/plugin/properties/FontPropertyGroupQuick.cpp
++++ b/src/output/qtquick/plugin/properties/FontPropertyGroupQuick.cpp
+@@ -8,38 +8,19 @@
+ 
+ #include <QQmlEngine>
+ 
+-#include "QuickStyle.h"
++#include "../SharedProperties.h"
+ 
+ using namespace Union::Properties;
+ using namespace Union::Quick;
+ using namespace Qt::StringLiterals;
+ 
+-FontPropertyGroupQuick::FontPropertyGroupQuick(QuickStyle *style)
++FontPropertyGroupQuick::FontPropertyGroupQuick(const SharedProperties *shared, const FontPropertyGroup *state)
+     : QObject()
+-    , m_style(style)
++    , m_shared(shared)
++    , m_state(state)
+ {
+ }
+ 
+-void FontPropertyGroupQuick::update(FontPropertyGroup *newState)
+-{
+-    if (newState == m_state) {
+-        return;
+-    }
+-
+-    m_state = newState;
+-
+-    Q_EMIT familyChanged();
+-    Q_EMIT sizeChanged();
+-    Q_EMIT weightChanged();
+-    Q_EMIT styleChanged();
+-    Q_EMIT stretchChanged();
+-    Q_EMIT capitalizationChanged();
+-    Q_EMIT decorationsChanged();
+-    Q_EMIT letterSpacingChanged();
+-    Q_EMIT wordSpacingChanged();
+-    Q_EMIT updated();
+-}
+-
+ void FontPropertyGroupQuick::refreshColors()
+ {
+ }
+@@ -52,7 +33,7 @@ QJSValue FontPropertyGroupQuick::family() const
+ 
+     auto value = m_state->family();
+     if (value) {
+-        return m_style->engine()->toScriptValue(value.value());
++        return m_shared->engine()->toScriptValue(value.value());
+     }
+ 
+     return QJSValue(QJSValue::UndefinedValue);
+@@ -66,7 +47,7 @@ QJSValue FontPropertyGroupQuick::size() const
+ 
+     auto value = m_state->size();
+     if (value) {
+-        return m_style->engine()->toScriptValue(value.value());
++        return m_shared->engine()->toScriptValue(value.value());
+     }
+ 
+     return QJSValue(QJSValue::UndefinedValue);
+@@ -80,7 +61,7 @@ QJSValue FontPropertyGroupQuick::weight() const
+ 
+     auto value = m_state->weight();
+     if (value) {
+-        return m_style->engine()->toScriptValue(value.value());
++        return m_shared->engine()->toScriptValue(value.value());
+     }
+ 
+     return QJSValue(QJSValue::UndefinedValue);
+@@ -94,7 +75,7 @@ QJSValue FontPropertyGroupQuick::style() const
+ 
+     auto value = m_state->style();
+     if (value) {
+-        return m_style->engine()->toScriptValue(value.value());
++        return m_shared->engine()->toScriptValue(value.value());
+     }
+ 
+     return QJSValue(QJSValue::UndefinedValue);
+@@ -108,7 +89,7 @@ QJSValue FontPropertyGroupQuick::stretch() const
+ 
+     auto value = m_state->stretch();
+     if (value) {
+-        return m_style->engine()->toScriptValue(value.value());
++        return m_shared->engine()->toScriptValue(value.value());
+     }
+ 
+     return QJSValue(QJSValue::UndefinedValue);
+@@ -122,7 +103,7 @@ QJSValue FontPropertyGroupQuick::capitalization() const
+ 
+     auto value = m_state->capitalization();
+     if (value) {
+-        return m_style->engine()->toScriptValue(value.value());
++        return m_shared->engine()->toScriptValue(value.value());
+     }
+ 
+     return QJSValue(QJSValue::UndefinedValue);
+@@ -136,7 +117,7 @@ QJSValue FontPropertyGroupQuick::decorations() const
+ 
+     auto value = m_state->decorations();
+     if (value) {
+-        return m_style->engine()->toScriptValue(value.value());
++        return m_shared->engine()->toScriptValue(value.value());
+     }
+ 
+     return QJSValue(QJSValue::UndefinedValue);
+@@ -150,7 +131,7 @@ QJSValue FontPropertyGroupQuick::letterSpacing() const
+ 
+     auto value = m_state->letterSpacing();
+     if (value) {
+-        return m_style->engine()->toScriptValue(value.value());
++        return m_shared->engine()->toScriptValue(value.value());
+     }
+ 
+     return QJSValue(QJSValue::UndefinedValue);
+@@ -164,7 +145,7 @@ QJSValue FontPropertyGroupQuick::wordSpacing() const
+ 
+     auto value = m_state->wordSpacing();
+     if (value) {
+-        return m_style->engine()->toScriptValue(value.value());
++        return m_shared->engine()->toScriptValue(value.value());
+     }
+ 
+     return QJSValue(QJSValue::UndefinedValue);
+diff --git a/src/output/qtquick/plugin/properties/FontPropertyGroupQuick.h b/src/output/qtquick/plugin/properties/FontPropertyGroupQuick.h
+index 1cf5313ec78bdbdaec458fb8ee00e203c560b8ef..141106614e80ba4921a11ce418b62693e3819559 100644
+--- a/src/output/qtquick/plugin/properties/FontPropertyGroupQuick.h
++++ b/src/output/qtquick/plugin/properties/FontPropertyGroupQuick.h
+@@ -7,6 +7,9 @@
+ #pragma once
+ 
+ // clang-format off
++#include <optional>
++
++#include <QColor>
+ #include <QJSValue>
+ #include <QObject>
+ #include <QProperty>
+@@ -22,13 +25,16 @@ namespace Union
+ namespace Quick
+ {
+ 
+-class QuickStyle;
++class SharedProperties;
+ /*!
+  * \qmltype FontPropertyGroupQuick
+  * \inqmlmodule org.kde.union.impl
+  * \ingroup qtquick-properties
+  *
+  * \brief A group object exposing the properties of FontPropertyGroup to QML.
++ *
++ * This is used by all styles that have the same properties, so apart from the
++ * colors and what transitions change nothing in it changes.
+  */
+ class FontPropertyGroupQuick : public QObject
+ {
+@@ -36,10 +42,7 @@ class FontPropertyGroupQuick : public QObject
+     QML_ANONYMOUS
+ 
+ public:
+-    explicit FontPropertyGroupQuick(QuickStyle *style);
+-
+-    void update(Union::Properties::FontPropertyGroup *newState);
+-    Q_SIGNAL void updated();
++    FontPropertyGroupQuick(const SharedProperties *shared, const Union::Properties::FontPropertyGroup *state);
+ 
+     void refreshColors();
+ 
+@@ -48,94 +51,84 @@ public:
+      *
+      * Exposes FontPropertyGroup::family to QML.
+      */
+-    Q_PROPERTY(QJSValue family READ family NOTIFY familyChanged)
++    Q_PROPERTY(QJSValue family READ family CONSTANT)
+     QJSValue family() const;
+-    Q_SIGNAL void familyChanged();
+ 
+     /*!
+      * \qmlproperty qreal FontPropertyGroupQuick::size
+      *
+      * Exposes FontPropertyGroup::size to QML.
+      */
+-    Q_PROPERTY(QJSValue size READ size NOTIFY sizeChanged)
++    Q_PROPERTY(QJSValue size READ size CONSTANT)
+     QJSValue size() const;
+-    Q_SIGNAL void sizeChanged();
+ 
+     /*!
+      * \qmlproperty QFont::Weight FontPropertyGroupQuick::weight
+      *
+      * Exposes FontPropertyGroup::weight to QML.
+      */
+-    Q_PROPERTY(QJSValue weight READ weight NOTIFY weightChanged)
++    Q_PROPERTY(QJSValue weight READ weight CONSTANT)
+     QJSValue weight() const;
+-    Q_SIGNAL void weightChanged();
+ 
+     /*!
+      * \qmlproperty QFont::Style FontPropertyGroupQuick::style
+      *
+      * Exposes FontPropertyGroup::style to QML.
+      */
+-    Q_PROPERTY(QJSValue style READ style NOTIFY styleChanged)
++    Q_PROPERTY(QJSValue style READ style CONSTANT)
+     QJSValue style() const;
+-    Q_SIGNAL void styleChanged();
+ 
+     /*!
+      * \qmlproperty int FontPropertyGroupQuick::stretch
+      *
+      * Exposes FontPropertyGroup::stretch to QML.
+      */
+-    Q_PROPERTY(QJSValue stretch READ stretch NOTIFY stretchChanged)
++    Q_PROPERTY(QJSValue stretch READ stretch CONSTANT)
+     QJSValue stretch() const;
+-    Q_SIGNAL void stretchChanged();
+ 
+     /*!
+      * \qmlproperty QFont::Capitalization FontPropertyGroupQuick::capitalization
+      *
+      * Exposes FontPropertyGroup::capitalization to QML.
+      */
+-    Q_PROPERTY(QJSValue capitalization READ capitalization NOTIFY capitalizationChanged)
++    Q_PROPERTY(QJSValue capitalization READ capitalization CONSTANT)
+     QJSValue capitalization() const;
+-    Q_SIGNAL void capitalizationChanged();
+ 
+     /*!
+      * \qmlproperty Union::Properties::TextDecorations FontPropertyGroupQuick::decorations
+      *
+      * Exposes FontPropertyGroup::decorations to QML.
+      */
+-    Q_PROPERTY(QJSValue decorations READ decorations NOTIFY decorationsChanged)
++    Q_PROPERTY(QJSValue decorations READ decorations CONSTANT)
+     QJSValue decorations() const;
+-    Q_SIGNAL void decorationsChanged();
+ 
+     /*!
+      * \qmlproperty Union::Length FontPropertyGroupQuick::letterSpacing
+      *
+      * Exposes FontPropertyGroup::letterSpacing to QML.
+      */
+-    Q_PROPERTY(QJSValue letterSpacing READ letterSpacing NOTIFY letterSpacingChanged)
++    Q_PROPERTY(QJSValue letterSpacing READ letterSpacing CONSTANT)
+     QJSValue letterSpacing() const;
+-    Q_SIGNAL void letterSpacingChanged();
+ 
+     /*!
+      * \qmlproperty Union::Length FontPropertyGroupQuick::wordSpacing
+      *
+      * Exposes FontPropertyGroup::wordSpacing to QML.
+      */
+-    Q_PROPERTY(QJSValue wordSpacing READ wordSpacing NOTIFY wordSpacingChanged)
++    Q_PROPERTY(QJSValue wordSpacing READ wordSpacing CONSTANT)
+     QJSValue wordSpacing() const;
+-    Q_SIGNAL void wordSpacingChanged();
+ 
+     /*! Returns a QFont representing the font. */
+-    Q_PROPERTY(QFont qFont READ toQFont NOTIFY updated)
++    Q_PROPERTY(QFont qFont READ toQFont CONSTANT)
+     QFont toQFont() const;
+ 
+     /*! Whether the style sets any of the properties of the font. */
+-    Q_PROPERTY(bool hasAnyValue READ hasAnyValue NOTIFY updated)
++    Q_PROPERTY(bool hasAnyValue READ hasAnyValue CONSTANT)
+     bool hasAnyValue() const;
+ 
+ private:
+-    QuickStyle *m_style = nullptr;
+-
+-    Union::Properties::FontPropertyGroup *m_state = nullptr;
++    const SharedProperties *m_shared;
++    const Union::Properties::FontPropertyGroup *m_state;
+ };
+ 
+ }
+diff --git a/src/output/qtquick/plugin/properties/IconPropertyGroupQuick.cpp b/src/output/qtquick/plugin/properties/IconPropertyGroupQuick.cpp
+index b5cac81560496613b68b43ae4b33321c5901ee56..12712238911648687f5f975b1069fbb8f4ba25d0 100644
+--- a/src/output/qtquick/plugin/properties/IconPropertyGroupQuick.cpp
++++ b/src/output/qtquick/plugin/properties/IconPropertyGroupQuick.cpp
+@@ -8,35 +8,26 @@
+ 
+ #include <QQmlEngine>
+ 
+-#include "QuickStyle.h"
++#include "../SharedProperties.h"
+ 
+ using namespace Union::Properties;
+ using namespace Union::Quick;
+ using namespace Qt::StringLiterals;
+ 
+-IconPropertyGroupQuick::IconPropertyGroupQuick(QuickStyle *style)
++IconPropertyGroupQuick::IconPropertyGroupQuick(const SharedProperties *shared, const IconPropertyGroup *state)
+     : QObject()
+-    , m_style(style)
++    , m_shared(shared)
++    , m_state(state)
+ {
+ }
+ 
+-void IconPropertyGroupQuick::update(IconPropertyGroup *newState)
+-{
+-    if (newState == m_state) {
+-        return;
+-    }
+-
+-    m_state = newState;
+-
+-    Q_EMIT nameChanged();
+-    Q_EMIT sourceChanged();
+-    Q_EMIT accentColorChanged();
+-    Q_EMIT updated();
+-}
+-
+ void IconPropertyGroupQuick::refreshColors()
+ {
+-    Q_EMIT accentColorChanged();
++    // There are many styles that use this, and each of them does this if the colors change.
++    if (const auto newColor = accentColorValue(); m_accentColor && newColor != *m_accentColor) {
++        m_accentColor = newColor;
++        Q_EMIT accentColorChanged();
++    }
+ }
+ 
+ QJSValue IconPropertyGroupQuick::name() const
+@@ -47,7 +38,7 @@ QJSValue IconPropertyGroupQuick::name() const
+ 
+     auto value = m_state->name();
+     if (value) {
+-        return m_style->engine()->toScriptValue(value.value());
++        return m_shared->engine()->toScriptValue(value.value());
+     }
+ 
+     return QJSValue(QJSValue::UndefinedValue);
+@@ -61,24 +52,30 @@ QJSValue IconPropertyGroupQuick::source() const
+ 
+     auto value = m_state->source();
+     if (value) {
+-        return m_style->engine()->toScriptValue(value.value());
++        return m_shared->engine()->toScriptValue(value.value());
+     }
+ 
+     return QJSValue(QJSValue::UndefinedValue);
+ }
+ 
++QColor IconPropertyGroupQuick::accentColorValue() const
++{
++    const auto value = m_state ? m_state->accentColor() : std::nullopt;
++    return value ? m_shared->toQColor(value.value()) : QColor{};
++}
++
+ QJSValue IconPropertyGroupQuick::accentColor() const
+ {
+-    if (!m_state) {
++    if (!m_state || !m_state->accentColor()) {
+         return QJSValue(QJSValue::UndefinedValue);
+     }
+ 
+-    auto value = m_state->accentColor();
+-    if (value) {
+-        return m_style->engine()->toScriptValue(m_style->toQColor(value.value()));
++    const auto value = accentColorValue();
++    // This stays the previous one if the color changed, until refreshColors() has told everybody.
++    if (!m_accentColor) {
++        m_accentColor = value;
+     }
+-
+-    return QJSValue(QJSValue::UndefinedValue);
++    return m_shared->engine()->toScriptValue(value);
+ }
+ 
+ #include "moc_IconPropertyGroupQuick.cpp"
+\ No newline at end of file
+diff --git a/src/output/qtquick/plugin/properties/IconPropertyGroupQuick.h b/src/output/qtquick/plugin/properties/IconPropertyGroupQuick.h
+index 199bae466e4812df5ccfe8fa58f5ddc49c450509..0b85ed89d9a06b4150804447b7641ce724732257 100644
+--- a/src/output/qtquick/plugin/properties/IconPropertyGroupQuick.h
++++ b/src/output/qtquick/plugin/properties/IconPropertyGroupQuick.h
+@@ -7,6 +7,9 @@
+ #pragma once
+ 
+ // clang-format off
++#include <optional>
++
++#include <QColor>
+ #include <QJSValue>
+ #include <QObject>
+ #include <QProperty>
+@@ -22,13 +25,16 @@ namespace Union
+ namespace Quick
+ {
+ 
+-class QuickStyle;
++class SharedProperties;
+ /*!
+  * \qmltype IconPropertyGroupQuick
+  * \inqmlmodule org.kde.union.impl
+  * \ingroup qtquick-properties
+  *
+  * \brief A group object exposing the properties of IconPropertyGroup to QML.
++ *
++ * This is used by all styles that have the same properties, so apart from the
++ * colors and what transitions change nothing in it changes.
+  */
+ class IconPropertyGroupQuick : public QObject
+ {
+@@ -36,10 +42,7 @@ class IconPropertyGroupQuick : public QObject
+     QML_ANONYMOUS
+ 
+ public:
+-    explicit IconPropertyGroupQuick(QuickStyle *style);
+-
+-    void update(Union::Properties::IconPropertyGroup *newState);
+-    Q_SIGNAL void updated();
++    IconPropertyGroupQuick(const SharedProperties *shared, const Union::Properties::IconPropertyGroup *state);
+ 
+     void refreshColors();
+ 
+@@ -48,18 +51,16 @@ public:
+      *
+      * Exposes IconPropertyGroup::name to QML.
+      */
+-    Q_PROPERTY(QJSValue name READ name NOTIFY nameChanged)
++    Q_PROPERTY(QJSValue name READ name CONSTANT)
+     QJSValue name() const;
+-    Q_SIGNAL void nameChanged();
+ 
+     /*!
+      * \qmlproperty QUrl IconPropertyGroupQuick::source
+      *
+      * Exposes IconPropertyGroup::source to QML.
+      */
+-    Q_PROPERTY(QJSValue source READ source NOTIFY sourceChanged)
++    Q_PROPERTY(QJSValue source READ source CONSTANT)
+     QJSValue source() const;
+-    Q_SIGNAL void sourceChanged();
+ 
+     /*!
+      * \qmlproperty Union::Color IconPropertyGroupQuick::accentColor
+@@ -71,9 +72,12 @@ public:
+     Q_SIGNAL void accentColorChanged();
+ 
+ private:
+-    QuickStyle *m_style = nullptr;
++    QColor accentColorValue() const;
+ 
+-    Union::Properties::IconPropertyGroup *m_state = nullptr;
++    const SharedProperties *m_shared;
++    const Union::Properties::IconPropertyGroup *m_state;
++    // What was read last, or nothing if it is not used.
++    mutable std::optional<QColor> m_accentColor;
+ };
+ 
+ }
+diff --git a/src/output/qtquick/plugin/properties/LayoutPropertyGroupQuick.cpp b/src/output/qtquick/plugin/properties/LayoutPropertyGroupQuick.cpp
+index 66f38dc56b368c24c25816c984da966fb6d0823b..2ee381385b79ee48717c47cc7a2b30b6f8964f97 100644
+--- a/src/output/qtquick/plugin/properties/LayoutPropertyGroupQuick.cpp
++++ b/src/output/qtquick/plugin/properties/LayoutPropertyGroupQuick.cpp
+@@ -8,48 +8,19 @@
+ 
+ #include <QQmlEngine>
+ 
+-#include "QuickStyle.h"
++#include "../SharedProperties.h"
+ 
+ using namespace Union::Properties;
+ using namespace Union::Quick;
+ using namespace Qt::StringLiterals;
+ 
+-LayoutPropertyGroupQuick::LayoutPropertyGroupQuick(QuickStyle *style)
++LayoutPropertyGroupQuick::LayoutPropertyGroupQuick(const SharedProperties *shared, const LayoutPropertyGroup *state)
+     : QObject()
+-    , m_style(style)
++    , m_shared(shared)
++    , m_state(state)
+ {
+ }
+ 
+-void LayoutPropertyGroupQuick::update(LayoutPropertyGroup *newState)
+-{
+-    if (newState == m_state) {
+-        return;
+-    }
+-
+-    m_state = newState;
+-
+-    if (m_alignment) {
+-        m_alignment->update(newState ? newState->alignment() : nullptr);
+-    }
+-
+-    if (m_padding) {
+-        m_padding->update(newState ? newState->padding() : nullptr);
+-    }
+-
+-    if (m_inset) {
+-        m_inset->update(newState ? newState->inset() : nullptr);
+-    }
+-
+-    if (m_margins) {
+-        m_margins->update(newState ? newState->margins() : nullptr);
+-    }
+-
+-    Q_EMIT widthChanged();
+-    Q_EMIT heightChanged();
+-    Q_EMIT spacingChanged();
+-    Q_EMIT updated();
+-}
+-
+ void LayoutPropertyGroupQuick::refreshColors()
+ {
+     if (m_alignment) {
+@@ -69,8 +40,7 @@ void LayoutPropertyGroupQuick::refreshColors()
+ AlignmentPropertyGroupQuick *LayoutPropertyGroupQuick::alignment() const
+ {
+     if (!m_alignment) {
+-        m_alignment = std::make_unique<AlignmentPropertyGroupQuick>(m_style);
+-        m_alignment->update(m_state ? m_state->alignment() : nullptr);
++        m_alignment = std::make_unique<AlignmentPropertyGroupQuick>(m_shared, m_state ? m_state->alignment() : nullptr);
+     }
+     return m_alignment.get();
+ }
+@@ -83,7 +53,7 @@ QJSValue LayoutPropertyGroupQuick::width() const
+ 
+     auto value = m_state->width();
+     if (value) {
+-        return m_style->engine()->toScriptValue(value.value());
++        return m_shared->engine()->toScriptValue(value.value());
+     }
+ 
+     return QJSValue(QJSValue::UndefinedValue);
+@@ -97,7 +67,7 @@ QJSValue LayoutPropertyGroupQuick::height() const
+ 
+     auto value = m_state->height();
+     if (value) {
+-        return m_style->engine()->toScriptValue(value.value());
++        return m_shared->engine()->toScriptValue(value.value());
+     }
+ 
+     return QJSValue(QJSValue::UndefinedValue);
+@@ -111,7 +81,7 @@ QJSValue LayoutPropertyGroupQuick::spacing() const
+ 
+     auto value = m_state->spacing();
+     if (value) {
+-        return m_style->engine()->toScriptValue(value.value());
++        return m_shared->engine()->toScriptValue(value.value());
+     }
+ 
+     return QJSValue(QJSValue::UndefinedValue);
+@@ -120,8 +90,7 @@ QJSValue LayoutPropertyGroupQuick::spacing() const
+ SizePropertyGroupQuick *LayoutPropertyGroupQuick::padding() const
+ {
+     if (!m_padding) {
+-        m_padding = std::make_unique<SizePropertyGroupQuick>(m_style);
+-        m_padding->update(m_state ? m_state->padding() : nullptr);
++        m_padding = std::make_unique<SizePropertyGroupQuick>(m_shared, m_state ? m_state->padding() : nullptr);
+     }
+     return m_padding.get();
+ }
+@@ -129,8 +98,7 @@ SizePropertyGroupQuick *LayoutPropertyGroupQuick::padding() const
+ SizePropertyGroupQuick *LayoutPropertyGroupQuick::inset() const
+ {
+     if (!m_inset) {
+-        m_inset = std::make_unique<SizePropertyGroupQuick>(m_style);
+-        m_inset->update(m_state ? m_state->inset() : nullptr);
++        m_inset = std::make_unique<SizePropertyGroupQuick>(m_shared, m_state ? m_state->inset() : nullptr);
+     }
+     return m_inset.get();
+ }
+@@ -138,8 +106,7 @@ SizePropertyGroupQuick *LayoutPropertyGroupQuick::inset() const
+ SizePropertyGroupQuick *LayoutPropertyGroupQuick::margins() const
+ {
+     if (!m_margins) {
+-        m_margins = std::make_unique<SizePropertyGroupQuick>(m_style);
+-        m_margins->update(m_state ? m_state->margins() : nullptr);
++        m_margins = std::make_unique<SizePropertyGroupQuick>(m_shared, m_state ? m_state->margins() : nullptr);
+     }
+     return m_margins.get();
+ }
+diff --git a/src/output/qtquick/plugin/properties/LayoutPropertyGroupQuick.h b/src/output/qtquick/plugin/properties/LayoutPropertyGroupQuick.h
+index 1906af221073f2c64a41d64abbf4cd46b78c2a27..e1d0be35d1f8ffc5eff7bd27c15672cf8af4824b 100644
+--- a/src/output/qtquick/plugin/properties/LayoutPropertyGroupQuick.h
++++ b/src/output/qtquick/plugin/properties/LayoutPropertyGroupQuick.h
+@@ -7,6 +7,9 @@
+ #pragma once
+ 
+ // clang-format off
++#include <optional>
++
++#include <QColor>
+ #include <QJSValue>
+ #include <QObject>
+ #include <QProperty>
+@@ -26,13 +29,16 @@ namespace Union
+ namespace Quick
+ {
+ 
+-class QuickStyle;
++class SharedProperties;
+ /*!
+  * \qmltype LayoutPropertyGroupQuick
+  * \inqmlmodule org.kde.union.impl
+  * \ingroup qtquick-properties
+  *
+  * \brief A group object exposing the properties of LayoutPropertyGroup to QML.
++ *
++ * This is used by all styles that have the same properties, so apart from the
++ * colors and what transitions change nothing in it changes.
+  */
+ class LayoutPropertyGroupQuick : public QObject
+ {
+@@ -40,10 +46,7 @@ class LayoutPropertyGroupQuick : public QObject
+     QML_ANONYMOUS
+ 
+ public:
+-    explicit LayoutPropertyGroupQuick(QuickStyle *style);
+-
+-    void update(Union::Properties::LayoutPropertyGroup *newState);
+-    Q_SIGNAL void updated();
++    LayoutPropertyGroupQuick(const SharedProperties *shared, const Union::Properties::LayoutPropertyGroup *state);
+ 
+     void refreshColors();
+ 
+@@ -60,27 +63,24 @@ public:
+      *
+      * Exposes LayoutPropertyGroup::width to QML.
+      */
+-    Q_PROPERTY(QJSValue width READ width NOTIFY widthChanged)
++    Q_PROPERTY(QJSValue width READ width CONSTANT)
+     QJSValue width() const;
+-    Q_SIGNAL void widthChanged();
+ 
+     /*!
+      * \qmlproperty qreal LayoutPropertyGroupQuick::height
+      *
+      * Exposes LayoutPropertyGroup::height to QML.
+      */
+-    Q_PROPERTY(QJSValue height READ height NOTIFY heightChanged)
++    Q_PROPERTY(QJSValue height READ height CONSTANT)
+     QJSValue height() const;
+-    Q_SIGNAL void heightChanged();
+ 
+     /*!
+      * \qmlproperty qreal LayoutPropertyGroupQuick::spacing
+      *
+      * Exposes LayoutPropertyGroup::spacing to QML.
+      */
+-    Q_PROPERTY(QJSValue spacing READ spacing NOTIFY spacingChanged)
++    Q_PROPERTY(QJSValue spacing READ spacing CONSTANT)
+     QJSValue spacing() const;
+-    Q_SIGNAL void spacingChanged();
+ 
+     /*!
+      * \qmlproperty SizePropertyGroupQuick LayoutPropertyGroupQuick::padding
+@@ -107,15 +107,13 @@ public:
+     SizePropertyGroupQuick *margins() const;
+ 
+ private:
+-    QuickStyle *m_style = nullptr;
+-    // Every styled item has all of these groups, but its QML only uses a few of
+-    // them. They are created when they are used.
++    const SharedProperties *m_shared;
++    const Union::Properties::LayoutPropertyGroup *m_state;
++    // QML only uses a few of these groups. They are created when they are used.
+     mutable std::unique_ptr<AlignmentPropertyGroupQuick> m_alignment;
+     mutable std::unique_ptr<SizePropertyGroupQuick> m_padding;
+     mutable std::unique_ptr<SizePropertyGroupQuick> m_inset;
+     mutable std::unique_ptr<SizePropertyGroupQuick> m_margins;
+-
+-    Union::Properties::LayoutPropertyGroup *m_state = nullptr;
+ };
+ 
+ }
+diff --git a/src/output/qtquick/plugin/properties/LinePropertyGroupQuick.cpp b/src/output/qtquick/plugin/properties/LinePropertyGroupQuick.cpp
+index af0a9aada7c045d3b06a03991087ff8d0aaf194e..b0a4e25d89594c02d5f399ab17fd444bead65ca8 100644
+--- a/src/output/qtquick/plugin/properties/LinePropertyGroupQuick.cpp
++++ b/src/output/qtquick/plugin/properties/LinePropertyGroupQuick.cpp
+@@ -8,35 +8,26 @@
+ 
+ #include <QQmlEngine>
+ 
+-#include "QuickStyle.h"
++#include "../SharedProperties.h"
+ 
+ using namespace Union::Properties;
+ using namespace Union::Quick;
+ using namespace Qt::StringLiterals;
+ 
+-LinePropertyGroupQuick::LinePropertyGroupQuick(QuickStyle *style)
++LinePropertyGroupQuick::LinePropertyGroupQuick(const SharedProperties *shared, const LinePropertyGroup *state)
+     : QObject()
+-    , m_style(style)
++    , m_shared(shared)
++    , m_state(state)
+ {
+ }
+ 
+-void LinePropertyGroupQuick::update(LinePropertyGroup *newState)
+-{
+-    if (newState == m_state) {
+-        return;
+-    }
+-
+-    m_state = newState;
+-
+-    Q_EMIT sizeChanged();
+-    Q_EMIT colorChanged();
+-    Q_EMIT styleChanged();
+-    Q_EMIT updated();
+-}
+-
+ void LinePropertyGroupQuick::refreshColors()
+ {
+-    Q_EMIT colorChanged();
++    // There are many styles that use this, and each of them does this if the colors change.
++    if (const auto newColor = colorValue(); m_color && newColor != *m_color) {
++        m_color = newColor;
++        Q_EMIT colorChanged();
++    }
+ }
+ 
+ QJSValue LinePropertyGroupQuick::size() const
+@@ -47,24 +38,30 @@ QJSValue LinePropertyGroupQuick::size() const
+ 
+     auto value = m_state->size();
+     if (value) {
+-        return m_style->engine()->toScriptValue(value.value());
++        return m_shared->engine()->toScriptValue(value.value());
+     }
+ 
+     return QJSValue(QJSValue::UndefinedValue);
+ }
+ 
++QColor LinePropertyGroupQuick::colorValue() const
++{
++    const auto value = m_state ? m_state->color() : std::nullopt;
++    return value ? m_shared->toQColor(value.value()) : QColor{};
++}
++
+ QJSValue LinePropertyGroupQuick::color() const
+ {
+-    if (!m_state) {
++    if (!m_state || !m_state->color()) {
+         return QJSValue(QJSValue::UndefinedValue);
+     }
+ 
+-    auto value = m_state->color();
+-    if (value) {
+-        return m_style->engine()->toScriptValue(m_style->toQColor(value.value()));
++    const auto value = colorValue();
++    // This stays the previous one if the color changed, until refreshColors() has told everybody.
++    if (!m_color) {
++        m_color = value;
+     }
+-
+-    return QJSValue(QJSValue::UndefinedValue);
++    return m_shared->engine()->toScriptValue(value);
+ }
+ 
+ QJSValue LinePropertyGroupQuick::style() const
+@@ -75,7 +72,7 @@ QJSValue LinePropertyGroupQuick::style() const
+ 
+     auto value = m_state->style();
+     if (value) {
+-        return m_style->engine()->toScriptValue(value.value());
++        return m_shared->engine()->toScriptValue(value.value());
+     }
+ 
+     return QJSValue(QJSValue::UndefinedValue);
+diff --git a/src/output/qtquick/plugin/properties/LinePropertyGroupQuick.h b/src/output/qtquick/plugin/properties/LinePropertyGroupQuick.h
+index 7a7498d9a1a24664dbbfb7b8e22e284f6a18dbe9..f85c707d5e95fd867a78c4597ce4afe862b2ea99 100644
+--- a/src/output/qtquick/plugin/properties/LinePropertyGroupQuick.h
++++ b/src/output/qtquick/plugin/properties/LinePropertyGroupQuick.h
+@@ -7,6 +7,9 @@
+ #pragma once
+ 
+ // clang-format off
++#include <optional>
++
++#include <QColor>
+ #include <QJSValue>
+ #include <QObject>
+ #include <QProperty>
+@@ -22,13 +25,16 @@ namespace Union
+ namespace Quick
+ {
+ 
+-class QuickStyle;
++class SharedProperties;
+ /*!
+  * \qmltype LinePropertyGroupQuick
+  * \inqmlmodule org.kde.union.impl
+  * \ingroup qtquick-properties
+  *
+  * \brief A group object exposing the properties of LinePropertyGroup to QML.
++ *
++ * This is used by all styles that have the same properties, so apart from the
++ * colors and what transitions change nothing in it changes.
+  */
+ class LinePropertyGroupQuick : public QObject
+ {
+@@ -36,10 +42,7 @@ class LinePropertyGroupQuick : public QObject
+     QML_ANONYMOUS
+ 
+ public:
+-    explicit LinePropertyGroupQuick(QuickStyle *style);
+-
+-    void update(Union::Properties::LinePropertyGroup *newState);
+-    Q_SIGNAL void updated();
++    LinePropertyGroupQuick(const SharedProperties *shared, const Union::Properties::LinePropertyGroup *state);
+ 
+     void refreshColors();
+ 
+@@ -48,9 +51,8 @@ public:
+      *
+      * Exposes LinePropertyGroup::size to QML.
+      */
+-    Q_PROPERTY(QJSValue size READ size NOTIFY sizeChanged)
++    Q_PROPERTY(QJSValue size READ size CONSTANT)
+     QJSValue size() const;
+-    Q_SIGNAL void sizeChanged();
+ 
+     /*!
+      * \qmlproperty Union::Color LinePropertyGroupQuick::color
+@@ -66,14 +68,16 @@ public:
+      *
+      * Exposes LinePropertyGroup::style to QML.
+      */
+-    Q_PROPERTY(QJSValue style READ style NOTIFY styleChanged)
++    Q_PROPERTY(QJSValue style READ style CONSTANT)
+     QJSValue style() const;
+-    Q_SIGNAL void styleChanged();
+ 
+ private:
+-    QuickStyle *m_style = nullptr;
++    QColor colorValue() const;
+ 
+-    Union::Properties::LinePropertyGroup *m_state = nullptr;
++    const SharedProperties *m_shared;
++    const Union::Properties::LinePropertyGroup *m_state;
++    // What was read last, or nothing if it is not used.
++    mutable std::optional<QColor> m_color;
+ };
+ 
+ }
+diff --git a/src/output/qtquick/plugin/properties/OutlinePropertyGroupQuick.cpp b/src/output/qtquick/plugin/properties/OutlinePropertyGroupQuick.cpp
+index 343c2dabe9ba85334f6ae35021eee85e727ef7b8..b0c104fdd58e00c651aff24256f8a419c556fd1e 100644
+--- a/src/output/qtquick/plugin/properties/OutlinePropertyGroupQuick.cpp
++++ b/src/output/qtquick/plugin/properties/OutlinePropertyGroupQuick.cpp
+@@ -8,45 +8,19 @@
+ 
+ #include <QQmlEngine>
+ 
+-#include "QuickStyle.h"
++#include "../SharedProperties.h"
+ 
+ using namespace Union::Properties;
+ using namespace Union::Quick;
+ using namespace Qt::StringLiterals;
+ 
+-OutlinePropertyGroupQuick::OutlinePropertyGroupQuick(QuickStyle *style)
++OutlinePropertyGroupQuick::OutlinePropertyGroupQuick(const SharedProperties *shared, const OutlinePropertyGroup *state)
+     : QObject()
+-    , m_style(style)
++    , m_shared(shared)
++    , m_state(state)
+ {
+ }
+ 
+-void OutlinePropertyGroupQuick::update(OutlinePropertyGroup *newState)
+-{
+-    if (newState == m_state) {
+-        return;
+-    }
+-
+-    m_state = newState;
+-
+-    if (m_left) {
+-        m_left->update(newState ? newState->left() : nullptr);
+-    }
+-
+-    if (m_right) {
+-        m_right->update(newState ? newState->right() : nullptr);
+-    }
+-
+-    if (m_top) {
+-        m_top->update(newState ? newState->top() : nullptr);
+-    }
+-
+-    if (m_bottom) {
+-        m_bottom->update(newState ? newState->bottom() : nullptr);
+-    }
+-
+-    Q_EMIT updated();
+-}
+-
+ void OutlinePropertyGroupQuick::refreshColors()
+ {
+     if (m_left) {
+@@ -66,8 +40,7 @@ void OutlinePropertyGroupQuick::refreshColors()
+ LinePropertyGroupQuick *OutlinePropertyGroupQuick::left() const
+ {
+     if (!m_left) {
+-        m_left = std::make_unique<LinePropertyGroupQuick>(m_style);
+-        m_left->update(m_state ? m_state->left() : nullptr);
++        m_left = std::make_unique<LinePropertyGroupQuick>(m_shared, m_state ? m_state->left() : nullptr);
+     }
+     return m_left.get();
+ }
+@@ -75,8 +48,7 @@ LinePropertyGroupQuick *OutlinePropertyGroupQuick::left() const
+ LinePropertyGroupQuick *OutlinePropertyGroupQuick::right() const
+ {
+     if (!m_right) {
+-        m_right = std::make_unique<LinePropertyGroupQuick>(m_style);
+-        m_right->update(m_state ? m_state->right() : nullptr);
++        m_right = std::make_unique<LinePropertyGroupQuick>(m_shared, m_state ? m_state->right() : nullptr);
+     }
+     return m_right.get();
+ }
+@@ -84,8 +56,7 @@ LinePropertyGroupQuick *OutlinePropertyGroupQuick::right() const
+ LinePropertyGroupQuick *OutlinePropertyGroupQuick::top() const
+ {
+     if (!m_top) {
+-        m_top = std::make_unique<LinePropertyGroupQuick>(m_style);
+-        m_top->update(m_state ? m_state->top() : nullptr);
++        m_top = std::make_unique<LinePropertyGroupQuick>(m_shared, m_state ? m_state->top() : nullptr);
+     }
+     return m_top.get();
+ }
+@@ -93,8 +64,7 @@ LinePropertyGroupQuick *OutlinePropertyGroupQuick::top() const
+ LinePropertyGroupQuick *OutlinePropertyGroupQuick::bottom() const
+ {
+     if (!m_bottom) {
+-        m_bottom = std::make_unique<LinePropertyGroupQuick>(m_style);
+-        m_bottom->update(m_state ? m_state->bottom() : nullptr);
++        m_bottom = std::make_unique<LinePropertyGroupQuick>(m_shared, m_state ? m_state->bottom() : nullptr);
+     }
+     return m_bottom.get();
+ }
+diff --git a/src/output/qtquick/plugin/properties/OutlinePropertyGroupQuick.h b/src/output/qtquick/plugin/properties/OutlinePropertyGroupQuick.h
+index 62648dd603dc2c56bf45e70f291d1751ba8cb7e4..745ab141e807dc6da896c702c1329f948db48c01 100644
+--- a/src/output/qtquick/plugin/properties/OutlinePropertyGroupQuick.h
++++ b/src/output/qtquick/plugin/properties/OutlinePropertyGroupQuick.h
+@@ -7,6 +7,9 @@
+ #pragma once
+ 
+ // clang-format off
++#include <optional>
++
++#include <QColor>
+ #include <QJSValue>
+ #include <QObject>
+ #include <QProperty>
+@@ -26,13 +29,16 @@ namespace Union
+ namespace Quick
+ {
+ 
+-class QuickStyle;
++class SharedProperties;
+ /*!
+  * \qmltype OutlinePropertyGroupQuick
+  * \inqmlmodule org.kde.union.impl
+  * \ingroup qtquick-properties
+  *
+  * \brief A group object exposing the properties of OutlinePropertyGroup to QML.
++ *
++ * This is used by all styles that have the same properties, so apart from the
++ * colors and what transitions change nothing in it changes.
+  */
+ class OutlinePropertyGroupQuick : public QObject
+ {
+@@ -40,10 +46,7 @@ class OutlinePropertyGroupQuick : public QObject
+     QML_ANONYMOUS
+ 
+ public:
+-    explicit OutlinePropertyGroupQuick(QuickStyle *style);
+-
+-    void update(Union::Properties::OutlinePropertyGroup *newState);
+-    Q_SIGNAL void updated();
++    OutlinePropertyGroupQuick(const SharedProperties *shared, const Union::Properties::OutlinePropertyGroup *state);
+ 
+     void refreshColors();
+ 
+@@ -80,15 +83,13 @@ public:
+     LinePropertyGroupQuick *bottom() const;
+ 
+ private:
+-    QuickStyle *m_style = nullptr;
+-    // Every styled item has all of these groups, but its QML only uses a few of
+-    // them. They are created when they are used.
++    const SharedProperties *m_shared;
++    const Union::Properties::OutlinePropertyGroup *m_state;
++    // QML only uses a few of these groups. They are created when they are used.
+     mutable std::unique_ptr<LinePropertyGroupQuick> m_left;
+     mutable std::unique_ptr<LinePropertyGroupQuick> m_right;
+     mutable std::unique_ptr<LinePropertyGroupQuick> m_top;
+     mutable std::unique_ptr<LinePropertyGroupQuick> m_bottom;
+-
+-    Union::Properties::OutlinePropertyGroup *m_state = nullptr;
+ };
+ 
+ }
+diff --git a/src/output/qtquick/plugin/properties/ShadowPropertyGroupQuick.cpp b/src/output/qtquick/plugin/properties/ShadowPropertyGroupQuick.cpp
+index 4550879f212223ac7ca2101fcf3631bf0b015522..91dc074a8f4f873b29bf6a017856411f7dac53c0 100644
+--- a/src/output/qtquick/plugin/properties/ShadowPropertyGroupQuick.cpp
++++ b/src/output/qtquick/plugin/properties/ShadowPropertyGroupQuick.cpp
+@@ -8,30 +8,19 @@
+ 
+ #include <QQmlEngine>
+ 
+-#include "QuickStyle.h"
++#include "../SharedProperties.h"
+ 
+ using namespace Union::Properties;
+ using namespace Union::Quick;
+ using namespace Qt::StringLiterals;
+ 
+-ShadowPropertyGroupQuick::ShadowPropertyGroupQuick(QuickStyle *style)
++ShadowPropertyGroupQuick::ShadowPropertyGroupQuick(const SharedProperties *shared, const ShadowPropertyGroup *state)
+     : QObject()
+-    , m_style(style)
++    , m_shared(shared)
++    , m_state(state)
+ {
+ }
+ 
+-void ShadowPropertyGroupQuick::update(ShadowPropertyGroup *newState)
+-{
+-    if (newState == m_state) {
+-        return;
+-    }
+-
+-    m_state = newState;
+-
+-    Q_EMIT layersChanged();
+-    Q_EMIT updated();
+-}
+-
+ void ShadowPropertyGroupQuick::refreshColors()
+ {
+ }
+@@ -44,7 +33,7 @@ QJSValue ShadowPropertyGroupQuick::layers() const
+ 
+     auto value = m_state->layers();
+     if (value) {
+-        return m_style->engine()->toScriptValue(value.value());
++        return m_shared->engine()->toScriptValue(value.value());
+     }
+ 
+     return QJSValue(QJSValue::UndefinedValue);
+diff --git a/src/output/qtquick/plugin/properties/ShadowPropertyGroupQuick.h b/src/output/qtquick/plugin/properties/ShadowPropertyGroupQuick.h
+index 30eae45b18e305937d0ccda20f60a26f1bcad10c..de65c595abb117f6985256eda969578c1e6675fc 100644
+--- a/src/output/qtquick/plugin/properties/ShadowPropertyGroupQuick.h
++++ b/src/output/qtquick/plugin/properties/ShadowPropertyGroupQuick.h
+@@ -7,6 +7,9 @@
+ #pragma once
+ 
+ // clang-format off
++#include <optional>
++
++#include <QColor>
+ #include <QJSValue>
+ #include <QObject>
+ #include <QProperty>
+@@ -22,13 +25,16 @@ namespace Union
+ namespace Quick
+ {
+ 
+-class QuickStyle;
++class SharedProperties;
+ /*!
+  * \qmltype ShadowPropertyGroupQuick
+  * \inqmlmodule org.kde.union.impl
+  * \ingroup qtquick-properties
+  *
+  * \brief A group object exposing the properties of ShadowPropertyGroup to QML.
++ *
++ * This is used by all styles that have the same properties, so apart from the
++ * colors and what transitions change nothing in it changes.
+  */
+ class ShadowPropertyGroupQuick : public QObject
+ {
+@@ -36,10 +42,7 @@ class ShadowPropertyGroupQuick : public QObject
+     QML_ANONYMOUS
+ 
+ public:
+-    explicit ShadowPropertyGroupQuick(QuickStyle *style);
+-
+-    void update(Union::Properties::ShadowPropertyGroup *newState);
+-    Q_SIGNAL void updated();
++    ShadowPropertyGroupQuick(const SharedProperties *shared, const Union::Properties::ShadowPropertyGroup *state);
+ 
+     void refreshColors();
+ 
+@@ -48,14 +51,12 @@ public:
+      *
+      * Exposes ShadowPropertyGroup::layers to QML.
+      */
+-    Q_PROPERTY(QJSValue layers READ layers NOTIFY layersChanged)
++    Q_PROPERTY(QJSValue layers READ layers CONSTANT)
+     QJSValue layers() const;
+-    Q_SIGNAL void layersChanged();
+ 
+ private:
+-    QuickStyle *m_style = nullptr;
+-
+-    Union::Properties::ShadowPropertyGroup *m_state = nullptr;
++    const SharedProperties *m_shared;
++    const Union::Properties::ShadowPropertyGroup *m_state;
+ };
+ 
+ }
+diff --git a/src/output/qtquick/plugin/properties/SizePropertyGroupQuick.cpp b/src/output/qtquick/plugin/properties/SizePropertyGroupQuick.cpp
+index 2a719e5583cbd9958b19f348265c3e8d8dadc9a4..d6fafb1282e4f0c41889e33866c31fe89f9296ee 100644
+--- a/src/output/qtquick/plugin/properties/SizePropertyGroupQuick.cpp
++++ b/src/output/qtquick/plugin/properties/SizePropertyGroupQuick.cpp
+@@ -8,33 +8,19 @@
+ 
+ #include <QQmlEngine>
+ 
+-#include "QuickStyle.h"
++#include "../SharedProperties.h"
+ 
+ using namespace Union::Properties;
+ using namespace Union::Quick;
+ using namespace Qt::StringLiterals;
+ 
+-SizePropertyGroupQuick::SizePropertyGroupQuick(QuickStyle *style)
++SizePropertyGroupQuick::SizePropertyGroupQuick(const SharedProperties *shared, const SizePropertyGroup *state)
+     : QObject()
+-    , m_style(style)
++    , m_shared(shared)
++    , m_state(state)
+ {
+ }
+ 
+-void SizePropertyGroupQuick::update(SizePropertyGroup *newState)
+-{
+-    if (newState == m_state) {
+-        return;
+-    }
+-
+-    m_state = newState;
+-
+-    Q_EMIT leftChanged();
+-    Q_EMIT rightChanged();
+-    Q_EMIT topChanged();
+-    Q_EMIT bottomChanged();
+-    Q_EMIT updated();
+-}
+-
+ void SizePropertyGroupQuick::refreshColors()
+ {
+ }
+@@ -47,7 +33,7 @@ QJSValue SizePropertyGroupQuick::left() const
+ 
+     auto value = m_state->left();
+     if (value) {
+-        return m_style->engine()->toScriptValue(value.value());
++        return m_shared->engine()->toScriptValue(value.value());
+     }
+ 
+     return QJSValue(QJSValue::UndefinedValue);
+@@ -61,7 +47,7 @@ QJSValue SizePropertyGroupQuick::right() const
+ 
+     auto value = m_state->right();
+     if (value) {
+-        return m_style->engine()->toScriptValue(value.value());
++        return m_shared->engine()->toScriptValue(value.value());
+     }
+ 
+     return QJSValue(QJSValue::UndefinedValue);
+@@ -75,7 +61,7 @@ QJSValue SizePropertyGroupQuick::top() const
+ 
+     auto value = m_state->top();
+     if (value) {
+-        return m_style->engine()->toScriptValue(value.value());
++        return m_shared->engine()->toScriptValue(value.value());
+     }
+ 
+     return QJSValue(QJSValue::UndefinedValue);
+@@ -89,7 +75,7 @@ QJSValue SizePropertyGroupQuick::bottom() const
+ 
+     auto value = m_state->bottom();
+     if (value) {
+-        return m_style->engine()->toScriptValue(value.value());
++        return m_shared->engine()->toScriptValue(value.value());
+     }
+ 
+     return QJSValue(QJSValue::UndefinedValue);
+diff --git a/src/output/qtquick/plugin/properties/SizePropertyGroupQuick.h b/src/output/qtquick/plugin/properties/SizePropertyGroupQuick.h
+index 3025800d1f69eb78bbc13df4389694fa40510f10..cfbcf9c313802ca3d663fa98ce8741b26114d6f1 100644
+--- a/src/output/qtquick/plugin/properties/SizePropertyGroupQuick.h
++++ b/src/output/qtquick/plugin/properties/SizePropertyGroupQuick.h
+@@ -7,6 +7,9 @@
+ #pragma once
+ 
+ // clang-format off
++#include <optional>
++
++#include <QColor>
+ #include <QJSValue>
+ #include <QObject>
+ #include <QProperty>
+@@ -22,13 +25,16 @@ namespace Union
+ namespace Quick
+ {
+ 
+-class QuickStyle;
++class SharedProperties;
+ /*!
+  * \qmltype SizePropertyGroupQuick
+  * \inqmlmodule org.kde.union.impl
+  * \ingroup qtquick-properties
+  *
+  * \brief A group object exposing the properties of SizePropertyGroup to QML.
++ *
++ * This is used by all styles that have the same properties, so apart from the
++ * colors and what transitions change nothing in it changes.
+  */
+ class SizePropertyGroupQuick : public QObject
+ {
+@@ -36,10 +42,7 @@ class SizePropertyGroupQuick : public QObject
+     QML_ANONYMOUS
+ 
+ public:
+-    explicit SizePropertyGroupQuick(QuickStyle *style);
+-
+-    void update(Union::Properties::SizePropertyGroup *newState);
+-    Q_SIGNAL void updated();
++    SizePropertyGroupQuick(const SharedProperties *shared, const Union::Properties::SizePropertyGroup *state);
+ 
+     void refreshColors();
+ 
+@@ -48,41 +51,36 @@ public:
+      *
+      * Exposes SizePropertyGroup::left to QML.
+      */
+-    Q_PROPERTY(QJSValue left READ left NOTIFY leftChanged)
++    Q_PROPERTY(QJSValue left READ left CONSTANT)
+     QJSValue left() const;
+-    Q_SIGNAL void leftChanged();
+ 
+     /*!
+      * \qmlproperty qreal SizePropertyGroupQuick::right
+      *
+      * Exposes SizePropertyGroup::right to QML.
+      */
+-    Q_PROPERTY(QJSValue right READ right NOTIFY rightChanged)
++    Q_PROPERTY(QJSValue right READ right CONSTANT)
+     QJSValue right() const;
+-    Q_SIGNAL void rightChanged();
+ 
+     /*!
+      * \qmlproperty qreal SizePropertyGroupQuick::top
+      *
+      * Exposes SizePropertyGroup::top to QML.
+      */
+-    Q_PROPERTY(QJSValue top READ top NOTIFY topChanged)
++    Q_PROPERTY(QJSValue top READ top CONSTANT)
+     QJSValue top() const;
+-    Q_SIGNAL void topChanged();
+ 
+     /*!
+      * \qmlproperty qreal SizePropertyGroupQuick::bottom
+      *
+      * Exposes SizePropertyGroup::bottom to QML.
+      */
+-    Q_PROPERTY(QJSValue bottom READ bottom NOTIFY bottomChanged)
++    Q_PROPERTY(QJSValue bottom READ bottom CONSTANT)
+     QJSValue bottom() const;
+-    Q_SIGNAL void bottomChanged();
+ 
+ private:
+-    QuickStyle *m_style = nullptr;
+-
+-    Union::Properties::SizePropertyGroup *m_state = nullptr;
++    const SharedProperties *m_shared;
++    const Union::Properties::SizePropertyGroup *m_state;
+ };
+ 
+ }
+diff --git a/src/output/qtquick/plugin/properties/StylePropertyGroupQuick.cpp b/src/output/qtquick/plugin/properties/StylePropertyGroupQuick.cpp
+index e726c431b16de8c550c6199fbed0e555bd25d0cb..9920d86c8142280a9729583789ca30d53f52a752 100644
+--- a/src/output/qtquick/plugin/properties/StylePropertyGroupQuick.cpp
++++ b/src/output/qtquick/plugin/properties/StylePropertyGroupQuick.cpp
+@@ -8,65 +8,19 @@
+ 
+ #include <QQmlEngine>
+ 
+-#include "QuickStyle.h"
++#include "../SharedProperties.h"
+ 
+ using namespace Union::Properties;
+ using namespace Union::Quick;
+ using namespace Qt::StringLiterals;
+ 
+-StylePropertyGroupQuick::StylePropertyGroupQuick(QuickStyle *style)
++StylePropertyGroupQuick::StylePropertyGroupQuick(const SharedProperties *shared, const StylePropertyGroup *state)
+     : QObject()
+-    , m_style(style)
++    , m_shared(shared)
++    , m_state(state)
+ {
+ }
+ 
+-void StylePropertyGroupQuick::update(StylePropertyGroup *newState)
+-{
+-    if (newState == m_state) {
+-        return;
+-    }
+-
+-    m_state = newState;
+-
+-    if (m_display) {
+-        m_display->update(newState ? newState->display() : nullptr);
+-    }
+-
+-    if (m_layout) {
+-        m_layout->update(newState ? newState->layout() : nullptr);
+-    }
+-
+-    if (m_text) {
+-        m_text->update(newState ? newState->text() : nullptr);
+-    }
+-
+-    if (m_icon) {
+-        m_icon->update(newState ? newState->icon() : nullptr);
+-    }
+-
+-    if (m_background) {
+-        m_background->update(newState ? newState->background() : nullptr);
+-    }
+-
+-    if (m_border) {
+-        m_border->update(newState ? newState->border() : nullptr);
+-    }
+-
+-    if (m_outline) {
+-        m_outline->update(newState ? newState->outline() : nullptr);
+-    }
+-
+-    if (m_corners) {
+-        m_corners->update(newState ? newState->corners() : nullptr);
+-    }
+-
+-    if (m_shadow) {
+-        m_shadow->update(newState ? newState->shadow() : nullptr);
+-    }
+-
+-    Q_EMIT updated();
+-}
+-
+ void StylePropertyGroupQuick::refreshColors()
+ {
+     if (m_display) {
+@@ -101,8 +55,7 @@ void StylePropertyGroupQuick::refreshColors()
+ DisplayPropertyGroupQuick *StylePropertyGroupQuick::display() const
+ {
+     if (!m_display) {
+-        m_display = std::make_unique<DisplayPropertyGroupQuick>(m_style);
+-        m_display->update(m_state ? m_state->display() : nullptr);
++        m_display = std::make_unique<DisplayPropertyGroupQuick>(m_shared, m_state ? m_state->display() : nullptr);
+     }
+     return m_display.get();
+ }
+@@ -110,8 +63,7 @@ DisplayPropertyGroupQuick *StylePropertyGroupQuick::display() const
+ LayoutPropertyGroupQuick *StylePropertyGroupQuick::layout() const
+ {
+     if (!m_layout) {
+-        m_layout = std::make_unique<LayoutPropertyGroupQuick>(m_style);
+-        m_layout->update(m_state ? m_state->layout() : nullptr);
++        m_layout = std::make_unique<LayoutPropertyGroupQuick>(m_shared, m_state ? m_state->layout() : nullptr);
+     }
+     return m_layout.get();
+ }
+@@ -119,8 +71,7 @@ LayoutPropertyGroupQuick *StylePropertyGroupQuick::layout() const
+ TextPropertyGroupQuick *StylePropertyGroupQuick::text() const
+ {
+     if (!m_text) {
+-        m_text = std::make_unique<TextPropertyGroupQuick>(m_style);
+-        m_text->update(m_state ? m_state->text() : nullptr);
++        m_text = std::make_unique<TextPropertyGroupQuick>(m_shared, m_state ? m_state->text() : nullptr);
+     }
+     return m_text.get();
+ }
+@@ -128,8 +79,7 @@ TextPropertyGroupQuick *StylePropertyGroupQuick::text() const
+ IconPropertyGroupQuick *StylePropertyGroupQuick::icon() const
+ {
+     if (!m_icon) {
+-        m_icon = std::make_unique<IconPropertyGroupQuick>(m_style);
+-        m_icon->update(m_state ? m_state->icon() : nullptr);
++        m_icon = std::make_unique<IconPropertyGroupQuick>(m_shared, m_state ? m_state->icon() : nullptr);
+     }
+     return m_icon.get();
+ }
+@@ -137,8 +87,7 @@ IconPropertyGroupQuick *StylePropertyGroupQuick::icon() const
+ BackgroundPropertyGroupQuick *StylePropertyGroupQuick::background() const
+ {
+     if (!m_background) {
+-        m_background = std::make_unique<BackgroundPropertyGroupQuick>(m_style);
+-        m_background->update(m_state ? m_state->background() : nullptr);
++        m_background = std::make_unique<BackgroundPropertyGroupQuick>(m_shared, m_state ? m_state->background() : nullptr);
+     }
+     return m_background.get();
+ }
+@@ -146,8 +95,7 @@ BackgroundPropertyGroupQuick *StylePropertyGroupQuick::background() const
+ BorderPropertyGroupQuick *StylePropertyGroupQuick::border() const
+ {
+     if (!m_border) {
+-        m_border = std::make_unique<BorderPropertyGroupQuick>(m_style);
+-        m_border->update(m_state ? m_state->border() : nullptr);
++        m_border = std::make_unique<BorderPropertyGroupQuick>(m_shared, m_state ? m_state->border() : nullptr);
+     }
+     return m_border.get();
+ }
+@@ -155,8 +103,7 @@ BorderPropertyGroupQuick *StylePropertyGroupQuick::border() const
+ OutlinePropertyGroupQuick *StylePropertyGroupQuick::outline() const
+ {
+     if (!m_outline) {
+-        m_outline = std::make_unique<OutlinePropertyGroupQuick>(m_style);
+-        m_outline->update(m_state ? m_state->outline() : nullptr);
++        m_outline = std::make_unique<OutlinePropertyGroupQuick>(m_shared, m_state ? m_state->outline() : nullptr);
+     }
+     return m_outline.get();
+ }
+@@ -164,8 +111,7 @@ OutlinePropertyGroupQuick *StylePropertyGroupQuick::outline() const
+ CornersPropertyGroupQuick *StylePropertyGroupQuick::corners() const
+ {
+     if (!m_corners) {
+-        m_corners = std::make_unique<CornersPropertyGroupQuick>(m_style);
+-        m_corners->update(m_state ? m_state->corners() : nullptr);
++        m_corners = std::make_unique<CornersPropertyGroupQuick>(m_shared, m_state ? m_state->corners() : nullptr);
+     }
+     return m_corners.get();
+ }
+@@ -173,8 +119,7 @@ CornersPropertyGroupQuick *StylePropertyGroupQuick::corners() const
+ ShadowPropertyGroupQuick *StylePropertyGroupQuick::shadow() const
+ {
+     if (!m_shadow) {
+-        m_shadow = std::make_unique<ShadowPropertyGroupQuick>(m_style);
+-        m_shadow->update(m_state ? m_state->shadow() : nullptr);
++        m_shadow = std::make_unique<ShadowPropertyGroupQuick>(m_shared, m_state ? m_state->shadow() : nullptr);
+     }
+     return m_shadow.get();
+ }
+diff --git a/src/output/qtquick/plugin/properties/StylePropertyGroupQuick.h b/src/output/qtquick/plugin/properties/StylePropertyGroupQuick.h
+index 5ef8f3c8d6c2d98224087daf445d92d3d1cfc479..6e05e16aef42ae647092b803c39d14d000190ef3 100644
+--- a/src/output/qtquick/plugin/properties/StylePropertyGroupQuick.h
++++ b/src/output/qtquick/plugin/properties/StylePropertyGroupQuick.h
+@@ -7,6 +7,9 @@
+ #pragma once
+ 
+ // clang-format off
++#include <optional>
++
++#include <QColor>
+ #include <QJSValue>
+ #include <QObject>
+ #include <QProperty>
+@@ -31,13 +34,16 @@ namespace Union
+ namespace Quick
+ {
+ 
+-class QuickStyle;
++class SharedProperties;
+ /*!
+  * \qmltype StylePropertyGroupQuick
+  * \inqmlmodule org.kde.union.impl
+  * \ingroup qtquick-properties
+  *
+  * \brief A group object exposing the properties of StylePropertyGroup to QML.
++ *
++ * This is used by all styles that have the same properties, so apart from the
++ * colors and what transitions change nothing in it changes.
+  */
+ class StylePropertyGroupQuick : public QObject
+ {
+@@ -45,10 +51,7 @@ class StylePropertyGroupQuick : public QObject
+     QML_ANONYMOUS
+ 
+ public:
+-    explicit StylePropertyGroupQuick(QuickStyle *style);
+-
+-    void update(Union::Properties::StylePropertyGroup *newState);
+-    Q_SIGNAL void updated();
++    StylePropertyGroupQuick(const SharedProperties *shared, const Union::Properties::StylePropertyGroup *state);
+ 
+     void refreshColors();
+ 
+@@ -125,9 +128,9 @@ public:
+     ShadowPropertyGroupQuick *shadow() const;
+ 
+ private:
+-    QuickStyle *m_style = nullptr;
+-    // Every styled item has all of these groups, but its QML only uses a few of
+-    // them. They are created when they are used.
++    const SharedProperties *m_shared;
++    const Union::Properties::StylePropertyGroup *m_state;
++    // QML only uses a few of these groups. They are created when they are used.
+     mutable std::unique_ptr<DisplayPropertyGroupQuick> m_display;
+     mutable std::unique_ptr<LayoutPropertyGroupQuick> m_layout;
+     mutable std::unique_ptr<TextPropertyGroupQuick> m_text;
+@@ -137,8 +140,6 @@ private:
+     mutable std::unique_ptr<OutlinePropertyGroupQuick> m_outline;
+     mutable std::unique_ptr<CornersPropertyGroupQuick> m_corners;
+     mutable std::unique_ptr<ShadowPropertyGroupQuick> m_shadow;
+-
+-    Union::Properties::StylePropertyGroup *m_state = nullptr;
+ };
+ 
+ }
+diff --git a/src/output/qtquick/plugin/properties/TextPropertyGroupQuick.cpp b/src/output/qtquick/plugin/properties/TextPropertyGroupQuick.cpp
+index a74eafc8b1a75a8db3d923b6bee8460a9f0ac452..9d9a46fc798ad68908a3997869be2451325a783c 100644
+--- a/src/output/qtquick/plugin/properties/TextPropertyGroupQuick.cpp
++++ b/src/output/qtquick/plugin/properties/TextPropertyGroupQuick.cpp
+@@ -8,37 +8,19 @@
+ 
+ #include <QQmlEngine>
+ 
+-#include "QuickStyle.h"
++#include "../SharedProperties.h"
+ 
+ using namespace Union::Properties;
+ using namespace Union::Quick;
+ using namespace Qt::StringLiterals;
+ 
+-TextPropertyGroupQuick::TextPropertyGroupQuick(QuickStyle *style)
++TextPropertyGroupQuick::TextPropertyGroupQuick(const SharedProperties *shared, const TextPropertyGroup *state)
+     : QObject()
+-    , m_style(style)
++    , m_shared(shared)
++    , m_state(state)
+ {
+ }
+ 
+-void TextPropertyGroupQuick::update(TextPropertyGroup *newState)
+-{
+-    if (newState == m_state) {
+-        return;
+-    }
+-
+-    m_state = newState;
+-
+-    if (m_font) {
+-        m_font->update(newState ? newState->font() : nullptr);
+-    }
+-
+-    Q_EMIT horizontalAlignmentChanged();
+-    Q_EMIT verticalAlignmentChanged();
+-    Q_EMIT wrapModeChanged();
+-    Q_EMIT elideChanged();
+-    Q_EMIT updated();
+-}
+-
+ void TextPropertyGroupQuick::refreshColors()
+ {
+     if (m_font) {
+@@ -49,8 +31,7 @@ void TextPropertyGroupQuick::refreshColors()
+ FontPropertyGroupQuick *TextPropertyGroupQuick::font() const
+ {
+     if (!m_font) {
+-        m_font = std::make_unique<FontPropertyGroupQuick>(m_style);
+-        m_font->update(m_state ? m_state->font() : nullptr);
++        m_font = std::make_unique<FontPropertyGroupQuick>(m_shared, m_state ? m_state->font() : nullptr);
+     }
+     return m_font.get();
+ }
+@@ -63,7 +44,7 @@ QJSValue TextPropertyGroupQuick::horizontalAlignment() const
+ 
+     auto value = m_state->horizontalAlignment();
+     if (value) {
+-        return m_style->engine()->toScriptValue(value.value());
++        return m_shared->engine()->toScriptValue(value.value());
+     }
+ 
+     return QJSValue(QJSValue::UndefinedValue);
+@@ -77,7 +58,7 @@ QJSValue TextPropertyGroupQuick::verticalAlignment() const
+ 
+     auto value = m_state->verticalAlignment();
+     if (value) {
+-        return m_style->engine()->toScriptValue(value.value());
++        return m_shared->engine()->toScriptValue(value.value());
+     }
+ 
+     return QJSValue(QJSValue::UndefinedValue);
+@@ -91,7 +72,7 @@ QJSValue TextPropertyGroupQuick::wrapMode() const
+ 
+     auto value = m_state->wrapMode();
+     if (value) {
+-        return m_style->engine()->toScriptValue(value.value());
++        return m_shared->engine()->toScriptValue(value.value());
+     }
+ 
+     return QJSValue(QJSValue::UndefinedValue);
+@@ -105,7 +86,7 @@ QJSValue TextPropertyGroupQuick::elide() const
+ 
+     auto value = m_state->elide();
+     if (value) {
+-        return m_style->engine()->toScriptValue(value.value());
++        return m_shared->engine()->toScriptValue(value.value());
+     }
+ 
+     return QJSValue(QJSValue::UndefinedValue);
+diff --git a/src/output/qtquick/plugin/properties/TextPropertyGroupQuick.h b/src/output/qtquick/plugin/properties/TextPropertyGroupQuick.h
+index d083ab7f861319898de136b6fc7a5fed583f1239..b3c749acaaf0232f04385214e5c720864143a55c 100644
+--- a/src/output/qtquick/plugin/properties/TextPropertyGroupQuick.h
++++ b/src/output/qtquick/plugin/properties/TextPropertyGroupQuick.h
+@@ -7,6 +7,9 @@
+ #pragma once
+ 
+ // clang-format off
++#include <optional>
++
++#include <QColor>
+ #include <QJSValue>
+ #include <QObject>
+ #include <QProperty>
+@@ -23,13 +26,16 @@ namespace Union
+ namespace Quick
+ {
+ 
+-class QuickStyle;
++class SharedProperties;
+ /*!
+  * \qmltype TextPropertyGroupQuick
+  * \inqmlmodule org.kde.union.impl
+  * \ingroup qtquick-properties
+  *
+  * \brief A group object exposing the properties of TextPropertyGroup to QML.
++ *
++ * This is used by all styles that have the same properties, so apart from the
++ * colors and what transitions change nothing in it changes.
+  */
+ class TextPropertyGroupQuick : public QObject
+ {
+@@ -37,10 +43,7 @@ class TextPropertyGroupQuick : public QObject
+     QML_ANONYMOUS
+ 
+ public:
+-    explicit TextPropertyGroupQuick(QuickStyle *style);
+-
+-    void update(Union::Properties::TextPropertyGroup *newState);
+-    Q_SIGNAL void updated();
++    TextPropertyGroupQuick(const SharedProperties *shared, const Union::Properties::TextPropertyGroup *state);
+ 
+     void refreshColors();
+ 
+@@ -57,44 +60,38 @@ public:
+      *
+      * Exposes TextPropertyGroup::horizontalAlignment to QML.
+      */
+-    Q_PROPERTY(QJSValue horizontalAlignment READ horizontalAlignment NOTIFY horizontalAlignmentChanged)
++    Q_PROPERTY(QJSValue horizontalAlignment READ horizontalAlignment CONSTANT)
+     QJSValue horizontalAlignment() const;
+-    Q_SIGNAL void horizontalAlignmentChanged();
+ 
+     /*!
+      * \qmlproperty Union::Properties::VerticalTextAlignment TextPropertyGroupQuick::verticalAlignment
+      *
+      * Exposes TextPropertyGroup::verticalAlignment to QML.
+      */
+-    Q_PROPERTY(QJSValue verticalAlignment READ verticalAlignment NOTIFY verticalAlignmentChanged)
++    Q_PROPERTY(QJSValue verticalAlignment READ verticalAlignment CONSTANT)
+     QJSValue verticalAlignment() const;
+-    Q_SIGNAL void verticalAlignmentChanged();
+ 
+     /*!
+      * \qmlproperty Union::Properties::TextWrapMode TextPropertyGroupQuick::wrapMode
+      *
+      * Exposes TextPropertyGroup::wrapMode to QML.
+      */
+-    Q_PROPERTY(QJSValue wrapMode READ wrapMode NOTIFY wrapModeChanged)
++    Q_PROPERTY(QJSValue wrapMode READ wrapMode CONSTANT)
+     QJSValue wrapMode() const;
+-    Q_SIGNAL void wrapModeChanged();
+ 
+     /*!
+      * \qmlproperty Union::Properties::TextElide TextPropertyGroupQuick::elide
+      *
+      * Exposes TextPropertyGroup::elide to QML.
+      */
+-    Q_PROPERTY(QJSValue elide READ elide NOTIFY elideChanged)
++    Q_PROPERTY(QJSValue elide READ elide CONSTANT)
+     QJSValue elide() const;
+-    Q_SIGNAL void elideChanged();
+ 
+ private:
+-    QuickStyle *m_style = nullptr;
+-    // Every styled item has all of these groups, but its QML only uses a few of
+-    // them. They are created when they are used.
++    const SharedProperties *m_shared;
++    const Union::Properties::TextPropertyGroup *m_state;
++    // QML only uses a few of these groups. They are created when they are used.
+     mutable std::unique_ptr<FontPropertyGroupQuick> m_font;
+-
+-    Union::Properties::TextPropertyGroup *m_state = nullptr;
+ };
+ 
+ }
+diff --git a/tools/propertygenerator/properties.yml b/tools/propertygenerator/properties.yml
+index b7c9dfb1d944d1bfd0f7f93ebf6264028d814bbb..e69200b7225e36578253c281e8bf1c496ece893a 100644
+--- a/tools/propertygenerator/properties.yml
++++ b/tools/propertygenerator/properties.yml
+@@ -515,11 +515,11 @@ children:
+                     "qml_group.h.j2":
+                         public: |4
+                                 /*! Returns a QFont representing the font. */
+-                                Q_PROPERTY(QFont qFont READ toQFont NOTIFY updated)
++                                Q_PROPERTY(QFont qFont READ toQFont CONSTANT)
+                                 QFont toQFont() const;
+ 
+                                 /*! Whether the style sets any of the properties of the font. */
+-                                Q_PROPERTY(bool hasAnyValue READ hasAnyValue NOTIFY updated)
++                                Q_PROPERTY(bool hasAnyValue READ hasAnyValue CONSTANT)
+                                 bool hasAnyValue() const;
+ 
+                     "qml_group.cpp.j2":
+diff --git a/tools/propertygenerator/templates/qml_group.cpp.j2 b/tools/propertygenerator/templates/qml_group.cpp.j2
+index 44855dc16a99233cbe590cef3d69f4f6eb8271b2..e418a67fb745b56c99bb874f73dfd2e4c13900dc 100644
+--- a/tools/propertygenerator/templates/qml_group.cpp.j2
++++ b/tools/propertygenerator/templates/qml_group.cpp.j2
+@@ -18,45 +18,19 @@ REUSE-IgnoreStart
+ 
+ #include <QQmlEngine>
+ 
+-#include "QuickStyle.h"
++#include "../SharedProperties.h"
+ 
+ using namespace Union::Properties;
+ using namespace Union::Quick;
+ using namespace Qt::StringLiterals;
+ 
+-{{ group_name }}::{{ group_name }}(QuickStyle *style)
++{{ group_name }}::{{ group_name }}(const SharedProperties *shared, const {{ type }} *state)
+     : QObject()
+-    , m_style(style)
++    , m_shared(shared)
++    , m_state(state)
+ {
+ }
+ 
+-void {{ group_name }}::update({{ type }} *newState)
+-{
+-    if (newState == m_state) {
+-        return;
+-    }
+-
+-    m_state = newState;
+-{% for property in children %}
+-{% if property.children %}
+-
+-    if (m_{{ property.name }}) {
+-        m_{{ property.name }}->update(newState ? newState->{{ property.name }}() : nullptr);
+-    }
+-{% endif %}
+-{% endfor %}
+-
+-{% for property in children %}
+-{% if not property.children %}
+-    Q_EMIT {{ property.name }}Changed();
+-{% endif %}
+-{% endfor %}
+-{% if extra_code and "update" in extra_code %}
+-{{ extra_code["update"] | render }}
+-{% endif %}
+-    Q_EMIT updated();
+-}
+-
+ void {{ group_name }}::refreshColors()
+ {
+ {% for property in children %}
+@@ -65,7 +39,11 @@ void {{ group_name }}::refreshColors()
+         m_{{ property.name }}->refreshColors();
+     }
+ {% elif property.type == "Union::Color" %}
+-    Q_EMIT {{ property.name }}Changed();
++    // There are many styles that use this, and each of them does this if the colors change.
++    if (const auto newColor = {{ property.name }}Value(); m_{{ property.name }} && newColor != *m_{{ property.name }}) {
++        m_{{ property.name }} = newColor;
++        Q_EMIT {{ property.name }}Changed();
++    }
+ {% endif %}
+ {% endfor %}
+ }
+@@ -75,12 +53,32 @@ void {{ group_name }}::refreshColors()
+ {{ property.type }}Quick *{{ group_name }}::{{ property.name }}() const
+ {
+     if (!m_{{ property.name }}) {
+-        m_{{ property.name }} = std::make_unique<{{ property.type }}Quick>(m_style);
+-        m_{{ property.name }}->update(m_state ? m_state->{{ property.name }}() : nullptr);
++        m_{{ property.name }} = std::make_unique<{{ property.type }}Quick>(m_shared, m_state ? m_state->{{ property.name }}() : nullptr);
+     }
+     return m_{{ property.name }}.get();
+ }
+ 
++{% elif property.type == "Union::Color" %}
++QColor {{ group_name }}::{{ property.name }}Value() const
++{
++    const auto value = m_state ? m_state->{{ property.name }}() : std::nullopt;
++    return value ? m_shared->toQColor(value.value()) : QColor{};
++}
++
++QJSValue {{ group_name }}::{{ property.name }}() const
++{
++    if (!m_state || !m_state->{{ property.name }}()) {
++        return QJSValue(QJSValue::UndefinedValue);
++    }
++
++    const auto value = {{ property.name }}Value();
++    // This stays the previous one if the color changed, until refreshColors() has told everybody.
++    if (!m_{{ property.name }}) {
++        m_{{ property.name }} = value;
++    }
++    return m_shared->engine()->toScriptValue(value);
++}
++
+ {% else %}
+ QJSValue {{ group_name }}::{{ property.name }}() const
+ {
+@@ -90,11 +88,7 @@ QJSValue {{ group_name }}::{{ property.name }}() const
+ 
+     auto value = m_state->{{ property.name }}();
+     if (value) {
+-{% if property.type == "Union::Color" %}
+-        return m_style->engine()->toScriptValue(m_style->toQColor(value.value()));
+-{% else %}
+-        return m_style->engine()->toScriptValue(value.value());
+-{% endif %}
++        return m_shared->engine()->toScriptValue(value.value());
+     }
+ 
+     return QJSValue(QJSValue::UndefinedValue);
+diff --git a/tools/propertygenerator/templates/qml_group.h.j2 b/tools/propertygenerator/templates/qml_group.h.j2
+index 3a988d56f8c2c0b7bff25a6bee4f678d5efe9cb8..2ba160fa2440a7c9d560523997611ea71d1ac6e4 100644
+--- a/tools/propertygenerator/templates/qml_group.h.j2
++++ b/tools/propertygenerator/templates/qml_group.h.j2
+@@ -20,6 +20,9 @@ The include list may contain extra newlines that are hard to get rid of with the
+ template but that clang format doesn't like, so disable format for that.
+ #}
+ // clang-format off
++#include <optional>
++
++#include <QColor>
+ #include <QJSValue>
+ #include <QObject>
+ #include <QProperty>
+@@ -43,7 +46,7 @@ namespace Union
+ namespace Quick
+ {
+ 
+-class QuickStyle;
++class SharedProperties;
+ 
+ {%- set group_name = type + "Quick" %}
+ 
+@@ -53,6 +56,9 @@ class QuickStyle;
+  * \ingroup qtquick-properties
+  *
+  * \brief A group object exposing the properties of {{ type }} to QML.
++ *
++ * This is used by all styles that have the same properties, so apart from the
++ * colors and what transitions change nothing in it changes.
+  */
+ class {{ group_name }} : public QObject
+ {
+@@ -60,10 +66,7 @@ class {{ group_name }} : public QObject
+     QML_ANONYMOUS
+ 
+ public:
+-    explicit {{ group_name }}(QuickStyle *style);
+-
+-    void update(Union::Properties::{{ type }} *newState);
+-    Q_SIGNAL void updated();
++    {{ group_name }}(const SharedProperties *shared, const Union::Properties::{{ type }} *state);
+ 
+     void refreshColors();
+ 
+@@ -88,9 +91,14 @@ public:
+      *
+      * Exposes {{ type }}::{{ property.name }} to QML.
+      */
++{% if property.type == "Union::Color" or (type == "DisplayPropertyGroup" and property.name in ["opacity", "scale"]) %}
+     Q_PROPERTY(QJSValue {{ property.name }} READ {{ property.name }} NOTIFY {{ property.name }}Changed)
+     QJSValue {{ property.name }}() const;
+     Q_SIGNAL void {{ property.name }}Changed();
++{% else %}
++    Q_PROPERTY(QJSValue {{ property.name }} READ {{ property.name }} CONSTANT)
++    QJSValue {{ property.name }}() const;
++{% endif %}
+ {% endif %}
+ 
+ {% endfor %}
+@@ -99,18 +107,25 @@ public:
+ 
+ {% endif %}
+ private:
+-    QuickStyle *m_style = nullptr;
++{% for property in children %}
++{% if property.type == "Union::Color" %}
++    QColor {{ property.name }}Value() const;
++{% endif %}
++{% endfor %}
++
++    const SharedProperties *m_shared;
++    const Union::Properties::{{ type }} *m_state;
+ {% if children | selectattr("children") | first is defined %}
+-    // Every styled item has all of these groups, but its QML only uses a few of
+-    // them. They are created when they are used.
++    // QML only uses a few of these groups. They are created when they are used.
+ {% endif %}
+ {% for property in children %}
+ {% if property.children %}
+     mutable std::unique_ptr<{{ property.type }}Quick> m_{{ property.name }};
++{% elif property.type == "Union::Color" %}
++    // What was read last, or nothing if it is not used.
++    mutable std::optional<QColor> m_{{ property.name }};
+ {% endif %}
+ {% endfor %}
+-
+-    Union::Properties::{{ type }} *m_state = nullptr;
+ {% if extra_code and "private" in extra_code %}
+ {{ extra_code["private"] | render }}
+ {% endif %}
+

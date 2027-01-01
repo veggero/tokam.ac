@@ -1,0 +1,283 @@
+From 1854fb094c6d394154a9159a2c78400e887f0bcf Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Sat, 26 Dec 2026 19:57:15 +0000
+Subject: [PATCH] Only fill the tables with all enums by name when they are needed
+
+QQmlTypePrivate had each enum value twice: by name for Type.Value and
+in a hash per enum for Type.Enum.Value, which few types are used with.
+Fill the two separately.
+---
+diff --git a/src/qml/qml/qqmltype.cpp b/src/qml/qml/qqmltype.cpp
+index 1c4d4807fddf8a8287399dfaffb3bb58c1e8d86c..a9659500e8eac810e1bc24f3a20ae3d18f8349ba 100644
+--- a/src/qml/qml/qqmltype.cpp
++++ b/src/qml/qml/qqmltype.cpp
+@@ -67,6 +67,7 @@ QQmlTypePrivate::QQmlTypePrivate(QQmlType::RegistrationType type)
+ QQmlTypePrivate::~QQmlTypePrivate()
+ {
+     delete enums.fetchAndStoreAcquire(nullptr);
++    delete enumsByName.fetchAndStoreAcquire(nullptr);
+     delete proxyMetaObjects.fetchAndStoreAcquire(nullptr);
+ 
+     switch (regType) {
+@@ -255,9 +256,11 @@ const QQmlTypePrivate::ProxyMetaObjects *QQmlTypePrivate::init() const
+     return finalize();
+ }
+ 
+-const QQmlTypePrivate::Enums *QQmlTypePrivate::initEnums(QQmlTypeLoader *typeLoader) const
++template<typename Table>
++const Table *QQmlTypePrivate::initEnums(
++        QAtomicPointer<const Table> &table, QQmlTypeLoader *typeLoader) const
+ {
+-    if (const Enums *result = enums.loadRelaxed())
++    if (const Table *result = table.loadRelaxed())
+         return result;
+ 
+     QQmlPropertyCache::ConstPtr cache;
+@@ -267,7 +270,7 @@ const QQmlTypePrivate::Enums *QQmlTypePrivate::initEnums(QQmlTypeLoader *typeLoa
+             return nullptr; // Composite type not ready, yet.
+     }
+ 
+-    Enums *newEnums = new Enums;
++    Table *newEnums = new Table;
+ 
+     // beware: It could be a singleton type without metaobject
+ 
+@@ -282,14 +285,19 @@ const QQmlTypePrivate::Enums *QQmlTypePrivate::initEnums(QQmlTypeLoader *typeLoa
+                 proxies->data.isEmpty() ? baseMetaObject : proxies->data.constFirst().metaObject);
+     }
+ 
+-    const Enums *concurrentModification;
+-    if (enums.testAndSetOrdered(nullptr, newEnums, concurrentModification))
++    const Table *concurrentModification;
++    if (table.testAndSetOrdered(nullptr, newEnums, concurrentModification))
+         return newEnums;
+ 
+     delete newEnums;
+     return concurrentModification;
+ }
+ 
++template const QQmlTypePrivate::Enums *QQmlTypePrivate::initEnums(
++        QAtomicPointer<const Enums> &, QQmlTypeLoader *) const;
++template const QQmlTypePrivate::EnumsByName *QQmlTypePrivate::initEnums(
++        QAtomicPointer<const EnumsByName> &, QQmlTypeLoader *) const;
++
+ void QQmlTypePrivate::insertEnums(Enums *enums, const QMetaObject *metaObject) const
+ {
+     // Add any enum values defined by 'related' classes
+@@ -322,7 +330,6 @@ void QQmlTypePrivate::insertEnums(Enums *enums, const QMetaObject *metaObject) c
+     for (int ii = 0; ii < metaObject->enumeratorCount(); ++ii) {
+         QMetaEnum me = metaObject->enumerator(ii);
+         const bool isScoped = me.isScoped();
+-        QStringHash<int> *e = new QStringHash<int>();
+ 
+     // We allow enums in sub-classes to overwrite enums from base-classes, such as
+     // ListView.Center (from enum PositionMode) overwriting Item.Center (from enum TransformOrigin).
+@@ -338,26 +345,45 @@ void QQmlTypePrivate::insertEnums(Enums *enums, const QMetaObject *metaObject) c
+                 || (regType == QQmlType::CppType && extraData.cppTypeData->registerEnumClassesUnscoped)
+                 || (regType == QQmlType::SingletonType && shouldSingletonAlsoRegisterUnscoped())
+         ;
++        if (!shouldRegisterUnscoped)
++            continue;
+ 
+         for (int jj = 0; jj < me.keyCount(); ++jj) {
+             const QString key = QString::fromUtf8(me.key(jj));
+             const int value = me.value(jj);
+-            if (shouldRegisterUnscoped) {
+-                if (localEnums.contains(key)) {
+-                    auto existingEntry = enums->enums.find(key);
+-                    if (existingEntry != enums->enums.end() && existingEntry.value() != value) {
+-                        qWarning("Previously registered enum will be overwritten due to name clash: %s.%s", metaObject->className(), key.toUtf8().constData());
+-                        createEnumConflictReport(metaObject, key);
+-                    }
+-                } else {
+-                    localEnums.insert(key);
++            if (localEnums.contains(key)) {
++                auto existingEntry = enums->enums.find(key);
++                if (existingEntry != enums->enums.end() && existingEntry.value() != value) {
++                    qWarning("Previously registered enum will be overwritten due to name clash: %s.%s", metaObject->className(), key.toUtf8().constData());
++                    createEnumConflictReport(metaObject, key);
+                 }
+-                enums->enums.insert(key, value);
++            } else {
++                localEnums.insert(key);
+             }
+-            e->insert(key, value);
++            enums->enums.insert(key, value);
+         }
++    }
++}
+ 
+-        if (isScoped) {
++void QQmlTypePrivate::insertEnums(EnumsByName *enums, const QMetaObject *metaObject) const
++{
++    // Add any enums defined by 'related' classes
++    if (regType != QQmlType::CppType || extraData.cppTypeData->registerEnumsFromRelatedTypes) {
++        if (const auto *related = metaObject->d.relatedMetaObjects) {
++            while (const QMetaObject *relatedMetaObject = *related) {
++                insertEnums(enums, relatedMetaObject);
++                ++related;
++            }
++        }
++    }
++
++    for (int ii = 0; ii < metaObject->enumeratorCount(); ++ii) {
++        const QMetaEnum me = metaObject->enumerator(ii);
++        QStringHash<int> *e = new QStringHash<int>();
++        for (int jj = 0; jj < me.keyCount(); ++jj)
++            e->insert(QString::fromUtf8(me.key(jj)), me.value(jj));
++
++        if (me.isScoped()) {
+             enums->scopedEnumIndex.insert(QString::fromUtf8(me.name()), enums->scopedEnums.size());
+             enums->scopedEnums << e;
+         } else {
+@@ -420,8 +446,9 @@ void QQmlTypePrivate::createEnumConflictReport(const QMetaObject *metaObject, co
+     }
+ }
+ 
++template<typename Table>
+ void QQmlTypePrivate::insertEnumsFromPropertyCache(
+-        Enums *enums, const QQmlPropertyCache::ConstPtr &cache) const
++        Table *enums, const QQmlPropertyCache::ConstPtr &cache) const
+ {
+     const QMetaObject *cppMetaObject = cache->firstCppMetaObject();
+     insertEnums(enums, cppMetaObject);
+@@ -437,16 +464,20 @@ void QQmlTypePrivate::insertEnumsFromPropertyCache(
+         const QQmlPropertyCache *currentCache = *it;
+         int count = currentCache->ownEnumCount();
+         for (int ii = 0; ii < count; ++ii) {
+-            QStringHash<int> *scoped = new QStringHash<int>();
+             QQmlEnumData *enumData = currentCache->qmlEnum(ii);
++            QStringHash<int> *values;
++            if constexpr (std::is_same_v<Table, EnumsByName>) {
++                values = new QStringHash<int>();
++                enums->scopedEnumIndex.insert(enumData->name, enums->scopedEnums.size());
++                enums->scopedEnums << values;
++            } else {
++                values = &enums->enums;
++            }
+ 
+             for (int jj = 0; jj < enumData->values.size(); ++jj) {
+                 const QQmlEnumValue &value = enumData->values.at(jj);
+-                enums->enums.insert(value.namedValue, value.value);
+-                scoped->insert(value.namedValue, value.value);
++                values->insert(value.namedValue, value.value);
+             }
+-            enums->scopedEnums << scoped;
+-            enums->scopedEnumIndex.insert(enumData->name, enums->scopedEnums.size()-1);
+         }
+     }
+ }
+diff --git a/src/qml/qml/qqmltype_p_p.h b/src/qml/qml/qqmltype_p_p.h
+index 71e3fbabe34deea0ef679dd3d87f7b4ea2487b6c..fc4acf193a94fd04955f91c5f1a7b4a08b2cea11 100644
+--- a/src/qml/qml/qqmltype_p_p.h
++++ b/src/qml/qml/qqmltype_p_p.h
+@@ -52,13 +52,21 @@ public:
+     struct Enums
+     {
+         enum Scoping { Scoped, Unscoped };
+-        ~Enums()
++        QStringHash<int> enums;
++    };
++
++    // The same values, by enum. Separate because Type.Value is much more common than
++    // Type.Enum.Value.
++    struct EnumsByName
++    {
++        EnumsByName() = default;
++        Q_DISABLE_COPY_MOVE(EnumsByName)
++        ~EnumsByName()
+         {
+             qDeleteAll(scopedEnums);
+             qDeleteAll(unscopedEnums);
+         }
+ 
+-        QStringHash<int> enums;
+         QStringHash<int> scopedEnumIndex; // maps from enum name to index in scopedEnums
+         QStringHash<int> unscopedEnumIndex; // maps from enum name to index in unscopedEnums
+         QList<QStringHash<int> *> scopedEnums;
+@@ -186,7 +194,7 @@ public:
+             const String &name, bool *ok)
+     {
+         const auto *rv = doGetEnumOp<const int *> (
+-                d, typeLoader, [&](const QQmlTypePrivate::Enums *enums) {
++                d, typeLoader, [&](const QQmlTypePrivate::EnumsByName *enums) {
+             if constexpr (scoping == Enums::Scoped)
+                 return enums->scopedEnumIndex.value(name);
+             else
+@@ -201,7 +209,7 @@ public:
+             const String &name, bool *ok)
+     {
+         const auto *rv = doGetEnumOp<const int *>(
+-                d, typeLoader, [&](const QQmlTypePrivate::Enums *enums) {
++                d, typeLoader, [&](const QQmlTypePrivate::EnumsByName *enums) {
+             if constexpr (scoping == Enums::Scoped) {
+                 Q_ASSERT(index > -1 && index < enums->scopedEnums.size());
+                 return enums->scopedEnums.at(index)->value(name);
+@@ -219,7 +227,7 @@ public:
+             const String1 &scopedEnumName, const String2 &name, bool *ok)
+     {
+         const auto *rv = doGetEnumOp<const int *>(
+-                d, typeLoader, [&](const QQmlTypePrivate::Enums *enums) {
++                d, typeLoader, [&](const QQmlTypePrivate::EnumsByName *enums) {
+             const QStringHash<int> *enumIndex;
+             const QList<QStringHash<int> *> *_enums;
+             if constexpr (scoping == Enums::Scoped) {
+@@ -246,7 +254,7 @@ public:
+             const QQmlRefPointer<const QQmlTypePrivate> &d, QQmlTypeLoader *typeLoader,
+             int index, int value, bool *ok)
+     {
+-        return doGetEnumOp<QString>(d, typeLoader, [&](const QQmlTypePrivate::Enums *enums) {
++        return doGetEnumOp<QString>(d, typeLoader, [&](const QQmlTypePrivate::EnumsByName *enums) {
+             const QList<QStringHash<int> *> *_enums;
+             if constexpr (scoping == Enums::Scoped)
+                 _enums = &enums->scopedEnums;
+@@ -268,7 +276,7 @@ public:
+             const QQmlRefPointer<const QQmlTypePrivate> &d, QQmlTypeLoader *typeLoader,
+             int index, int value, bool *ok)
+     {
+-        return doGetEnumOp<QStringList>(d, typeLoader, [&](const QQmlTypePrivate::Enums *enums) {
++        return doGetEnumOp<QStringList>(d, typeLoader, [&](const QQmlTypePrivate::EnumsByName *enums) {
+             const QList<QStringHash<int> *> *_enums;
+             if constexpr (scoping == Enums::Scoped)
+                 _enums = &enums->scopedEnums;
+@@ -356,6 +364,7 @@ public:
+ private:
+     mutable QAtomicPointer<const ProxyMetaObjects> proxyMetaObjects;
+     mutable QAtomicPointer<const Enums> enums;
++    mutable QAtomicPointer<const EnumsByName> enumsByName;
+ 
+     ~QQmlTypePrivate();
+     friend class QQmlRefCounted<QQmlTypePrivate>;
+@@ -375,7 +384,13 @@ private:
+     {
+         Q_ASSERT(ok);
+         if (d) {
+-            if (const QQmlTypePrivate::Enums *enums = d->initEnums(typeLoader)) {
++            const auto *enums = [&]() {
++                if constexpr (std::is_invocable_v<Op, const Enums *>)
++                    return d->initEnums(d->enums, typeLoader);
++                else
++                    return d->initEnums(d->enumsByName, typeLoader);
++            }();
++            if (enums) {
+                 if (Ret rv = op(enums); check(rv)) {
+                     *ok = true;
+                     return rv;
+@@ -387,9 +402,14 @@ private:
+         return Ret();
+     }
+ 
+-    const Enums *initEnums(QQmlTypeLoader *typeLoader) const;
++    // Table is either Enums or EnumsByName
++    template<typename Table>
++    const Table *initEnums(QAtomicPointer<const Table> &table, QQmlTypeLoader *typeLoader) const;
+     void insertEnums(Enums *enums, const QMetaObject *metaObject) const;
+-    void insertEnumsFromPropertyCache(Enums *enums, const QQmlPropertyCache::ConstPtr &cache) const;
++    void insertEnums(EnumsByName *enums, const QMetaObject *metaObject) const;
++    template<typename Table>
++    void insertEnumsFromPropertyCache(
++            Table *enums, const QQmlPropertyCache::ConstPtr &cache) const;
+ 
+     void createListOfPossibleConflictingItems(const QMetaObject *metaObject, QList<EnumInfo> &enumInfoList, QStringList path) const;
+     void createEnumConflictReport(const QMetaObject *metaObject, const QString &conflictingKey) const;
+

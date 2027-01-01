@@ -1,8 +1,76 @@
+diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
+index f345235f86aa7a3de0d377f5117a4fb3fea2f7e6..1e20e140d4ab80bde9b7bca487a918e28bf75ec9 100644
+--- a/src/CMakeLists.txt
++++ b/src/CMakeLists.txt
+@@ -31,6 +31,12 @@ target_compile_definitions(kded6 PRIVATE
+     KCONF_UPDATE_EXE="$<TARGET_FILE:KF6::kconf_update>"
+ )
+ 
++include(CheckFunctionExists)
++check_function_exists(malloc_trim HAVE_MALLOC_TRIM)
++if(HAVE_MALLOC_TRIM)
++    target_compile_definitions(kded6 PRIVATE HAVE_MALLOC_TRIM)
++endif()
++
+ install(TARGETS kded6 ${KF_INSTALL_TARGETS_DEFAULT_ARGS} )
+ 
+ configure_file(plasma-kded6.service.in
 diff --git a/src/kded.cpp b/src/kded.cpp
-index 477e632879670d58de020990cfc8167110329e9b..6bfcfc227a0c86eb4cbd37fbd0f8b7492c88fda5 100644
+index 477e632879670d58de020990cfc8167110329e9b..27234bb4c44e8510775a7c82499ab928eeb5eb91 100644
 --- a/src/kded.cpp
 +++ b/src/kded.cpp
-@@ -509,6 +509,9 @@ int main(int argc, char *argv[])
+@@ -12,6 +12,7 @@
+ #include "kdedadaptor.h"
+ 
+ #include <KCrash>
++#include <KSignalHandler>
+ 
+ #include <qplatformdefs.h>
+ 
+@@ -20,6 +21,7 @@
+ #include <QDir>
+ #include <QLoggingCategory>
+ #include <QProcess>
++#include <QTimer>
+ 
+ #include <QDBusConnection>
+ #include <QDBusConnectionInterface>
+@@ -34,6 +36,9 @@
+ #include <KSharedConfig>
+ 
+ #include <memory>
++#ifdef HAVE_MALLOC_TRIM
++#include <malloc.h>
++#endif
+ 
+ Kded *Kded::_self = nullptr;
+ 
+@@ -434,13 +439,6 @@ void Kded::unregisterWindowId(qlonglong windowId, const QString &sender)
+     }
+ }
+ 
+-static void sighandler(int /*sig*/)
+-{
+-    if (qApp) {
+-        qApp->quit();
+-    }
+-}
+-
+ KUpdateD::KUpdateD()
+ {
+     m_pDirWatch = new KDirWatch(this);
+@@ -483,7 +481,10 @@ int main(int argc, char *argv[])
+     // options.add("check", qi18n("Check Sycoca database only once"));
+ 
+     QCoreApplication::setAttribute(Qt::AA_DisableSessionManager);
++    // Being started is no reason to start the desktop portal and its backends
++    qputenv("QT_XDG_DESKTOP_PORTAL_AUTOSTART", "0");
+     QApplication app(argc, argv);
++    qunsetenv("QT_XDG_DESKTOP_PORTAL_AUTOSTART");
+ 
+     app.setQuitOnLastWindowClosed(false);
+     app.setQuitLockEnabled(false);
+@@ -509,6 +510,9 @@ int main(int argc, char *argv[])
          return 0;
      }
  
@@ -12,12 +80,136 @@ index 477e632879670d58de020990cfc8167110329e9b..6bfcfc227a0c86eb4cbd37fbd0f8b749
      // Qt now has DBus in another thread, so we need to handle any messages
      // between the service registration and our paths existing
      // This means adding the spy now, so any received message gets
-@@ -548,8 +551,6 @@ int main(int argc, char *argv[])
+@@ -518,12 +522,16 @@ int main(int argc, char *argv[])
+     QDBusConnectionInterface *bus = QDBusConnection::sessionBus().interface();
+     // Also register as all the names we should respond to (org.kde.kcookiejar, org.kde.khotkeys etc.)
+     // so that the calling code is independent from the physical "location" of the service.
+-    const QList<KPluginMetaData> plugins = KPluginMetaData::findPlugins(QStringLiteral("kf6/kded"));
+-    for (const KPluginMetaData &metaData : plugins) {
++    for (const auto plugins = KPluginMetaData::findPlugins(QStringLiteral("kf6/kded")); const KPluginMetaData &metaData : plugins) {
+         const QString serviceName = metaData.value(QStringLiteral("X-KDE-DBus-ServiceName"));
+         if (serviceName.isEmpty()) {
+             continue;
+         }
++        // Leave the name to others if the user turned the module off
++        const KConfigGroup moduleConfig(KSharedConfig::openConfig(QStringLiteral("kded5rc")), QStringLiteral("Module-") + metaData.pluginId());
++        if (!moduleConfig.readEntry("autoload", true)) {
++            continue;
++        }
+         // register them queued as an old kded could be running at this point
+         if (!bus->registerService(serviceName, QDBusConnectionInterface::QueueService)) {
+             qCWarning(KDED) << "Couldn't register name" << serviceName << "with DBUS - another process owns it already!";
+@@ -537,8 +545,10 @@ int main(int argc, char *argv[])
+     bCheckSycoca = cg.readEntry("CheckSycoca", true);
+     bCheckUpdates = cg.readEntry("CheckUpdates", true);
+ 
+-    signal(SIGTERM, sighandler);
+-    signal(SIGHUP, sighandler);
++    // Quitting frees memory, which a signal handler must not do: it can block forever if the signal came in the middle of malloc() or free()
++    KSignalHandler::self()->watchSignal(SIGTERM);
++    KSignalHandler::self()->watchSignal(SIGHUP);
++    QObject::connect(KSignalHandler::self(), &KSignalHandler::signalReceived, qApp, &QCoreApplication::quit);
+ 
+     KCrash::setFlags(KCrash::AutoRestart);
+ 
+@@ -548,7 +558,13 @@ int main(int argc, char *argv[])
          (void)new KUpdateD; // Watch for updates
      }
  
 -    runKonfUpdate(); // Run it once.
--
++#ifdef HAVE_MALLOC_TRIM
++    // Loading the modules needs much more memory than they keep. Give the rest back to the system once they are settled,
++    // the allocator would hold on to it for the whole session.
++    QTimer::singleShot(std::chrono::seconds(10), &app, [] {
++        malloc_trim(0);
++    });
++#endif
+ 
      return app.exec(); // keep running
  }
- 
+diff --git a/startup-sections.txt b/startup-sections.txt
+new file mode 100644
+index 0000000000000000000000000000000000000000..0f019e8ba1504b9401175825f98c18cb9f779a59
+--- /dev/null
++++ b/startup-sections.txt
+@@ -0,0 +1,80 @@
++# SPDX-FileCopyrightText: None
++# SPDX-License-Identifier: CC0-1.0
++#
++# Used until the Plasma desktop is idle after login, see KDECompilerSettings in extra-cmake-modules
++.text._Z4KDEDv
++.text._ZL10findModuleRK7QString
++.text._ZL13runKonfUpdatev
++.text._ZN11KdedAdaptor11qt_metacallEN11QMetaObject4CallEiPPv
++.text._ZN11KdedAdaptor18qt_static_metacallEP7QObjectN11QMetaObject4CallEiPPv
++.text._ZN11KdedAdaptor18qt_static_metacallEP7QObjectN11QMetaObject4CallEiPPv.*
++.text._ZN11KdedAdaptorC1EP7QObject
++.text._ZN11KdedAdaptorC2EP7QObject
++.text._ZN17QArrayDataPointerI7QStringE17reallocateAndGrowEN10QArrayData14GrowthPositionExPS1_
++.text._ZN17QArrayDataPointerIDsED1Ev
++.text._ZN17QArrayDataPointerIDsED2Ev
++.text._ZN4Kded10loadModuleERK15KPluginMetaDatab
++.text._ZN4Kded10loadModuleERK7QStringb
++.text._ZN4Kded11initModulesEv
++.text._ZN4Kded11qt_metacastEPKc
++.text._ZN4Kded12unloadModuleERK7QString
++.text._ZN4Kded13messageFilterERK12QDBusMessage
++.text._ZN4Kded13readDirectoryERK7QString
++.text._ZN4Kded14updateDirWatchEv
++.text._ZN4Kded14updateDirWatchEv.*
++.text._ZN4Kded18updateResourceListEv
++.text._ZN4Kded18updateResourceListEv.*
++.text._ZN4Kded20setModuleAutoloadingERK7QStringb
++.text._ZN4KdedC1Ev
++.text._ZN4KdedC2Ev
++.text._ZN5QHashI7QString15QHashDummyValueE14emplace_helperIJS1_EEENS2_8iteratorEOS0_DpOT_
++.text._ZN5QHashI7QString15QHashDummyValueE14emplace_helperIJS1_EEENS2_8iteratorEOS0_DpOT_.*
++.text._ZN5QHashI7QStringP10KDEDModuleE14emplace_helperIJRKS2_EEENS3_8iteratorEOS0_DpOT_
++.text._ZN5QHashI7QStringP10KDEDModuleE14emplace_helperIJRKS2_EEENS3_8iteratorEOS0_DpOT_.*
++.text._ZN5QHashI7QStringP10KDEDModuleE6detachEv
++.text._ZN5QHashI7QStringP7QObjectE14emplace_helperIJS2_EEENS3_8iteratorEOS0_DpOT_
++.text._ZN5QHashI7QStringP7QObjectE14emplace_helperIJS2_EEENS3_8iteratorEOS0_DpOT_.*
++.text._ZN5QHashI7QStringP7QObjectE7emplaceIJS2_EEENS3_8iteratorERKS0_DpOT_
++.text._ZN5QHashI7QStringP7QObjectE7emplaceIJS2_EEENS3_8iteratorERKS0_DpOT_.*
++.text._ZN8KUpdateDC1Ev
++.text._ZN8KUpdateDC2Ev
++.text._ZN9QtPrivate15QCallableObjectIZ4mainEUlvE_NS_4ListIJEEEvE4implEiPNS_15QSlotObjectBaseEP7QObjectPPvPb
++.text._ZN9QtPrivate16QMovableArrayOpsI7QStringE7emplaceIJRKS1_EEEvxDpOT_
++.text._ZNK11KdedAdaptor10metaObjectEv
++.text._ZNK12KConfigGroup9readEntryIbEET_PKcRKS1_
++.text._ZNK4Kded10metaObjectEv
++.text._ZNK4Kded16availableModulesEv
++.text._ZNK4Kded18isModuleAutoloadedERK15KPluginMetaData
++.text._ZNK4Kded18isModuleAutoloadedERK15KPluginMetaData.*
++.text._ZNK4Kded22isModuleLoadedOnDemandERK15KPluginMetaData
++.text._ZNK4Kded22isModuleLoadedOnDemandERK15KPluginMetaData.*
++.text._ZNK4Kded22platformSupportsModuleERK15KPluginMetaData
++.text._start
++.text.main
++.rodata._Z4KDEDv.str1.1
++.rodata._ZL10findModuleRK7QString.str1.8
++.rodata._ZL10findModuleRK7QString.str2.2
++.rodata._ZL13runKonfUpdatev.str1.1
++.rodata._ZL13runKonfUpdatev.str1.8
++.rodata._ZL13runKonfUpdatev.str2.8
++.rodata._ZN11KdedAdaptor18qt_static_metacallEP7QObjectN11QMetaObject4CallEiPPv.part.0
++.rodata._ZN11KdedAdaptor32qt_staticMetaObjectStaticContentIN12_GLOBAL__N_130qt_meta_tag_ZN11KdedAdaptorE_tEEE
++.rodata._ZN4Kded10loadModuleERK15KPluginMetaDatab.str1.1
++.rodata._ZN4Kded10loadModuleERK15KPluginMetaDatab.str1.8
++.rodata._ZN4Kded10loadModuleERK7QStringb.str1.8
++.rodata._ZN4Kded12unloadModuleERK7QString.str1.1
++.rodata._ZN4Kded13messageFilterERK12QDBusMessage.str1.1
++.rodata._ZN4Kded20setModuleAutoloadingERK7QStringb.str1.1
++.rodata._ZN4Kded20setModuleAutoloadingERK7QStringb.str2.2
++.rodata._ZN4Kded32qt_staticMetaObjectStaticContentIN12_GLOBAL__N_122qt_meta_tag_ZN4KdedE_tEEE
++.rodata._ZN4KdedC2Ev.str2.2
++.rodata._ZN8KUpdateDC2Ev.str2.2
++.rodata._ZNK4Kded16availableModulesEv.str2.2
++.rodata._ZNK4Kded18isModuleAutoloadedERK15KPluginMetaData.part.0.str2.8
++.rodata._ZNK4Kded22isModuleLoadedOnDemandERK15KPluginMetaData.part.0.str2.2
++.rodata._ZNK4Kded22isModuleLoadedOnDemandERK15KPluginMetaData.part.0.str2.8
++.rodata._ZNK4Kded22platformSupportsModuleERK15KPluginMetaData.str2.8
++.rodata.main.str1.1
++.rodata.main.str1.8
++.rodata.main.str2.2
++.rodata.main.str2.8

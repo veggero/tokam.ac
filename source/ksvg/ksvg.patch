@@ -1,0 +1,985 @@
+diff --git a/src/declarativeimports/framesvgitem.cpp b/src/declarativeimports/framesvgitem.cpp
+index 193f3fe1515af73b2fcb5de2c49d67ca96c48fbb..728b76b2729366c040b34c47d5c0c637dd7c64fa 100644
+--- a/src/declarativeimports/framesvgitem.cpp
++++ b/src/declarativeimports/framesvgitem.cpp
+@@ -67,6 +67,30 @@ private:
+     int bottomHeight;
+ };
+ 
++// If all lines or all columns of the image are the same, only one of them is kept. The result looks the same
++// when it is stretched to the original size, but the center of most frames is a single pixel instead of
++// a texture as large as the item.
++static QImage withoutRepetitions(const QImage &image)
++{
++    if (image.depth() != 32) {
++        return image;
++    }
++
++    const qsizetype lineSize = image.width() * sizeof(QRgb);
++    bool sameLines = true;
++    bool sameColumns = true;
++    for (int y = 0; y < image.height() && (sameLines || sameColumns); ++y) {
++        const uchar *line = image.constScanLine(y);
++        sameLines = sameLines && memcmp(line, image.constScanLine(0), lineSize) == 0;
++        sameColumns = sameColumns && memcmp(line, line + sizeof(QRgb), lineSize - sizeof(QRgb)) == 0;
++    }
++
++    if (!sameLines && !sameColumns) {
++        return image;
++    }
++    return image.copy(0, 0, sameColumns ? 1 : image.width(), sameLines ? 1 : image.height());
++}
++
+ class FrameItemNode : public ManagedTextureNode
+ {
+ public:
+@@ -117,7 +141,11 @@ public:
+         if (m_fitMode != Tile) {
+             options = QQuickWindow::TextureCanUseAtlas;
+         }
+-        setTexture(ImageTexturesCache::instance()->loadTexture(m_frameSvg->window(), m_frameSvg->frameSvg()->image(size, elementId), options));
++        QImage image = m_frameSvg->frameSvg()->image(size, elementId);
++        if (m_fitMode == Stretch) {
++            image = withoutRepetitions(image);
++        }
++        setTexture(ImageTexturesCache::instance()->loadTexture(m_frameSvg->window(), image, options));
+     }
+ 
+     void reposition(const QRect &frameGeometry, QSize &fullSize)
+@@ -292,7 +320,6 @@ FrameSvgItem::FrameSvgItem(QQuickItem *parent)
+     setFlag(ItemHasContents, true);
+     connect(m_frameSvg, &FrameSvg::repaintNeeded, this, &FrameSvgItem::doUpdate);
+     connect(m_frameSvg, &Svg::fromCurrentImageSetChanged, this, &FrameSvgItem::fromCurrentImageSetChanged);
+-    connect(m_frameSvg, &Svg::statusChanged, this, &FrameSvgItem::statusChanged);
+ }
+ 
+ FrameSvgItem::~FrameSvgItem()
+@@ -441,7 +468,11 @@ bool FrameSvgItem::fromCurrentImageSet() const
+ 
+ void FrameSvgItem::setStatus(KSvg::Svg::Status status)
+ {
++    if (m_frameSvg->status() == status) {
++        return;
++    }
+     m_frameSvg->setStatus(status);
++    Q_EMIT statusChanged();
+ }
+ 
+ KSvg::Svg::Status FrameSvgItem::status() const
+diff --git a/src/declarativeimports/imagetexturescache.cpp b/src/declarativeimports/imagetexturescache.cpp
+index bd46e428e3f89ee31832b993f9360e523d562d59..ed6486693da149047ed029d9437d8fe390376112 100644
+--- a/src/declarativeimports/imagetexturescache.cpp
++++ b/src/declarativeimports/imagetexturescache.cpp
+@@ -5,11 +5,13 @@
+ */
+ 
+ #include "imagetexturescache.h"
++#include <QMap>
+ #include <QMutex>
+ #include <QMutexLocker>
+ #include <QSGTexture>
+ 
+-typedef QHash<qint64, QHash<QWindow *, QWeakPointer<QSGTexture>>> TexturesCache;
++// A map for the windows: most images are only used in one, and even the smallest hash takes more than 1 KB
++typedef QHash<qint64, QMap<QWindow *, QWeakPointer<QSGTexture>>> TexturesCache;
+ 
+ class ImageTexturesCachePrivate
+ {
+@@ -44,7 +46,7 @@ QSharedPointer<QSGTexture> ImageTexturesCache::loadTexture(QQuickWindow *window,
+     if (!texture) {
+         auto cleanAndDelete = [this, window, id](QSGTexture *texture) {
+             QMutexLocker locked(&d->lock);
+-            QHash<QWindow *, QWeakPointer<QSGTexture>> &textures = (d->cache)[id];
++            QMap<QWindow *, QWeakPointer<QSGTexture>> &textures = (d->cache)[id];
+             textures.remove(window);
+             if (textures.isEmpty()) {
+                 d->cache.remove(id);
+diff --git a/src/declarativeimports/svgitem.cpp b/src/declarativeimports/svgitem.cpp
+index 8e9ef4835962c98cb7367abbf45e951ffbb7080b..51fb341aa4dd10bbd865810fc0e13d4d6df3bcae 100644
+--- a/src/declarativeimports/svgitem.cpp
++++ b/src/declarativeimports/svgitem.cpp
+@@ -28,14 +28,11 @@ SvgItem::SvgItem(QQuickItem *parent)
+     : QQuickItem(parent)
+     , m_textureChanged(false)
+ {
+-    m_svg = new KSvg::Svg(this);
++    m_ownSvg = new KSvg::Svg(this);
++    m_svg = m_ownSvg;
+     setFlag(QQuickItem::ItemHasContents, true);
+ 
+-    connect(m_svg, &Svg::repaintNeeded, this, &SvgItem::updateNeeded);
+-    connect(m_svg, &Svg::repaintNeeded, this, &SvgItem::naturalSizeChanged);
+-    connect(m_svg, &Svg::sizeChanged, this, &SvgItem::naturalSizeChanged);
+-    connect(m_svg, &Svg::repaintNeeded, this, &SvgItem::elementRectChanged);
+-    connect(m_svg, &Svg::sizeChanged, this, &SvgItem::elementRectChanged);
++    connectSvg();
+ }
+ 
+ SvgItem::~SvgItem()
+@@ -138,14 +135,14 @@ void SvgItem::setSvg(KSvg::Svg *svg)
+         disconnect(m_svg.data(), nullptr, this, nullptr);
+     }
+     m_svg = svg;
++    if (m_ownSvg && m_ownSvg != svg) {
++        m_ownSvg->deleteLater();
++        m_ownSvg = nullptr;
++    }
+     updateDevicePixelRatio();
+ 
+     if (svg) {
+-        connect(svg, &Svg::repaintNeeded, this, &SvgItem::updateNeeded);
+-        connect(svg, &Svg::repaintNeeded, this, &SvgItem::naturalSizeChanged);
+-        connect(svg, &Svg::repaintNeeded, this, &SvgItem::elementRectChanged);
+-        connect(svg, &Svg::sizeChanged, this, &SvgItem::naturalSizeChanged);
+-        connect(svg, &Svg::sizeChanged, this, &SvgItem::elementRectChanged);
++        connectSvg();
+     }
+ 
+     if (implicitWidth() <= 0) {
+@@ -237,6 +234,18 @@ QSGNode *SvgItem::updatePaintNode(QSGNode *oldNode, UpdatePaintNodeData *updateP
+     return textureNode;
+ }
+ 
++void SvgItem::connectSvg()
++{
++    connect(m_svg, &Svg::repaintNeeded, this, &SvgItem::updateNeeded);
++    connect(m_svg, &Svg::sizeChanged, this, &SvgItem::updateSize);
++}
++
++void SvgItem::updateSize()
++{
++    Q_EMIT naturalSizeChanged();
++    Q_EMIT elementRectChanged();
++}
++
+ void SvgItem::updateNeeded()
+ {
+     if (implicitWidth() <= 0) {
+@@ -246,6 +255,7 @@ void SvgItem::updateNeeded()
+         setImplicitHeight(naturalSize().height());
+     }
+     scheduleImageUpdate();
++    updateSize();
+ }
+ 
+ void SvgItem::scheduleImageUpdate()
+diff --git a/src/declarativeimports/svgitem.h b/src/declarativeimports/svgitem.h
+index 9ff50c99ec73f6f74146a782e54df0d5ddeed188..eb254bddff48c7401cf124f22f99db64405c83ad 100644
+--- a/src/declarativeimports/svgitem.h
++++ b/src/declarativeimports/svgitem.h
+@@ -117,6 +117,8 @@ Q_SIGNALS:
+     void elementRectChanged();
+ 
+ protected Q_SLOTS:
++    void connectSvg();
++    void updateSize();
+     void updateNeeded();
+ 
+ private:
+@@ -126,6 +128,8 @@ private:
+     void geometryChange(const QRectF &newGeometry, const QRectF &oldGeometry) override;
+ 
+     QPointer<KSvg::Svg> m_svg;
++    // The one made by the item itself, until another is set
++    KSvg::Svg *m_ownSvg;
+     Kirigami::Platform::PlatformTheme *m_kirigamiTheme;
+     QString m_elementID;
+     QImage m_image;
+diff --git a/src/ksvg/framesvg.cpp b/src/ksvg/framesvg.cpp
+index 2e635e1fe701ce61ce1c12d3a79b8605c837ca3b..856a08c064c92a0040fda8210491f6516b910f73 100644
+--- a/src/ksvg/framesvg.cpp
++++ b/src/ksvg/framesvg.cpp
+@@ -44,13 +44,6 @@ FrameSvg::FrameSvg(QObject *parent)
+     : Svg(parent)
+     , d(new FrameSvgPrivate(this))
+ {
+-    connect(this, &FrameSvg::colorSetChanged, this, [this]() {
+-        if (!d->repaintBlocked) {
+-            d->updateFrameData(Svg::d->lastModified);
+-        }
+-    });
+-
+-    connect(this, &FrameSvg::repaintNeeded, this, std::bind(&FrameSvgPrivate::updateNeeded, d));
+ }
+ 
+ FrameSvg::~FrameSvg()
+@@ -372,7 +365,8 @@ QRegion FrameSvg::mask() const
+     QRegion *obj = d->frame->cachedMasks.object(id);
+ 
+     if (!obj) {
+-        QPixmap alphaMask = d->alphaMask();
++        const bool hadBackground = !d->frame->cachedBackground.isNull();
++        QPixmap alphaMask = d->alphaMask(FrameSvgPrivate::DontCacheImage);
+         const qreal dpr = alphaMask.devicePixelRatio();
+ 
+         // region should always be in logical pixels, resize pixmap to be in the logical sizes
+@@ -390,6 +384,14 @@ QRegion FrameSvg::mask() const
+ 
+         result = *obj;
+         d->frame->cachedMasks.insert(id, obj);
++
++        // The region is all that is needed of an image made for it, as large as the frame
++        if (d->maskFrame) {
++            d->maskFrame->cachedBackground = QPixmap();
++        }
++        if (!hadBackground) {
++            d->frame->cachedBackground = QPixmap();
++        }
+     } else {
+         result = *obj;
+     }
+@@ -474,7 +476,7 @@ int FrameSvg::minimumDrawingWidth()
+ // #define DEBUG_FRAMESVG_CACHE
+ FrameSvgPrivate::~FrameSvgPrivate() = default;
+ 
+-QPixmap FrameSvgPrivate::alphaMask()
++QPixmap FrameSvgPrivate::alphaMask(ImageCaching caching)
+ {
+     QString maskPrefix;
+ 
+@@ -484,7 +486,7 @@ QPixmap FrameSvgPrivate::alphaMask()
+ 
+     if (maskPrefix.isNull()) {
+         if (frame->cachedBackground.isNull()) {
+-            generateBackground(frame);
++            generateBackground(frame, caching);
+         }
+         return frame->cachedBackground;
+     }
+@@ -500,7 +502,7 @@ QPixmap FrameSvgPrivate::alphaMask()
+             return maskFrame->cachedBackground;
+         }
+         updateSizes(maskFrame);
+-        generateBackground(maskFrame);
++        generateBackground(maskFrame, caching);
+         return maskFrame->cachedBackground;
+     }
+ 
+@@ -516,7 +518,7 @@ QPixmap FrameSvgPrivate::alphaMask()
+     }
+ 
+     if (maskFrame->cachedBackground.isNull()) {
+-        generateBackground(maskFrame);
++        generateBackground(maskFrame, caching);
+     }
+ 
+     return maskFrame->cachedBackground;
+@@ -548,7 +550,7 @@ FrameSvgPrivate::lookupOrCreateMaskFrame(const QSharedPointer<FrameData> &frame,
+     return mask;
+ }
+ 
+-void FrameSvgPrivate::generateBackground(const QSharedPointer<FrameData> &frame)
++void FrameSvgPrivate::generateBackground(const QSharedPointer<FrameData> &frame, ImageCaching caching)
+ {
+     if (!frame->cachedBackground.isNull() || !q->hasElementPrefix(frame->prefix)) {
+         return;
+@@ -629,7 +631,7 @@ void FrameSvgPrivate::generateBackground(const QSharedPointer<FrameData> &frame)
+         overlayPainter.end();
+     }
+ 
+-    if (!frameCached) {
++    if (!frameCached && caching == CacheImage) {
+         cacheFrame(frame->prefix, frame->cachedBackground, overlayCached ? overlay : QPixmap());
+     }
+ 
+@@ -1062,6 +1064,7 @@ void FrameSvgPrivate::updateAndSignalSizes()
+         return;
+     }
+     updateSizes(frame);
++    updateNeeded();
+     Q_EMIT q->repaintNeeded();
+ }
+ 
+@@ -1098,6 +1101,11 @@ void FrameSvg::setRepaintBlocked(bool blocked)
+     }
+ }
+ 
++void FrameSvg::updateNeeded()
++{
++    d->updateNeeded();
++}
++
+ void FrameSvg::colorOverridesChange()
+ {
+     if (!d->repaintBlocked) {
+diff --git a/src/ksvg/framesvg.h b/src/ksvg/framesvg.h
+index 15c914f86775bf607d470b81e499ab20fc514fa5..ea6ee37ac1001d0d29f80b2cdfb61a53b02a9893 100644
+--- a/src/ksvg/framesvg.h
++++ b/src/ksvg/framesvg.h
+@@ -498,11 +498,13 @@ public:
+ 
+ private:
+     // Never call this from an inline function
++    void updateNeeded();
+     void colorOverridesChange();
+ 
+     FrameSvgPrivate *const d;
+     friend class FrameData;
+     friend class Svg;
++    friend class SvgPrivate;
+ };
+ 
+ Q_DECLARE_OPERATORS_FOR_FLAGS(FrameSvg::EnabledBorders)
+diff --git a/src/ksvg/private/framesvg_p.h b/src/ksvg/private/framesvg_p.h
+index 6ce057d46dbc219f42653c83a8d497613c0625cd..ab5faa91f6aefaeca16fe482afffbc64c43efeb5 100644
+--- a/src/ksvg/private/framesvg_p.h
++++ b/src/ksvg/private/framesvg_p.h
+@@ -138,14 +138,19 @@ public:
+ 
+     ~FrameSvgPrivate();
+ 
+-    QPixmap alphaMask();
++    enum ImageCaching {
++        CacheImage,
++        DontCacheImage,
++    };
++
++    QPixmap alphaMask(ImageCaching caching = CacheImage);
+ 
+     enum UpdateType {
+         UpdateFrame,
+         UpdateFrameAndMargins,
+     };
+ 
+-    void generateBackground(const QSharedPointer<FrameData> &frame);
++    void generateBackground(const QSharedPointer<FrameData> &frame, ImageCaching caching = CacheImage);
+     void generateFrameBackground(const QSharedPointer<FrameData> &);
+     SvgPrivate::CacheId cacheId(FrameData *frame, const QString &prefixToUse) const;
+     void cacheFrame(const QString &prefixToSave, const QPixmap &background, const QPixmap &overlay);
+diff --git a/src/ksvg/private/svg_p.h b/src/ksvg/private/svg_p.h
+index 8cbc20e019c48406bf026f0dd9c52542a7ba346a..e93c20faf96d7b861f17f6a46d6caa5aefbf9ada 100644
+--- a/src/ksvg/private/svg_p.h
++++ b/src/ksvg/private/svg_p.h
+@@ -9,6 +9,7 @@
+ 
+ #include "svg.h"
+ 
++#include <memory>
+ #include <shared_mutex>
+ 
+ #include <KColorScheme>
+@@ -78,6 +79,8 @@ public:
+     QPixmap findInCache(const QString &elementId, qreal ratio, const QSizeF &s = QSizeF());
+ 
+     void createRenderer();
++    // A renderer of the image in any color, for everything but painting
++    SharedSvgRenderer::Ptr geometryRenderer();
+     void eraseRenderer();
+ 
+     QRectF elementRect(QStringView elementId);
+@@ -89,6 +92,9 @@ public:
+ 
+     QRectF makeUniform(const QRectF &orig, const QRectF &dst);
+ 
++    // Updates the frame, if this is a FrameSvg, before telling others
++    void repaintNeeded();
++
+     // Slots
+     void imageSetChanged();
+     void colorsChanged();
+@@ -99,6 +105,8 @@ public:
+ 
+     Svg *q;
+     QPointer<ImageSet> theme;
++    // Keeps theme alive when it's the default one, shared by all images
++    std::shared_ptr<ImageSet> defaultImageSet;
+     SharedSvgRenderer::Ptr renderer;
+     QString themePath;
+     QString path;
+diff --git a/src/ksvg/svg.cpp b/src/ksvg/svg.cpp
+index 38d28cd8b92d44a993924662f698fd1dad64e941..5cdfbe05f11fa014807e94d5d5bd1f33e7843675 100644
+--- a/src/ksvg/svg.cpp
++++ b/src/ksvg/svg.cpp
+@@ -10,6 +10,7 @@
+ #include "private/imageset_p.h"
+ #include "private/svg_p.h"
+ 
++#include <algorithm>
+ #include <array>
+ #include <cmath>
+ #include <mutex>
+@@ -384,8 +385,7 @@ bool SvgPrivate::setImagePath(const QString &imagePath)
+     if (imageExists) {
+         naturalSize = SvgRectsCache::instance()->naturalSize(path);
+         if (naturalSize.isEmpty()) {
+-            createRenderer();
+-            naturalSize = renderer->defaultSize();
++            naturalSize = geometryRenderer()->defaultSize();
+             SvgRectsCache::instance()->setNaturalSize(path, naturalSize);
+         }
+     }
+@@ -399,7 +399,17 @@ bool SvgPrivate::setImagePath(const QString &imagePath)
+ ImageSet *SvgPrivate::actualImageSet()
+ {
+     if (!theme) {
+-        theme = new KSvg::ImageSet(q);
++        if (q->thread() == qGuiApp->thread()) {
++            static std::weak_ptr<ImageSet> s_defaultImageSet;
++            defaultImageSet = s_defaultImageSet.lock();
++            if (!defaultImageSet) {
++                defaultImageSet = std::make_shared<ImageSet>();
++                s_defaultImageSet = defaultImageSet;
++            }
++            theme = defaultImageSet.get();
++        } else {
++            theme = new KSvg::ImageSet(q);
++        }
+     }
+ 
+     return theme.data();
+@@ -562,6 +572,25 @@ void SvgPrivate::createRenderer()
+     }
+ }
+ 
++SharedSvgRenderer::Ptr SvgPrivate::geometryRenderer()
++{
++    if (!renderer && q->thread() == qGuiApp->thread()) {
++        std::shared_lock lock(s_renderersLock);
++        for (auto it = s_renderers.constBegin(); it != s_renderers.constEnd(); ++it) {
++            // The key is the checksum of the style sheet, as one character, followed by the path
++            if (QStringView(it.key()).sliced(1) == path) {
++                if (size == QSizeF()) {
++                    size = it.value()->defaultSize();
++                }
++                return it.value();
++            }
++        }
++    }
++
++    createRenderer();
++    return renderer;
++}
++
+ void SvgPrivate::eraseRenderer()
+ {
+     if (renderer && renderer->ref.loadRelaxed() == 2) {
+@@ -606,22 +635,22 @@ QRectF SvgPrivate::elementRect(QStringView elementId)
+ 
+ QRectF SvgPrivate::findAndCacheElementRect(QStringView elementId)
+ {
+-    // we need to check the id before createRenderer(), otherwise it may generate a different id compared to the previous cacheId)( call
++    // we need to check the id before geometryRenderer(), otherwise it may generate a different id compared to the previous cacheId)( call
+     const CacheId cacheId = SvgPrivate::cacheId(elementId);
+ 
+-    createRenderer();
++    const SharedSvgRenderer::Ptr geometry = geometryRenderer();
+ 
+     auto elementIdString = elementId.toString();
+ 
+     // This code will usually never be run because createRenderer already caches all the boundingRect in the elements in the svg
+-    QRectF elementRect = renderer->elementExists(elementIdString)
+-        ? renderer->transformForElement(elementIdString).map(renderer->boundsOnElement(elementIdString)).boundingRect()
++    QRectF elementRect = geometry->elementExists(elementIdString)
++        ? geometry->transformForElement(elementIdString).map(geometry->boundsOnElement(elementIdString)).boundingRect()
+         : QRectF();
+ 
+-    naturalSize = renderer->defaultSize();
++    naturalSize = geometry->defaultSize();
+ 
+-    qreal dx = size.width() / renderer->defaultSize().width();
+-    qreal dy = size.height() / renderer->defaultSize().height();
++    qreal dx = size.width() / geometry->defaultSize().width();
++    qreal dy = size.height() / geometry->defaultSize().height();
+ 
+     elementRect = QRectF(elementRect.x() * dx, elementRect.y() * dy, elementRect.width() * dx, elementRect.height() * dy);
+     SvgRectsCache::instance()->insert(cacheId, elementRect);
+@@ -683,6 +712,14 @@ QRectF SvgPrivate::makeUniform(const QRectF &orig, const QRectF &dst)
+     return res;
+ }
+ 
++void SvgPrivate::repaintNeeded()
++{
++    if (auto frameSvg = qobject_cast<FrameSvg *>(q)) {
++        frameSvg->updateNeeded();
++    }
++    Q_EMIT q->repaintNeeded();
++}
++
+ void SvgPrivate::imageSetChanged()
+ {
+     if (q->imagePath().isEmpty()) {
+@@ -700,7 +737,7 @@ void SvgPrivate::imageSetChanged()
+     q->resize();
+ 
+     // qCDebug(LOG_KSVG) << themePath << ">>>>>>>>>>>>>>>>>> theme changed";
+-    Q_EMIT q->repaintNeeded();
++    repaintNeeded();
+     Q_EMIT q->imageSetChanged(q->imageSet());
+ }
+ 
+@@ -709,7 +746,7 @@ void SvgPrivate::colorsChanged()
+     eraseRenderer();
+     qCDebug(LOG_KSVG) << "repaint needed from colorsChanged";
+ 
+-    Q_EMIT q->repaintNeeded();
++    repaintNeeded();
+ }
+ 
+ std::shared_mutex SvgPrivate::s_renderersLock;
+@@ -735,7 +772,7 @@ void Svg::setDevicePixelRatio(qreal ratio)
+ 
+     d->devicePixelRatio = ratio;
+ 
+-    Q_EMIT repaintNeeded();
++    d->repaintNeeded();
+ }
+ 
+ qreal Svg::devicePixelRatio() const
+@@ -878,8 +915,7 @@ bool Svg::isValid() const
+     if (d->path.isEmpty() || !QFileInfo::exists(d->path)) {
+         return false;
+     }
+-    d->createRenderer();
+-    return d->renderer->isValid();
++    return d->geometryRenderer()->isValid();
+ }
+ 
+ void Svg::setContainsMultipleImages(bool multiple)
+@@ -895,7 +931,7 @@ bool Svg::containsMultipleImages() const
+ void Svg::setImagePath(const QString &svgFilePath)
+ {
+     if (d->setImagePath(svgFilePath)) {
+-        Q_EMIT repaintNeeded();
++        d->repaintNeeded();
+     }
+ }
+ 
+@@ -907,7 +943,7 @@ QString Svg::imagePath() const
+ void Svg::setUsingRenderingCache(bool useCache)
+ {
+     d->cacheRendering = useCache;
+-    Q_EMIT repaintNeeded();
++    d->repaintNeeded();
+ }
+ 
+ bool Svg::isUsingRenderingCache() const
+@@ -931,6 +967,7 @@ void Svg::setImageSet(KSvg::ImageSet *theme)
+     }
+ 
+     d->theme = theme;
++    d->defaultImageSet.reset();
+     connect(theme, SIGNAL(imageSetChanged(QString)), this, SLOT(imageSetChanged()));
+     d->imageSetChanged();
+ }
+@@ -949,7 +986,7 @@ void Svg::setStatus(KSvg::Svg::Status status)
+     d->status = status;
+     d->eraseRenderer();
+     Q_EMIT statusChanged(status);
+-    Q_EMIT repaintNeeded();
++    d->repaintNeeded();
+ }
+ 
+ Svg::Status Svg::status() const
+@@ -966,8 +1003,11 @@ void Svg::setColorSet(KSvg::Svg::ColorSet colorSet)
+ 
+     d->colorSet = convertedSet;
+     d->eraseRenderer();
++    if (auto frameSvg = qobject_cast<FrameSvg *>(this)) {
++        frameSvg->colorOverridesChange();
++    }
+     Q_EMIT colorSetChanged(colorSet);
+-    Q_EMIT repaintNeeded();
++    d->repaintNeeded();
+ }
+ 
+ Svg::ColorSet Svg::colorSet() const
+@@ -1010,6 +1050,17 @@ void Svg::setColors(const QMap<StyleSheetColor, QColor> &colors)
+         return;
+     }
+ 
++    // Most images have the same few sets of colors, so share them
++    static thread_local std::array<QMap<StyleSheetColor, QColor>, 8> s_recentColors;
++    static thread_local std::size_t s_oldestColors = 0;
++    const auto it = std::find(s_recentColors.cbegin(), s_recentColors.cend(), d->colorOverrides);
++    if (it != s_recentColors.cend()) {
++        d->colorOverrides = *it;
++    } else {
++        s_recentColors[s_oldestColors] = d->colorOverrides;
++        s_oldestColors = (s_oldestColors + 1) % s_recentColors.size();
++    }
++
+     d->stylesheetOverride.clear();
+ 
+     d->eraseRenderer();
+@@ -1019,7 +1070,7 @@ void Svg::setColors(const QMap<StyleSheetColor, QColor> &colors)
+         frameSvg->colorOverridesChange();
+     }
+ 
+-    Q_EMIT repaintNeeded();
++    d->repaintNeeded();
+ }
+ 
+ QMap<Svg::StyleSheetColor, QColor> Svg::colorOverrides() const
+@@ -1035,7 +1086,7 @@ void Svg::clearColorOverrides()
+     if (auto frameSvg = qobject_cast<FrameSvg *>(this)) {
+         frameSvg->colorOverridesChange();
+     }
+-    Q_EMIT repaintNeeded();
++    d->repaintNeeded();
+ }
+ 
+ } // KSvg namespace
+diff --git a/startup-sections.txt b/startup-sections.txt
+new file mode 100644
+index 0000000000000000000000000000000000000000..3cd25cbb516ab8e25012f1cd2aa5a2634178f7f5
+--- /dev/null
++++ b/startup-sections.txt
+@@ -0,0 +1,358 @@
++# SPDX-FileCopyrightText: None
++# SPDX-License-Identifier: CC0-1.0
++#
++# Used until the Plasma desktop is idle after login, see KDECompilerSettings in extra-cmake-modules
++.text._Z13comparesEqualRK7QStringS1_
++.text._Z13qFuzzyCompareRK6QSizeFS1_
++.text._Z21qmlCreateCustomParserIN4KSvg12FrameSvgItemEEP16QQmlCustomParserv
++.text._Z21qmlCreateCustomParserIN4KSvg19FrameSvgItemMarginsEEP16QQmlCustomParserv
++.text._Z21qmlCreateCustomParserIN4KSvg3SvgEEP16QQmlCustomParserv
++.text._Z21qmlCreateCustomParserIN4KSvg7SvgItemEEP16QQmlCustomParserv
++.text._Z21qmlCreateCustomParserIN4KSvg8FrameSvgEEP16QQmlCustomParserv
++.text._Z21qmlCreateCustomParserIN8Kirigami8Platform13PlatformThemeEEP16QQmlCustomParserv
++.text._Z31qml_register_types_org_kde_ksvgv
++.text._Z5qHashRKN4KSvg10SvgPrivate7CacheIdEm
++.text._ZN11QQmlPrivate10createIntoIN4KSvg12FrameSvgItemEEEvPvS3_
++.text._ZN11QQmlPrivate10createIntoIN4KSvg3SvgEEEvPvS3_
++.text._ZN11QQmlPrivate10createIntoIN4KSvg7SvgItemEEEvPvS3_
++.text._ZN11QQmlPrivate11QQmlElementIN4KSvg12FrameSvgItemEED0Ev
++.text._ZN11QQmlPrivate11QQmlElementIN4KSvg7SvgItemEED0Ev
++.text._ZN12QHashPrivate4DataINS_4NodeI7QString15QHashDummyValueEEE6rehashEm
++.text._ZN12QHashPrivate4DataINS_4NodeI7QString28QExplicitlySharedDataPointerIN4KSvg17SharedSvgRendererEEEEE8detachedEPS8_
++.text._ZN12QHashPrivate4DataINS_4NodeI7QString5QHashIm6QRectFEEEE8detachedEPS7_
++.text._ZN12QHashPrivate4DataINS_4NodeI7QString6QSizeFEEE12findOrInsertIS2_EENS5_15InsertionResultERKT_
++.text._ZN12QHashPrivate4DataINS_4NodeI7QString7QPixmapEEE8detachedEPS5_
++.text._ZN12QHashPrivate4DataINS_4NodeI7QStringS2_EEED1Ev
++.text._ZN12QHashPrivate4DataINS_4NodeI7QStringS2_EEED2Ev
++.text._ZN12QHashPrivate4DataINS_4NodeI7QStringjEEE12findOrInsertIS2_EENS4_15InsertionResultERKT_
++.text._ZN12QHashPrivate4DataINS_4NodeIPN4KSvg15ImageSetPrivateE5QHashIj12QWeakPointerINS2_9FrameDataEEEEEE8detachedEPSB_
++.text._ZN12QHashPrivate4DataINS_4NodeIm6QRectFEEE12findOrInsertImEENS4_15InsertionResultERKT_
++.text._ZN12QHashPrivate4DataINS_4NodeIx4QMapIP7QWindow12QWeakPointerI10QSGTextureEEEEE8detachedEPSA_
++.text._ZN12QHashPrivate4SpanINS_4NodeI7QString28QExplicitlySharedDataPointerIN4KSvg17SharedSvgRendererEEEEE10addStorageEv
++.text._ZN12QHashPrivate4SpanINS_4NodeI7QString5QHashIm6QRectFEEEE10addStorageEv
++.text._ZN13QGlobalStaticIN14QtGlobalStatic6HolderIN4KSvg12_GLOBAL__N_130Q_QGS_privateSvgRectsCacheSelfEEEEclEv
++.text._ZN13QGlobalStaticIN14QtGlobalStatic6HolderIN4KSvg12_GLOBAL__N_130Q_QGS_privateSvgRectsCacheSelfEEEEclEv.*
++.text._ZN14QSharedPointerIN4KSvg9FrameDataEE5derefEPN15QtSharedPointer20ExternalRefCountDataE
++.text._ZN14QSharedPointerIN4KSvg9FrameDataEE5derefEPN15QtSharedPointer20ExternalRefCountDataE.*
++.text._ZN15QtSharedPointer33ExternalRefCountWithCustomDeleterI10QSGTextureZN18ImageTexturesCache11loadTextureEP12QQuickWindowRK6QImage6QFlagsINS3_19CreateTextureOptionEEEUlPS1_E_E7deleterEPNS_20ExternalRefCountDataE
++.text._ZN17QArrayDataPointerI19QXmlStreamAttributeED1Ev
++.text._ZN17QArrayDataPointerI19QXmlStreamAttributeED2Ev
++.text._ZN17QArrayDataPointerI7QStringE17reallocateAndGrowEN10QArrayData14GrowthPositionExPS1_
++.text._ZN17QArrayDataPointerIDsED1Ev
++.text._ZN17QArrayDataPointerIDsED2Ev
++.text._ZN17QArrayDataPointerIcED1Ev
++.text._ZN17QArrayDataPointerIcED2Ev
++.text._ZN18ImageTexturesCache11loadTextureEP12QQuickWindowRK6QImage6QFlagsINS0_19CreateTextureOptionEE
++.text._ZN18ImageTexturesCache8instanceEv
++.text._ZN18ManagedTextureNode10setTextureE14QSharedPointerI10QSGTextureE
++.text._ZN18ManagedTextureNodeC1Ev
++.text._ZN18ManagedTextureNodeC2Ev
++.text._ZN18org_kde_ksvgPlugin11qt_metacastEPKc
++.text._ZN22QSharedDataPointerBaseI28QExplicitlySharedDataPointerN4KSvg17SharedSvgRendererEE5resetEPS2_
++.text._ZN28QExplicitlySharedDataPointerI13KSharedConfigED1Ev
++.text._ZN28QExplicitlySharedDataPointerI13KSharedConfigED2Ev
++.text._ZN28QExplicitlySharedDataPointerIN4KSvg17SharedSvgRendererEED1Ev
++.text._ZN28QExplicitlySharedDataPointerIN4KSvg17SharedSvgRendererEED2Ev
++.text._ZN4KSvg10SvgPrivate11elementRectE11QStringView
++.text._ZN4KSvg10SvgPrivate11findInCacheERK7QStringdRK6QSizeF
++.text._ZN4KSvg10SvgPrivate11makeUniformERK6QRectFS3_
++.text._ZN4KSvg10SvgPrivate12setImagePathERK7QString
++.text._ZN4KSvg10SvgPrivate13eraseRendererEv
++.text._ZN4KSvg10SvgPrivate13repaintNeededEv
++.text._ZN4KSvg10SvgPrivate14actualImageSetEv
++.text._ZN4KSvg10SvgPrivate14createRendererEv
++.text._ZN4KSvg10SvgPrivate15imageSetChangedEv
++.text._ZN4KSvg10SvgPrivate15imageSetChangedEv.*
++.text._ZN4KSvg10SvgPrivate16geometryRendererEv
++.text._ZN4KSvg10SvgPrivate23findAndCacheElementRectE11QStringView
++.text._ZN4KSvg10SvgPrivateD1Ev
++.text._ZN4KSvg10SvgPrivateD2Ev
++.text._ZN4KSvg12FrameSvgItem10itemChangeEN10QQuickItem10ItemChangeERKNS1_14ItemChangeDataE
++.text._ZN4KSvg12FrameSvgItem11qt_metacallEN11QMetaObject4CallEiPPv
++.text._ZN4KSvg12FrameSvgItem12setImagePathERK7QString
++.text._ZN4KSvg12FrameSvgItem13applyPrefixesEv
++.text._ZN4KSvg12FrameSvgItem14geometryChangeERK6QRectFS3_
++.text._ZN4KSvg12FrameSvgItem15updatePaintNodeEP7QSGNodePN10QQuickItem19UpdatePaintNodeDataE
++.text._ZN4KSvg12FrameSvgItem17componentCompleteEv
++.text._ZN4KSvg12FrameSvgItem18qt_static_metacallEP7QObjectN11QMetaObject4CallEiPPv
++.text._ZN4KSvg12FrameSvgItem8doUpdateEv
++.text._ZN4KSvg12FrameSvgItem8doUpdateEv.*
++.text._ZN4KSvg12FrameSvgItem9setPrefixERK8QVariant
++.text._ZN4KSvg12FrameSvgItemC1EP10QQuickItem
++.text._ZN4KSvg12FrameSvgItemC2EP10QQuickItem
++.text._ZN4KSvg12FrameSvgItemD1Ev
++.text._ZN4KSvg12FrameSvgItemD2Ev
++.text._ZN4KSvg13FrameItemNode10repositionERK5QRectR5QSize
++.text._ZN4KSvg13FrameItemNodeC1EPNS_12FrameSvgItemE6QFlagsINS_8FrameSvg13EnabledBorderEENS0_7FitModeEP7QSGNode
++.text._ZN4KSvg13FrameItemNodeC2EPNS_12FrameSvgItemE6QFlagsINS_8FrameSvg13EnabledBorderEENS0_7FitModeEP7QSGNode
++.text._ZN4KSvg13SvgRectsCache12imageChangedERK7QStringj
++.text._ZN4KSvg13SvgRectsCache14sizeHintsForIdERK7QStringS3_
++.text._ZN4KSvg13SvgRectsCache15findElementRectEm11QStringViewR6QRectF
++.text._ZN4KSvg15FrameSvgPrivate15updateFrameDataEjNS0_10UpdateTypeE
++.text._ZN4KSvg15ImageSetPrivate10namedColorENS_3Svg15StyleSheetColorEPKS1_
++.text._ZN4KSvg15ImageSetPrivate11eventFilterEP7QObjectP6QEvent
++.text._ZN4KSvg15ImageSetPrivate11findInCacheERK7QStringR7QPixmap
++.text._ZN4KSvg15ImageSetPrivate12discardCacheE6QFlagsINS_9CacheTypeEE
++.text._ZN4KSvg15ImageSetPrivate13colorsChangedEv
++.text._ZN4KSvg15ImageSetPrivate13svgStyleSheetEPNS_3SvgE
++.text._ZN4KSvg15ImageSetPrivate14findInImageSetERK7QStringS3_b
++.text._ZN4KSvg15ImageSetPrivate15insertIntoCacheERK7QStringRK7QPixmapS3_
++.text._ZN4KSvg15ImageSetPrivate15notifyOfChangedEv
++.text._ZN4KSvg15ImageSetPrivate15setImageSetNameERK7QStringb
++.text._ZN4KSvg15ImageSetPrivate18qt_static_metacallEP7QObjectN11QMetaObject4CallEiPPv
++.text._ZN4KSvg15ImageSetPrivate20scheduledCacheUpdateEv
++.text._ZN4KSvg15ImageSetPrivate34scheduleImageSetChangeNotificationE6QFlagsINS_9CacheTypeEE
++.text._ZN4KSvg15ImageSetPrivate9imagePathERK7QStringS3_S3_
++.text._ZN4KSvg15ImageSetPrivateC1ERK7QStringP7QObject
++.text._ZN4KSvg15ImageSetPrivateC2ERK7QStringP7QObject
++.text._ZN4KSvg17SharedSvgRenderer4loadERK10QByteArrayRK7QStringR5QHashIS4_6QRectFE
++.text._ZN4KSvg17SharedSvgRendererC1ERK7QStringS3_R5QHashIS1_6QRectFEP7QObject
++.text._ZN4KSvg17SharedSvgRendererC2ERK7QStringS3_R5QHashIS1_6QRectFEP7QObject
++.text._ZN4KSvg17SharedSvgRendererD0Ev
++.text._ZN4KSvg19FrameSvgItemMargins18qt_static_metacallEP7QObjectN11QMetaObject4CallEiPPv
++.text._ZN4KSvg19metaDataForImageSetERK7QStringS2_
++.text._ZN4KSvg3Svg11qt_metacallEN11QMetaObject4CallEiPPv
++.text._ZN4KSvg3Svg11setColorSetENS0_8ColorSetE
++.text._ZN4KSvg3Svg11sizeChangedEv
++.text._ZN4KSvg3Svg12setImagePathERK7QString
++.text._ZN4KSvg3Svg12setImagePathERK7QString.*
++.text._ZN4KSvg3Svg13repaintNeededEv
++.text._ZN4KSvg3Svg15colorSetChangedENS0_8ColorSetE
++.text._ZN4KSvg3Svg15imageSetChangedEPNS_8ImageSetE
++.text._ZN4KSvg3Svg16imagePathChangedEv
++.text._ZN4KSvg3Svg18qt_static_metacallEP7QObjectN11QMetaObject4CallEiPPv
++.text._ZN4KSvg3Svg25setContainsMultipleImagesEb
++.text._ZN4KSvg3Svg5imageERK5QSizeRK7QString
++.text._ZN4KSvg3Svg6pixmapERK7QString
++.text._ZN4KSvg3Svg6resizeERK6QSizeF
++.text._ZN4KSvg3Svg6resizeEv
++.text._ZN4KSvg3Svg9setColorsERK4QMapINS0_15StyleSheetColorE6QColorE
++.text._ZN4KSvg3SvgC1EP7QObject
++.text._ZN4KSvg3SvgC2EP7QObject
++.text._ZN4KSvg3SvgD0Ev
++.text._ZN4KSvg3SvgD1Ev
++.text._ZN4KSvg3SvgD2Ev
++.text._ZN4KSvg3SvgD2Ev.*
++.text._ZN4KSvg7SvgItem10connectSvgEv
++.text._ZN4KSvg7SvgItem10itemChangeEN10QQuickItem10ItemChangeERKNS1_14ItemChangeDataE
++.text._ZN4KSvg7SvgItem10updateSizeEv
++.text._ZN4KSvg7SvgItem11qt_metacallEN11QMetaObject4CallEiPPv
++.text._ZN4KSvg7SvgItem12setElementIdERK7QString
++.text._ZN4KSvg7SvgItem12setImagePathERK7QString
++.text._ZN4KSvg7SvgItem12updateNeededEv
++.text._ZN4KSvg7SvgItem12updatePolishEv
++.text._ZN4KSvg7SvgItem14geometryChangeERK6QRectFS3_
++.text._ZN4KSvg7SvgItem15updatePaintNodeEP7QSGNodePN10QQuickItem19UpdatePaintNodeDataE
++.text._ZN4KSvg7SvgItem17componentCompleteEv
++.text._ZN4KSvg7SvgItem18qt_static_metacallEP7QObjectN11QMetaObject4CallEiPPv
++.text._ZN4KSvg7SvgItem22updateDevicePixelRatioEv
++.text._ZN4KSvg7SvgItem6setSvgEPNS_3SvgE
++.text._ZN4KSvg7SvgItemC1EP10QQuickItem
++.text._ZN4KSvg7SvgItemC2EP10QQuickItem
++.text._ZN4KSvg7SvgItemD1Ev
++.text._ZN4KSvg7SvgItemD2Ev
++.text._ZN4KSvg8FrameSvg10clearCacheEv
++.text._ZN4KSvg8FrameSvg11resizeFrameERK6QSizeF
++.text._ZN4KSvg8FrameSvg12setImagePathERK7QString
++.text._ZN4KSvg8FrameSvg12updateNeededEv
++.text._ZN4KSvg8FrameSvg16setElementPrefixERK7QString
++.text._ZN4KSvg8FrameSvg17setEnabledBordersE6QFlagsINS0_13EnabledBorderEE
++.text._ZN4KSvg8FrameSvg17setRepaintBlockedEb
++.text._ZN4KSvg8FrameSvg20colorOverridesChangeEv
++.text._ZN4KSvg8FrameSvg6prefixEv
++.text._ZN4KSvg8FrameSvgC1EP7QObject
++.text._ZN4KSvg8FrameSvgC2EP7QObject
++.text._ZN4KSvg8FrameSvgD0Ev
++.text._ZN4KSvg8FrameSvgD1Ev
++.text._ZN4KSvg8FrameSvgD2Ev
++.text._ZN4KSvg8FrameSvgD2Ev.*
++.text._ZN4KSvg8ImageSet11setBasePathERK7QString
++.text._ZN4KSvg8ImageSet12setSelectorsERK5QListI7QStringE
++.text._ZN4KSvg8ImageSet15basePathChangedERK7QString
++.text._ZN4KSvg8ImageSet15imageSetChangedERK7QString
++.text._ZN4KSvg8ImageSet15setImageSetNameERK7QString
++.text._ZN4KSvg8ImageSet18qt_static_metacallEP7QObjectN11QMetaObject4CallEiPPv
++.text._ZN4KSvg8ImageSetC1EP7QObject
++.text._ZN4KSvg8ImageSetC2EP7QObject
++.text._ZN4KSvg9FrameDataD1Ev
++.text._ZN4KSvg9FrameDataD2Ev
++.text._ZN4KSvg9FrameNodeC1ERK7QStringPNS_8FrameSvgE
++.text._ZN4KSvg9FrameNodeC2ERK7QStringPNS_8FrameSvgE
++.text._ZN4KSvgL18withoutRepetitionsERK6QImage
++.text._ZN5QHashI7QString15QHashDummyValueE14emplace_helperIJS1_EEENS2_8iteratorEOS0_DpOT_
++.text._ZN5QHashI7QString15QHashDummyValueE14emplace_helperIJS1_EEENS2_8iteratorEOS0_DpOT_.*
++.text._ZN5QHashI7QString28QExplicitlySharedDataPointerIN4KSvg17SharedSvgRendererEEE15tryEmplace_implIRKS0_JEEENS5_16TryEmplaceResultEOT_DpOT0_
++.text._ZN5QHashI7QString28QExplicitlySharedDataPointerIN4KSvg17SharedSvgRendererEEE6detachEv
++.text._ZN5QHashI7QString6QSizeFE14emplace_helperIJRKS1_EEENS2_8iteratorEOS0_DpOT_
++.text._ZN5QHashI7QString6QSizeFE14emplace_helperIJRKS1_EEENS2_8iteratorEOS0_DpOT_.*
++.text._ZN5QHashI7QString7QPixmapE15tryEmplace_implIRKS0_JEEENS2_16TryEmplaceResultEOT_DpOT0_
++.text._ZN5QHashI7QStringS0_E14emplace_helperIJRKS0_EEENS1_8iteratorEOS0_DpOT_
++.text._ZN5QHashI7QStringS0_E14emplace_helperIJRKS0_EEENS1_8iteratorEOS0_DpOT_.*
++.text._ZN5QHashI7QStringS0_E15tryEmplace_implIRKS0_JEEENS1_16TryEmplaceResultEOT_DpOT0_
++.text._ZN5QHashI7QStringS0_E6detachEv
++.text._ZN5QHashI7QStringS_Im6QRectFEE15tryEmplace_implIRKS0_JEEENS3_16TryEmplaceResultEOT_DpOT0_
++.text._ZN5QHashI7QStringjE7emplaceIJRKjEEENS1_8iteratorERKS0_DpOT_
++.text._ZN5QHashI7QStringjE7emplaceIJRKjEEENS1_8iteratorERKS0_DpOT_.*
++.text._ZN5QHashIPN4KSvg15ImageSetPrivateES_Ij12QWeakPointerINS0_9FrameDataEEEE15tryEmplace_implIRKS2_JEEENS7_16TryEmplaceResultEOT_DpOT0_
++.text._ZN5QHashIj12QWeakPointerIN4KSvg9FrameDataEEE14emplace_helperIJS3_EEENS4_8iteratorEOjDpOT_
++.text._ZN5QHashIj12QWeakPointerIN4KSvg9FrameDataEEE14emplace_helperIJS3_EEENS4_8iteratorEOjDpOT_.*
++.text._ZN5QHashIj12QWeakPointerIN4KSvg9FrameDataEEE7emplaceIJS3_EEENS4_8iteratorEOjDpOT_
++.text._ZN5QHashIj12QWeakPointerIN4KSvg9FrameDataEEE7emplaceIJS3_EEENS4_8iteratorEOjDpOT_.*
++.text._ZN5QHashIm6QRectFE7emplaceIJRKS0_EEENS1_8iteratorEOmDpOT_
++.text._ZN5QHashIm6QRectFE7emplaceIJRKS0_EEENS1_8iteratorEOmDpOT_.*
++.text._ZN5QHashIx4QMapIP7QWindow12QWeakPointerI10QSGTextureEEE15tryEmplace_implIRKxJEEENS7_16TryEmplaceResultEOT_DpOT0_
++.text._ZN5QHashIx7QStringE7emplaceIJRKS0_EEENS1_8iteratorEOxDpOT_
++.text._ZN5QHashIx7QStringE7emplaceIJRKS0_EEENS1_8iteratorEOxDpOT_.*
++.text._ZN5QListI6QColorE7reserveEx
++.text._ZN9QtPrivate15QCallableObjectIMN4KSvg12FrameSvgItemEFvvENS_4ListIJEEEvE4implEiPNS_15QSlotObjectBaseEP7QObjectPPvPb
++.text._ZN9QtPrivate15QCallableObjectIMN4KSvg15ImageSetPrivateEFvvENS_4ListIJEEEvE4implEiPNS_15QSlotObjectBaseEP7QObjectPPvPb
++.text._ZN9QtPrivate15QCallableObjectIMN4KSvg7SvgItemEFvvENS_4ListIJEEEvE4implEiPNS_15QSlotObjectBaseEP7QObjectPPvPb
++.text._ZN9QtPrivate15QCallableObjectIMN4KSvg8ImageSetEFvRK7QStringENS_4ListIJS5_EEEvE4implEiPNS_15QSlotObjectBaseEP7QObjectPPvPb
++.text._ZN9QtPrivate15QCallableObjectIZN4KSvg10SvgPrivate12setImagePathERK7QStringEUlvE_NS_4ListIJEEEvE4implEiPNS_15QSlotObjectBaseEP7QObjectPPvPb
++.text._ZN9QtPrivate15QCallableObjectIZN4KSvg12FrameSvgItem17componentCompleteEvEUlvE0_NS_4ListIJEEEvE4implEiPNS_15QSlotObjectBaseEP7QObjectPPvPb
++.text._ZN9QtPrivate15QCallableObjectIZN4KSvg12FrameSvgItem17componentCompleteEvEUlvE_NS_4ListIJEEEvE4implEiPNS_15QSlotObjectBaseEP7QObjectPPvPb
++.text._ZN9QtPrivate15QCallableObjectIZN4KSvg15ImageSetPrivate15insertIntoCacheERK7QStringRK7QPixmapS5_EUlvE_NS_4ListIJEEEvE4implEiPNS_15QSlotObjectBaseEP7QObjectPPvPb
++.text._ZN9QtPrivate15QCallableObjectIZN4KSvg7SvgItem17componentCompleteEvEUlvE0_NS_4ListIJEEEvE4implEiPNS_15QSlotObjectBaseEP7QObjectPPvPb
++.text._ZN9QtPrivate15QCallableObjectIZN4KSvg7SvgItem17componentCompleteEvEUlvE_NS_4ListIJEEEvE4implEiPNS_15QSlotObjectBaseEP7QObjectPPvPb
++.text._ZN9QtPrivate17MetaObjectForTypeIPN4KSvg12FrameSvgItemEvE18metaObjectFunctionEPKNS_18QMetaTypeInterfaceE
++.text._ZN9QtPrivate17MetaObjectForTypeIPN4KSvg19FrameSvgItemMarginsEvE18metaObjectFunctionEPKNS_18QMetaTypeInterfaceE
++.text._ZN9QtPrivate17MetaObjectForTypeIPN4KSvg3SvgEvE18metaObjectFunctionEPKNS_18QMetaTypeInterfaceE
++.text._ZN9QtPrivate17MetaObjectForTypeIPN4KSvg7SvgItemEvE18metaObjectFunctionEPKNS_18QMetaTypeInterfaceE
++.text._ZN9QtPrivate17MetaObjectForTypeIPN4KSvg8FrameSvgEvE18metaObjectFunctionEPKNS_18QMetaTypeInterfaceE
++.text._ZN9QtPrivate30QExplicitlySharedDataPointerV2I8QMapDataISt3mapIN4KSvg3Svg15StyleSheetColorE6QColorSt4lessIS5_ESaISt4pairIKS5_S6_EEEEE5resetEPSE_
++.text._ZN9QtPrivate30QExplicitlySharedDataPointerV2I8QMapDataISt3mapIN4KSvg3Svg15StyleSheetColorE6QColorSt4lessIS5_ESaISt4pairIKS5_S6_EEEEED1Ev
++.text._ZN9QtPrivate30QExplicitlySharedDataPointerV2I8QMapDataISt3mapIN4KSvg3Svg15StyleSheetColorE6QColorSt4lessIS5_ESaISt4pairIKS5_S6_EEEEED2Ev
++.text._ZN9QtPrivate8RefCount5derefEv
++.text._ZNK12QHashPrivate4DataINS_4NodeI7QString28QExplicitlySharedDataPointerIN4KSvg17SharedSvgRendererEEEEE10findBucketIS2_EENS8_6BucketERKT_
++.text._ZNK12QHashPrivate4DataINS_4NodeI7QString6QSizeFEEE18findBucketWithHashIS2_EENS5_6BucketERKT_m
++.text._ZNK12QHashPrivate4DataINS_4NodeI7QStringS2_EEE10findBucketIS2_EENS4_6BucketERKT_
++.text._ZNK12QHashPrivate4DataINS_4NodeI7QStringS2_EEE18findBucketWithHashIS2_EENS4_6BucketERKT_m
++.text._ZNK12QHashPrivate4DataINS_4NodeI7QStringjEEE18findBucketWithHashIS2_EENS4_6BucketERKT_m
++.text._ZNK4KSvg10SvgPrivate7cacheIdE11QStringView
++.text._ZNK4KSvg10SvgPrivate9cachePathERK7QStringRK5QSize
++.text._ZNK4KSvg12FrameSvgItem10metaObjectEv
++.text._ZNK4KSvg15FrameSvgPrivate11updateSizesEPNS_9FrameDataE
++.text._ZNK4KSvg15FrameSvgPrivate7cacheIdEPNS_9FrameDataERK7QString
++.text._ZNK4KSvg15FrameSvgPrivate9frameSizeEPNS_9FrameDataE
++.text._ZNK4KSvg19FrameSvgItemMargins10metaObjectEv
++.text._ZNK4KSvg19FrameSvgItemMargins7marginsEv
++.text._ZNK4KSvg3Svg10hasElementE11QStringView
++.text._ZNK4KSvg3Svg10hasElementERK7QString
++.text._ZNK4KSvg3Svg10metaObjectEv
++.text._ZNK4KSvg3Svg11elementRectE11QStringView
++.text._ZNK4KSvg3Svg11elementSizeE11QStringView
++.text._ZNK4KSvg3Svg11elementSizeERK7QString
++.text._ZNK4KSvg3Svg14colorOverridesEv
++.text._ZNK4KSvg3Svg16devicePixelRatioEv
++.text._ZNK4KSvg3Svg4sizeEv
++.text._ZNK4KSvg3Svg5colorENS0_15StyleSheetColorE
++.text._ZNK4KSvg3Svg6statusEv
++.text._ZNK4KSvg3Svg8colorSetEv
++.text._ZNK4KSvg3Svg8imageSetEv
++.text._ZNK4KSvg3Svg9imagePathEv
++.text._ZNK4KSvg7SvgItem10metaObjectEv
++.text._ZNK4KSvg7SvgItem11naturalSizeEv
++.text._ZNK4KSvg8FrameSvg10getMarginsERdS1_S1_S1_
++.text._ZNK4KSvg8FrameSvg10marginSizeENS0_10MarginEdgeE
++.text._ZNK4KSvg8FrameSvg10metaObjectEv
++.text._ZNK4KSvg8FrameSvg12actualPrefixEv
++.text._ZNK4KSvg8FrameSvg14enabledBordersEv
++.text._ZNK4KSvg8FrameSvg15fixedMarginSizeENS0_10MarginEdgeE
++.text._ZNK4KSvg8FrameSvg16hasElementPrefixERK7QString
++.text._ZNK4KSvg8FrameSvg16isRepaintBlockedEv
++.text._ZNK4KSvg8ImageSet10metaObjectEv
++.text._ZNK4KSvg8ImageSet23currentImageSetHasImageERK7QString
++.text._ZNK4KSvg8ImageSet8filePathERK7QString
++.text._ZNK4KSvg8ImageSet9hasColorsEv
++.text._ZNK4KSvg8ImageSet9imagePathERK7QString
++.text._ZNSt17_Function_handlerIFP7QObjectP10QQmlEngineP9QJSEngineEPS6_E10_M_managerERSt9_Any_dataRKS9_St18_Manager_operation
++.text._ZNSt8_Rb_treeIN4KSvg3Svg15StyleSheetColorESt4pairIKS2_6QColorESt10_Select1stIS6_ESt4lessIS2_ESaIS6_EE24_M_get_insert_unique_posERS4_
++.text._ZNSt8_Rb_treeIN4KSvg3Svg15StyleSheetColorESt4pairIKS2_6QColorESt10_Select1stIS6_ESt4lessIS2_ESaIS6_EE24_M_get_insert_unique_posERS4_.*
++.text._ZNSt8_Rb_treeIN4KSvg3Svg15StyleSheetColorESt4pairIKS2_6QColorESt10_Select1stIS6_ESt4lessIS2_ESaIS6_EE29_M_get_insert_hint_unique_posESt23_Rb_tree_const_iteratorIS6_ERS4_
++.text._ZNSt8_Rb_treeIN4KSvg3Svg15StyleSheetColorESt4pairIKS2_6QColorESt10_Select1stIS6_ESt4lessIS2_ESaIS6_EE29_M_get_insert_hint_unique_posESt23_Rb_tree_const_iteratorIS6_ERS4_.*
++.text._ZNSt8_Rb_treeIN4KSvg3Svg15StyleSheetColorESt4pairIKS2_6QColorESt10_Select1stIS6_ESt4lessIS2_ESaIS6_EE7_M_copyILb0ENSC_11_Alloc_nodeEEEPSt18_Rb_tree_node_basePSt13_Rb_tree_nodeIS6_ESG_RT0_
++.text._ZNSt8_Rb_treeIN4KSvg3Svg15StyleSheetColorESt4pairIKS2_6QColorESt10_Select1stIS6_ESt4lessIS2_ESaIS6_EE7_M_copyILb0ENSC_11_Alloc_nodeEEEPSt18_Rb_tree_node_basePSt13_Rb_tree_nodeIS6_ESG_RT0_.*
++.text._ZNSt8_Rb_treeIN4KSvg3Svg15StyleSheetColorESt4pairIKS2_6QColorESt10_Select1stIS6_ESt4lessIS2_ESaIS6_EE8_M_eraseEPSt13_Rb_tree_nodeIS6_E
++.text._ZNSt8_Rb_treeIN4KSvg3Svg15StyleSheetColorESt4pairIKS2_6QColorESt10_Select1stIS6_ESt4lessIS2_ESaIS6_EE8_M_eraseEPSt13_Rb_tree_nodeIS6_E.*
++.text._ZNSt8_Rb_treeIP7QWindowSt4pairIKS1_12QWeakPointerI10QSGTextureEESt10_Select1stIS7_ESt4lessIS1_ESaIS7_EE8_M_eraseEPSt13_Rb_tree_nodeIS7_E
++.text._ZNSt8_Rb_treeIP7QWindowSt4pairIKS1_12QWeakPointerI10QSGTextureEESt10_Select1stIS7_ESt4lessIS1_ESaIS7_EE8_M_eraseEPSt13_Rb_tree_nodeIS7_E.*
++.text._ZThn16_N4KSvg12FrameSvgItem10classBeginEv
++.text._ZThn16_N4KSvg12FrameSvgItem17componentCompleteEv
++.text._ZThn16_N4KSvg7SvgItem17componentCompleteEv
++.text._ZZN4KSvg12FrameSvgItem17componentCompleteEvENKUlvE0_clEv
++.text._ZZN4KSvg7SvgItem17componentCompleteEvENKUlvE0_clEv
++.text._ZZN9QtPrivate16QMetaTypeForTypeI6QFlagsIN4KSvg8FrameSvg13EnabledBorderEEE13getDefaultCtrEvENUlPKNS_18QMetaTypeInterfaceEPvE_4_FUNES9_SA_
++.text._ZZN9QtPrivate16QMetaTypeForTypeI6QFlagsIN4KSvg8FrameSvg13EnabledBorderEEE17getLegacyRegisterEvENUlvE_4_FUNEv
++.text._ZZN9QtPrivate16QMetaTypeForTypeIN4KSvg3Svg15StyleSheetColorEE17getLegacyRegisterEvENUlvE_4_FUNEv
++.text._ZZN9QtPrivate16QMetaTypeForTypeIN4KSvg3Svg6StatusEE17getLegacyRegisterEvENUlvE_4_FUNEv
++.text._ZZN9QtPrivate16QMetaTypeForTypeIN4KSvg3Svg8ColorSetEE17getLegacyRegisterEvENUlvE_4_FUNEv
++.text._ZZN9QtPrivate16QMetaTypeForTypeIN4KSvg8FrameSvg10MarginEdgeEE17getLegacyRegisterEvENUlvE_4_FUNEv
++.text._ZZN9QtPrivate16QMetaTypeForTypeIN4KSvg8FrameSvg14LocationPrefixEE17getLegacyRegisterEvENUlvE_4_FUNEv
++.text._ZZN9QtPrivate16QMetaTypeForTypeIP10SvgForeignE17getLegacyRegisterEvENUlvE_4_FUNEv
++.text._ZZN9QtPrivate16QMetaTypeForTypeIP15FrameSvgForeignE17getLegacyRegisterEvENUlvE_4_FUNEv
++.text._ZZN9QtPrivate16QMetaTypeForTypeIP15ImageSetForeignE17getLegacyRegisterEvENUlvE_4_FUNEv
++.text._ZZN9QtPrivate16QMetaTypeForTypeIP20PlatformThemeForeignE17getLegacyRegisterEvENUlvE_4_FUNEv
++.text._ZpLIDsRK7QStringERS0_S3_RK14QStringBuilderIT_T0_E
++.text._ZpLIDsRK7QStringERS0_S3_RK14QStringBuilderIT_T0_E.*
++.text.qt_plugin_instance
++.rodata._Z31qml_register_types_org_kde_ksvgv.str1.1
++.rodata._ZL16qt_resource_name
++.rodata._ZL18qt_resource_struct
++.rodata._ZN12QMetaTypeId2I7QRegionE11nameAsArrayE
++.rodata._ZN4KSvg10SvgPrivate12setImagePathERK7QString.str1.1
++.rodata._ZN4KSvg10SvgPrivate14createRendererEv.str1.1
++.rodata._ZN4KSvg10SvgPrivate14createRendererEv.str2.2
++.rodata._ZN4KSvg10SvgPrivate14createRendererEv.str2.8
++.rodata._ZN4KSvg12FrameSvgItem15updatePaintNodeEP7QSGNodePN10QQuickItem19UpdatePaintNodeDataE.str1.1
++.rodata._ZN4KSvg12FrameSvgItem15updatePaintNodeEP7QSGNodePN10QQuickItem19UpdatePaintNodeDataE.str2.8
++.rodata._ZN4KSvg12FrameSvgItem17componentCompleteEv.str1.1
++.rodata._ZN4KSvg12FrameSvgItem18qt_static_metacallEP7QObjectN11QMetaObject4CallEiPPv
++.rodata._ZN4KSvg12FrameSvgItem8doUpdateEv.part.0.str1.1
++.rodata._ZN4KSvg13FrameItemNode10repositionERK5QRectR5QSize
++.rodata._ZN4KSvg13FrameItemNodeC2EPNS_12FrameSvgItemE6QFlagsINS_8FrameSvg13EnabledBorderEENS0_7FitModeEP7QSGNode
++.rodata._ZN4KSvg13FrameItemNodeC2EPNS_12FrameSvgItemE6QFlagsINS_8FrameSvg13EnabledBorderEENS0_7FitModeEP7QSGNode.str1.1
++.rodata._ZN4KSvg13FrameItemNodeC2EPNS_12FrameSvgItemE6QFlagsINS_8FrameSvg13EnabledBorderEENS0_7FitModeEP7QSGNode.str2.2
++.rodata._ZN4KSvg13SvgRectsCache6s_seedE
++.rodata._ZN4KSvg15ImageSetPrivate10namedColorENS_3Svg15StyleSheetColorEPKS1_
++.rodata._ZN4KSvg15ImageSetPrivate12discardCacheE6QFlagsINS_9CacheTypeEE.str1.1
++.rodata._ZN4KSvg15ImageSetPrivate13svgStyleSheetEPNS_3SvgE.str1.1
++.rodata._ZN4KSvg15ImageSetPrivate13svgStyleSheetEPNS_3SvgE.str2.8
++.rodata._ZN4KSvg15ImageSetPrivate14findInImageSetERK7QStringS3_b.str2.2
++.rodata._ZN4KSvg15ImageSetPrivate15insertIntoCacheERK7QStringRK7QPixmapS3_.str1.1
++.rodata._ZN4KSvg15ImageSetPrivate15setImageSetNameERK7QStringb.str1.1
++.rodata._ZN4KSvg15ImageSetPrivate32qt_staticMetaObjectStaticContentIN12_GLOBAL__N_139qt_meta_tag_ZN4KSvg15ImageSetPrivateE_tEEE
++.rodata._ZN4KSvg15ImageSetPrivateC2ERK7QStringP7QObject.str2.2
++.rodata._ZN4KSvg17SharedSvgRenderer4loadERK10QByteArrayRK7QStringR5QHashIS4_6QRectFE.str1.1
++.rodata._ZN4KSvg17SharedSvgRenderer4loadERK10QByteArrayRK7QStringR5QHashIS4_6QRectFE.str1.8
++.rodata._ZN4KSvg19FrameSvgItemMargins18qt_static_metacallEP7QObjectN11QMetaObject4CallEiPPv
++.rodata._ZN4KSvg19metaDataForImageSetERK7QStringS2_.str1.1
++.rodata._ZN4KSvg19metaDataForImageSetERK7QStringS2_.str1.8
++.rodata._ZN4KSvg19metaDataForImageSetERK7QStringS2_.str2.2
++.rodata._ZN4KSvg3Svg18qt_static_metacallEP7QObjectN11QMetaObject4CallEiPPv
++.rodata._ZN4KSvg3Svg32qt_staticMetaObjectStaticContentIN12_GLOBAL__N_126qt_meta_tag_ZN4KSvg3SvgE_tEEE
++.rodata._ZN4KSvg7SvgItem17componentCompleteEv.str1.1
++.rodata._ZN4KSvg7SvgItem18qt_static_metacallEP7QObjectN11QMetaObject4CallEiPPv
++.rodata._ZN4KSvg8FrameSvg32qt_staticMetaObjectStaticContentIN12_GLOBAL__N_131qt_meta_tag_ZN4KSvg8FrameSvgE_tEEE
++.rodata._ZN4KSvg8ImageSet32qt_staticMetaObjectStaticContentIN12_GLOBAL__N_131qt_meta_tag_ZN4KSvg8ImageSetE_tEEE
++.rodata._ZN4KSvg9FrameNodeC2ERK7QStringPNS_8FrameSvgE.str1.1
++.rodata._ZN9QtPrivate16QMetaTypeForTypeI16QQmlListPropertyI10QQuickItemEE4nameE
++.rodata._ZN9QtPrivate16QMetaTypeForTypeI6QFlagsIN4KSvg8FrameSvg13EnabledBorderEEE4nameE
++.rodata._ZN9QtPrivate16QMetaTypeForTypeIN4KSvg3Svg15StyleSheetColorEE4nameE
++.rodata._ZN9QtPrivate16QMetaTypeForTypeIN4KSvg3Svg6StatusEE4nameE
++.rodata._ZN9QtPrivate16QMetaTypeForTypeIN4KSvg3Svg8ColorSetEE4nameE
++.rodata._ZN9QtPrivate16QMetaTypeForTypeIN4KSvg3SvgEE4nameE
++.rodata._ZN9QtPrivate16QMetaTypeForTypeIN4KSvg8FrameSvg10MarginEdgeEE4nameE
++.rodata._ZN9QtPrivate16QMetaTypeForTypeIN4KSvg8FrameSvg14LocationPrefixEE4nameE
++.rodata._ZN9QtPrivate16QMetaTypeForTypeIN4KSvg8FrameSvgEE4nameE
++.rodata._ZN9QtPrivate16QMetaTypeForTypeIP10QQuickItemE4nameE
++.rodata._ZN9QtPrivate16QMetaTypeForTypeIPN4KSvg8ImageSetEE4nameE
++.rodata._ZNK4KSvg15FrameSvgPrivate11updateSizesEPNS_9FrameDataE.str2.2
++.rodata._ZNK4KSvg15FrameSvgPrivate11updateSizesEPNS_9FrameDataE.str2.8
++.rodata._ZNK4KSvg15FrameSvgPrivate7cacheIdEPNS_9FrameDataERK7QString.str1.1
++.rodata._ZNK4KSvg8FrameSvg16hasElementPrefixERK7QString.str1.1
++.rodata._ZNK4KSvg8FrameSvg16hasElementPrefixERK7QString.str2.2
++.rodata._ZNK4KSvg8ImageSet23currentImageSetHasImageERK7QString.str1.1
++.rodata._ZNK4KSvg8ImageSet9hasColorsEv.str2.2
++.rodata._ZZN9QtPrivate16QMetaTypeForTypeI6QFlagsIN4KSvg8FrameSvg13EnabledBorderEEE17getLegacyRegisterEvENUlvE_4_FUNEv.str1.1
++.rodata._ZZN9QtPrivate16QMetaTypeForTypeIN4KSvg3Svg15StyleSheetColorEE17getLegacyRegisterEvENUlvE_4_FUNEv.str1.1
++.rodata._ZZN9QtPrivate16QMetaTypeForTypeIN4KSvg3Svg6StatusEE17getLegacyRegisterEvENUlvE_4_FUNEv.str1.1

@@ -1,0 +1,203 @@
+From 58aa32f904e3964dffa71b25f8d39b12bfd02097 Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Sun, 27 Dec 2026 06:12:52 +0000
+Subject: [PATCH] Use a flat map for the resolved types of a compilation unit
+
+Each QML document has a hash of the types it uses. Most have only a few, and
+they don't change after the document is loaded, so a sorted list is smaller.
+---
+diff --git a/src/qml/common/qv4compileddata.cpp b/src/qml/common/qv4compileddata.cpp
+index e97de9b9a454e229f360c426a835837077ca3c21..8f98bb68fcaeaab3d3b748aed3d0f9f05c2155f3 100644
+--- a/src/qml/common/qv4compileddata.cpp
++++ b/src/qml/common/qv4compileddata.cpp
+@@ -69,21 +69,14 @@ bool Unit::verifyHeader(QDateTime expectedSourceTimeStamp, QString *errorString)
+ 
+ /*!
+     \internal
+-    This function creates a temporary key vector and sorts it to guarantuee a stable
+-    hash. This is used to calculate a check-sum on dependent meta-objects.
++    This is used to calculate a check-sum on dependent meta-objects. The hash is stable because the
++    map is sorted by key.
+  */
+ bool ResolvedTypeReferenceMap::addToHash(
+         QCryptographicHash *hash, QHash<quintptr, QByteArray> *checksums) const
+ {
+-    std::vector<int> keys (size());
+-    int i = 0;
+-    for (auto it = constBegin(), end = constEnd(); it != end; ++it) {
+-        keys[i] = it.key();
+-        ++i;
+-    }
+-    std::sort(keys.begin(), keys.end());
+-    for (int key: keys) {
+-        if (!this->operator[](key)->addToHash(hash, checksums))
++    for (ResolvedTypeReference *ref : values()) {
++        if (!ref->addToHash(hash, checksums))
+             return false;
+     }
+ 
+@@ -98,7 +91,7 @@ CompilationUnit::CompilationUnit(
+ 
+ CompilationUnit::~CompilationUnit()
+ {
+-    qDeleteAll(resolvedTypes);
++    qDeleteAll(resolvedTypes.values());
+ 
+     if (data) {
+         if (data->qmlUnit() != qmlData)
+@@ -248,7 +241,7 @@ QStringList CompilationUnit::moduleRequests() const
+ 
+ ResolvedTypeReference *CompilationUnit::resolvedType(QMetaType type) const
+ {
+-    for (ResolvedTypeReference *ref : std::as_const(resolvedTypes)) {
++    for (ResolvedTypeReference *ref : resolvedTypes.values()) {
+         if (ref->type().typeId() == type)
+             return ref;
+     }
+diff --git a/src/qml/common/qv4compileddata_p.h b/src/qml/common/qv4compileddata_p.h
+index ea7ff77d75437156b66d92038844fd6eb8ff7c1d..58a513d04d581ecf805c47bbf11d1b21830c04ea 100644
+--- a/src/qml/common/qv4compileddata_p.h
++++ b/src/qml/common/qv4compileddata_p.h
+@@ -29,6 +29,8 @@
+ #include <QtCore/qtyperevision.h>
+ #include <QtCore/qxpfunctional.h>
+ 
++#include <QtCore/private/qflatmap_p.h>
++
+ #if QT_CONFIG(temporaryfile)
+ #include <QtCore/qsavefile.h>
+ #endif
+@@ -88,7 +90,7 @@ namespace CompiledData {
+ using BindingPropertyData = QList<const QQmlPropertyData *>;
+ 
+ // map from name index
+-struct ResolvedTypeReferenceMap: public QHash<int, ResolvedTypeReference*>
++struct ResolvedTypeReferenceMap: public QFlatMap<int, ResolvedTypeReference *>
+ {
+     bool addToHash(QCryptographicHash *hash, QHash<quintptr, QByteArray> *checksums) const;
+ };
+diff --git a/src/qml/qml/qqml.cpp b/src/qml/qml/qqml.cpp
+index 93845c5c877fab1a9159a5f4026f06f08740afc0..e2939fd53edb2208f8b02b3302b3e661fbb12c59 100644
+--- a/src/qml/qml/qqml.cpp
++++ b/src/qml/qml/qqml.cpp
+@@ -3445,7 +3445,7 @@ const QQmlImportInstance *Validator::findImport(const QString &module, QTypeRevi
+             return import;
+         }
+ 
+-        for (const QV4::ResolvedTypeReference *ref : cu->resolvedTypes) {
++        for (const auto &[id, ref] : cu->resolvedTypes) {
+             const QV4::CompiledData::CompilationUnit *dependency = ref->compilationUnit().data();
+             if (dependency && !seen.contains(dependency)) {
+                 seen.insert(dependency);
+diff --git a/src/qml/qml/qqmltype_p_p.h b/src/qml/qml/qqmltype_p_p.h
+index 4d338ca41e2a084b345777968d629f8d5b43d798..f1e5b93320ecc6f7f8a71f39480e38e76f456e24 100644
+--- a/src/qml/qml/qqmltype_p_p.h
++++ b/src/qml/qml/qqmltype_p_p.h
+@@ -344,7 +344,7 @@ public:
+     }
+ 
+     // Tries the base unit's resolvedTypes first. If successful, that is cheap
+-    // because it's just a hash. Otherwise falls back to typeNameCache.
++    // because it's just a map. Otherwise falls back to typeNameCache.
+     // typeNameCache is slower because it will do a generic type search on all imports.
+     // This can involve iterating all the types of an import or querying QQmlMetaType for
+     // further details.
+@@ -355,14 +355,12 @@ public:
+             QQmlTypeLoader *typeLoader = nullptr)
+     {
+         const auto &base = unit->baseCompilationUnit();
+-        const auto it = base->resolvedTypes.constFind(elementNameId);
+-        if (it == base->resolvedTypes.constEnd()) {
+-            return visibleQmlTypeByName(
+-                    base, base->stringAt(elementNameId),
+-                    typeLoader ? typeLoader : unit->engine->typeLoader());
+-        }
++        if (const QV4::ResolvedTypeReference *ref = base->resolvedTypes.value(elementNameId))
++            return ref->type();
+ 
+-        return (*it)->type();
++        return visibleQmlTypeByName(
++                base, base->stringAt(elementNameId),
++                typeLoader ? typeLoader : unit->engine->typeLoader());
+     }
+ 
+ private:
+diff --git a/src/qml/qml/qqmltypecompiler.cpp b/src/qml/qml/qqmltypecompiler.cpp
+index a4bb04752bb381aa68d689d8515307237e053e96..a74577f53981125ce2daacc7aba1135d137fee34 100644
+--- a/src/qml/qml/qqmltypecompiler.cpp
++++ b/src/qml/qml/qqmltypecompiler.cpp
+@@ -45,7 +45,7 @@ QQmlRefPointer<QV4::CompiledData::CompilationUnit> QQmlTypeCompiler::compile()
+ 
+     for (auto it = resolvedTypes->constBegin(), end = resolvedTypes->constEnd();
+          it != end; ++it) {
+-        QQmlCustomParser *customParser = (*it)->type().customParser();
++        QQmlCustomParser *customParser = it.value()->type().customParser();
+         if (customParser)
+             customParsers.insert(it.key(), customParser);
+     }
+diff --git a/src/qml/qml/qqmltypecompiler_p.h b/src/qml/qml/qqmltypecompiler_p.h
+index 2d977618d5b0700e277abeef005f23834fa9174a..965f9bf0900a9892b5fc8a8113413225f3033018 100644
+--- a/src/qml/qml/qqmltypecompiler_p.h
++++ b/src/qml/qml/qqmltypecompiler_p.h
+@@ -123,7 +123,7 @@ public:
+ 
+     QV4::ResolvedTypeReference *resolvedType(QMetaType type) const
+     {
+-        for (QV4::ResolvedTypeReference *ref : std::as_const(*resolvedTypes)) {
++        for (QV4::ResolvedTypeReference *ref : resolvedTypes->values()) {
+             if (ref->type().typeId() == type)
+                 return ref;
+         }
+diff --git a/src/qml/qml/qqmltypedata.cpp b/src/qml/qml/qqmltypedata.cpp
+index 9a2426603b62074f7415a80fad58ebaed1eddba6..084d979b25c7bef69a673375bcd59014807964d6 100644
+--- a/src/qml/qml/qqmltypedata.cpp
++++ b/src/qml/qml/qqmltypedata.cpp
+@@ -631,7 +631,7 @@ void QQmlTypeData::done()
+         QQmlError error = buildTypeResolutionCaches(&typeNameCache, &resolvedTypeCache);
+         if (error.isValid()) {
+             setError(error);
+-            qDeleteAll(resolvedTypeCache);
++            qDeleteAll(resolvedTypeCache.values());
+             return;
+         }
+     }
+@@ -665,7 +665,7 @@ void QQmlTypeData::done()
+             const QQmlError error = buildTypeResolutionCaches(&typeNameCache, &resolvedTypeCache);
+             if (error.isValid()) {
+                 setError(error);
+-                qDeleteAll(resolvedTypeCache);
++                qDeleteAll(resolvedTypeCache.values());
+                 return;
+             }
+         }
+@@ -965,7 +965,7 @@ void QQmlTypeData::compile(const QQmlRefPointer<QQmlTypeNameCache> &typeNameCach
+             typeLoader(), this, m_document.data(), resolvedTypeCache, dependencyHasher);
+     auto compilationUnit = compiler.compile();
+     if (!compilationUnit) {
+-        qDeleteAll(*resolvedTypeCache);
++        qDeleteAll(resolvedTypeCache->values());
+         resolvedTypeCache->clear();
+         setError(compiler.compilationErrors());
+         return;
+@@ -1163,6 +1163,7 @@ QQmlError QQmlTypeData::buildTypeResolutionCaches(
+ 
+     m_importCache->populateCache(typeNameCache->data());
+ 
++    resolvedTypeCache->reserve(m_resolvedTypes.size());
+     for (auto resolvedType = m_resolvedTypes.constBegin(), end = m_resolvedTypes.constEnd(); resolvedType != end; ++resolvedType) {
+         auto ref = std::make_unique<QV4::ResolvedTypeReference>();
+         QQmlType qmlType = resolvedType->type;
+diff --git a/src/qmlpreview/qqmlpreviewobjectpatch.cpp b/src/qmlpreview/qqmlpreviewobjectpatch.cpp
+index 9cbf3ca0ff56ea2e3ae2b83343c4a583c504236c..81a9172ea7900cff0c9bc6240f1ad81848148894 100644
+--- a/src/qmlpreview/qqmlpreviewobjectpatch.cpp
++++ b/src/qmlpreview/qqmlpreviewobjectpatch.cpp
+@@ -789,7 +789,7 @@ void redirectResolvedTypeReferences(
+ {
+     const auto units = engine->compilationUnits();
+     for (const auto &cu : units) {
+-        for (auto *typeRef : std::as_const(cu->baseCompilationUnit()->resolvedTypes)) {
++        for (auto *typeRef : cu->baseCompilationUnit()->resolvedTypes.values()) {
+             if (typeRef->isSelfReference())
+                 continue;
+             if (typeRef->compilationUnit() != oldUnit)
+

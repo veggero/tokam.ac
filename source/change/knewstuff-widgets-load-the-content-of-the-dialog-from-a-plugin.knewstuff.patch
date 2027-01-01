@@ -1,0 +1,282 @@
+From deb745907b545d710d8390bb2f3084d28d704462 Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Sun, 27 Dec 2026 11:38:25 +0000
+Subject: [PATCH] widgets: Load the content of the dialog from a plugin
+
+Applications with a "Get New…" button, like Dolphin and Konsole, linked to Qt
+Quick because the content of the dialog that the button opens is written in
+QML. Relocating Qt Quick and its libraries costs 0.7 MB of memory in every such
+process, and time at startup.
+
+Move the content to a plugin that is loaded when the dialog is created.
+---
+diff --git a/src/widgets/CMakeLists.txt b/src/widgets/CMakeLists.txt
+index c2858f017f286a64cb2131570f2d72828aab2a3a..0b319ee91098e5ad17432ec5e61856569ac657a0 100644
+--- a/src/widgets/CMakeLists.txt
++++ b/src/widgets/CMakeLists.txt
+@@ -34,7 +34,7 @@ ecm_generate_export_header(KF6NewStuffWidgets
+ )
+ 
+ target_sources(KF6NewStuffWidgets PRIVATE
+-    action.cpp button.cpp dialog.cpp resources.qrc
++    action.cpp button.cpp dialog.cpp
+ )
+ 
+ target_link_libraries(KF6NewStuffWidgets
+@@ -43,12 +43,27 @@ target_link_libraries(KF6NewStuffWidgets
+     Qt6::Widgets
+   PRIVATE
+     KF6::I18n
+-    KF6::I18nQml
+     KF6::ConfigCore
+     KF6::WidgetsAddons
+-    # QtQuickDialogWrapper
+-    Qt6::Qml
+-    Qt6::Quick
++)
++
++# The content of the dialog is a plugin, so that applications don't load Qt Quick before it's opened
++kcoreaddons_add_plugin(knewstuffdialogcontent INSTALL_NAMESPACE "kf6/knewstuff")
++set_target_properties(knewstuffdialogcontent PROPERTIES OUTPUT_NAME dialogcontent)
++
++ecm_qt_declare_logging_category(knewstuffdialogcontent
++    HEADER knewstuffwidgets_debug.h
++    IDENTIFIER KNEWSTUFFWIDGETS
++    CATEGORY_NAME kf.newstuff.widgets
++)
++
++target_sources(knewstuffdialogcontent PRIVATE
++    dialogcontent.cpp resources.qrc
++)
++
++target_link_libraries(knewstuffdialogcontent
++    KF6::NewStuffCore
++    KF6::I18nQml
+     Qt6::QuickWidgets
+ )
+ 
+diff --git a/src/widgets/dialog.cpp b/src/widgets/dialog.cpp
+index b09c0c9cd28b0438d5206b23e3f17440759eb590..ecb955cefe339533087cb1a77fdb3c5d7d0bef6e 100644
+--- a/src/widgets/dialog.cpp
++++ b/src/widgets/dialog.cpp
+@@ -6,14 +6,9 @@
+ 
+ #include "dialog.h"
+ 
+-#include <QQmlContext>
+-#include <QQmlEngine>
+-#include <QQmlIncubationController>
+-#include <QQuickItem>
+-#include <QQuickWidget>
+ #include <QVBoxLayout>
+ 
+-#include <KLocalizedQmlContext>
++#include <KPluginFactory>
+ 
+ #include "core/enginebase.h"
+ #include "knewstuffwidgets_debug.h"
+@@ -24,7 +19,6 @@ class KNSWidgets::DialogPrivate
+ {
+ public:
+     KNSCore::EngineBase *engine = nullptr;
+-    QQuickItem *item = nullptr;
+     QList<KNSCore::Entry> changedEntries;
+     void onEntryEvent(const KNSCore::Entry &entry, KNSCore::Entry::EntryEvent event)
+     {
+@@ -39,30 +33,10 @@ public:
+     }
+ };
+ 
+-class PeriodicIncubationController : public QObject, public QQmlIncubationController
+-{
+-public:
+-    explicit PeriodicIncubationController()
+-        : QObject()
+-    {
+-        startTimer(16);
+-    }
+-
+-protected:
+-    void timerEvent(QTimerEvent *) override
+-    {
+-        incubateFor(5);
+-    }
+-};
+-
+ Dialog::Dialog(const QString &configFile, QWidget *parent)
+     : QDialog(parent)
+     , d(new DialogPrivate())
+ {
+-    auto engine = new QQmlEngine(this);
+-    auto context = new KLocalizedQmlContext(engine);
+-    engine->setIncubationController(new PeriodicIncubationController());
+-
+     setMinimumSize(600, 400);
+     // Keep in sync with the sizes in Dialog.qml and DialogContent.qml
+     // (reminder that a default gridUnit is 18px).
+@@ -70,23 +44,18 @@ Dialog::Dialog(const QString &configFile, QWidget *parent)
+     // a multiple of gridUnit directly!
+     resize(792, 540);
+ 
+-    context->setTranslationDomain(QStringLiteral("knewstuff6"));
+-    engine->rootContext()->setContextObject(context);
+-    engine->rootContext()->setContextProperty(QStringLiteral("knsrcfile"), configFile);
+-
+-    auto page = new QQuickWidget(engine, this);
+-    page->setSource(QUrl(QStringLiteral("qrc:/knswidgets/page.qml")));
+-    page->setResizeMode(QQuickWidget::SizeRootObjectToView);
++    const auto content = KPluginFactory::instantiatePlugin<QWidget>(KPluginMetaData(QStringLiteral("kf6/knewstuff/dialogcontent")), this, {configFile});
++    if (!content) {
++        qCWarning(KNEWSTUFFWIDGETS) << "Could not load the content of the dialog:" << content.errorString;
++        return;
++    }
+ 
+     auto layout = new QVBoxLayout(this);
+-    layout->addWidget(page);
++    layout->addWidget(content.plugin);
+     layout->setContentsMargins(0, 0, 0, 0);
+ 
+-    if (QQuickItem *root = page->rootObject()) {
+-        d->item = root;
+-        d->engine = qvariant_cast<KNSCore::EngineBase *>(root->property("engine"));
+-        Q_ASSERT(d->engine);
+-
++    d->engine = content.plugin->property("engine").value<KNSCore::EngineBase *>();
++    if (d->engine) {
+         // clang-format off
+         // Old-style connect, because we don't want the QML engine to be exported
+         connect(d->engine,
+@@ -94,15 +63,10 @@ Dialog::Dialog(const QString &configFile, QWidget *parent)
+                 this,
+                 SLOT(onEntryEvent(KNSCore::Entry,KNSCore::Entry::EntryEvent)));
+         // clang-format on
+-    } else {
+-        qWarning(KNEWSTUFFWIDGETS) << "Error creating QtQuickDialogWrapper component:" << page->errors();
+     }
+ }
+ 
+-Dialog::~Dialog()
+-{
+-    delete d->item;
+-}
++Dialog::~Dialog() = default;
+ 
+ KNSCore::EngineBase *Dialog::engine()
+ {
+diff --git a/src/widgets/dialogcontent.cpp b/src/widgets/dialogcontent.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..e7dfe0b1b6a8b294eacf7b57570d871393276dd1
+--- /dev/null
++++ b/src/widgets/dialogcontent.cpp
+@@ -0,0 +1,68 @@
++/*
++    SPDX-FileCopyrightText: 2020-2023 Alexander Lohnau <alexander.lohnau@gmx.de>
++    SPDX-FileCopyrightText: 2026 Niccolò Venerandi <niccolo@venerandi.com>
++
++    SPDX-License-Identifier: LGPL-2.1-or-later
++*/
++
++#include "dialogcontent.h"
++
++#include <QQmlContext>
++#include <QQmlEngine>
++#include <QQmlIncubationController>
++#include <QQuickItem>
++
++#include <KLocalizedQmlContext>
++#include <KPluginFactory>
++
++#include "core/enginebase.h"
++#include "knewstuffwidgets_debug.h"
++
++K_PLUGIN_CLASS(DialogContent)
++
++class PeriodicIncubationController : public QObject, public QQmlIncubationController
++{
++public:
++    explicit PeriodicIncubationController()
++        : QObject()
++    {
++        startTimer(16);
++    }
++
++protected:
++    void timerEvent(QTimerEvent *) override
++    {
++        incubateFor(5);
++    }
++};
++
++DialogContent::DialogContent(QWidget *parent, const QVariantList &args)
++    : QQuickWidget(parent)
++{
++    auto context = new KLocalizedQmlContext(engine());
++    engine()->setIncubationController(new PeriodicIncubationController());
++
++    context->setTranslationDomain(QStringLiteral("knewstuff6"));
++    engine()->rootContext()->setContextObject(context);
++    engine()->rootContext()->setContextProperty(QStringLiteral("knsrcfile"), args.value(0));
++
++    setSource(QUrl(QStringLiteral("qrc:/knswidgets/page.qml")));
++    setResizeMode(QQuickWidget::SizeRootObjectToView);
++
++    if (!rootObject()) {
++        qWarning(KNEWSTUFFWIDGETS) << "Error creating QtQuickDialogWrapper component:" << errors();
++    }
++}
++
++DialogContent::~DialogContent()
++{
++    delete rootObject();
++}
++
++KNSCore::EngineBase *DialogContent::knsEngine() const
++{
++    return rootObject() ? rootObject()->property("engine").value<KNSCore::EngineBase *>() : nullptr;
++}
++
++#include "dialogcontent.moc"
++#include "moc_dialogcontent.cpp"
+diff --git a/src/widgets/dialogcontent.h b/src/widgets/dialogcontent.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..6aa13bf42917119262ee8fbe6a8f0003fb95410c
+--- /dev/null
++++ b/src/widgets/dialogcontent.h
+@@ -0,0 +1,36 @@
++/*
++    SPDX-FileCopyrightText: 2020-2023 Alexander Lohnau <alexander.lohnau@gmx.de>
++    SPDX-FileCopyrightText: 2026 Niccolò Venerandi <niccolo@venerandi.com>
++
++    SPDX-License-Identifier: LGPL-2.1-or-later
++*/
++
++#ifndef KNSWIDGETS_DIALOGCONTENT_H
++#define KNSWIDGETS_DIALOGCONTENT_H
++
++#include <QQuickWidget>
++
++namespace KNSCore
++{
++class EngineBase;
++}
++
++/*
++ * The content of KNSWidgets::Dialog. It's a plugin, so that applications with a
++ * "Get New…" button don't load Qt Quick before the dialog is opened.
++ */
++class DialogContent : public QQuickWidget
++{
++    Q_OBJECT
++    Q_PROPERTY(KNSCore::EngineBase *engine READ knsEngine CONSTANT)
++
++public:
++    // The first argument is the config file
++    DialogContent(QWidget *parent, const QVariantList &args);
++    ~DialogContent() override;
++
++    // Null if the content could not be loaded
++    KNSCore::EngineBase *knsEngine() const;
++};
++
++#endif
+

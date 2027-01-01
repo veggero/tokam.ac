@@ -1,0 +1,175 @@
+From 1bab6424b245df0e293f49f67224be26d320a210 Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Sat, 26 Dec 2026 19:12:45 +0000
+Subject: [PATCH] libnotificationmanager: Load libflatpak only when it is needed
+
+libflatpak and the 17 libraries it brings with it (OSTree, GPGME, malcontent,
+curl, …) are only used to find the notifyrc files of Flatpak applications,
+for notifications that have one. Use it in a plugin that is loaded for the
+first such notification, instead of in every session.
+---
+diff --git a/libnotificationmanager/CMakeLists.txt b/libnotificationmanager/CMakeLists.txt
+index 3b0bb23a262172498fa9a227d5fb92be9dd44102..93a46ed09393ff031e036e5523ddba274d2f2e94 100644
+--- a/libnotificationmanager/CMakeLists.txt
++++ b/libnotificationmanager/CMakeLists.txt
+@@ -108,7 +108,10 @@ target_link_libraries(notificationmanager
+         Canberra::Canberra
+ )
+ if (TARGET PkgConfig::Flatpak)
+-    target_link_libraries(notificationmanager PRIVATE PkgConfig::Flatpak)
++    add_library(flatpaknotifyrcdirs MODULE flatpaknotifyrcdirs.cpp flatpaknotifyrcdirs.h)
++    set_target_properties(flatpaknotifyrcdirs PROPERTIES LIBRARY_OUTPUT_DIRECTORY "${CMAKE_LIBRARY_OUTPUT_DIRECTORY}/plasma/notifications")
++    target_link_libraries(flatpaknotifyrcdirs PRIVATE Qt::Core PkgConfig::Flatpak)
++    install(TARGETS flatpaknotifyrcdirs DESTINATION ${KDE_INSTALL_PLUGINDIR}/plasma/notifications)
+ endif()
+ 
+ set_target_properties(notificationmanager PROPERTIES
+diff --git a/libnotificationmanager/flatpaknotifyrcdirs.cpp b/libnotificationmanager/flatpaknotifyrcdirs.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..544c535f7f4b760296b3d0ef71df0f7a63e0e3be
+--- /dev/null
++++ b/libnotificationmanager/flatpaknotifyrcdirs.cpp
+@@ -0,0 +1,51 @@
++/*
++    SPDX-FileCopyrightText: Ⓒ 2025 Volker Krause <vkrause@kde.org>
++    SPDX-License-Identifier: LGPL-2.0-or-later
++*/
++
++#include "flatpaknotifyrcdirs.h"
++
++#include <flatpak.h>
++
++using namespace Qt::Literals;
++
++static void appendFlatpakDirs(FlatpakInstallation *install, QStringList &dirs)
++{
++    if (!install) {
++        return;
++    }
++
++    g_autoptr(GPtrArray) installedApps = flatpak_installation_list_installed_refs(install, nullptr, nullptr);
++    if (!installedApps) {
++        return;
++    }
++    for (uint i = 0; i < installedApps->len; i++) {
++        auto ref = FLATPAK_INSTALLED_REF(g_ptr_array_index(installedApps, i));
++        dirs.push_back(QString::fromLocal8Bit(flatpak_installed_ref_get_deploy_dir(ref)) + "/files/share/knotifications6/"_L1);
++    }
++}
++
++class LibFlatpakNotifyRcDirs : public QObject, public FlatpakNotifyRcDirsPlugin
++{
++    Q_OBJECT
++    Q_PLUGIN_METADATA(IID "org.kde.notificationmanager.FlatpakNotifyRcDirsPlugin")
++    Q_INTERFACES(FlatpakNotifyRcDirsPlugin)
++
++public:
++    QStringList dirs() const override
++    {
++        QStringList dirs;
++        g_autoptr(GPtrArray) sysInstalls = flatpak_get_system_installations(nullptr, nullptr);
++        if (sysInstalls) {
++            for (uint i = 0; i < sysInstalls->len; ++i) {
++                auto sysInstall = FLATPAK_INSTALLATION(g_ptr_array_index(sysInstalls, i));
++                appendFlatpakDirs(sysInstall, dirs);
++            }
++        }
++        g_autoptr(FlatpakInstallation) userInstall = flatpak_installation_new_user(nullptr, nullptr);
++        appendFlatpakDirs(userInstall, dirs);
++        return dirs;
++    }
++};
++
++#include "flatpaknotifyrcdirs.moc"
+diff --git a/libnotificationmanager/flatpaknotifyrcdirs.h b/libnotificationmanager/flatpaknotifyrcdirs.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..ad265ddc54430b2dc3ecf52293d99692f057a281
+--- /dev/null
++++ b/libnotificationmanager/flatpaknotifyrcdirs.h
+@@ -0,0 +1,23 @@
++/*
++    SPDX-FileCopyrightText: Ⓒ 2025 Volker Krause <vkrause@kde.org>
++    SPDX-License-Identifier: LGPL-2.0-or-later
++*/
++
++#pragma once
++
++#include <QObject>
++#include <QStringList>
++
++/**
++ * Finds the notifyrc folders of installed Flatpak applications. This is a plugin because libflatpak brings many other
++ * libraries with it, and only notifications with a notifyrc file need them.
++ */
++class FlatpakNotifyRcDirsPlugin
++{
++public:
++    virtual ~FlatpakNotifyRcDirsPlugin() = default;
++
++    virtual QStringList dirs() const = 0;
++};
++
++Q_DECLARE_INTERFACE(FlatpakNotifyRcDirsPlugin, "org.kde.notificationmanager.FlatpakNotifyRcDirsPlugin")
+diff --git a/libnotificationmanager/notifyrcpaths.cpp b/libnotificationmanager/notifyrcpaths.cpp
+index caae7b802f1355422d98ae98f766e585f9cee656..6efeacb19dbd10bf1e4c9a9558afe98020f1840f 100644
+--- a/libnotificationmanager/notifyrcpaths.cpp
++++ b/libnotificationmanager/notifyrcpaths.cpp
+@@ -14,44 +14,31 @@
+ #include <QStringList>
+ 
+ #if HAVE_FLATPAK
+-#include <flatpak.h>
++#include "debug.h"
++#include "flatpaknotifyrcdirs.h"
++
++#include <QPluginLoader>
+ #endif
+ 
+ using namespace Qt::Literals;
+ 
+-#if HAVE_FLATPAK
+-static void appendFlatpakDirs(FlatpakInstallation *install, QStringList &dirs)
+-{
+-    if (!install) {
+-        return;
+-    }
+-
+-    g_autoptr(GPtrArray) installedApps = flatpak_installation_list_installed_refs(install, nullptr, nullptr);
+-    if (!installedApps) {
+-        return;
+-    }
+-    for (uint i = 0; i < installedApps->len; i++) {
+-        auto ref = FLATPAK_INSTALLED_REF(g_ptr_array_index(installedApps, i));
+-        dirs.push_back(QString::fromLocal8Bit(flatpak_installed_ref_get_deploy_dir(ref)) + "/files/share/knotifications6/"_L1);
+-    }
+-}
+-#endif
+-
+ QStringList NotifyRcPaths::allSearchPaths()
+ {
+     // Search for notifyrc files in `/knotifications6` folders first, and in `/knotifications5` for compatibility with KF5 applications last, after Flatpaks
+     QStringList dirs = QStandardPaths::locateAll(QStandardPaths::GenericDataLocation, u"knotifications6"_s, QStandardPaths::LocateDirectory);
+ 
+ #if HAVE_FLATPAK
+-    g_autoptr(GPtrArray) sysInstalls = flatpak_get_system_installations(nullptr, nullptr);
+-    if (sysInstalls) {
+-        for (uint i = 0; i < sysInstalls->len; ++i) {
+-            auto sysInstall = FLATPAK_INSTALLATION(g_ptr_array_index(sysInstalls, i));
+-            appendFlatpakDirs(sysInstall, dirs);
++    static const auto plugin = [] {
++        QPluginLoader loader(u"plasma/notifications/flatpaknotifyrcdirs"_s);
++        auto plugin = qobject_cast<FlatpakNotifyRcDirsPlugin *>(loader.instance());
++        if (!plugin) {
++            qCWarning(NOTIFICATIONMANAGER) << "Failed to load the Flatpak plugin:" << loader.errorString();
+         }
++        return plugin;
++    }();
++    if (plugin) {
++        dirs += plugin->dirs();
+     }
+-    g_autoptr(FlatpakInstallation) userInstall = flatpak_installation_new_user(nullptr, nullptr);
+-    appendFlatpakDirs(userInstall, dirs);
+ #endif
+ 
+     // Plasma widgets can ship their notifyrc file in their package
+

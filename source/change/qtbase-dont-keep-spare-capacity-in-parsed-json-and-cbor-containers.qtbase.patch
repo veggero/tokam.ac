@@ -1,0 +1,144 @@
+From 63212c51276be146a687609a88f5664c3e049181 Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Sat, 26 Dec 2026 19:08:10 +0000
+Subject: [PATCH] Don't keep spare capacity in parsed JSON and CBOR containers
+
+The containers grow exponentially while they are being filled, but are
+usually never changed after that. Also share the containers with a
+QJsonValue that is converted from a QCborValue instead of copying them, if
+they only have things that JSON can represent.
+---
+diff --git a/src/corelib/serialization/qcborvalue.cpp b/src/corelib/serialization/qcborvalue.cpp
+index d4bf1cf1994cfbdb751f50d4e1a7a52295437cca..4bf3863f31f6d732dc9d75e55c587c74b73d784f 100644
+--- a/src/corelib/serialization/qcborvalue.cpp
++++ b/src/corelib/serialization/qcborvalue.cpp
+@@ -1792,8 +1792,7 @@ static inline QCborContainerPrivate *createContainerFromCbor(QCborStreamReader &
+ 
+     if (reader.lastError() == QCborError::NoError)
+         reader.leaveContainer();
+-    else
+-        d->elements.squeeze();
++    d->squeeze();
+ 
+     return d;
+ }
+diff --git a/src/corelib/serialization/qcborvalue_p.h b/src/corelib/serialization/qcborvalue_p.h
+index 3dee6dd6ada3dba1d2c659933e325e1f0e558cca..37fc9eae554235f240ffa33f58501c27fe79de86 100644
+--- a/src/corelib/serialization/qcborvalue_p.h
++++ b/src/corelib/serialization/qcborvalue_p.h
+@@ -120,6 +120,15 @@ public:
+ 
+     void deref() { if (!ref.deref()) delete this; }
+     void compact();
++    void squeeze()
++    {
++        // Growing leaves up to half of the memory unused. Don't bother to save a few bytes.
++        constexpr qsizetype MinimumGain = 128;
++        if (data.capacity() - data.size() >= MinimumGain)
++            data.squeeze();
++        if (elements.capacity() - elements.size() >= MinimumGain / qsizetype(sizeof(QtCbor::Element)))
++            elements.squeeze();
++    }
+     static QCborContainerPrivate *clone(QCborContainerPrivate *d, qsizetype reserved = -1);
+     static QCborContainerPrivate *detach(QCborContainerPrivate *d, qsizetype reserved);
+     static QCborContainerPrivate *grow(QCborContainerPrivate *d, qsizetype index);
+diff --git a/src/corelib/serialization/qjsoncbor.cpp b/src/corelib/serialization/qjsoncbor.cpp
+index fd641a3b11d2612b7aa8d92a3592cef972f3e3af..c45e75171fa478d3df1cd727a242192530d99378 100644
+--- a/src/corelib/serialization/qjsoncbor.cpp
++++ b/src/corelib/serialization/qjsoncbor.cpp
+@@ -206,10 +206,60 @@ static QJsonValue convertExtendedTypeToJson(QCborContainerPrivate *d)
+     return convertToJson(d, 1);
+ }
+ 
++// Whether the container is already what the conversion to JSON would create, so
++// that it can be shared. For a map that includes the order of the keys.
++static bool isJsonContainer(const QCborContainerPrivate *d, QCborValue::Type containerType)
++{
++    if (!d)
++        return true;
++
++    const bool isMap = containerType == QCborValue::Map;
++    if (isMap && d->elements.size() % 2)
++        return false;
++
++    const ByteData *previousKey = nullptr;
++    for (qsizetype idx = 0; idx < d->elements.size(); ++idx) {
++        const Element &e = d->elements.at(idx);
++        if (isMap && idx % 2 == 0) {
++            const ByteData *key = d->byteData(e);
++            if (e.type != QCborValue::String || !key || !(e.flags & Element::StringIsAscii))
++                return false;
++            if (previousKey && !(previousKey->asLatin1() < key->asLatin1()))
++                return false;
++            previousKey = key;
++            continue;
++        }
++        switch (e.type) {
++        case QCborValue::Integer:
++        case QCborValue::String:
++        case QCborValue::Null:
++        case QCborValue::False:
++        case QCborValue::True:
++            break;
++        case QCborValue::Array:
++        case QCborValue::Map:
++            if (!isJsonContainer(e.flags & Element::IsContainer ? e.container : nullptr, e.type))
++                return false;
++            break;
++        default:
++            return false;
++        }
++    }
++    return true;
++}
++
++static QJsonValue shareAsJson(QCborContainerPrivate *d, QCborValue::Type containerType)
++{
++    return QJsonPrivate::Value::fromTrustedCbor(QCborContainerPrivate::makeValue(containerType, -1, d));
++}
++
+ // We need to do this because sub-objects may need conversion.
+ static QJsonArray convertToJsonArray(QCborContainerPrivate *d,
+                                      ConversionMode mode = ConversionMode::FromRaw)
+ {
++    if (d && isJsonContainer(d, QCborValue::Array))
++        return shareAsJson(d, QCborValue::Array).toArray();
++
+     QJsonArray a;
+     if (d) {
+         for (qsizetype idx = 0; idx < d->elements.size(); ++idx)
+@@ -223,6 +273,9 @@ static QJsonArray convertToJsonArray(QCborContainerPrivate *d,
+ static QJsonObject convertToJsonObject(QCborContainerPrivate *d,
+                                        ConversionMode mode = ConversionMode::FromRaw)
+ {
++    if (d && isJsonContainer(d, QCborValue::Map))
++        return shareAsJson(d, QCborValue::Map).toObject();
++
+     QJsonObject o;
+     if (d) {
+         for (qsizetype idx = 0; idx < d->elements.size(); idx += 2)
+diff --git a/src/corelib/serialization/qjsonparser.cpp b/src/corelib/serialization/qjsonparser.cpp
+index 779287adb1d88a5360fcda5bf9f44e302d158e78..3eaa9a80331803fd3f86b0cfaf5fbb193f49aa80 100644
+--- a/src/corelib/serialization/qjsonparser.cpp
++++ b/src/corelib/serialization/qjsonparser.cpp
+@@ -476,8 +476,10 @@ bool Parser::parseObject()
+ 
+     --nestingLevel;
+ 
+-    if (container)
++    if (container) {
+         sortContainer(container.data());
++        container->squeeze();
++    }
+     return true;
+ }
+ 
+@@ -540,6 +542,7 @@ bool Parser::parseArray()
+                 return false;
+             }
+         }
++        container->squeeze();
+     }
+ 
+     --nestingLevel;
+

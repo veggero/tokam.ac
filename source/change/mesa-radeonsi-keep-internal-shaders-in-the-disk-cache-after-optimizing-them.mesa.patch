@@ -1,0 +1,95 @@
+From cdd74323193ad230e16072926b0570f67fe263d9 Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Sun, 27 Dec 2026 19:58:48 +0000
+Subject: [PATCH] radeonsi: keep internal shaders in the disk cache after optimizing them
+
+With the previous changes, a program whose shaders are all in the disk
+cache doesn't load the shader compiler any more.
+---
+diff --git a/src/gallium/drivers/radeonsi/gfx/si_shader_nir.c b/src/gallium/drivers/radeonsi/gfx/si_shader_nir.c
+index 0f78e301318bffbfb0ea793355647eef1021717d..de1c6cf00807676e4b07a56c00c1cdc6bcb13d85 100644
+--- a/src/gallium/drivers/radeonsi/gfx/si_shader_nir.c
++++ b/src/gallium/drivers/radeonsi/gfx/si_shader_nir.c
+@@ -5,8 +5,10 @@
+  */
+ 
+ #include "nir.h"
++#include "nir_serialize.h"
+ #include "si_pipe.h"
+ #include "si_shader_internal.h"
++#include "util/disk_cache.h"
+ 
+ void si_nir_opts(struct si_screen *sscreen, struct nir_shader *nir, bool has_array_temps)
+ {
+@@ -110,10 +112,62 @@ void si_nir_late_opts(nir_shader *nir)
+    NIR_PASS(_, nir, nir_opt_uadd_carry, 32 | 64);
+ }
+ 
++static bool load_optimized_nir(struct si_screen *sscreen, nir_shader *nir, cache_key key)
++{
++   struct {
++      char name[16];
++      blake3_hash nir;
++   } data = {.name = "si_finalize_nir"};
++   struct blob blob;
++   size_t size;
++
++   blob_init(&blob);
++   nir_serialize(&blob, nir, false);
++   _mesa_blake3_compute(blob.data, blob.size, data.nir);
++   blob_finish(&blob);
++   disk_cache_compute_key(sscreen->disk_shader_cache, &data, sizeof(data), key);
++
++   void *binary = disk_cache_get(sscreen->disk_shader_cache, key, &size);
++   if (!binary)
++      return false;
++
++   struct blob_reader reader;
++   blob_reader_init(&reader, binary, size);
++   nir_shader *cached = nir_deserialize(NULL, nir->options, &reader);
++   bool ok = !reader.overrun;
++
++   free(binary);
++   if (ok)
++      nir_shader_replace(nir, cached);
++   else
++      ralloc_free(cached);
++   return ok;
++}
++
++static void store_optimized_nir(struct si_screen *sscreen, nir_shader *nir, const cache_key key)
++{
++   struct blob blob;
++
++   blob_init(&blob);
++   nir_serialize(&blob, nir, false);
++   if (!blob.out_of_memory)
++      disk_cache_put(sscreen->disk_shader_cache, key, blob.data, blob.size, NULL);
++   blob_finish(&blob);
++}
++
+ void si_finalize_nir(struct pipe_screen *screen, struct nir_shader *nir,
+                      bool optimize)
+ {
+    struct si_screen *sscreen = (struct si_screen *)screen;
++   cache_key key;
++
++   /* These are internal shaders. (st/mesa has a disk cache for all others)
++    * Don't load and run the whole optimizer for them at every start.
++    */
++   bool use_disk_cache = optimize && sscreen->disk_shader_cache;
++
++   if (use_disk_cache && load_optimized_nir(sscreen, nir, key))
++      return;
+ 
+    if (nir->info.io_lowered) {
+       nir_foreach_variable_with_modes(var, nir, nir_var_shader_in | nir_var_shader_out) {
+@@ -157,4 +211,7 @@ void si_finalize_nir(struct pipe_screen *screen, struct nir_shader *nir,
+ 
+    if (sscreen->options.inline_uniforms)
+       nir_find_inlinable_uniforms(nir);
++
++   if (use_disk_cache)
++      store_optimized_nir(sscreen, nir, key);
+ }
+

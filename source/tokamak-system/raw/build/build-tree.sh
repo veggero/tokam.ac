@@ -7,9 +7,9 @@ set -euo pipefail
 PREFIX=/opt/tokamak
 export CCACHE_DIR=/mnt/ccache CCACHE_MAXSIZE=30G CCACHE_SLOPPINESS=pch_defines,time_macros
 # Frameworks and libraries first, then what uses them. Anything not listed is built last, alphabetically.
-BASE="plasma-wayland-protocols layer-shell-qt kwidgetsaddons kcoreaddons kconfig kguiaddons kcolorscheme kwindowsystem kidletime solid kholidays breeze-icons kiconthemes
-kjobwidgets kdeclarative kdecoration cxx-rust-cssparser kirigami kirigami-addons ksvg knotifications kstatusnotifieritem kservice kio kcmutils ktexteditor kpackage kded kquickcharts qqc2-desktop-style krunner
-networkmanager-qt bluez-qt pulseaudio-qt plasma-activities kactivitymanagerd plasma5support union libplasma libkscreen
+BASE="plasma-wayland-protocols layer-shell-qt kcodecs kitemmodels kitemviews sonnet kwidgetsaddons kcoreaddons karchive ki18n kconfig kguiaddons kcolorscheme kwindowsystem kcompletion kauth kidletime kdbusaddons kglobalaccel solid kholidays breeze-icons kiconthemes
+kjobwidgets kconfigwidgets kpackage kdeclarative kdecoration cxx-rust-cssparser kirigami kirigami-addons ksvg knotifications kstatusnotifieritem kservice kwallet kbookmarks kxmlgui kio knewstuff kcmutils ktexteditor baloo kded kquickcharts qqc2-desktop-style krunner
+networkmanager-qt modemmanager-qt kuserfeedback bluez-qt pulseaudio-qt plasma-activities kactivitymanagerd plasma5support union libplasma libkscreen
 kglobalacceld libksysguard kscreenlocker breeze kwin kpipewire plasma-workspace plasma-desktop"
 PIM="xapian-core kmime kdav ktexttemplate ksmtp kmbox qgpgme libkleo grantleetheme kldap kimap ktextaddons libkdepim kcalutils kidentitymanagement kmailtransport
 akonadi akonadi-mime akonadi-contacts akonadi-search pimcommon akonadi-calendar kdepim-addons libksieve mimetreeparser libkgapi kdepim-runtime kmail-account-wizard merkuro

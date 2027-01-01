@@ -1,0 +1,161 @@
+From 18008fc6b8fd1e07a7d77fb402d65c524ebcd4b2 Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Sat, 26 Dec 2026 18:10:53 +0000
+Subject: [PATCH] Don't copy the parent's entries in linked string hashes
+
+
+---
+diff --git a/src/qml/qml/ftw/qlinkedstringhash_p.h b/src/qml/qml/ftw/qlinkedstringhash_p.h
+index 62e2252c5a95511613f483282e7c316f63ab4b4c..ce2bd3cb75dd4d48a886515258d9c5dfb84378e6 100644
+--- a/src/qml/qml/ftw/qlinkedstringhash_p.h
++++ b/src/qml/qml/ftw/qlinkedstringhash_p.h
+@@ -20,6 +20,9 @@
+ 
+ QT_BEGIN_NAMESPACE
+ 
++template<class T>
++class QLinkedStringMultiHash;
++
+ template<class T>
+ class QLinkedStringHash : private QStringHash<T>
+ {
+@@ -32,33 +35,13 @@ public:
+     using ConstIteratorData = QStringHashData::IteratorData<const QLinkedStringHash>;
+     using ConstIterator = typename QStringHash<T>::template Iterator<ConstIteratorData, const T>;
+ 
++    // Entries of other are not copied. Lookups continue there if there is no match here, so other
++    // needs to outlive this hash.
+     void linkAndReserve(const QLinkedStringHash<T> &other, int additionalReserve)
+     {
+         clear();
+-
+-        if (other.count()) {
+-            data.size = other.data.size;
+-            data.rehashToSize(other.count() + additionalReserve);
+-
+-            if (data.numBuckets == other.data.numBuckets) {
+-                nodePool = new ReservedNodePool;
+-                nodePool->count = additionalReserve;
+-                nodePool->used = 0;
+-                nodePool->nodes = new Node[additionalReserve];
+-
+-                for (int ii = 0; ii < data.numBuckets; ++ii)
+-                    data.buckets[ii] = (Node *)other.data.buckets[ii];
+-
+-                link = &other;
+-                return;
+-            }
+-
+-            data.size = 0;
+-        }
+-
+-        data.numBits = other.data.numBits;
+-        reserve(other.count() + additionalReserve);
+-        copy(other);
++        reserve(additionalReserve);
++        link = &other;
+     }
+ 
+     inline bool isLinked() const
+@@ -87,7 +70,19 @@ public:
+     template<typename K>
+     inline ConstIterator find(const K &key) const
+     {
+-        return iterator(QStringHash<T>::findNode(key));
++        const auto &hashedKey = QStringHashBase::hashedString(key);
++        for (const QLinkedStringHash<T> *hash = this; hash; hash = hash->link) {
++            if (Node *n = hash->findNode(hashedKey))
++                return iterator(n, hash);
++        }
++        return ConstIterator();
++    }
++
++    template<typename K>
++    inline T *value(const K &key) const
++    {
++        const ConstIterator it = find(key);
++        return it == end() ? nullptr : &it.node()->value;
+     }
+ 
+     ConstIterator begin() const
+@@ -101,12 +96,12 @@ public:
+ 
+     inline T *value(const ConstIterator &iter) { return value(iter.node()->key()); }
+ 
+-    using QStringHash<T>::value;
+     using QStringHash<T>::reserve;
+     using QStringHash<T>::copy;
+ 
+ protected:
+     friend QStringHash<T>;
++    friend QLinkedStringMultiHash<T>;
+     using QStringHash<T>::data;
+     using QStringHash<T>::nodePool;
+ 
+@@ -127,35 +122,8 @@ protected:
+         return (rv.n == nullptr && self->link) ? self->link->iterateFirst() : rv;
+     }
+ 
+-    inline ConstIterator iterator(Node *n) const
++    static inline ConstIterator iterator(Node *n, const QLinkedStringHash<T> *container)
+     {
+-        if (!n)
+-            return ConstIterator();
+-
+-        const QLinkedStringHash<T> *container = this;
+-
+-        if (link) {
+-            // This node could be in the linked hash
+-            if ((n >= nodePool->nodes) && (n < (nodePool->nodes + nodePool->used))) {
+-                // The node is in this hash
+-            } else if ((n >= link->nodePool->nodes)
+-                       && (n < (link->nodePool->nodes + link->nodePool->used))) {
+-                // The node is in the linked hash
+-                container = link;
+-            } else {
+-                const NewedNode *ln = link->newedNodes;
+-                while (ln) {
+-                    if (ln == n) {
+-                        // This node is in the linked hash's newed list
+-                        container = link;
+-                        break;
+-                    }
+-                    ln = ln->nextNewed;
+-                }
+-            }
+-        }
+-
+-
+         ConstIteratorData rv;
+         rv.n = n;
+         rv.p = container;
+@@ -187,11 +155,14 @@ public:
+     inline ConstIterator findNext(const ConstIterator &iter) const
+     {
+         if (auto *node = iter.node()) {
+-            QHashedString key(node->key());
++            const QLinkedStringHash<T> *container = iter.container();
++            const QHashedString key(node->key());
+             while ((node = static_cast<typename QLinkedStringHash<T>::Node *>(node->next.data()))) {
+                 if (node->equals(key))
+-                    return QLinkedStringHash<T>::iterator(node);
++                    return QLinkedStringHash<T>::iterator(node, container);
+             }
++            if (container->link)
++                return container->link->find(key);
+         }
+ 
+         return ConstIterator();
+diff --git a/src/qml/qml/ftw/qstringhash_p.h b/src/qml/qml/ftw/qstringhash_p.h
+index 0b7b87054a73d9b3330deecf8de796f62a5ebac2..4fa8a2d7a78681c6e25e2232eb80fe362a46b503 100644
+--- a/src/qml/qml/ftw/qstringhash_p.h
++++ b/src/qml/qml/ftw/qstringhash_p.h
+@@ -369,6 +369,7 @@ public:
+         inline Value &operator*() const { return static_cast<Node *>(d.n)->value; }
+ 
+         Node *node() const { return static_cast<Node *>(d.n); }
++        auto *container() const { return d.p; }
+     private:
+         Data d;
+     };
+

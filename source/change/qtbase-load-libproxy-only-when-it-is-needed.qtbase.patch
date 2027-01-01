@@ -1,0 +1,213 @@
+From ce43170454da9ed22daba3df863e3b3850ec7147 Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Mon, 28 Dec 2026 03:01:51 +0000
+Subject: [PATCH] Load libproxy only when it is needed
+
+libproxy comes with a HTTP client, a JavaScript engine and a TLS library,
+that were loaded in every process that links to QtNetwork. On Linux it's
+now loaded by the first request that asks for the system's proxies.
+---
+diff --git a/src/network/CMakeLists.txt b/src/network/CMakeLists.txt
+index 9ed68ee9c3324f2b7938893cd57307f45d471c6f..a3705db236b3b314bf454f51950e40c11e7f6c62 100644
+--- a/src/network/CMakeLists.txt
++++ b/src/network/CMakeLists.txt
+@@ -300,6 +300,24 @@ qt_internal_extend_target(Network CONDITION QT_FEATURE_libproxy AND UNIX AND NOT
+         kernel/qnetworkproxy_libproxy.cpp
+     LIBRARIES
+         ${CMAKE_DL_LIBS}
++)
++
++# On Linux, load libproxy only when it is needed
++if(LINUX AND QT_FEATURE_library)
++    set(load_libproxy ON)
++else()
++    set(load_libproxy OFF)
++endif()
++
++qt_internal_extend_target(Network CONDITION QT_FEATURE_libproxy AND UNIX AND NOT MACOS AND load_libproxy
++    INCLUDE_DIRECTORIES
++        $<TARGET_PROPERTY:PkgConfig::Libproxy,INTERFACE_INCLUDE_DIRECTORIES>
++    DEFINES
++        QT_LOAD_LIBPROXY
++)
++
++qt_internal_extend_target(Network CONDITION QT_FEATURE_libproxy AND UNIX AND NOT MACOS AND NOT load_libproxy
++    LIBRARIES
+         PkgConfig::Libproxy
+ )
+ 
+diff --git a/src/network/kernel/qnetworkproxy_libproxy.cpp b/src/network/kernel/qnetworkproxy_libproxy.cpp
+index 8ff3bc0e5d5ecc2f590215600b61d9c9e9e81661..14f670fb9e45a372991782bd2a4805335347eb8a 100644
+--- a/src/network/kernel/qnetworkproxy_libproxy.cpp
++++ b/src/network/kernel/qnetworkproxy_libproxy.cpp
+@@ -18,11 +18,60 @@
+ 
+ #include <proxy.h>
+ #include <dlfcn.h>
++#ifdef QT_LOAD_LIBPROXY
++#include <QtCore/qlibrary.h>
++#endif
+ 
+ QT_BEGIN_NAMESPACE
+ 
+ using namespace Qt::StringLiterals;
+ 
++#ifdef QT_LOAD_LIBPROXY
++// libproxy brings a HTTP client and a JavaScript engine with it, so it's only
++// loaded for the first request that asks for the system's proxies
++static decltype(&px_proxy_factory_new) q_px_proxy_factory_new = nullptr;
++static decltype(&px_proxy_factory_free) q_px_proxy_factory_free = nullptr;
++static decltype(&px_proxy_factory_get_proxies) q_px_proxy_factory_get_proxies = nullptr;
++static decltype(&px_proxy_factory_free_proxies) q_px_proxy_factory_free_proxies = nullptr;
++
++static QFunctionPointer q_libproxy_resolve(const char *symbol)
++{
++    static QLibrary library(u"proxy"_s, 1);
++    return library.resolve(symbol);
++}
++
++static bool q_libproxy_library_load()
++{
++    static const bool loaded = [] {
++        const auto resolve = [](auto &function, const char *symbol) {
++            using Function = std::remove_reference_t<decltype(function)>;
++            function = reinterpret_cast<Function>(q_libproxy_resolve(symbol));
++            return function != nullptr;
++        };
++        return resolve(q_px_proxy_factory_new, "px_proxy_factory_new")
++                && resolve(q_px_proxy_factory_free, "px_proxy_factory_free")
++                && resolve(q_px_proxy_factory_get_proxies, "px_proxy_factory_get_proxies")
++                && resolve(q_px_proxy_factory_free_proxies, "px_proxy_factory_free_proxies");
++    }();
++    return loaded;
++}
++#else
++static constexpr auto q_px_proxy_factory_new = px_proxy_factory_new;
++static constexpr auto q_px_proxy_factory_free = px_proxy_factory_free;
++static constexpr auto q_px_proxy_factory_get_proxies = px_proxy_factory_get_proxies;
++static constexpr auto q_px_proxy_factory_free_proxies = px_proxy_factory_free_proxies;
++
++static void *q_libproxy_resolve(const char *symbol)
++{
++    return dlsym(RTLD_DEFAULT, symbol);
++}
++
++static bool q_libproxy_library_load()
++{
++    return true;
++}
++#endif // QT_LOAD_LIBPROXY
++
+ static bool isThreadingNeeded()
+ {
+     // Try to guess if the libproxy we linked to is from the libproxy project
+@@ -32,21 +81,17 @@ static bool isThreadingNeeded()
+     // times). The pacrunner implementation doesn't suffer from this because
+     // the JS execution is out of process, in the pacrunner daemon.
+ 
+-    void *sym;
+-
+ #ifdef Q_CC_GNU
+     // Search for the mangled name of the virtual table of the pacrunner
+     // extension. Even if libproxy begins using -fvisibility=hidden, this
+     // symbol can't be hidden.
+-    sym = dlsym(RTLD_DEFAULT, "_ZTVN8libproxy19pacrunner_extensionE");
++    return q_libproxy_resolve("_ZTVN8libproxy19pacrunner_extensionE") != nullptr;
+ #else
+     // The default libproxy one uses libmodman for its module management and
+     // leaks symbols because it doesn't use -fvisibility=hidden (as of
+     // v0.4.15).
+-    sym = dlsym(RTLD_DEFAULT, "mm_info_ignore_hostname");
++    return q_libproxy_resolve("mm_info_ignore_hostname") != nullptr;
+ #endif
+-
+-    return sym != nullptr;
+ }
+ 
+ class QLibProxyWrapper : public QDaemonThread
+@@ -68,7 +113,7 @@ private:
+ 
+     void run() override;
+ 
+-    pxProxyFactory *factory;    // not subject to the mutex
++    pxProxyFactory *factory = nullptr;    // not subject to the mutex
+ 
+     QMutex mutex;
+     QSemaphore requestReady;
+@@ -79,11 +124,14 @@ Q_APPLICATION_STATIC(QLibProxyWrapper, libProxyWrapper)
+ 
+ QLibProxyWrapper::QLibProxyWrapper()
+ {
++    if (!q_libproxy_library_load())
++        return;
++
+     if (isThreadingNeeded()) {
+         setEventDispatcher(new QEventDispatcherUNIX);   // don't allow the Glib one
+         start();
+     } else {
+-        factory = px_proxy_factory_new();
++        factory = q_px_proxy_factory_new();
+         Q_CHECK_PTR(factory);
+     }
+ }
+@@ -94,8 +142,8 @@ QLibProxyWrapper::~QLibProxyWrapper()
+         requestInterruption();
+         requestReady.release();
+         wait();
+-    } else {
+-        px_proxy_factory_free(factory);
++    } else if (factory) {
++        q_px_proxy_factory_free(factory);
+     }
+ }
+ 
+@@ -106,6 +154,9 @@ QLibProxyWrapper::~QLibProxyWrapper()
+ */
+ QList<QUrl> QLibProxyWrapper::getProxies(const QUrl &url)
+ {
++    if (!q_libproxy_library_load())
++        return {};
++
+     QByteArray encodedUrl = url.toEncoded();
+     Data data;
+     data.url = encodedUrl.constData();
+@@ -124,7 +175,7 @@ QList<QUrl> QLibProxyWrapper::getProxies(const QUrl &url)
+             data.replyReady.wait();
+         } else {
+             // non-threaded mode
+-            data.proxies = px_proxy_factory_get_proxies(factory, data.url);
++            data.proxies = q_px_proxy_factory_get_proxies(factory, data.url);
+         }
+     }
+ 
+@@ -133,25 +184,25 @@ QList<QUrl> QLibProxyWrapper::getProxies(const QUrl &url)
+         for (int i = 0; data.proxies[i]; i++) {
+             ret.append(QUrl::fromEncoded(data.proxies[i]));
+         }
+-        px_proxy_factory_free_proxies(data.proxies);
++        q_px_proxy_factory_free_proxies(data.proxies);
+     }
+     return ret;
+ }
+ 
+ void QLibProxyWrapper::run()
+ {
+-    factory = px_proxy_factory_new();
++    factory = q_px_proxy_factory_new();
+     Q_CHECK_PTR(factory);
+ 
+     forever {
+         requestReady.acquire();
+         if (isInterruptionRequested())
+             break;
+-        request->proxies = px_proxy_factory_get_proxies(factory, request->url);
++        request->proxies = q_px_proxy_factory_get_proxies(factory, request->url);
+         request->replyReady.countDown();
+     }
+ 
+-    px_proxy_factory_free(factory);
++    q_px_proxy_factory_free(factory);
+ }
+ 
+ QList<QNetworkProxy> QNetworkProxyFactory::systemProxyForQuery(const QNetworkProxyQuery &query)
+

@@ -1,0 +1,249 @@
+From a64f51217f0f646a4c08b7ea39682c5cd9aff810 Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Sun, 27 Dec 2026 19:58:48 +0000
+Subject: [PATCH] winsys/amdgpu: smaller slabs for small processes, release unused buffers when idle
+
+Slabs were always 2 MB for each size and heap. Start with 16 KB and double the
+size of the group with each new slab, so that only processes with many buffers
+get the large ones.
+
+Buffers in the cache expire after 0.5 s but were only released by the next
+allocation, so a process that stops drawing kept them forever. Release them
+from the submission thread when there was no submission for a second.
+---
+diff --git a/src/gallium/winsys/amdgpu/drm/amdgpu_bo.c b/src/gallium/winsys/amdgpu/drm/amdgpu_bo.c
+index 506b89a7152fff1b1e04cb9390a81b92837754c2..20fb0b900c09f8f496b94e08e5a5c7f222dc0f00 100644
+--- a/src/gallium/winsys/amdgpu/drm/amdgpu_bo.c
++++ b/src/gallium/winsys/amdgpu/drm/amdgpu_bo.c
+@@ -331,7 +331,7 @@ static void amdgpu_bo_destroy_or_cache(struct radeon_winsys *rws, struct pb_buff
+       amdgpu_bo_destroy(aws, _buf);
+ }
+ 
+-static void amdgpu_clean_up_buffer_managers(struct amdgpu_winsys *aws)
++void amdgpu_clean_up_buffer_managers(struct amdgpu_winsys *aws)
+ {
+    pb_slabs_reclaim(&aws->bo_slabs);
+    pb_cache_release_all_buffers(&aws->bo_cache);
+@@ -816,35 +816,25 @@ struct pb_slab *amdgpu_bo_slab_alloc(void *priv, unsigned heap, unsigned entry_s
+ 
+    assert(entry_size <= max_entry_size);
+ 
+-   /* The slab size is twice the size of the largest possible entry. */
+-   unsigned slab_size = max_entry_size * 2;
+-
+-   if (!util_is_power_of_two_nonzero(entry_size)) {
+-      assert(util_is_power_of_two_nonzero(entry_size * 4 / 3));
+-
+-      /* If the entry size is 3/4 of a power of two, we would waste space and not gain
+-       * anything if we allocated only twice the power of two for the backing buffer:
+-       *   2 * 3/4 = 1.5 usable with buffer size 2
+-       *
+-       * Allocating 5 times the entry size leads us to the next power of two and results
+-       * in a much better memory utilization:
+-       *   5 * 3/4 = 3.75 usable with buffer size 4
+-       */
+-      if (entry_size * 5 > slab_size)
+-         slab_size = util_next_power_of_two(entry_size * 5);
+-   }
+-
+-   /* The largest slab should have the same size as the PTE fragment
+-    * size to get faster address translation.
++   /* The largest slab is twice the size of the largest possible entry, and at least
++    * the PTE fragment size to get faster address translation.
+     */
+-   slab_size = MAX2(slab_size, aws->info.pte_fragment_size);
++   unsigned max_slab_size = MAX2(max_entry_size * 2, aws->info.pte_fragment_size);
++
++   /* Start with a small slab and double the size of the group with each new one, so that
++    * processes that only need a few buffers don't waste a large slab for each size and heap.
++    */
++   unsigned group_size = p_atomic_read_relaxed(&aws->slab_group_size[group_index]);
++   unsigned num_entries = MAX2(CLAMP(group_size, 16 * 1024, max_slab_size) / entry_size, 1);
++   unsigned slab_size = align(num_entries * entry_size, aws->info.gart_page_size);
+ 
+    flags |= RADEON_FLAG_NO_INTERPROCESS_SHARING |
+             RADEON_FLAG_NO_SUBALLOC |
+             RADEON_FLAG_WINSYS_SLAB_BACKING;
+ 
+    struct amdgpu_bo_real_reusable_slab *slab_bo =
+-      (struct amdgpu_bo_real_reusable_slab*)amdgpu_bo_create(aws, slab_size, slab_size,
++      (struct amdgpu_bo_real_reusable_slab*)amdgpu_bo_create(aws, slab_size,
++                                                             util_next_power_of_two(slab_size),
+                                                              domains, flags);
+    if (!slab_bo)
+       return NULL;
+@@ -883,6 +873,8 @@ struct pb_slab *amdgpu_bo_slab_alloc(void *priv, unsigned heap, unsigned entry_s
+    /* Wasted alignment due to slabs with 3/4 allocations being aligned to a power of two. */
+    assert(slab_bo->slab.num_entries * entry_size <= slab_size);
+ 
++   p_atomic_add(&aws->slab_group_size[group_index], slab_size);
++
+    simple_mtx_lock(&aws->stats_lock);
+    if (domains & RADEON_DOMAIN_VRAM)
+       aws->slab_wasted_vram += slab_size - slab_bo->slab.num_entries * entry_size;
+@@ -904,6 +896,8 @@ void amdgpu_bo_slab_free(struct amdgpu_winsys *aws, struct pb_slab *slab)
+ 
+    assert(bo->slab.num_entries * bo->slab.entry_size <= slab_size);
+ 
++   p_atomic_add(&aws->slab_group_size[slab->group_index], -slab_size);
++
+    simple_mtx_lock(&aws->stats_lock);
+    if (bo->b.b.b.base.placement & RADEON_DOMAIN_VRAM)
+       aws->slab_wasted_vram -= slab_size - bo->slab.num_entries * bo->slab.entry_size;
+diff --git a/src/gallium/winsys/amdgpu/drm/amdgpu_bo.h b/src/gallium/winsys/amdgpu/drm/amdgpu_bo.h
+index 81535577aa465ae4ed78e98b9bf2cb1c7d2fd234..3b7ffce4fc8046504fc6fdf0e5196e937146f0a0 100644
+--- a/src/gallium/winsys/amdgpu/drm/amdgpu_bo.h
++++ b/src/gallium/winsys/amdgpu/drm/amdgpu_bo.h
+@@ -292,6 +292,7 @@ void amdgpu_bo_init_functions(struct amdgpu_screen_winsys *sws);
+ bool amdgpu_bo_can_reclaim_slab(void *priv, struct pb_slab_entry *entry);
+ struct pb_slab *amdgpu_bo_slab_alloc(void *priv, unsigned heap, unsigned entry_size,
+                                      unsigned group_index);
++void amdgpu_clean_up_buffer_managers(struct amdgpu_winsys *aws);
+ void amdgpu_bo_slab_free(struct amdgpu_winsys *aws, struct pb_slab *slab);
+ uint64_t amdgpu_bo_get_va(struct pb_buffer_lean *buf);
+ 
+diff --git a/src/gallium/winsys/amdgpu/drm/amdgpu_winsys.c b/src/gallium/winsys/amdgpu/drm/amdgpu_winsys.c
+index 75ffef6de62d511ab5e0cc56220e749324adbddb..76ee2b3668091b6e57665d44640c3328f41a51ad 100644
+--- a/src/gallium/winsys/amdgpu/drm/amdgpu_winsys.c
++++ b/src/gallium/winsys/amdgpu/drm/amdgpu_winsys.c
+@@ -108,6 +108,7 @@ static void do_winsys_deinit(struct amdgpu_winsys *aws)
+ 
+    if (aws->bo_slabs.groups)
+       pb_slabs_deinit(&aws->bo_slabs);
++   FREE(aws->slab_group_size);
+    pb_cache_deinit(&aws->bo_cache);
+    _mesa_hash_table_destroy(aws->bo_export_table, NULL);
+    simple_mtx_destroy(&aws->sws_list_lock);
+@@ -531,6 +532,14 @@ amdgpu_winsys_create(int fd, const struct pipe_screen_config *config,
+          return NULL;
+       }
+ 
++      aws->slab_group_size = CALLOC(aws->bo_slabs.num_orders * RADEON_NUM_HEAPS * 2,
++                                    sizeof(*aws->slab_group_size));
++      if (!aws->slab_group_size) {
++         amdgpu_winsys_destroy_locked(&sws->base, true);
++         simple_mtx_unlock(&dev_tab_mutex);
++         return NULL;
++      }
++
+       aws->info.min_alloc_size = 1 << aws->bo_slabs.min_order;
+ 
+       /* init reference */
+@@ -555,6 +564,9 @@ amdgpu_winsys_create(int fd, const struct pipe_screen_config *config,
+          return NULL;
+       }
+ 
++      /* Release unused buffers after the last frame, not only during the next allocation. */
++      util_queue_set_idle_func(&aws->cs_queue, (void*)amdgpu_clean_up_buffer_managers, aws, 1000);
++
+       _mesa_hash_table_insert(dev_tab, (void *)ac_drm_device_get_cookie(dev), aws);
+ 
+       if (aws->reserve_vmid) {
+diff --git a/src/gallium/winsys/amdgpu/drm/amdgpu_winsys.h b/src/gallium/winsys/amdgpu/drm/amdgpu_winsys.h
+index 7ad4cbd5c58f60c79632e082beec64ac883e05d1..4eabed3438836af3581099d32f681cd0c144e70c 100644
+--- a/src/gallium/winsys/amdgpu/drm/amdgpu_winsys.h
++++ b/src/gallium/winsys/amdgpu/drm/amdgpu_winsys.h
+@@ -214,6 +214,7 @@ struct amdgpu_winsys {
+ 
+    struct pb_cache bo_cache;
+    struct pb_slabs bo_slabs;  /* Slab allocator. */
++   uint32_t *slab_group_size; /* The size of all slabs of each group. */
+ 
+    ac_drm_device *dev;
+ 
+diff --git a/src/util/u_queue.c b/src/util/u_queue.c
+index 90a62a9e850387204ad4877f90cfe5d73a6aec49..2ce43fbc407905139c007b1ef970a07489ce6178 100644
+--- a/src/util/u_queue.c
++++ b/src/util/u_queue.c
+@@ -268,6 +268,8 @@ util_queue_thread_func(void *input)
+       u_thread_setname(name);
+    }
+ 
++   bool idle_pending = false;
++
+    while (1) {
+       struct util_queue_job job;
+ 
+@@ -277,7 +279,23 @@ util_queue_thread_func(void *input)
+       /* wait if the queue is empty */
+       while (thread_index < queue->num_threads && queue->num_queued == 0) {
+          util_perfetto_thread_flush();
+-         cnd_wait(&queue->has_queued_cond, &queue->lock);
++
++         if (!idle_pending) {
++            cnd_wait(&queue->has_queued_cond, &queue->lock);
++            continue;
++         }
++
++         struct timespec abs_time;
++         timespec_get(&abs_time, TIME_UTC);
++         timespec_add_nsec(&abs_time, &abs_time, queue->idle_ms * 1000000ull);
++
++         if (cnd_timedwait(&queue->has_queued_cond, &queue->lock,
++                           &abs_time) == thrd_timedout) {
++            idle_pending = false;
++            mtx_unlock(&queue->lock);
++            queue->idle_func(queue->idle_data);
++            mtx_lock(&queue->lock);
++         }
+       }
+ 
+       /* only kill threads that are above "num_threads" */
+@@ -301,6 +319,7 @@ util_queue_thread_func(void *input)
+          cnd_signal(&queue->has_space_cond);
+       if (job.job)
+          queue->total_jobs_size -= job.job_size;
++      idle_pending = queue->idle_func && thread_index == 0;
+       mtx_unlock(&queue->lock);
+ 
+       if (job.job) {
+@@ -526,6 +545,18 @@ util_queue_kill_threads_locked(struct util_queue *queue,
+    }
+ }
+ 
++void
++util_queue_set_idle_func(struct util_queue *queue,
++                         void (*func)(void *data), void *data,
++                         unsigned idle_ms)
++{
++   mtx_lock(&queue->lock);
++   queue->idle_func = func;
++   queue->idle_data = data;
++   queue->idle_ms = idle_ms;
++   mtx_unlock(&queue->lock);
++}
++
+ static void
+ util_queue_finish_execute(void *data, void *gdata, int num_thread)
+ {
+diff --git a/src/util/u_queue.h b/src/util/u_queue.h
+index de32baf3a005ab4de9e6fab6fd3a97dbf6e3aa1d..0b36a566f17ebbba171da4f2e02e5c4abe896d4d 100644
+--- a/src/util/u_queue.h
++++ b/src/util/u_queue.h
+@@ -243,6 +243,11 @@ struct util_queue {
+    struct util_queue_job *jobs;
+    void *global_data;
+ 
++   /* called once by the first thread when the queue has been empty for idle_ms */
++   void (*idle_func)(void *data);
++   void *idle_data;
++   unsigned idle_ms;
++
+    /* for cleanup at exit(), protected by exit_mutex */
+    struct list_head head;
+ };
+@@ -267,6 +272,13 @@ void util_queue_drop_job(struct util_queue *queue,
+ 
+ void util_queue_finish(struct util_queue *queue);
+ 
++/* Have the first thread call "func" once whenever no job has been added for
++ * "idle_ms" after the last one, e.g. to release memory.
++ */
++void util_queue_set_idle_func(struct util_queue *queue,
++                              void (*func)(void *data), void *data,
++                              unsigned idle_ms);
++
+ /* Adjust the number of active threads. The new number of threads can't be
+  * greater than the initial number of threads at the creation of the queue,
+  * and it can't be less than 1.
+

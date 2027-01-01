@@ -9,6 +9,9 @@ V=$1; OUT=$T/out/$V; R=$OUT/sysext-root
 rm -rf "$R"; mkdir -p "$R/opt" "$R/usr/share/wayland-sessions" "$R/usr/lib/extension-release.d"
 cp -al "$OUT/opt/tokamak" "$R/opt/tokamak"
 install -Dm755 "$T/build/tokamak-session" "$R/opt/tokamak/libexec/tokamak-session"
+# The OpenGL driver (build/mesa.sh), the check if it fits the computer, and drop-ins for the session's units
+cp -al "$OUT/mesa" "$R/opt/tokamak/mesa"; install -m755 "$T/build/tokamak-mesa-check" "$R/opt/tokamak/libexec/"
+cp -r "$T"/build/systemd-user/. "$R/opt/tokamak/lib/systemd/user/"
 mkdir -p "$R/opt/tokamak/etc/xdg"
 for f in "$T"/build/xdg/*; do cp --remove-destination "$f" "$R/opt/tokamak/etc/xdg/"; done   # the style's defaults
 # The patched Qt (build/qt-build.sh): its libraries in front of the image's, by LD_LIBRARY_PATH and the RUNPATH of

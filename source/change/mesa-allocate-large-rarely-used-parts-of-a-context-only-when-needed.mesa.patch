@@ -1,0 +1,439 @@
+From 130333f2f5904d44a0406d06605bf924c96d906c Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Sun, 27 Dec 2026 19:58:48 +0000
+Subject: [PATCH] Allocate large, rarely used parts of a context only when needed
+
+- the client attribute stacks of gl_context and glthread (500 KB) when
+  glPushClientAttrib is called
+- the ID segments of the object tables: 1024 blocks for each of about 20
+  tables, almost never more than one is used
+- gl_context with calloc, so that untouched pages stay unused
+- the buffer hash list of a command stream (64 KB) starts at 1024 entries
+  and grows with the buffer lists
+- 64 bindless descriptors at first instead of 1024
+---
+diff --git a/src/gallium/drivers/radeonsi/si_descriptors.c b/src/gallium/drivers/radeonsi/si_descriptors.c
+index 2c4898dbe4146df225d9d4ae20a43aa9c1c678d6..0d366cb201f05bd7a39bdc455f923b4f37f4a1b3 100644
+--- a/src/gallium/drivers/radeonsi/si_descriptors.c
++++ b/src/gallium/drivers/radeonsi/si_descriptors.c
+@@ -2947,11 +2947,11 @@ void si_init_all_descriptors(struct si_context *sctx)
+                             RADEON_PRIO_SHADER_RINGS, RADEON_PRIO_CONST_BUFFER);
+    sctx->descriptors[SI_DESCS_INTERNAL].num_active_slots = SI_NUM_INTERNAL_BINDINGS;
+ 
+-   /* Initialize an array of 1024 bindless descriptors, when the limit is
++   /* Initialize an array of 64 bindless descriptors, when the limit is
+     * reached, just make it larger and re-upload the whole array.
+     */
+    si_init_bindless_descriptors(sctx, &sctx->bindless_descriptors,
+-                                SI_SGPR_BINDLESS_SAMPLERS_AND_IMAGES, 1024);
++                                SI_SGPR_BINDLESS_SAMPLERS_AND_IMAGES, 64);
+ 
+    sctx->descriptors_dirty = BITFIELD_MASK(SI_NUM_DESCS);
+ 
+diff --git a/src/gallium/winsys/amdgpu/drm/amdgpu_cs.cpp b/src/gallium/winsys/amdgpu/drm/amdgpu_cs.cpp
+index 206cbca33bf01507991de1c36d99bc75e96465dd..9844f0f25aea3ac57f6ef9ec67a1d42e6606c66d 100644
+--- a/src/gallium/winsys/amdgpu/drm/amdgpu_cs.cpp
++++ b/src/gallium/winsys/amdgpu/drm/amdgpu_cs.cpp
+@@ -579,7 +579,7 @@ amdgpu_lookup_buffer(struct amdgpu_cs_context *csc, struct amdgpu_winsys_bo *bo,
+ {
+    int num_buffers = list->num_buffers;
+    struct amdgpu_cs_buffer *buffers = list->buffers;
+-   unsigned hash = bo->unique_id & (BUFFER_HASHLIST_SIZE-1);
++   unsigned hash = bo->unique_id & (csc->hashlist_size - 1);
+    int i = csc->buffer_indices_hashlist[hash];
+ 
+    /* not found or found */
+@@ -614,6 +614,27 @@ amdgpu_lookup_buffer_any_type(struct amdgpu_cs_context *csc, struct amdgpu_winsy
+    return amdgpu_lookup_buffer(csc, bo, &csc->buffer_lists[get_buf_list_idx(bo)]);
+ }
+ 
++static bool
++amdgpu_resize_hashlist(struct amdgpu_cs_context *csc, unsigned size)
++{
++   int16_t *hashlist = (int16_t *)MALLOC(size * sizeof(*hashlist));
++   if (!hashlist)
++      return false;
++
++   memset(hashlist, -1, size * sizeof(*hashlist));
++   for (unsigned i = 0; i < ARRAY_SIZE(csc->buffer_lists); i++) {
++      struct amdgpu_buffer_list *list = &csc->buffer_lists[i];
++
++      for (unsigned j = 0; j < list->num_buffers; j++)
++         hashlist[list->buffers[j].bo->unique_id & (size - 1)] = j & 0x7fff;
++   }
++
++   FREE(csc->buffer_indices_hashlist);
++   csc->buffer_indices_hashlist = hashlist;
++   csc->hashlist_size = size;
++   return true;
++}
++
+ static struct amdgpu_cs_buffer *
+ amdgpu_do_add_buffer(struct amdgpu_cs_context *csc, struct amdgpu_winsys_bo *bo,
+                      struct amdgpu_buffer_list *list, bool add_ref)
+@@ -634,6 +655,10 @@ amdgpu_do_add_buffer(struct amdgpu_cs_context *csc, struct amdgpu_winsys_bo *bo,
+ 
+       list->max_buffers = new_max;
+       list->buffers = new_buffers;
++
++      /* Keep collisions rare. A failure to grow only makes lookups slower. */
++      if (new_max * 4 > csc->hashlist_size && csc->hashlist_size < BUFFER_HASHLIST_MAX_SIZE)
++         amdgpu_resize_hashlist(csc, MIN2(util_next_power_of_two(new_max * 8), BUFFER_HASHLIST_MAX_SIZE));
+    }
+ 
+    unsigned idx = list->num_buffers++;
+@@ -643,7 +668,7 @@ amdgpu_do_add_buffer(struct amdgpu_cs_context *csc, struct amdgpu_winsys_bo *bo,
+    buffer->bo = bo;
+    buffer->usage = 0;
+ 
+-   unsigned hash = bo->unique_id & (BUFFER_HASHLIST_SIZE-1);
++   unsigned hash = bo->unique_id & (csc->hashlist_size - 1);
+    csc->buffer_indices_hashlist[hash] = idx & 0x7fff;
+    return buffer;
+ }
+@@ -831,7 +856,7 @@ static void amdgpu_ib_finalize(struct amdgpu_winsys *aws, struct radeon_cmdbuf *
+    ib->max_ib_bytes = MAX2(ib->max_ib_bytes, (rcs->prev_dw + rcs->current.cdw) * 4);
+ }
+ 
+-static void amdgpu_init_cs_context(struct amdgpu_winsys *aws,
++static bool amdgpu_init_cs_context(struct amdgpu_winsys *aws,
+                                    struct amdgpu_cs_context *csc,
+                                    enum amd_ip_type ip_type)
+ {
+@@ -857,6 +882,8 @@ static void amdgpu_init_cs_context(struct amdgpu_winsys *aws,
+ 
+    csc->chunk_ib[IB_PREAMBLE].flags |= AMDGPU_IB_FLAG_PREAMBLE;
+    csc->last_added_bo = NULL;
++
++   return amdgpu_resize_hashlist(csc, BUFFER_HASHLIST_MIN_SIZE);
+ }
+ 
+ static void cleanup_fence_list(struct amdgpu_fence_list *fences)
+@@ -894,6 +921,7 @@ static void amdgpu_destroy_cs_context(struct amdgpu_winsys *aws, struct amdgpu_c
+    amdgpu_cs_context_cleanup(aws, csc);
+    for (unsigned i = 0; i < ARRAY_SIZE(csc->buffer_lists); i++)
+       FREE(csc->buffer_lists[i].buffers);
++   FREE(csc->buffer_indices_hashlist);
+    FREE(csc->syncobj_dependencies.list);
+    FREE(csc->syncobj_dependencies.points);
+    FREE(csc->syncobj_to_signal.list);
+@@ -997,19 +1025,15 @@ amdgpu_cs_create(struct radeon_cmdbuf *rcs,
+    ac_drm_cs_chunk_fence_info_to_data(acs->ctx->user_fence_bo_kms_handle, acs->ip_type * 4,
+                                       (struct drm_amdgpu_cs_chunk_data*)&acs->fence_chunk);
+ 
+-   memset(acs->buffer_indices_hashlist, -1, sizeof(acs->buffer_indices_hashlist));
+-
+-   for (unsigned i = 0; i < ARRAY_SIZE(acs->csc); i++) {
+-      amdgpu_init_cs_context(ctx->aws, &acs->csc[i], ip_type);
+-
+-     /* only csc will use for buffer_indices_hashlist. */
+-      acs->csc[i].buffer_indices_hashlist = acs->buffer_indices_hashlist;
+-      acs->csc[i].aws = ctx->aws;
+-   }
+-
+    p_atomic_inc(&ctx->aws->num_cs);
+    rcs->priv = acs;
+ 
++   for (unsigned i = 0; i < ARRAY_SIZE(acs->csc); i++) {
++      if (!amdgpu_init_cs_context(ctx->aws, &acs->csc[i], ip_type))
++         goto fail;
++      acs->csc[i].aws = ctx->aws;
++   }
++
+    if (!amdgpu_get_new_ib(ctx->aws, rcs, &acs->main_ib, acs))
+       goto fail;
+ 
+@@ -2378,7 +2402,8 @@ static int amdgpu_cs_flush(struct radeon_cmdbuf *rcs,
+       amdgpu_cs_context_cleanup(aws, csc_current);
+    }
+ 
+-   memset(csc_current->buffer_indices_hashlist, -1, sizeof(acs->buffer_indices_hashlist));
++   memset(csc_current->buffer_indices_hashlist, -1,
++          csc_current->hashlist_size * sizeof(*csc_current->buffer_indices_hashlist));
+ 
+    amdgpu_get_new_ib(aws, rcs, &acs->main_ib, acs);
+    if (rcs->gang_cs)
+diff --git a/src/gallium/winsys/amdgpu/drm/amdgpu_cs.h b/src/gallium/winsys/amdgpu/drm/amdgpu_cs.h
+index 1d5fe96d7f3fe8516b6d1ee2dfdec01d55ee5226..b297fe2bc1ddfac593872e5b4e94c998603e4963 100644
+--- a/src/gallium/winsys/amdgpu/drm/amdgpu_cs.h
++++ b/src/gallium/winsys/amdgpu/drm/amdgpu_cs.h
+@@ -91,7 +91,15 @@ struct amdgpu_cs_context {
+ 
+    /* Buffers. */
+    struct amdgpu_buffer_list   buffer_lists[NUM_BO_LIST_TYPES];
++   /* buffer_indices_hashlist[hash(bo)] returns -1 if the bo
++    * isn't part of any buffer lists or the index where the bo could be found.
++    * Since 1) hash collisions of 2 different bo can happen and 2) we use a
++    * single hashlist for the 3 buffer list, this is only a hint.
++    * amdgpu_lookup_buffer uses this hint to speed up buffers look up.
++    * It grows with the buffer lists.
++    */
+    int16_t                     *buffer_indices_hashlist;
++   unsigned                    hashlist_size;
+ 
+    struct amdgpu_winsys_bo     *last_added_bo;
+    unsigned                    last_added_bo_usage;
+@@ -111,7 +119,8 @@ struct amdgpu_cs_context {
+ };
+ 
+ /* This high limit is needed for viewperf2020/catia. */
+-#define BUFFER_HASHLIST_SIZE 32768
++#define BUFFER_HASHLIST_MAX_SIZE 32768
++#define BUFFER_HASHLIST_MIN_SIZE 1024
+ 
+ struct amdgpu_cs {
+    struct amdgpu_ib main_ib; /* must be first because this is inherited */
+@@ -137,13 +146,6 @@ struct amdgpu_cs {
+     */
+    struct amdgpu_cs_context csc[2];
+    int current_csc_index;
+-   /* buffer_indices_hashlist[hash(bo)] returns -1 if the bo
+-    * isn't part of any buffer lists or the index where the bo could be found.
+-    * Since 1) hash collisions of 2 different bo can happen and 2) we use a
+-    * single hashlist for the 3 buffer list, this is only a hint.
+-    * amdgpu_lookup_buffer uses this hint to speed up buffers look up.
+-    */
+-   int16_t buffer_indices_hashlist[BUFFER_HASHLIST_SIZE];
+ 
+    /* Flush CS. */
+    void (*flush_cs)(void *ctx, unsigned flags, struct pipe_fence_handle **fence);
+diff --git a/src/mesa/main/attrib.c b/src/mesa/main/attrib.c
+index 96be0e2d2e7ceb091cfbf55af68475c863f1e05a..659dcc01f2077783fb4b09afc209fefbd424f27f 100644
+--- a/src/mesa/main/attrib.c
++++ b/src/mesa/main/attrib.c
+@@ -1335,7 +1335,16 @@ _mesa_PushClientAttrib(GLbitfield mask)
+       return;
+    }
+ 
+-   head = &ctx->ClientAttribStack[ctx->ClientAttribStackDepth];
++   head = ctx->ClientAttribStack[ctx->ClientAttribStackDepth];
++   if (!head) {
++      head = CALLOC_STRUCT(gl_client_attrib_node);
++      if (!head) {
++         _mesa_error(ctx, GL_OUT_OF_MEMORY, "glPushClientAttrib");
++         return;
++      }
++      ctx->ClientAttribStack[ctx->ClientAttribStackDepth] = head;
++   }
++
+    head->Mask = mask;
+ 
+    if (mask & GL_CLIENT_PIXEL_STORE_BIT) {
+@@ -1367,7 +1376,7 @@ _mesa_PopClientAttrib(void)
+    }
+ 
+    ctx->ClientAttribStackDepth--;
+-   head = &ctx->ClientAttribStack[ctx->ClientAttribStackDepth];
++   head = ctx->ClientAttribStack[ctx->ClientAttribStackDepth];
+ 
+    if (head->Mask & GL_CLIENT_PIXEL_STORE_BIT) {
+       copy_pixelstore(ctx, &ctx->Pack, &head->Pack);
+@@ -1487,6 +1496,9 @@ _mesa_free_attrib_data(struct gl_context *ctx)
+ {
+    for (unsigned i = 0; i < ARRAY_SIZE(ctx->AttribStack); i++)
+       FREE(ctx->AttribStack[i]);
++
++   for (unsigned i = 0; i < ARRAY_SIZE(ctx->ClientAttribStack); i++)
++      FREE(ctx->ClientAttribStack[i]);
+ }
+ 
+ 
+diff --git a/src/mesa/main/glthread.c b/src/mesa/main/glthread.c
+index 75385affe7041019868223c6c1607ccaf1c280cc..a12c39f7a7eeb69d2c60a5352e281944075926a3 100644
+--- a/src/mesa/main/glthread.c
++++ b/src/mesa/main/glthread.c
+@@ -286,6 +286,7 @@ _mesa_glthread_destroy(struct gl_context *ctx)
+ 
+       _mesa_DeinitHashTable(&glthread->VAOs, free_vao, NULL);
+       _mesa_glthread_release_upload_buffer(ctx, false);
++      free(glthread->ClientAttribStack);
+    }
+ }
+ 
+diff --git a/src/mesa/main/glthread.h b/src/mesa/main/glthread.h
+index c2debd7e87ed919f62eb70b4c02b6e42e20103c9..ff0b3d46e9297cb62033d55dcddd9d2f7188489e 100644
+--- a/src/mesa/main/glthread.h
++++ b/src/mesa/main/glthread.h
+@@ -250,7 +250,7 @@ struct glthread_state
+    struct glthread_vao *CurrentVAO;
+    struct glthread_vao *LastLookedUpVAO;
+    struct glthread_vao DefaultVAO;
+-   struct glthread_client_attrib ClientAttribStack[MAX_CLIENT_ATTRIB_STACK_DEPTH];
++   struct glthread_client_attrib *ClientAttribStack; /**< Allocated on the first push. */
+    int ClientAttribStackTop;
+    int ClientActiveTexture;
+ 
+diff --git a/src/mesa/main/glthread_varray.c b/src/mesa/main/glthread_varray.c
+index 68cb00317bd0417fd116de15eec530c8843a333a..9b3fdbbc9079826309fc47fa176126a352891065 100644
+--- a/src/mesa/main/glthread_varray.c
++++ b/src/mesa/main/glthread_varray.c
+@@ -607,6 +607,13 @@ _mesa_glthread_PushClientAttrib(struct gl_context *ctx, GLbitfield mask,
+    if (glthread->ClientAttribStackTop >= MAX_CLIENT_ATTRIB_STACK_DEPTH)
+       return;
+ 
++   if (!glthread->ClientAttribStack) {
++      glthread->ClientAttribStack =
++         calloc(MAX_CLIENT_ATTRIB_STACK_DEPTH, sizeof(*glthread->ClientAttribStack));
++      if (!glthread->ClientAttribStack)
++         return;
++   }
++
+    struct glthread_client_attrib *top =
+       &glthread->ClientAttribStack[glthread->ClientAttribStackTop];
+ 
+diff --git a/src/mesa/main/mtypes.h b/src/mesa/main/mtypes.h
+index d856363c38e34b770186b46605bb706a6a0b0e90..ff2d6fcb6a9a9168c8f6e2e105e7761ed36c9e7a 100644
+--- a/src/mesa/main/mtypes.h
++++ b/src/mesa/main/mtypes.h
+@@ -3440,7 +3440,8 @@ struct gl_context
+    /** \name Client attribute stack */
+    /*@{*/
+    GLuint ClientAttribStackDepth;
+-   struct gl_client_attrib_node ClientAttribStack[MAX_CLIENT_ATTRIB_STACK_DEPTH];
++   /* Allocated on the first push of each depth, because they are large. */
++   struct gl_client_attrib_node *ClientAttribStack[MAX_CLIENT_ATTRIB_STACK_DEPTH];
+    /*@}*/
+ 
+    /** \name Client attribute groups */
+diff --git a/src/mesa/state_tracker/st_context.c b/src/mesa/state_tracker/st_context.c
+index bd0ea298b7c9ebc8cc8a397bd270f19a50dd9a7e..eee1b14d8f0771d7ec652173104d921d3e83bb78 100644
+--- a/src/mesa/state_tracker/st_context.c
++++ b/src/mesa/state_tracker/st_context.c
+@@ -807,10 +807,9 @@ st_create_context(gl_api api, struct pipe_context *pipe,
+    st_init_driver_functions(pipe->screen, &funcs, has_egl_image_validate);
+ 
+    /* gl_context must be 16-byte aligned due to the alignment on GLmatrix. */
+-   ctx = align_malloc(sizeof(struct gl_context), 16);
++   ctx = align_calloc(sizeof(struct gl_context), 16);
+    if (!ctx)
+       return NULL;
+-   memset(ctx, 0, sizeof(*ctx));
+ 
+    ctx->pipe = pipe;
+    ctx->screen = pipe->screen;
+diff --git a/src/util/u_idalloc.c b/src/util/u_idalloc.c
+index dc8e1eae7c0f47e0d815cd48e5c76edf7036fc27..ffe316405b32d4f875dfcf7890ec5a312b495d4f 100644
+--- a/src/util/u_idalloc.c
++++ b/src/util/u_idalloc.c
+@@ -279,18 +279,27 @@ util_idalloc_mt_free(struct util_idalloc_mt *buf, unsigned id)
+ void
+ util_idalloc_sparse_init(struct util_idalloc_sparse *buf)
+ {
+-   static_assert(IS_POT_NONZERO(ARRAY_SIZE(buf->segment)),
+-         "buf->segment[] must have a power of two number of elements");
+-
+-   for (unsigned i = 0; i < ARRAY_SIZE(buf->segment); i++)
+-      util_idalloc_init(&buf->segment[i], 1);
++   memset(buf, 0, sizeof(*buf));
+ }
+ 
+ void
+ util_idalloc_sparse_fini(struct util_idalloc_sparse *buf)
+ {
+-   for (unsigned i = 0; i < ARRAY_SIZE(buf->segment); i++)
++   for (unsigned i = 0; i < buf->num_segments; i++)
+       util_idalloc_fini(&buf->segment[i]);
++   free(buf->segment);
++}
++
++static struct util_idalloc *
++util_idalloc_sparse_get_segment(struct util_idalloc_sparse *buf, unsigned i)
++{
++   if (i >= buf->num_segments) {
++      buf->segment = realloc(buf->segment, (i + 1) * sizeof(*buf->segment));
++      memset(&buf->segment[buf->num_segments], 0,
++             (i + 1 - buf->num_segments) * sizeof(*buf->segment));
++      buf->num_segments = i + 1;
++   }
++   return &buf->segment[i];
+ }
+ 
+ unsigned
+@@ -298,8 +307,8 @@ util_idalloc_sparse_alloc(struct util_idalloc_sparse *buf)
+ {
+    unsigned max_ids = UTIL_IDALLOC_MAX_IDS_PER_SEGMENT(buf);
+ 
+-   for (unsigned i = 0; i < ARRAY_SIZE(buf->segment); i++) {
+-      unsigned id = idalloc_alloc(&buf->segment[i],
++   for (unsigned i = 0; i < UTIL_IDALLOC_MAX_SEGMENTS; i++) {
++      unsigned id = idalloc_alloc(util_idalloc_sparse_get_segment(buf, i),
+                                   UTIL_IDALLOC_MAX_ELEMS_PER_SEGMENT(buf));
+       if (id != UINT_MAX)
+          return max_ids * i + id;
+@@ -322,8 +331,8 @@ util_idalloc_sparse_alloc_range(struct util_idalloc_sparse *buf, unsigned num)
+    if (num > max_ids)
+       return 0;
+ 
+-   for (unsigned i = 0; i < ARRAY_SIZE(buf->segment); i++) {
+-      unsigned base = idalloc_alloc_range(&buf->segment[i], num,
++   for (unsigned i = 0; i < UTIL_IDALLOC_MAX_SEGMENTS; i++) {
++      unsigned base = idalloc_alloc_range(util_idalloc_sparse_get_segment(buf, i), num,
+                                           UTIL_IDALLOC_MAX_ELEMS_PER_SEGMENT(buf));
+       if (base != UINT_MAX)
+          return max_ids * i + base;
+@@ -338,13 +347,15 @@ void
+ util_idalloc_sparse_free(struct util_idalloc_sparse *buf, unsigned id)
+ {
+    unsigned max_ids = UTIL_IDALLOC_MAX_IDS_PER_SEGMENT(buf);
+-   util_idalloc_free(&buf->segment[id / max_ids], id % max_ids);
++
++   if (id / max_ids < buf->num_segments)
++      util_idalloc_free(&buf->segment[id / max_ids], id % max_ids);
+ }
+ 
+ void
+ util_idalloc_sparse_reserve(struct util_idalloc_sparse *buf, unsigned id)
+ {
+    unsigned max_ids = UTIL_IDALLOC_MAX_IDS_PER_SEGMENT(buf);
+-   idalloc_reserve(&buf->segment[id / max_ids], id % max_ids,
++   idalloc_reserve(util_idalloc_sparse_get_segment(buf, id / max_ids), id % max_ids,
+                    UTIL_IDALLOC_MAX_ELEMS_PER_SEGMENT(buf));
+ }
+diff --git a/src/util/u_idalloc.h b/src/util/u_idalloc.h
+index 133408e0e2b238a7b357a54de681e3c9b1acaa65..f94a78f79f0c2756201cdcb92acd0144bcf038cb 100644
+--- a/src/util/u_idalloc.h
++++ b/src/util/u_idalloc.h
+@@ -117,11 +117,14 @@ util_idalloc_mt_free(struct util_idalloc_mt *buf, unsigned id);
+  * - "util_idalloc_sparse" occupies only 512 KB of virtual memory
+  */
+ struct util_idalloc_sparse {
+-   struct util_idalloc segment[1024];
++   struct util_idalloc *segment; /* grows up to UTIL_IDALLOC_MAX_SEGMENTS */
++   unsigned num_segments;
+ };
+ 
++#define UTIL_IDALLOC_MAX_SEGMENTS 1024
++
+ #define UTIL_IDALLOC_MAX_IDS_PER_SEGMENT(buf) \
+-   ((uint32_t)(BITFIELD64_BIT(32) / ARRAY_SIZE((buf)->segment)))
++   ((uint32_t)(BITFIELD64_BIT(32) / UTIL_IDALLOC_MAX_SEGMENTS))
+ 
+ #define UTIL_IDALLOC_MAX_ELEMS_PER_SEGMENT(buf) \
+    (UTIL_IDALLOC_MAX_IDS_PER_SEGMENT(buf) / 32)
+@@ -146,7 +149,7 @@ util_idalloc_sparse_reserve(struct util_idalloc_sparse *buf, unsigned id);
+ 
+ /* This allows freeing IDs while iterating, excluding ID=0. */
+ #define util_idalloc_sparse_foreach_no_zero_safe(buf, id) \
+-   for (uint32_t _s = 0; _s < ARRAY_SIZE((buf)->segment); _s++) \
++   for (uint32_t _s = 0; _s < (buf)->num_segments; _s++) \
+       for (uint32_t _i = 0, _bit, id, _count = (buf)->segment[_s].num_set_elements, \
+             _mask = _count ? (buf)->segment[_s].data[0] & (_s == 0 ? ~1u : ~0u) : 0; \
+            _i < _count; _mask = ++_i < _count ? (buf)->segment[_s].data[_i] : 0) \
+diff --git a/src/util/u_memory.h b/src/util/u_memory.h
+index 1f1b5bdb80ff6b395ffb0736e32d5997ec47912c..8fbd4dd1520e26ed63ab194fdff77592a21c1830 100644
+--- a/src/util/u_memory.h
++++ b/src/util/u_memory.h
+@@ -65,6 +65,12 @@ extern "C" {
+ static inline void *
+ align_calloc(size_t size, unsigned long alignment)
+ {
++#if defined(HAVE_POSIX_MEMALIGN) && defined(__GLIBC__)
++   /* calloc doesn't touch the pages of large allocations. */
++   if (alignment <= 2 * sizeof(void *))
++      return calloc(1, size);
++#endif
++
+    void *ptr = align_malloc(size, alignment);
+    if (ptr)
+       memset(ptr, 0, size);
+

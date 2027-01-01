@@ -1,0 +1,1839 @@
+diff --git a/meson.build b/meson.build
+index 7fe7b53376861d72c956ce58413f05e06c72ef7c..9f2d28655b1ed683a5381244fd2e7d3fc9bf9234 100644
+--- a/meson.build
++++ b/meson.build
+@@ -1470,6 +1470,13 @@ else
+     _trial_cpp += ['-ffunction-sections', '-fdata-sections']
+   endif
+ 
++  # The drivers have tables with more than 20000 pointers, whose relocations
++  # take 24 bytes each. They are in memory in every process, so pack them.
++  add_project_link_arguments(
++    cc.get_supported_link_arguments('-Wl,-z,pack-relative-relocs'),
++    language : ['c', 'cpp'],
++  )
++
+   # Variables that are only used for assertions are considered unused when assertions
+   # are disabled. Don't treat this as an error, since we build with -Werror even if
+   # assertions are disabled.
+diff --git a/src/compiler/glsl/builtin_functions.cpp b/src/compiler/glsl/builtin_functions.cpp
+index 0f503b043fa4453d4ef2e10d5dd3f965bb73b951..01212231ebce82db48c28539f47026eac8522e7d 100644
+--- a/src/compiler/glsl/builtin_functions.cpp
++++ b/src/compiler/glsl/builtin_functions.cpp
+@@ -9776,6 +9776,24 @@ _mesa_glsl_builtin_functions_decref()
+    simple_mtx_unlock(&builtins_lock);
+ }
+ 
++extern "C" void
++_mesa_glsl_builtin_functions_decref_cached()
++{
++   simple_mtx_lock(&builtins_lock);
++   assert(builtin_users != 0);
++   builtin_users--;
++   simple_mtx_unlock(&builtins_lock);
++}
++
++extern "C" void
++_mesa_glsl_builtin_functions_release_unused()
++{
++   simple_mtx_lock(&builtins_lock);
++   if (builtin_users == 0 && builtins.symbols)
++      builtins.release();
++   simple_mtx_unlock(&builtins_lock);
++}
++
+ ir_function_signature *
+ _mesa_glsl_find_builtin_function(_mesa_glsl_parse_state *state,
+                                  const char *name, ir_exec_list *actual_parameters)
+diff --git a/src/compiler/glsl/builtin_functions.h b/src/compiler/glsl/builtin_functions.h
+index 2d515f686b3488dcda7e5479076890ab4f1157d1..d0ab92043b4251eaf9bafb1ae33de50c7383705b 100644
+--- a/src/compiler/glsl/builtin_functions.h
++++ b/src/compiler/glsl/builtin_functions.h
+@@ -36,6 +36,15 @@ _mesa_glsl_builtin_functions_init_or_ref();
+ void
+ _mesa_glsl_builtin_functions_decref(void);
+ 
++/* Like decref, but keeps the functions for the next user, until
++ * _mesa_glsl_builtin_functions_release_unused() is called.
++ */
++void
++_mesa_glsl_builtin_functions_decref_cached(void);
++
++void
++_mesa_glsl_builtin_functions_release_unused(void);
++
+ #ifdef __cplusplus
+ 
+ } /* extern "C" */
+diff --git a/src/compiler/glsl/glsl_parser_extras.cpp b/src/compiler/glsl/glsl_parser_extras.cpp
+index 0cc7e2ff6a4885727dbb4a0e3996f0babe5cf389..f2022acd095f13f76028d832dcaa3bd2475566c5 100644
+--- a/src/compiler/glsl/glsl_parser_extras.cpp
++++ b/src/compiler/glsl/glsl_parser_extras.cpp
+@@ -2461,6 +2461,13 @@ _mesa_glsl_compile_shader(struct gl_context *ctx, struct gl_shader *shader,
+       return;
+    }
+ 
++   /* The built-in functions take several MB, so only create them once a shader
++    * that isn't in the cache is compiled.
++    */
++   const bool uses_builtin_functions = !state->error;
++   if (uses_builtin_functions)
++      _mesa_glsl_builtin_functions_init_or_ref();
++
+    if (!state->error) {
+      _mesa_glsl_lexer_ctor(state, source);
+      _mesa_glsl_parse(state);
+@@ -2565,6 +2572,9 @@ _mesa_glsl_compile_shader(struct gl_context *ctx, struct gl_shader *shader,
+    delete state->symbols;
+    ralloc_free(state);
+ 
++   if (uses_builtin_functions)
++      _mesa_glsl_builtin_functions_decref_cached();
++
+    if (ctx->Cache && shader->CompileStatus == COMPILE_SUCCESS) {
+       char blake3_buf[BLAKE3_HEX_LEN];
+       disk_cache_put_key(ctx->Cache, shader->disk_cache_blake3);
+diff --git a/src/egl/drivers/dri2/egl_dri2.h b/src/egl/drivers/dri2/egl_dri2.h
+index 31916f825e7862ea21d609e1a24e0ce0a482f102..fd17930e464b2d85de4852ef28ecaac5d5870fa6 100644
+--- a/src/egl/drivers/dri2/egl_dri2.h
++++ b/src/egl/drivers/dri2/egl_dri2.h
+@@ -95,6 +95,8 @@ struct zwp_linux_dmabuf_feedback_v1;
+ #include "eglsync.h"
+ 
+ #include "util/bitset.h"
++#include "util/cnd_monotonic.h"
++#include "util/list.h"
+ #include "util/u_dynarray.h"
+ #include "util/u_vector.h"
+ #include "util/format/u_format.h"
+@@ -283,6 +285,16 @@ struct dri2_egl_display {
+    dev_t display_device_dev;
+    bool is_render_node;
+    clockid_t presentation_clock_id;
++
++   /* Releases the back buffers of windows that stopped drawing. */
++   struct {
++      mtx_t mutex;
++      struct u_cnd_monotonic cond;
++      thrd_t thread;
++      bool initialized;
++      bool exit;
++      struct list_head surfaces;
++   } wl_trim;
+ #endif
+ 
+ #ifdef HAVE_ANDROID_PLATFORM
+@@ -328,6 +340,11 @@ struct dri2_egl_surface {
+    int format;
+    bool resized;
+    bool received_dmabuf_feedback;
++
++   /* Protects color_buffers and the dispatching of wl_queue against wl_trim. */
++   mtx_t buffers_mutex;
++   struct list_head trim_link; /* protected by wl_trim.mutex */
++   int64_t swap_time;
+ #endif
+ 
+ #ifdef HAVE_DRM_PLATFORM
+diff --git a/src/egl/drivers/dri2/platform_wayland.c b/src/egl/drivers/dri2/platform_wayland.c
+index 30f9ca1e102f2413f8ed572a418509f377c32b74..ab233f5d2a5dfca5460d733d65fcd34ee6ed7e0a 100644
+--- a/src/egl/drivers/dri2/platform_wayland.c
++++ b/src/egl/drivers/dri2/platform_wayland.c
+@@ -42,6 +42,7 @@
+ #include <vulkan/vulkan_wayland.h>
+ 
+ #include "util/anon_file.h"
++#include "util/os_time.h"
+ #include "util/perf/cpu_trace.h"
+ #include "util/u_vector.h"
+ #include "util/format/u_formats.h"
+@@ -844,6 +845,7 @@ dri2_wl_create_window_surface(_EGLDisplay *disp, _EGLConfig *conf,
+       goto cleanup_dmabuf_feedback;
+ 
+    dri2_surf->base.SwapInterval = dri2_dpy->default_swap_interval;
++   mtx_init(&dri2_surf->buffers_mutex, mtx_plain);
+ 
+    return &dri2_surf->base;
+ 
+@@ -942,8 +944,14 @@ dri2_wl_create_pixmap_surface(_EGLDisplay *disp, _EGLConfig *conf,
+ static EGLBoolean
+ dri2_wl_destroy_surface(_EGLDisplay *disp, _EGLSurface *surf)
+ {
++   struct dri2_egl_display *dri2_dpy = dri2_egl_display(disp);
+    struct dri2_egl_surface *dri2_surf = dri2_egl_surface(surf);
+ 
++   mtx_lock(&dri2_dpy->wl_trim.mutex);
++   if (list_is_linked(&dri2_surf->trim_link))
++      list_del(&dri2_surf->trim_link);
++   mtx_unlock(&dri2_dpy->wl_trim.mutex);
++
+    driDestroyDrawable(dri2_surf->dri_drawable);
+ 
+    if (dri2_surf->base.Type == EGL_PBUFFER_BIT) {
+@@ -988,6 +996,7 @@ dri2_wl_destroy_surface(_EGLDisplay *disp, _EGLSurface *surf)
+       dmabuf_feedback_fini(&dri2_surf->pending_dmabuf_feedback);
+    }
+    wl_event_queue_destroy(dri2_surf->wl_queue);
++   mtx_destroy(&dri2_surf->buffers_mutex);
+ 
+    dri2_fini_surface(surf);
+    free(surf);
+@@ -1481,6 +1490,20 @@ fail:
+    return -1;
+ }
+ 
++static void
++free_unused_buffer(struct dri2_egl_surface *dri2_surf,
++                   struct dri2_egl_buffer *buffer)
++{
++   loader_wayland_buffer_destroy(&buffer->wayland_buffer);
++   dri2_destroy_image(buffer->dri_image);
++   if (buffer->linear_copy)
++      dri2_destroy_image(buffer->linear_copy);
++   buffer->wayland_buffer.buffer = NULL;
++   buffer->dri_image = NULL;
++   buffer->linear_copy = NULL;
++   buffer->age = 0;
++}
++
+ /* Value chosen empirically as a compromise between avoiding frequent
+  * reallocations and extended time of increased memory consumption due to
+  * unused buffers being kept.
+@@ -1491,9 +1514,6 @@ static int
+ update_buffers(struct dri2_egl_surface *dri2_surf,
+                struct mesa_trace_flow *flow)
+ {
+-   struct dri2_egl_display *dri2_dpy =
+-      dri2_egl_display(dri2_surf->base.Resource.Display);
+-
+    MESA_TRACE_FUNC_FLOW(flow);
+ 
+    if (dri2_surf->wl_win &&
+@@ -1525,17 +1545,8 @@ update_buffers(struct dri2_egl_surface *dri2_surf,
+    for (int i = 0; i < ARRAY_SIZE(dri2_surf->color_buffers); i++) {
+       if (!dri2_surf->color_buffers[i].locked &&
+           dri2_surf->color_buffers[i].wayland_buffer.buffer &&
+-          dri2_surf->color_buffers[i].age > BUFFER_TRIM_AGE_HYSTERESIS) {
+-         loader_wayland_buffer_destroy(&dri2_surf->color_buffers[i].wayland_buffer);
+-         dri2_destroy_image(dri2_surf->color_buffers[i].dri_image);
+-         if (dri2_dpy->fd_render_gpu != dri2_dpy->fd_display_gpu)
+-            dri2_destroy_image(
+-               dri2_surf->color_buffers[i].linear_copy);
+-         dri2_surf->color_buffers[i].wayland_buffer.buffer = NULL;
+-         dri2_surf->color_buffers[i].dri_image = NULL;
+-         dri2_surf->color_buffers[i].linear_copy = NULL;
+-         dri2_surf->color_buffers[i].age = 0;
+-      }
++          dri2_surf->color_buffers[i].age > BUFFER_TRIM_AGE_HYSTERESIS)
++         free_unused_buffer(dri2_surf, &dri2_surf->color_buffers[i]);
+    }
+ 
+    return 0;
+@@ -1575,7 +1586,10 @@ image_get_buffers(struct dri_drawable *driDrawable, unsigned int format,
+       return 1;
+    }
+ 
+-   if (update_buffers_if_needed(dri2_surf, &flow) < 0)
++   mtx_lock(&dri2_surf->buffers_mutex);
++   int ret = update_buffers_if_needed(dri2_surf, &flow);
++   mtx_unlock(&dri2_surf->buffers_mutex);
++   if (ret < 0)
+       return 0;
+ 
+    buffers->image_mask = __DRI_IMAGE_BUFFER_BACK;
+@@ -1813,6 +1827,111 @@ throttle(struct dri2_egl_display *dri2_dpy,
+    return 0;
+ }
+ 
++/* Release the back buffers of a window that hasn't been drawn for this long. They take
++ * as much memory as the visible one, and most windows show the same content for minutes.
++ */
++#define BUFFER_TRIM_IDLE_NS 2000000000ll
++
++/* Returns false if the compositor still uses more than one buffer. */
++static bool
++trim_buffers(struct dri2_egl_display *dri2_dpy,
++             struct dri2_egl_surface *dri2_surf)
++{
++   int num_locked = 0;
++   bool trimmed = false;
++
++   /* There might be a buffer release already queued that wasn't processed */
++   wl_display_dispatch_queue_pending(dri2_dpy->wl_dpy, dri2_surf->wl_queue);
++
++   for (int i = 0; i < ARRAY_SIZE(dri2_surf->color_buffers); i++) {
++      if (dri2_surf->color_buffers[i].locked) {
++         num_locked++;
++      } else if (dri2_surf->color_buffers[i].wayland_buffer.buffer) {
++         free_unused_buffer(dri2_surf, &dri2_surf->color_buffers[i]);
++         trimmed = true;
++      }
++   }
++
++   if (trimmed)
++      wl_display_flush(dri2_dpy->wl_dpy);
++
++   return num_locked <= 1;
++}
++
++static int
++trim_thread(void *data)
++{
++   struct dri2_egl_display *dri2_dpy = data;
++
++   u_thread_setname("wl:trim");
++   mtx_lock(&dri2_dpy->wl_trim.mutex);
++
++   while (!dri2_dpy->wl_trim.exit) {
++      int64_t now = os_time_get_nano();
++      int64_t next = INT64_MAX;
++
++      list_for_each_entry_safe(struct dri2_egl_surface, dri2_surf,
++                               &dri2_dpy->wl_trim.surfaces, trim_link) {
++         int64_t time = p_atomic_read(&dri2_surf->swap_time) + BUFFER_TRIM_IDLE_NS;
++
++         if (time <= now) {
++            /* If the surface is busy, it is being drawn. */
++            if (mtx_trylock(&dri2_surf->buffers_mutex) == thrd_success) {
++               bool done = trim_buffers(dri2_dpy, dri2_surf);
++               mtx_unlock(&dri2_surf->buffers_mutex);
++
++               /* Give up if the compositor keeps the buffers for some reason. */
++               if (done || now - time > 5 * BUFFER_TRIM_IDLE_NS) {
++                  list_del(&dri2_surf->trim_link);
++                  continue;
++               }
++            }
++            time = now + BUFFER_TRIM_IDLE_NS;
++         }
++         next = MIN2(next, time);
++      }
++
++      if (next == INT64_MAX) {
++         u_cnd_monotonic_wait(&dri2_dpy->wl_trim.cond, &dri2_dpy->wl_trim.mutex);
++      } else {
++         struct timespec ts;
++         timespec_from_nsec(&ts, next);
++         u_cnd_monotonic_timedwait(&dri2_dpy->wl_trim.cond,
++                                   &dri2_dpy->wl_trim.mutex, &ts);
++      }
++   }
++
++   mtx_unlock(&dri2_dpy->wl_trim.mutex);
++   return 0;
++}
++
++static void
++trim_when_idle(struct dri2_egl_display *dri2_dpy,
++               struct dri2_egl_surface *dri2_surf)
++{
++   p_atomic_set(&dri2_surf->swap_time, os_time_get_nano());
++
++   mtx_lock(&dri2_dpy->wl_trim.mutex);
++   if (!list_is_linked(&dri2_surf->trim_link)) {
++      int num_buffers = 0;
++      for (int i = 0; i < ARRAY_SIZE(dri2_surf->color_buffers); i++)
++         num_buffers += dri2_surf->color_buffers[i].wayland_buffer.buffer != NULL;
++
++      if (num_buffers > 1) {
++         if (!dri2_dpy->wl_trim.initialized)
++            dri2_dpy->wl_trim.initialized =
++               u_thread_create(&dri2_dpy->wl_trim.thread, trim_thread,
++                               dri2_dpy) == thrd_success;
++
++         if (dri2_dpy->wl_trim.initialized) {
++            list_add(&dri2_surf->trim_link, &dri2_dpy->wl_trim.surfaces);
++            u_cnd_monotonic_signal(&dri2_dpy->wl_trim.cond);
++         }
++      }
++   }
++   mtx_unlock(&dri2_dpy->wl_trim.mutex);
++}
++
+ /**
+  * Called via eglSwapBuffers(), drv->SwapBuffers().
+  */
+@@ -1845,8 +1964,12 @@ dri2_wl_swap_buffers(_EGLDisplay *disp, _EGLSurface *draw,
+    dri2_flush_drawable_for_swapbuffers(disp, draw);
+    dri_invalidate_drawable(dri2_surf->dri_drawable);
+ 
+-   if (dri2_surf->throttle_callback && throttle(dri2_dpy, dri2_surf) == -1)
++   mtx_lock(&dri2_surf->buffers_mutex);
++
++   if (dri2_surf->throttle_callback && throttle(dri2_dpy, dri2_surf) == -1) {
++      mtx_unlock(&dri2_surf->buffers_mutex);
+       return -1;
++   }
+ 
+    for (int i = 0; i < ARRAY_SIZE(dri2_surf->color_buffers); i++)
+       if (dri2_surf->color_buffers[i].age > 0)
+@@ -1854,8 +1977,10 @@ dri2_wl_swap_buffers(_EGLDisplay *disp, _EGLSurface *draw,
+ 
+    /* Make sure we have a back buffer in case we're swapping without ever
+     * rendering. */
+-   if (update_buffers_if_needed(dri2_surf, &flow) < 0)
++   if (update_buffers_if_needed(dri2_surf, &flow) < 0) {
++      mtx_unlock(&dri2_surf->buffers_mutex);
+       return _eglError(EGL_BAD_ALLOC, "dri2_swap_buffers");
++   }
+ 
+    if (draw->SwapInterval > 0) {
+       dri2_surf->throttle_callback =
+@@ -1878,8 +2003,10 @@ dri2_wl_swap_buffers(_EGLDisplay *disp, _EGLSurface *draw,
+          image = dri2_surf->current->dri_image;
+ 
+       buffer = create_wl_buffer(dri2_dpy, dri2_surf, image);
+-      if (buffer == NULL)
++      if (buffer == NULL) {
++         mtx_unlock(&dri2_surf->buffers_mutex);
+          return _eglError(EGL_BAD_ALLOC, "dri2_swap_buffers");
++      }
+       loader_wayland_wrap_buffer(&dri2_surf->current->wayland_buffer, buffer);
+ 
+       dri2_surf->current->wl_release = false;
+@@ -1910,6 +2037,8 @@ dri2_wl_swap_buffers(_EGLDisplay *disp, _EGLSurface *draw,
+                         INT32_MAX);
+ 
+    if (dri2_dpy->fd_render_gpu != dri2_dpy->fd_display_gpu) {
++      /* flushing the drawable may call image_get_buffers */
++      mtx_unlock(&dri2_surf->buffers_mutex);
+       _EGLContext *ctx = _eglGetCurrentContext();
+       struct dri2_egl_context *dri2_ctx = dri2_egl_context(ctx);
+       struct dri_drawable *dri_drawable = dri2_surface_get_dri_drawable(draw);
+@@ -1919,6 +2048,7 @@ dri2_wl_swap_buffers(_EGLDisplay *disp, _EGLSurface *draw,
+          dri2_surf->base.Height, 0, 0, dri2_surf->base.Width,
+          dri2_surf->base.Height, 0);
+       dri_flush_drawable(dri_drawable);
++      mtx_lock(&dri2_surf->buffers_mutex);
+    }
+ 
+    loader_wayland_presentation_feedback(&dri2_surf->wayland_presentation,
+@@ -1939,6 +2069,9 @@ dri2_wl_swap_buffers(_EGLDisplay *disp, _EGLSurface *draw,
+ 
+    wl_display_flush(dri2_dpy->wl_dpy);
+ 
++   trim_when_idle(dri2_dpy, dri2_surf);
++   mtx_unlock(&dri2_surf->buffers_mutex);
++
+    return EGL_TRUE;
+ }
+ 
+@@ -1953,7 +2086,10 @@ dri2_wl_query_buffer_age(_EGLDisplay *disp, _EGLSurface *surface)
+    if (dri2_surf->base.Type == EGL_PBUFFER_BIT)
+       return 0;
+ 
+-   if (update_buffers_if_needed(dri2_surf, &flow) < 0) {
++   mtx_lock(&dri2_surf->buffers_mutex);
++   int ret = update_buffers_if_needed(dri2_surf, &flow);
++   mtx_unlock(&dri2_surf->buffers_mutex);
++   if (ret < 0) {
+       _eglError(EGL_BAD_ALLOC, "dri2_query_buffer_age");
+       return -1;
+    }
+@@ -3342,6 +3478,12 @@ cleanup:
+ EGLBoolean
+ dri2_initialize_wayland(_EGLDisplay *disp)
+ {
++   struct dri2_egl_display *dri2_dpy = dri2_egl_display(disp);
++
++   mtx_init(&dri2_dpy->wl_trim.mutex, mtx_plain);
++   u_cnd_monotonic_init(&dri2_dpy->wl_trim.cond);
++   list_inithead(&dri2_dpy->wl_trim.surfaces);
++
+    if (disp->Options.ForceSoftware)
+       return dri2_initialize_wayland_swrast(disp);
+    else
+@@ -3351,6 +3493,16 @@ dri2_initialize_wayland(_EGLDisplay *disp)
+ void
+ dri2_teardown_wayland(struct dri2_egl_display *dri2_dpy)
+ {
++   if (dri2_dpy->wl_trim.initialized) {
++      mtx_lock(&dri2_dpy->wl_trim.mutex);
++      dri2_dpy->wl_trim.exit = true;
++      u_cnd_monotonic_signal(&dri2_dpy->wl_trim.cond);
++      mtx_unlock(&dri2_dpy->wl_trim.mutex);
++      thrd_join(dri2_dpy->wl_trim.thread, NULL);
++   }
++   u_cnd_monotonic_destroy(&dri2_dpy->wl_trim.cond);
++   mtx_destroy(&dri2_dpy->wl_trim.mutex);
++
+    dri2_wl_formats_fini(&dri2_dpy->formats);
+    dmabuf_feedback_fini(&dri2_dpy->dmabuf_feedback);
+    if (dri2_dpy->wp_presentation)
+diff --git a/src/gallium/auxiliary/util/u_upload_mgr.c b/src/gallium/auxiliary/util/u_upload_mgr.c
+index a3ce892007a7d9774c1c37ff8c08aeb8b8b5cdc0..7024ab9ea1cd1547e89444183320e2c729c3f3e1 100644
+--- a/src/gallium/auxiliary/util/u_upload_mgr.c
++++ b/src/gallium/auxiliary/util/u_upload_mgr.c
+@@ -33,15 +33,21 @@
+ #include "util/u_inlines.h"
+ #include "pipe/p_context.h"
+ #include "util/u_memory.h"
++#include "util/os_time.h"
+ #include "util/u_math.h"
+ 
+ #include "u_upload_mgr.h"
+ 
+ 
++/* Buffers start with this size and grow as long as they are filled quickly. */
++#define MIN_BUFFER_SIZE (64 * 1024)
++
+ struct u_upload_mgr {
+    struct pipe_context *pipe;
+ 
+-   unsigned default_size;  /* Minimum size of the upload buffer, in bytes. */
++   unsigned default_size;  /* Usual size of the upload buffer, in bytes. */
++   unsigned current_size;  /* Size of the next upload buffer, up to default_size. */
++   int64_t alloc_time;     /* When the last buffer was allocated, in us. */
+    unsigned bind;          /* Bitmask of PIPE_BIND_* flags. */
+    enum pipe_resource_usage usage;
+    unsigned flags;
+@@ -69,6 +75,7 @@ u_upload_create_clientptr(struct pipe_context *pipe, unsigned default_size,
+ 
+    upload->pipe = pipe;
+    upload->default_size = default_size;
++   upload->current_size = MIN2(default_size, MIN_BUFFER_SIZE);
+    upload->bind = bind;
+    upload->usage = usage;
+    upload->flags = flags;
+@@ -206,7 +213,11 @@ u_upload_alloc_buffer(struct u_upload_mgr *upload, unsigned min_size, struct pip
+ 
+    /* Allocate a new one:
+     */
+-   size = align(MAX2(upload->default_size, min_size), 4096);
++   int64_t now = os_time_get();
++   if (upload->alloc_time && now - upload->alloc_time < 100000)
++      upload->current_size = MIN2(upload->current_size * 2, upload->default_size);
++   upload->alloc_time = now;
++   size = align(MAX2(upload->current_size, min_size), 4096);
+ 
+    memset(&buffer, 0, sizeof buffer);
+    buffer.target = PIPE_BUFFER;
+diff --git a/src/gallium/drivers/radeonsi/gfx/si_gfx.h b/src/gallium/drivers/radeonsi/gfx/si_gfx.h
+index 7a3c51b91b8164bcbbf7642d36dd0951abc35d71..8270c973af484dcd5b3251c1e327619f454c3cb1 100644
+--- a/src/gallium/drivers/radeonsi/gfx/si_gfx.h
++++ b/src/gallium/drivers/radeonsi/gfx/si_gfx.h
+@@ -82,6 +82,7 @@ void si_init_screen_live_shader_cache(struct si_screen *sscreen);
+ 
+ void si_destroy_shader_cache(struct si_screen *sscreen);
+ 
++bool si_get_variant_cache_key(struct si_shader *shader, unsigned char cache_key[BLAKE3_KEY_LEN]);
+ bool si_shader_cache_load_shader(struct si_screen *sscreen, unsigned char ir_blake3_cache_key[BLAKE3_KEY_LEN],
+                                  struct si_shader *shader);
+ 
+diff --git a/src/gallium/drivers/radeonsi/gfx/si_shader.c b/src/gallium/drivers/radeonsi/gfx/si_shader.c
+index 8969699d124cb335ce57319d9667d9c67b036230..cdded9f326969f7d3b82d16d6bdd04dd0a794445 100644
+--- a/src/gallium/drivers/radeonsi/gfx/si_shader.c
++++ b/src/gallium/drivers/radeonsi/gfx/si_shader.c
+@@ -11,8 +11,10 @@
+ #include "nir_serialize.h"
+ #include "nir_tcs_info.h"
+ #include "nir_xfb_info.h"
++#include "si_gfx.h"
+ #include "si_pipe.h"
+ #include "si_shader_internal.h"
++#include "util/disk_cache.h"
+ 
+ static void si_fix_resource_usage(struct si_screen *sscreen, struct si_shader *shader);
+ 
+@@ -1644,6 +1646,79 @@ out:
+    return ret;
+ }
+ 
++struct si_shader_part_blob {
++   uint32_t num_sgprs;
++   uint32_t num_vgprs;
++   uint32_t exec_size;
++   uint32_t code_size;
++   char code[];
++};
++
++static void
++si_get_shader_part_disk_key(struct si_screen *sscreen, mesa_shader_stage stage, bool prolog,
++                            const union si_shader_part_key *key, cache_key disk_key)
++{
++   struct {
++      char name[8];
++      uint32_t stage;
++      uint32_t prolog;
++      union si_shader_part_key key;
++   } data;
++
++   memset(&data, 0, sizeof(data));
++   memcpy(data.name, "si_part", sizeof(data.name));
++   data.stage = stage;
++   data.prolog = prolog;
++   memcpy(&data.key, key, sizeof(*key));
++   disk_cache_compute_key(sscreen->disk_shader_cache, &data, sizeof(data), disk_key);
++}
++
++static bool
++si_load_shader_part(struct si_screen *sscreen, const cache_key disk_key,
++                    struct si_shader_part *part)
++{
++   size_t size;
++   struct si_shader_part_blob *blob =
++      (struct si_shader_part_blob *)disk_cache_get(sscreen->disk_shader_cache, disk_key, &size);
++   if (!blob)
++      return false;
++
++   if (size < sizeof(*blob) || size != sizeof(*blob) + blob->code_size) {
++      free(blob);
++      return false;
++   }
++
++   part->binary.type = SI_SHADER_BINARY_RAW;
++   part->binary.code_buffer = (const char *)mem_dup(blob->code, blob->code_size);
++   part->binary.code_size = blob->code_size;
++   part->binary.exec_size = blob->exec_size;
++   part->num_sgprs = blob->num_sgprs;
++   part->num_vgprs = blob->num_vgprs;
++   free(blob);
++   return true;
++}
++
++static void
++si_store_shader_part(struct si_screen *sscreen, const cache_key disk_key,
++                     const struct si_shader_part *part)
++{
++   if (part->binary.type != SI_SHADER_BINARY_RAW || part->binary.disasm_size)
++      return;
++
++   size_t size = sizeof(struct si_shader_part_blob) + part->binary.code_size;
++   struct si_shader_part_blob *blob = (struct si_shader_part_blob *)MALLOC(size);
++   if (!blob)
++      return;
++
++   blob->num_sgprs = part->num_sgprs;
++   blob->num_vgprs = part->num_vgprs;
++   blob->exec_size = part->binary.exec_size;
++   blob->code_size = part->binary.code_size;
++   memcpy(blob->code, part->binary.code_buffer, part->binary.code_size);
++   disk_cache_put(sscreen->disk_shader_cache, disk_key, blob, size, NULL);
++   FREE(blob);
++}
++
+ /**
+  * Create, compile and return a shader part (prolog or epilog).
+  *
+@@ -1678,15 +1753,30 @@ si_get_shader_part(struct si_screen *sscreen, struct si_shader_part **list,
+    result = CALLOC_STRUCT(si_shader_part);
+    result->key = *key;
+ 
+-   bool ok =
++   cache_key disk_key;
++   bool use_disk_cache = sscreen->disk_shader_cache != NULL;
++   bool ok = false;
++
++   if (use_disk_cache) {
++      si_get_shader_part_disk_key(sscreen, stage, prolog, key, disk_key);
++      ok = si_load_shader_part(sscreen, disk_key, result);
++      use_disk_cache = !ok;
++   }
++
++   if (!ok) {
++      ok =
+ #if AMD_LLVM_AVAILABLE
+-      !(sscreen->use_aco ||
+-        (stage == MESA_SHADER_FRAGMENT &&
+-         ((prolog && key->ps_prolog.use_aco) ||
+-          (!prolog && key->ps_epilog.use_aco)))) ?
+-      si_llvm_build_shader_part(sscreen, stage, prolog, compiler, debug, name, result) :
++         !(sscreen->use_aco ||
++           (stage == MESA_SHADER_FRAGMENT &&
++            ((prolog && key->ps_prolog.use_aco) ||
++             (!prolog && key->ps_epilog.use_aco)))) ?
++         si_llvm_build_shader_part(sscreen, stage, prolog, compiler, debug, name, result) :
+ #endif
+-      si_aco_build_shader_part(sscreen, stage, prolog, debug, name, result);
++         si_aco_build_shader_part(sscreen, stage, prolog, debug, name, result);
++
++      if (ok && use_disk_cache)
++         si_store_shader_part(sscreen, disk_key, result);
++   }
+ 
+    if (ok) {
+       result->next = *list;
+@@ -2008,8 +2098,28 @@ bool si_create_shader_variant(struct si_screen *sscreen, struct ac_llvm_compiler
+       /* Monolithic shader (compiled as a whole, has many variants,
+        * may take a long time to compile).
+        */
+-      if (!si_compile_shader(sscreen, compiler, shader, debug))
+-         return false;
++      unsigned char variant_key[BLAKE3_KEY_LEN];
++      bool use_cache = si_get_variant_cache_key(shader, variant_key);
++      bool found = false;
++
++      if (use_cache) {
++         simple_mtx_lock(&sscreen->shader_cache_mutex);
++         found = si_shader_cache_load_shader(sscreen, variant_key, shader);
++         simple_mtx_unlock(&sscreen->shader_cache_mutex);
++      }
++
++      if (found) {
++         si_shader_dump_stats_for_shader_db(sscreen, shader, debug);
++      } else {
++         if (!si_compile_shader(sscreen, compiler, shader, debug))
++            return false;
++
++         if (use_cache) {
++            simple_mtx_lock(&sscreen->shader_cache_mutex);
++            si_shader_cache_insert_shader(sscreen, variant_key, shader, true);
++            simple_mtx_unlock(&sscreen->shader_cache_mutex);
++         }
++      }
+    } else {
+       /* The shader consists of several parts:
+        *
+diff --git a/src/gallium/drivers/radeonsi/gfx/si_shader_cache.c b/src/gallium/drivers/radeonsi/gfx/si_shader_cache.c
+index f9d3e11bea14917922ed9c6ae366423e15b4d193..b30dd9fcfac2f5197791076d9a9dbe63e5a90bca 100644
+--- a/src/gallium/drivers/radeonsi/gfx/si_shader_cache.c
++++ b/src/gallium/drivers/radeonsi/gfx/si_shader_cache.c
+@@ -84,6 +84,28 @@ void si_get_ir_cache_key(struct si_shader *shader, unsigned char ir_blake3_cache
+       blob_finish(&blob);
+ }
+ 
++/**
++ * Return the key for a monolithic shader variant. Return false if it shouldn't be cached.
++ */
++bool si_get_variant_cache_key(struct si_shader *shader, unsigned char cache_key[BLAKE3_KEY_LEN])
++{
++   struct si_shader_selector *sel = shader->selector;
++
++   /* Only shaders whose variant key doesn't point to another shader. */
++   if (sel->stage != MESA_SHADER_VERTEX && sel->stage != MESA_SHADER_TESS_EVAL &&
++       sel->stage != MESA_SHADER_FRAGMENT)
++      return false;
++
++   si_get_ir_cache_key(shader, cache_key);
++
++   blake3_hasher ctx;
++   _mesa_blake3_init(&ctx);
++   _mesa_blake3_update(&ctx, cache_key, BLAKE3_KEY_LEN);
++   _mesa_blake3_update(&ctx, &shader->key, sizeof(shader->key));
++   _mesa_blake3_final(&ctx, cache_key);
++   return true;
++}
++
+ /** Copy "data" to "ptr" and return the next dword following copied data. */
+ static uint32_t *write_data(uint32_t *ptr, const void *data, unsigned size)
+ {
+diff --git a/src/gallium/drivers/radeonsi/gfx/si_shader_nir.c b/src/gallium/drivers/radeonsi/gfx/si_shader_nir.c
+index 0f78e301318bffbfb0ea793355647eef1021717d..de1c6cf00807676e4b07a56c00c1cdc6bcb13d85 100644
+--- a/src/gallium/drivers/radeonsi/gfx/si_shader_nir.c
++++ b/src/gallium/drivers/radeonsi/gfx/si_shader_nir.c
+@@ -5,8 +5,10 @@
+  */
+ 
+ #include "nir.h"
++#include "nir_serialize.h"
+ #include "si_pipe.h"
+ #include "si_shader_internal.h"
++#include "util/disk_cache.h"
+ 
+ void si_nir_opts(struct si_screen *sscreen, struct nir_shader *nir, bool has_array_temps)
+ {
+@@ -110,10 +112,62 @@ void si_nir_late_opts(nir_shader *nir)
+    NIR_PASS(_, nir, nir_opt_uadd_carry, 32 | 64);
+ }
+ 
++static bool load_optimized_nir(struct si_screen *sscreen, nir_shader *nir, cache_key key)
++{
++   struct {
++      char name[16];
++      blake3_hash nir;
++   } data = {.name = "si_finalize_nir"};
++   struct blob blob;
++   size_t size;
++
++   blob_init(&blob);
++   nir_serialize(&blob, nir, false);
++   _mesa_blake3_compute(blob.data, blob.size, data.nir);
++   blob_finish(&blob);
++   disk_cache_compute_key(sscreen->disk_shader_cache, &data, sizeof(data), key);
++
++   void *binary = disk_cache_get(sscreen->disk_shader_cache, key, &size);
++   if (!binary)
++      return false;
++
++   struct blob_reader reader;
++   blob_reader_init(&reader, binary, size);
++   nir_shader *cached = nir_deserialize(NULL, nir->options, &reader);
++   bool ok = !reader.overrun;
++
++   free(binary);
++   if (ok)
++      nir_shader_replace(nir, cached);
++   else
++      ralloc_free(cached);
++   return ok;
++}
++
++static void store_optimized_nir(struct si_screen *sscreen, nir_shader *nir, const cache_key key)
++{
++   struct blob blob;
++
++   blob_init(&blob);
++   nir_serialize(&blob, nir, false);
++   if (!blob.out_of_memory)
++      disk_cache_put(sscreen->disk_shader_cache, key, blob.data, blob.size, NULL);
++   blob_finish(&blob);
++}
++
+ void si_finalize_nir(struct pipe_screen *screen, struct nir_shader *nir,
+                      bool optimize)
+ {
+    struct si_screen *sscreen = (struct si_screen *)screen;
++   cache_key key;
++
++   /* These are internal shaders. (st/mesa has a disk cache for all others)
++    * Don't load and run the whole optimizer for them at every start.
++    */
++   bool use_disk_cache = optimize && sscreen->disk_shader_cache;
++
++   if (use_disk_cache && load_optimized_nir(sscreen, nir, key))
++      return;
+ 
+    if (nir->info.io_lowered) {
+       nir_foreach_variable_with_modes(var, nir, nir_var_shader_in | nir_var_shader_out) {
+@@ -157,4 +211,7 @@ void si_finalize_nir(struct pipe_screen *screen, struct nir_shader *nir,
+ 
+    if (sscreen->options.inline_uniforms)
+       nir_find_inlinable_uniforms(nir);
++
++   if (use_disk_cache)
++      store_optimized_nir(sscreen, nir, key);
+ }
+diff --git a/src/gallium/drivers/radeonsi/si_descriptors.c b/src/gallium/drivers/radeonsi/si_descriptors.c
+index 2c4898dbe4146df225d9d4ae20a43aa9c1c678d6..0d366cb201f05bd7a39bdc455f923b4f37f4a1b3 100644
+--- a/src/gallium/drivers/radeonsi/si_descriptors.c
++++ b/src/gallium/drivers/radeonsi/si_descriptors.c
+@@ -2947,11 +2947,11 @@ void si_init_all_descriptors(struct si_context *sctx)
+                             RADEON_PRIO_SHADER_RINGS, RADEON_PRIO_CONST_BUFFER);
+    sctx->descriptors[SI_DESCS_INTERNAL].num_active_slots = SI_NUM_INTERNAL_BINDINGS;
+ 
+-   /* Initialize an array of 1024 bindless descriptors, when the limit is
++   /* Initialize an array of 64 bindless descriptors, when the limit is
+     * reached, just make it larger and re-upload the whole array.
+     */
+    si_init_bindless_descriptors(sctx, &sctx->bindless_descriptors,
+-                                SI_SGPR_BINDLESS_SAMPLERS_AND_IMAGES, 1024);
++                                SI_SGPR_BINDLESS_SAMPLERS_AND_IMAGES, 64);
+ 
+    sctx->descriptors_dirty = BITFIELD_MASK(SI_NUM_DESCS);
+ 
+diff --git a/src/gallium/winsys/amdgpu/drm/amdgpu_bo.c b/src/gallium/winsys/amdgpu/drm/amdgpu_bo.c
+index 506b89a7152fff1b1e04cb9390a81b92837754c2..20fb0b900c09f8f496b94e08e5a5c7f222dc0f00 100644
+--- a/src/gallium/winsys/amdgpu/drm/amdgpu_bo.c
++++ b/src/gallium/winsys/amdgpu/drm/amdgpu_bo.c
+@@ -331,7 +331,7 @@ static void amdgpu_bo_destroy_or_cache(struct radeon_winsys *rws, struct pb_buff
+       amdgpu_bo_destroy(aws, _buf);
+ }
+ 
+-static void amdgpu_clean_up_buffer_managers(struct amdgpu_winsys *aws)
++void amdgpu_clean_up_buffer_managers(struct amdgpu_winsys *aws)
+ {
+    pb_slabs_reclaim(&aws->bo_slabs);
+    pb_cache_release_all_buffers(&aws->bo_cache);
+@@ -816,35 +816,25 @@ struct pb_slab *amdgpu_bo_slab_alloc(void *priv, unsigned heap, unsigned entry_s
+ 
+    assert(entry_size <= max_entry_size);
+ 
+-   /* The slab size is twice the size of the largest possible entry. */
+-   unsigned slab_size = max_entry_size * 2;
+-
+-   if (!util_is_power_of_two_nonzero(entry_size)) {
+-      assert(util_is_power_of_two_nonzero(entry_size * 4 / 3));
+-
+-      /* If the entry size is 3/4 of a power of two, we would waste space and not gain
+-       * anything if we allocated only twice the power of two for the backing buffer:
+-       *   2 * 3/4 = 1.5 usable with buffer size 2
+-       *
+-       * Allocating 5 times the entry size leads us to the next power of two and results
+-       * in a much better memory utilization:
+-       *   5 * 3/4 = 3.75 usable with buffer size 4
+-       */
+-      if (entry_size * 5 > slab_size)
+-         slab_size = util_next_power_of_two(entry_size * 5);
+-   }
+-
+-   /* The largest slab should have the same size as the PTE fragment
+-    * size to get faster address translation.
++   /* The largest slab is twice the size of the largest possible entry, and at least
++    * the PTE fragment size to get faster address translation.
+     */
+-   slab_size = MAX2(slab_size, aws->info.pte_fragment_size);
++   unsigned max_slab_size = MAX2(max_entry_size * 2, aws->info.pte_fragment_size);
++
++   /* Start with a small slab and double the size of the group with each new one, so that
++    * processes that only need a few buffers don't waste a large slab for each size and heap.
++    */
++   unsigned group_size = p_atomic_read_relaxed(&aws->slab_group_size[group_index]);
++   unsigned num_entries = MAX2(CLAMP(group_size, 16 * 1024, max_slab_size) / entry_size, 1);
++   unsigned slab_size = align(num_entries * entry_size, aws->info.gart_page_size);
+ 
+    flags |= RADEON_FLAG_NO_INTERPROCESS_SHARING |
+             RADEON_FLAG_NO_SUBALLOC |
+             RADEON_FLAG_WINSYS_SLAB_BACKING;
+ 
+    struct amdgpu_bo_real_reusable_slab *slab_bo =
+-      (struct amdgpu_bo_real_reusable_slab*)amdgpu_bo_create(aws, slab_size, slab_size,
++      (struct amdgpu_bo_real_reusable_slab*)amdgpu_bo_create(aws, slab_size,
++                                                             util_next_power_of_two(slab_size),
+                                                              domains, flags);
+    if (!slab_bo)
+       return NULL;
+@@ -883,6 +873,8 @@ struct pb_slab *amdgpu_bo_slab_alloc(void *priv, unsigned heap, unsigned entry_s
+    /* Wasted alignment due to slabs with 3/4 allocations being aligned to a power of two. */
+    assert(slab_bo->slab.num_entries * entry_size <= slab_size);
+ 
++   p_atomic_add(&aws->slab_group_size[group_index], slab_size);
++
+    simple_mtx_lock(&aws->stats_lock);
+    if (domains & RADEON_DOMAIN_VRAM)
+       aws->slab_wasted_vram += slab_size - slab_bo->slab.num_entries * entry_size;
+@@ -904,6 +896,8 @@ void amdgpu_bo_slab_free(struct amdgpu_winsys *aws, struct pb_slab *slab)
+ 
+    assert(bo->slab.num_entries * bo->slab.entry_size <= slab_size);
+ 
++   p_atomic_add(&aws->slab_group_size[slab->group_index], -slab_size);
++
+    simple_mtx_lock(&aws->stats_lock);
+    if (bo->b.b.b.base.placement & RADEON_DOMAIN_VRAM)
+       aws->slab_wasted_vram -= slab_size - bo->slab.num_entries * bo->slab.entry_size;
+diff --git a/src/gallium/winsys/amdgpu/drm/amdgpu_bo.h b/src/gallium/winsys/amdgpu/drm/amdgpu_bo.h
+index 81535577aa465ae4ed78e98b9bf2cb1c7d2fd234..3b7ffce4fc8046504fc6fdf0e5196e937146f0a0 100644
+--- a/src/gallium/winsys/amdgpu/drm/amdgpu_bo.h
++++ b/src/gallium/winsys/amdgpu/drm/amdgpu_bo.h
+@@ -292,6 +292,7 @@ void amdgpu_bo_init_functions(struct amdgpu_screen_winsys *sws);
+ bool amdgpu_bo_can_reclaim_slab(void *priv, struct pb_slab_entry *entry);
+ struct pb_slab *amdgpu_bo_slab_alloc(void *priv, unsigned heap, unsigned entry_size,
+                                      unsigned group_index);
++void amdgpu_clean_up_buffer_managers(struct amdgpu_winsys *aws);
+ void amdgpu_bo_slab_free(struct amdgpu_winsys *aws, struct pb_slab *slab);
+ uint64_t amdgpu_bo_get_va(struct pb_buffer_lean *buf);
+ 
+diff --git a/src/gallium/winsys/amdgpu/drm/amdgpu_cs.cpp b/src/gallium/winsys/amdgpu/drm/amdgpu_cs.cpp
+index 206cbca33bf01507991de1c36d99bc75e96465dd..9844f0f25aea3ac57f6ef9ec67a1d42e6606c66d 100644
+--- a/src/gallium/winsys/amdgpu/drm/amdgpu_cs.cpp
++++ b/src/gallium/winsys/amdgpu/drm/amdgpu_cs.cpp
+@@ -579,7 +579,7 @@ amdgpu_lookup_buffer(struct amdgpu_cs_context *csc, struct amdgpu_winsys_bo *bo,
+ {
+    int num_buffers = list->num_buffers;
+    struct amdgpu_cs_buffer *buffers = list->buffers;
+-   unsigned hash = bo->unique_id & (BUFFER_HASHLIST_SIZE-1);
++   unsigned hash = bo->unique_id & (csc->hashlist_size - 1);
+    int i = csc->buffer_indices_hashlist[hash];
+ 
+    /* not found or found */
+@@ -614,6 +614,27 @@ amdgpu_lookup_buffer_any_type(struct amdgpu_cs_context *csc, struct amdgpu_winsy
+    return amdgpu_lookup_buffer(csc, bo, &csc->buffer_lists[get_buf_list_idx(bo)]);
+ }
+ 
++static bool
++amdgpu_resize_hashlist(struct amdgpu_cs_context *csc, unsigned size)
++{
++   int16_t *hashlist = (int16_t *)MALLOC(size * sizeof(*hashlist));
++   if (!hashlist)
++      return false;
++
++   memset(hashlist, -1, size * sizeof(*hashlist));
++   for (unsigned i = 0; i < ARRAY_SIZE(csc->buffer_lists); i++) {
++      struct amdgpu_buffer_list *list = &csc->buffer_lists[i];
++
++      for (unsigned j = 0; j < list->num_buffers; j++)
++         hashlist[list->buffers[j].bo->unique_id & (size - 1)] = j & 0x7fff;
++   }
++
++   FREE(csc->buffer_indices_hashlist);
++   csc->buffer_indices_hashlist = hashlist;
++   csc->hashlist_size = size;
++   return true;
++}
++
+ static struct amdgpu_cs_buffer *
+ amdgpu_do_add_buffer(struct amdgpu_cs_context *csc, struct amdgpu_winsys_bo *bo,
+                      struct amdgpu_buffer_list *list, bool add_ref)
+@@ -634,6 +655,10 @@ amdgpu_do_add_buffer(struct amdgpu_cs_context *csc, struct amdgpu_winsys_bo *bo,
+ 
+       list->max_buffers = new_max;
+       list->buffers = new_buffers;
++
++      /* Keep collisions rare. A failure to grow only makes lookups slower. */
++      if (new_max * 4 > csc->hashlist_size && csc->hashlist_size < BUFFER_HASHLIST_MAX_SIZE)
++         amdgpu_resize_hashlist(csc, MIN2(util_next_power_of_two(new_max * 8), BUFFER_HASHLIST_MAX_SIZE));
+    }
+ 
+    unsigned idx = list->num_buffers++;
+@@ -643,7 +668,7 @@ amdgpu_do_add_buffer(struct amdgpu_cs_context *csc, struct amdgpu_winsys_bo *bo,
+    buffer->bo = bo;
+    buffer->usage = 0;
+ 
+-   unsigned hash = bo->unique_id & (BUFFER_HASHLIST_SIZE-1);
++   unsigned hash = bo->unique_id & (csc->hashlist_size - 1);
+    csc->buffer_indices_hashlist[hash] = idx & 0x7fff;
+    return buffer;
+ }
+@@ -831,7 +856,7 @@ static void amdgpu_ib_finalize(struct amdgpu_winsys *aws, struct radeon_cmdbuf *
+    ib->max_ib_bytes = MAX2(ib->max_ib_bytes, (rcs->prev_dw + rcs->current.cdw) * 4);
+ }
+ 
+-static void amdgpu_init_cs_context(struct amdgpu_winsys *aws,
++static bool amdgpu_init_cs_context(struct amdgpu_winsys *aws,
+                                    struct amdgpu_cs_context *csc,
+                                    enum amd_ip_type ip_type)
+ {
+@@ -857,6 +882,8 @@ static void amdgpu_init_cs_context(struct amdgpu_winsys *aws,
+ 
+    csc->chunk_ib[IB_PREAMBLE].flags |= AMDGPU_IB_FLAG_PREAMBLE;
+    csc->last_added_bo = NULL;
++
++   return amdgpu_resize_hashlist(csc, BUFFER_HASHLIST_MIN_SIZE);
+ }
+ 
+ static void cleanup_fence_list(struct amdgpu_fence_list *fences)
+@@ -894,6 +921,7 @@ static void amdgpu_destroy_cs_context(struct amdgpu_winsys *aws, struct amdgpu_c
+    amdgpu_cs_context_cleanup(aws, csc);
+    for (unsigned i = 0; i < ARRAY_SIZE(csc->buffer_lists); i++)
+       FREE(csc->buffer_lists[i].buffers);
++   FREE(csc->buffer_indices_hashlist);
+    FREE(csc->syncobj_dependencies.list);
+    FREE(csc->syncobj_dependencies.points);
+    FREE(csc->syncobj_to_signal.list);
+@@ -997,19 +1025,15 @@ amdgpu_cs_create(struct radeon_cmdbuf *rcs,
+    ac_drm_cs_chunk_fence_info_to_data(acs->ctx->user_fence_bo_kms_handle, acs->ip_type * 4,
+                                       (struct drm_amdgpu_cs_chunk_data*)&acs->fence_chunk);
+ 
+-   memset(acs->buffer_indices_hashlist, -1, sizeof(acs->buffer_indices_hashlist));
+-
+-   for (unsigned i = 0; i < ARRAY_SIZE(acs->csc); i++) {
+-      amdgpu_init_cs_context(ctx->aws, &acs->csc[i], ip_type);
+-
+-     /* only csc will use for buffer_indices_hashlist. */
+-      acs->csc[i].buffer_indices_hashlist = acs->buffer_indices_hashlist;
+-      acs->csc[i].aws = ctx->aws;
+-   }
+-
+    p_atomic_inc(&ctx->aws->num_cs);
+    rcs->priv = acs;
+ 
++   for (unsigned i = 0; i < ARRAY_SIZE(acs->csc); i++) {
++      if (!amdgpu_init_cs_context(ctx->aws, &acs->csc[i], ip_type))
++         goto fail;
++      acs->csc[i].aws = ctx->aws;
++   }
++
+    if (!amdgpu_get_new_ib(ctx->aws, rcs, &acs->main_ib, acs))
+       goto fail;
+ 
+@@ -2378,7 +2402,8 @@ static int amdgpu_cs_flush(struct radeon_cmdbuf *rcs,
+       amdgpu_cs_context_cleanup(aws, csc_current);
+    }
+ 
+-   memset(csc_current->buffer_indices_hashlist, -1, sizeof(acs->buffer_indices_hashlist));
++   memset(csc_current->buffer_indices_hashlist, -1,
++          csc_current->hashlist_size * sizeof(*csc_current->buffer_indices_hashlist));
+ 
+    amdgpu_get_new_ib(aws, rcs, &acs->main_ib, acs);
+    if (rcs->gang_cs)
+diff --git a/src/gallium/winsys/amdgpu/drm/amdgpu_cs.h b/src/gallium/winsys/amdgpu/drm/amdgpu_cs.h
+index 1d5fe96d7f3fe8516b6d1ee2dfdec01d55ee5226..b297fe2bc1ddfac593872e5b4e94c998603e4963 100644
+--- a/src/gallium/winsys/amdgpu/drm/amdgpu_cs.h
++++ b/src/gallium/winsys/amdgpu/drm/amdgpu_cs.h
+@@ -91,7 +91,15 @@ struct amdgpu_cs_context {
+ 
+    /* Buffers. */
+    struct amdgpu_buffer_list   buffer_lists[NUM_BO_LIST_TYPES];
++   /* buffer_indices_hashlist[hash(bo)] returns -1 if the bo
++    * isn't part of any buffer lists or the index where the bo could be found.
++    * Since 1) hash collisions of 2 different bo can happen and 2) we use a
++    * single hashlist for the 3 buffer list, this is only a hint.
++    * amdgpu_lookup_buffer uses this hint to speed up buffers look up.
++    * It grows with the buffer lists.
++    */
+    int16_t                     *buffer_indices_hashlist;
++   unsigned                    hashlist_size;
+ 
+    struct amdgpu_winsys_bo     *last_added_bo;
+    unsigned                    last_added_bo_usage;
+@@ -111,7 +119,8 @@ struct amdgpu_cs_context {
+ };
+ 
+ /* This high limit is needed for viewperf2020/catia. */
+-#define BUFFER_HASHLIST_SIZE 32768
++#define BUFFER_HASHLIST_MAX_SIZE 32768
++#define BUFFER_HASHLIST_MIN_SIZE 1024
+ 
+ struct amdgpu_cs {
+    struct amdgpu_ib main_ib; /* must be first because this is inherited */
+@@ -137,13 +146,6 @@ struct amdgpu_cs {
+     */
+    struct amdgpu_cs_context csc[2];
+    int current_csc_index;
+-   /* buffer_indices_hashlist[hash(bo)] returns -1 if the bo
+-    * isn't part of any buffer lists or the index where the bo could be found.
+-    * Since 1) hash collisions of 2 different bo can happen and 2) we use a
+-    * single hashlist for the 3 buffer list, this is only a hint.
+-    * amdgpu_lookup_buffer uses this hint to speed up buffers look up.
+-    */
+-   int16_t buffer_indices_hashlist[BUFFER_HASHLIST_SIZE];
+ 
+    /* Flush CS. */
+    void (*flush_cs)(void *ctx, unsigned flags, struct pipe_fence_handle **fence);
+diff --git a/src/gallium/winsys/amdgpu/drm/amdgpu_winsys.c b/src/gallium/winsys/amdgpu/drm/amdgpu_winsys.c
+index 75ffef6de62d511ab5e0cc56220e749324adbddb..ed00b1cc94dce1a29ca2e403e41de0fdd5b4ba68 100644
+--- a/src/gallium/winsys/amdgpu/drm/amdgpu_winsys.c
++++ b/src/gallium/winsys/amdgpu/drm/amdgpu_winsys.c
+@@ -108,6 +108,7 @@ static void do_winsys_deinit(struct amdgpu_winsys *aws)
+ 
+    if (aws->bo_slabs.groups)
+       pb_slabs_deinit(&aws->bo_slabs);
++   FREE(aws->slab_group_size);
+    pb_cache_deinit(&aws->bo_cache);
+    _mesa_hash_table_destroy(aws->bo_export_table, NULL);
+    simple_mtx_destroy(&aws->sws_list_lock);
+@@ -531,6 +532,14 @@ amdgpu_winsys_create(int fd, const struct pipe_screen_config *config,
+          return NULL;
+       }
+ 
++      aws->slab_group_size = CALLOC(aws->bo_slabs.num_orders * RADEON_NUM_HEAPS * 2,
++                                    sizeof(*aws->slab_group_size));
++      if (!aws->slab_group_size) {
++         amdgpu_winsys_destroy_locked(&sws->base, true);
++         simple_mtx_unlock(&dev_tab_mutex);
++         return NULL;
++      }
++
+       aws->info.min_alloc_size = 1 << aws->bo_slabs.min_order;
+ 
+       /* init reference */
+@@ -555,6 +564,9 @@ amdgpu_winsys_create(int fd, const struct pipe_screen_config *config,
+          return NULL;
+       }
+ 
++      /* Release unused buffers after the last frame, not only during the next allocation. */
++      util_queue_set_idle_func(&aws->cs_queue, (void*)amdgpu_clean_up_buffer_managers, aws, 2000);
++
+       _mesa_hash_table_insert(dev_tab, (void *)ac_drm_device_get_cookie(dev), aws);
+ 
+       if (aws->reserve_vmid) {
+diff --git a/src/gallium/winsys/amdgpu/drm/amdgpu_winsys.h b/src/gallium/winsys/amdgpu/drm/amdgpu_winsys.h
+index 7ad4cbd5c58f60c79632e082beec64ac883e05d1..4eabed3438836af3581099d32f681cd0c144e70c 100644
+--- a/src/gallium/winsys/amdgpu/drm/amdgpu_winsys.h
++++ b/src/gallium/winsys/amdgpu/drm/amdgpu_winsys.h
+@@ -214,6 +214,7 @@ struct amdgpu_winsys {
+ 
+    struct pb_cache bo_cache;
+    struct pb_slabs bo_slabs;  /* Slab allocator. */
++   uint32_t *slab_group_size; /* The size of all slabs of each group. */
+ 
+    ac_drm_device *dev;
+ 
+diff --git a/src/mesa/main/attrib.c b/src/mesa/main/attrib.c
+index 96be0e2d2e7ceb091cfbf55af68475c863f1e05a..659dcc01f2077783fb4b09afc209fefbd424f27f 100644
+--- a/src/mesa/main/attrib.c
++++ b/src/mesa/main/attrib.c
+@@ -1335,7 +1335,16 @@ _mesa_PushClientAttrib(GLbitfield mask)
+       return;
+    }
+ 
+-   head = &ctx->ClientAttribStack[ctx->ClientAttribStackDepth];
++   head = ctx->ClientAttribStack[ctx->ClientAttribStackDepth];
++   if (!head) {
++      head = CALLOC_STRUCT(gl_client_attrib_node);
++      if (!head) {
++         _mesa_error(ctx, GL_OUT_OF_MEMORY, "glPushClientAttrib");
++         return;
++      }
++      ctx->ClientAttribStack[ctx->ClientAttribStackDepth] = head;
++   }
++
+    head->Mask = mask;
+ 
+    if (mask & GL_CLIENT_PIXEL_STORE_BIT) {
+@@ -1367,7 +1376,7 @@ _mesa_PopClientAttrib(void)
+    }
+ 
+    ctx->ClientAttribStackDepth--;
+-   head = &ctx->ClientAttribStack[ctx->ClientAttribStackDepth];
++   head = ctx->ClientAttribStack[ctx->ClientAttribStackDepth];
+ 
+    if (head->Mask & GL_CLIENT_PIXEL_STORE_BIT) {
+       copy_pixelstore(ctx, &ctx->Pack, &head->Pack);
+@@ -1487,6 +1496,9 @@ _mesa_free_attrib_data(struct gl_context *ctx)
+ {
+    for (unsigned i = 0; i < ARRAY_SIZE(ctx->AttribStack); i++)
+       FREE(ctx->AttribStack[i]);
++
++   for (unsigned i = 0; i < ARRAY_SIZE(ctx->ClientAttribStack); i++)
++      FREE(ctx->ClientAttribStack[i]);
+ }
+ 
+ 
+diff --git a/src/mesa/main/context.c b/src/mesa/main/context.c
+index e7596e202eec5a7d962287f31f76e127fd02b60b..79e44cf77e55018febd7bce60e74e24e03169830 100644
+--- a/src/mesa/main/context.c
++++ b/src/mesa/main/context.c
+@@ -1178,10 +1178,7 @@ _mesa_free_context_data(struct gl_context *ctx, bool destroy_debug_output)
+    }
+ 
+    /* Do this after unbinding context to ensure any thread is finished. */
+-   if (ctx->shader_builtin_ref) {
+-      _mesa_glsl_builtin_functions_decref();
+-      ctx->shader_builtin_ref = false;
+-   }
++   _mesa_glsl_builtin_functions_release_unused();
+ 
+    free(ctx->Const.SpirVExtensions);
+    free(ctx->tmp_draws);
+diff --git a/src/mesa/main/get.c b/src/mesa/main/get.c
+index 6d7a48e116a8fe4e41d0da46cf0a7a48d6281139..49fcb244213f3c9f6e577426ba635059ed3a33f5 100644
+--- a/src/mesa/main/get.c
++++ b/src/mesa/main/get.c
+@@ -1505,8 +1505,11 @@ check_extra(struct gl_context *ctx, const char *func, const struct value_desc *d
+             api_found = GL_TRUE;
+          break;
+       case EXTRA_NEW_BUFFERS:
++         /* Updating the whole state would generate fixed-function programs
++          * if no program is bound yet.
++          */
+          if (ctx->NewState & _NEW_BUFFERS)
+-            _mesa_update_state(ctx);
++            _mesa_update_framebuffer(ctx, ctx->ReadBuffer, ctx->DrawBuffer);
+          break;
+       case EXTRA_FLUSH_CURRENT:
+          FLUSH_CURRENT(ctx, 0);
+diff --git a/src/mesa/main/glthread.c b/src/mesa/main/glthread.c
+index 75385affe7041019868223c6c1607ccaf1c280cc..a12c39f7a7eeb69d2c60a5352e281944075926a3 100644
+--- a/src/mesa/main/glthread.c
++++ b/src/mesa/main/glthread.c
+@@ -286,6 +286,7 @@ _mesa_glthread_destroy(struct gl_context *ctx)
+ 
+       _mesa_DeinitHashTable(&glthread->VAOs, free_vao, NULL);
+       _mesa_glthread_release_upload_buffer(ctx, false);
++      free(glthread->ClientAttribStack);
+    }
+ }
+ 
+diff --git a/src/mesa/main/glthread.h b/src/mesa/main/glthread.h
+index c2debd7e87ed919f62eb70b4c02b6e42e20103c9..ff0b3d46e9297cb62033d55dcddd9d2f7188489e 100644
+--- a/src/mesa/main/glthread.h
++++ b/src/mesa/main/glthread.h
+@@ -250,7 +250,7 @@ struct glthread_state
+    struct glthread_vao *CurrentVAO;
+    struct glthread_vao *LastLookedUpVAO;
+    struct glthread_vao DefaultVAO;
+-   struct glthread_client_attrib ClientAttribStack[MAX_CLIENT_ATTRIB_STACK_DEPTH];
++   struct glthread_client_attrib *ClientAttribStack; /**< Allocated on the first push. */
+    int ClientAttribStackTop;
+    int ClientActiveTexture;
+ 
+diff --git a/src/mesa/main/glthread_varray.c b/src/mesa/main/glthread_varray.c
+index 68cb00317bd0417fd116de15eec530c8843a333a..9b3fdbbc9079826309fc47fa176126a352891065 100644
+--- a/src/mesa/main/glthread_varray.c
++++ b/src/mesa/main/glthread_varray.c
+@@ -607,6 +607,13 @@ _mesa_glthread_PushClientAttrib(struct gl_context *ctx, GLbitfield mask,
+    if (glthread->ClientAttribStackTop >= MAX_CLIENT_ATTRIB_STACK_DEPTH)
+       return;
+ 
++   if (!glthread->ClientAttribStack) {
++      glthread->ClientAttribStack =
++         calloc(MAX_CLIENT_ATTRIB_STACK_DEPTH, sizeof(*glthread->ClientAttribStack));
++      if (!glthread->ClientAttribStack)
++         return;
++   }
++
+    struct glthread_client_attrib *top =
+       &glthread->ClientAttribStack[glthread->ClientAttribStackTop];
+ 
+diff --git a/src/mesa/main/mtypes.h b/src/mesa/main/mtypes.h
+index d856363c38e34b770186b46605bb706a6a0b0e90..1fd290af7ed2c452f037061a5517e86e58f44043 100644
+--- a/src/mesa/main/mtypes.h
++++ b/src/mesa/main/mtypes.h
+@@ -3440,7 +3440,8 @@ struct gl_context
+    /** \name Client attribute stack */
+    /*@{*/
+    GLuint ClientAttribStackDepth;
+-   struct gl_client_attrib_node ClientAttribStack[MAX_CLIENT_ATTRIB_STACK_DEPTH];
++   /* Allocated on the first push of each depth, because they are large. */
++   struct gl_client_attrib_node *ClientAttribStack[MAX_CLIENT_ATTRIB_STACK_DEPTH];
+    /*@}*/
+ 
+    /** \name Client attribute groups */
+@@ -3686,7 +3687,6 @@ struct gl_context
+    struct hash_table_u64 *ResidentImageHandles;
+    /*@}*/
+ 
+-   bool shader_builtin_ref;
+ 
+    struct pipe_draw_start_count_bias *tmp_draws;
+    unsigned num_tmp_draws;
+diff --git a/src/mesa/main/shaderapi.c b/src/mesa/main/shaderapi.c
+index 06b6a709ef1a3d258c9fb6851900ec78281c4f6c..49ef16740f937f40fed741870ec1e52f1fcc1c05 100644
+--- a/src/mesa/main/shaderapi.c
++++ b/src/mesa/main/shaderapi.c
+@@ -1221,15 +1221,6 @@ set_shader_source(struct gl_shader *sh, const GLchar *source,
+    memcpy(sh->source_blake3, original_blake3, BLAKE3_OUT_LEN);
+ }
+ 
+-static void
+-ensure_builtin_types(struct gl_context *ctx)
+-{
+-   if (!ctx->shader_builtin_ref) {
+-      _mesa_glsl_builtin_functions_init_or_ref();
+-      ctx->shader_builtin_ref = true;
+-   }
+-}
+-
+ /**
+  * Compile a shader.
+  */
+@@ -1265,8 +1256,6 @@ _mesa_compile_shader(struct gl_context *ctx, struct gl_shader *sh)
+ 
+       MESA_TRACE_FUNC();
+ 
+-      ensure_builtin_types(ctx);
+-
+       /* this call will set the shader->CompileStatus field to indicate if
+        * compilation was successful.
+        */
+@@ -1406,8 +1395,6 @@ link_program(struct gl_context *ctx, struct gl_shader_program *shProg,
+          }
+       }
+ 
+-   ensure_builtin_types(ctx);
+-
+    FLUSH_VERTICES(ctx, 0, 0);
+    st_link_shader(ctx, shProg);
+ 
+@@ -2351,12 +2338,7 @@ _mesa_GetShaderPrecisionFormat(GLenum shadertype, GLenum precisiontype,
+ void GLAPIENTRY
+ _mesa_ReleaseShaderCompiler(void)
+ {
+-   GET_CURRENT_CONTEXT(ctx);
+-
+-   if (ctx->shader_builtin_ref) {
+-      _mesa_glsl_builtin_functions_decref();
+-      ctx->shader_builtin_ref = false;
+-   }
++   _mesa_glsl_builtin_functions_release_unused();
+ }
+ 
+ 
+diff --git a/src/mesa/state_tracker/st_context.c b/src/mesa/state_tracker/st_context.c
+index bd0ea298b7c9ebc8cc8a397bd270f19a50dd9a7e..773db91c0345f38ba263b69f53976c277e3b0ba6 100644
+--- a/src/mesa/state_tracker/st_context.c
++++ b/src/mesa/state_tracker/st_context.c
+@@ -71,9 +71,17 @@
+ #include "util/thread_sched.h"
+ #include "util/u_threaded_context.h"
+ #include "cso_cache/cso_context.h"
++#include "util/disk_cache.h"
++#include "compiler/glsl/builtin_functions.h"
+ #include "compiler/glsl/glsl_parser_extras.h"
+ #include "nir.h"
+ 
++#ifdef __GLIBC__
++#include <link.h>
++#include <malloc.h>
++#include <sys/mman.h>
++#endif
++
+ void
+ st_invalidate_buffers(struct st_context *st)
+ {
+@@ -791,6 +799,53 @@ st_init_driver_functions(struct pipe_screen *screen,
+ }
+ 
+ 
++#ifdef __GLIBC__
++/* Unmap the code and constants of this library from memory. The kernel maps
++ * those that are used again from its file cache.
++ */
++static int
++release_library_pages(struct dl_phdr_info *info, UNUSED size_t size, UNUSED void *data)
++{
++   const uintptr_t self = (uintptr_t)release_library_pages;
++   const uintptr_t page_mask = ~((uintptr_t)getpagesize() - 1);
++   bool found = false;
++
++   for (unsigned i = 0; i < info->dlpi_phnum; i++) {
++      const ElfW(Phdr) *phdr = &info->dlpi_phdr[i];
++      const uintptr_t start = info->dlpi_addr + phdr->p_vaddr;
++      found |= phdr->p_type == PT_LOAD && self >= start && self < start + phdr->p_memsz;
++   }
++   if (!found)
++      return 0;
++
++   for (unsigned i = 0; i < info->dlpi_phnum; i++) {
++      const ElfW(Phdr) *phdr = &info->dlpi_phdr[i];
++      /* Writable segments contain relocated data that isn't in the file. */
++      if (phdr->p_type != PT_LOAD || phdr->p_flags & PF_W)
++         continue;
++
++      const uintptr_t start = (info->dlpi_addr + phdr->p_vaddr) & page_mask;
++      const uintptr_t end = info->dlpi_addr + phdr->p_vaddr + phdr->p_filesz;
++      madvise((void *)start, end - start, MADV_DONTNEED);
++   }
++   return 1;
++}
++#endif
++
++/* Compiling shaders takes many small allocations, which malloc doesn't return
++ * to the system by itself, and a large part of the code of this library.
++ */
++static void
++release_compiler_memory(UNUSED void *data)
++{
++   _mesa_glsl_builtin_functions_release_unused();
++#ifdef __GLIBC__
++   malloc_trim(0);
++   dl_iterate_phdr(release_library_pages, NULL);
++#endif
++}
++
++
+ struct st_context *
+ st_create_context(gl_api api, struct pipe_context *pipe,
+                   const struct gl_config *visual,
+@@ -807,10 +862,9 @@ st_create_context(gl_api api, struct pipe_context *pipe,
+    st_init_driver_functions(pipe->screen, &funcs, has_egl_image_validate);
+ 
+    /* gl_context must be 16-byte aligned due to the alignment on GLmatrix. */
+-   ctx = align_malloc(sizeof(struct gl_context), 16);
++   ctx = align_calloc(sizeof(struct gl_context), 16);
+    if (!ctx)
+       return NULL;
+-   memset(ctx, 0, sizeof(*ctx));
+ 
+    ctx->pipe = pipe;
+    ctx->screen = pipe->screen;
+@@ -825,6 +879,8 @@ st_create_context(gl_api api, struct pipe_context *pipe,
+ 
+    if (pipe->screen->get_disk_shader_cache)
+       ctx->Cache = pipe->screen->get_disk_shader_cache(pipe->screen);
++   if (ctx->Cache)
++      disk_cache_set_idle_func(ctx->Cache, release_compiler_memory, NULL, 2000);
+ 
+    if (pipe->screen->caps.invalidate_buffer)
+       ctx->has_invalidate_buffer = true;
+diff --git a/src/util/disk_cache.c b/src/util/disk_cache.c
+index 3aaa4a8bf6661076789812634c0604d916983938..83a202a4dcf8f7b91ad2d274e07fb8df9188ac0d 100644
+--- a/src/util/disk_cache.c
++++ b/src/util/disk_cache.c
+@@ -357,6 +357,14 @@ disk_cache_wait_for_idle(struct disk_cache *cache)
+    util_queue_finish(&cache->cache_queue);
+ }
+ 
++void
++disk_cache_set_idle_func(struct disk_cache *cache, void (*func)(void *data),
++                         void *data, unsigned idle_ms)
++{
++   if (util_queue_is_initialized(&cache->cache_queue))
++      util_queue_set_idle_func(&cache->cache_queue, func, data, idle_ms);
++}
++
+ void
+ disk_cache_remove(struct disk_cache *cache, const cache_key key)
+ {
+@@ -643,7 +651,6 @@ disk_cache_put_key(struct disk_cache *cache, const cache_key key)
+ {
+    const uint32_t *key_chunk = (const uint32_t *) key;
+    int i = CPU_TO_LE32(*key_chunk) & CACHE_INDEX_KEY_MASK;
+-   unsigned char *entry;
+ 
+    if (cache->blob_put_cb) {
+       cache->blob_put_cb(key, CACHE_KEY_SIZE, key_chunk, sizeof(uint32_t));
+@@ -653,14 +660,12 @@ disk_cache_put_key(struct disk_cache *cache, const cache_key key)
+    if (cache->path_init_failed)
+       return;
+ 
+-   entry = &cache->stored_keys[i * CACHE_KEY_SIZE];
+-
+-   memcpy(entry, key, CACHE_KEY_SIZE);
++   disk_cache_write_index_key(cache, i, key);
+ }
+ 
+ /* This function lets us test whether a given key was previously
+- * stored in the cache with disk_cache_put_key(). The implement is
+- * efficient by not using syscalls or hitting the disk. It's not
++ * stored in the cache with disk_cache_put_key(). It only reads the key
++ * from the index and not the item from the disk. It's not
+  * race-free, but the races are benign. If we race with someone else
+  * calling disk_cache_put_key, then that's just an extra cache miss and an
+  * extra recompile.
+@@ -670,7 +675,7 @@ disk_cache_has_key(struct disk_cache *cache, const cache_key key)
+ {
+    const uint32_t *key_chunk = (const uint32_t *) key;
+    int i = CPU_TO_LE32(*key_chunk) & CACHE_INDEX_KEY_MASK;
+-   unsigned char *entry;
++   cache_key entry;
+ 
+    if (cache->blob_get_cb) {
+       uint32_t blob;
+@@ -680,9 +685,8 @@ disk_cache_has_key(struct disk_cache *cache, const cache_key key)
+    if (cache->path_init_failed)
+       return false;
+ 
+-   entry = &cache->stored_keys[i * CACHE_KEY_SIZE];
+-
+-   return memcmp(entry, key, CACHE_KEY_SIZE) == 0;
++   return disk_cache_read_index_key(cache, i, entry) &&
++          memcmp(entry, key, CACHE_KEY_SIZE) == 0;
+ }
+ 
+ void
+diff --git a/src/util/disk_cache.h b/src/util/disk_cache.h
+index 94681b78b31de68c748b91d4ab5d820f7ff0c8fa..7b7e623acd56929b2fb5b2f8122279c9537e1b37 100644
+--- a/src/util/disk_cache.h
++++ b/src/util/disk_cache.h
+@@ -182,6 +182,13 @@ disk_cache_destroy(struct disk_cache *cache);
+ void
+ disk_cache_wait_for_idle(struct disk_cache *cache);
+ 
++/* Call "func" when nothing has been added to the cache for "idle_ms", so when
++ * no shader has been compiled for that long.
++ */
++void
++disk_cache_set_idle_func(struct disk_cache *cache, void (*func)(void *data),
++                         void *data, unsigned idle_ms);
++
+ /**
+  * Remove the item in the cache under the name \key.
+  */
+diff --git a/src/util/disk_cache_os.c b/src/util/disk_cache_os.c
+index 15b6a819b6866a74c4e64738fecc297a224811e1..8be2e8295eaae722871d1ebc6bb00ed1ce5bbdbb 100644
+--- a/src/util/disk_cache_os.c
++++ b/src/util/disk_cache_os.c
+@@ -1222,8 +1222,9 @@ disk_cache_mmap_cache_index(void *mem_ctx, struct disk_cache *cache)
+ #endif
+    }
+ 
+-   /* We map this shared so that other processes see updates that we
+-    * make.
++   /* We map the size shared so that other processes see updates that we
++    * make. The keys are more than 1 MB and spread all over the file, so they
++    * are read and written one by one instead of keeping them in memory.
+     *
+     * Note: We do use atomic addition to ensure that multiple
+     * processes don't scramble the cache size recorded in the
+@@ -1238,14 +1239,14 @@ disk_cache_mmap_cache_index(void *mem_ctx, struct disk_cache *cache)
+     * unlikely to ever match a real cache key).
+     */
+    const size_t page_size = sysconf(_SC_PAGESIZE);
+-   const size_t reserve_size = ALIGN_POT(size, page_size) + 2 * page_size;
++   const size_t reserve_size = 3 * page_size;
+    uint8_t *reserve = mmap(NULL, reserve_size, PROT_NONE,
+                            MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (reserve == MAP_FAILED)
+       goto path_fail;
+ 
+-   cache->index_mmap = mmap(reserve + page_size, size, PROT_READ | PROT_WRITE,
+-                            MAP_SHARED | MAP_FIXED, fd, 0);
++   cache->index_mmap = mmap(reserve + page_size, sizeof(*cache->size),
++                            PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, fd, 0);
+    if (cache->index_mmap == MAP_FAILED) {
+       munmap(reserve, reserve_size);
+       goto path_fail;
+@@ -1254,7 +1255,8 @@ disk_cache_mmap_cache_index(void *mem_ctx, struct disk_cache *cache)
+    cache->index_reserve_size = reserve_size;
+ 
+    cache->size = (p_atomic_uint64_t *) cache->index_mmap;
+-   cache->stored_keys = cache->index_mmap + sizeof(uint64_t);
++   cache->index_fd = fd;
++   fd = -1;
+    mapped = true;
+ 
+ path_fail:
+@@ -1268,6 +1270,30 @@ void
+ disk_cache_destroy_mmap(struct disk_cache *cache)
+ {
+    munmap(cache->index_reserve, cache->index_reserve_size);
++   close(cache->index_fd);
++}
++
++static off_t
++index_key_offset(unsigned i)
++{
++   return sizeof(uint64_t) + (off_t)i * CACHE_KEY_SIZE;
++}
++
++void
++disk_cache_write_index_key(struct disk_cache *cache, unsigned i,
++                           const cache_key key)
++{
++   /* if it fails, that's only an extra cache miss */
++   ssize_t ret = pwrite(cache->index_fd, key, CACHE_KEY_SIZE,
++                        index_key_offset(i));
++   (void)ret;
++}
++
++bool
++disk_cache_read_index_key(struct disk_cache *cache, unsigned i, cache_key key)
++{
++   return pread(cache->index_fd, key, CACHE_KEY_SIZE,
++                index_key_offset(i)) == CACHE_KEY_SIZE;
+ }
+ 
+ void *
+diff --git a/src/util/disk_cache_os.h b/src/util/disk_cache_os.h
+index 40251f347d6adae2793e009aa993690b369c81c6..2a4c2eacdda0f8575238bfde665b2030948e387c 100644
+--- a/src/util/disk_cache_os.h
++++ b/src/util/disk_cache_os.h
+@@ -74,17 +74,19 @@ struct disk_cache {
+    /* Seed for rand, which is used to pick a random directory */
+    uint64_t seed_xorshift128plus[2];
+ 
+-   /* A pointer to the mmapped index file within the cache directory. */
++   /* The mmapped start of the index file, between two guard pages. */
+    uint8_t *index_mmap;
+    uint8_t *index_reserve;
+    size_t index_reserve_size;
+ 
++   /* The index file within the cache directory: the total size of all objects
++    * in the cache, followed by the stored keys.
++    */
++   int index_fd;
++
+    /* Pointer to total size of all objects in cache (within index_mmap) */
+    p_atomic_uint64_t *size;
+ 
+-   /* Pointer to stored keys, (within index_mmap). */
+-   uint8_t *stored_keys;
+-
+    /* Maximum size of all cached objects (in bytes). */
+    uint64_t max_size;
+ 
+@@ -180,6 +182,13 @@ disk_cache_mmap_cache_index(void *mem_ctx, struct disk_cache *cache);
+ void
+ disk_cache_destroy_mmap(struct disk_cache *cache);
+ 
++void
++disk_cache_write_index_key(struct disk_cache *cache, unsigned i,
++                           const cache_key key);
++
++bool
++disk_cache_read_index_key(struct disk_cache *cache, unsigned i, cache_key key);
++
+ void *
+ disk_cache_db_load_item(struct disk_cache *cache, const cache_key key,
+                         size_t *size);
+diff --git a/src/util/u_idalloc.c b/src/util/u_idalloc.c
+index dc8e1eae7c0f47e0d815cd48e5c76edf7036fc27..ffe316405b32d4f875dfcf7890ec5a312b495d4f 100644
+--- a/src/util/u_idalloc.c
++++ b/src/util/u_idalloc.c
+@@ -279,18 +279,27 @@ util_idalloc_mt_free(struct util_idalloc_mt *buf, unsigned id)
+ void
+ util_idalloc_sparse_init(struct util_idalloc_sparse *buf)
+ {
+-   static_assert(IS_POT_NONZERO(ARRAY_SIZE(buf->segment)),
+-         "buf->segment[] must have a power of two number of elements");
+-
+-   for (unsigned i = 0; i < ARRAY_SIZE(buf->segment); i++)
+-      util_idalloc_init(&buf->segment[i], 1);
++   memset(buf, 0, sizeof(*buf));
+ }
+ 
+ void
+ util_idalloc_sparse_fini(struct util_idalloc_sparse *buf)
+ {
+-   for (unsigned i = 0; i < ARRAY_SIZE(buf->segment); i++)
++   for (unsigned i = 0; i < buf->num_segments; i++)
+       util_idalloc_fini(&buf->segment[i]);
++   free(buf->segment);
++}
++
++static struct util_idalloc *
++util_idalloc_sparse_get_segment(struct util_idalloc_sparse *buf, unsigned i)
++{
++   if (i >= buf->num_segments) {
++      buf->segment = realloc(buf->segment, (i + 1) * sizeof(*buf->segment));
++      memset(&buf->segment[buf->num_segments], 0,
++             (i + 1 - buf->num_segments) * sizeof(*buf->segment));
++      buf->num_segments = i + 1;
++   }
++   return &buf->segment[i];
+ }
+ 
+ unsigned
+@@ -298,8 +307,8 @@ util_idalloc_sparse_alloc(struct util_idalloc_sparse *buf)
+ {
+    unsigned max_ids = UTIL_IDALLOC_MAX_IDS_PER_SEGMENT(buf);
+ 
+-   for (unsigned i = 0; i < ARRAY_SIZE(buf->segment); i++) {
+-      unsigned id = idalloc_alloc(&buf->segment[i],
++   for (unsigned i = 0; i < UTIL_IDALLOC_MAX_SEGMENTS; i++) {
++      unsigned id = idalloc_alloc(util_idalloc_sparse_get_segment(buf, i),
+                                   UTIL_IDALLOC_MAX_ELEMS_PER_SEGMENT(buf));
+       if (id != UINT_MAX)
+          return max_ids * i + id;
+@@ -322,8 +331,8 @@ util_idalloc_sparse_alloc_range(struct util_idalloc_sparse *buf, unsigned num)
+    if (num > max_ids)
+       return 0;
+ 
+-   for (unsigned i = 0; i < ARRAY_SIZE(buf->segment); i++) {
+-      unsigned base = idalloc_alloc_range(&buf->segment[i], num,
++   for (unsigned i = 0; i < UTIL_IDALLOC_MAX_SEGMENTS; i++) {
++      unsigned base = idalloc_alloc_range(util_idalloc_sparse_get_segment(buf, i), num,
+                                           UTIL_IDALLOC_MAX_ELEMS_PER_SEGMENT(buf));
+       if (base != UINT_MAX)
+          return max_ids * i + base;
+@@ -338,13 +347,15 @@ void
+ util_idalloc_sparse_free(struct util_idalloc_sparse *buf, unsigned id)
+ {
+    unsigned max_ids = UTIL_IDALLOC_MAX_IDS_PER_SEGMENT(buf);
+-   util_idalloc_free(&buf->segment[id / max_ids], id % max_ids);
++
++   if (id / max_ids < buf->num_segments)
++      util_idalloc_free(&buf->segment[id / max_ids], id % max_ids);
+ }
+ 
+ void
+ util_idalloc_sparse_reserve(struct util_idalloc_sparse *buf, unsigned id)
+ {
+    unsigned max_ids = UTIL_IDALLOC_MAX_IDS_PER_SEGMENT(buf);
+-   idalloc_reserve(&buf->segment[id / max_ids], id % max_ids,
++   idalloc_reserve(util_idalloc_sparse_get_segment(buf, id / max_ids), id % max_ids,
+                    UTIL_IDALLOC_MAX_ELEMS_PER_SEGMENT(buf));
+ }
+diff --git a/src/util/u_idalloc.h b/src/util/u_idalloc.h
+index 133408e0e2b238a7b357a54de681e3c9b1acaa65..f94a78f79f0c2756201cdcb92acd0144bcf038cb 100644
+--- a/src/util/u_idalloc.h
++++ b/src/util/u_idalloc.h
+@@ -117,11 +117,14 @@ util_idalloc_mt_free(struct util_idalloc_mt *buf, unsigned id);
+  * - "util_idalloc_sparse" occupies only 512 KB of virtual memory
+  */
+ struct util_idalloc_sparse {
+-   struct util_idalloc segment[1024];
++   struct util_idalloc *segment; /* grows up to UTIL_IDALLOC_MAX_SEGMENTS */
++   unsigned num_segments;
+ };
+ 
++#define UTIL_IDALLOC_MAX_SEGMENTS 1024
++
+ #define UTIL_IDALLOC_MAX_IDS_PER_SEGMENT(buf) \
+-   ((uint32_t)(BITFIELD64_BIT(32) / ARRAY_SIZE((buf)->segment)))
++   ((uint32_t)(BITFIELD64_BIT(32) / UTIL_IDALLOC_MAX_SEGMENTS))
+ 
+ #define UTIL_IDALLOC_MAX_ELEMS_PER_SEGMENT(buf) \
+    (UTIL_IDALLOC_MAX_IDS_PER_SEGMENT(buf) / 32)
+@@ -146,7 +149,7 @@ util_idalloc_sparse_reserve(struct util_idalloc_sparse *buf, unsigned id);
+ 
+ /* This allows freeing IDs while iterating, excluding ID=0. */
+ #define util_idalloc_sparse_foreach_no_zero_safe(buf, id) \
+-   for (uint32_t _s = 0; _s < ARRAY_SIZE((buf)->segment); _s++) \
++   for (uint32_t _s = 0; _s < (buf)->num_segments; _s++) \
+       for (uint32_t _i = 0, _bit, id, _count = (buf)->segment[_s].num_set_elements, \
+             _mask = _count ? (buf)->segment[_s].data[0] & (_s == 0 ? ~1u : ~0u) : 0; \
+            _i < _count; _mask = ++_i < _count ? (buf)->segment[_s].data[_i] : 0) \
+diff --git a/src/util/u_memory.h b/src/util/u_memory.h
+index 1f1b5bdb80ff6b395ffb0736e32d5997ec47912c..8fbd4dd1520e26ed63ab194fdff77592a21c1830 100644
+--- a/src/util/u_memory.h
++++ b/src/util/u_memory.h
+@@ -65,6 +65,12 @@ extern "C" {
+ static inline void *
+ align_calloc(size_t size, unsigned long alignment)
+ {
++#if defined(HAVE_POSIX_MEMALIGN) && defined(__GLIBC__)
++   /* calloc doesn't touch the pages of large allocations. */
++   if (alignment <= 2 * sizeof(void *))
++      return calloc(1, size);
++#endif
++
+    void *ptr = align_malloc(size, alignment);
+    if (ptr)
+       memset(ptr, 0, size);
+diff --git a/src/util/u_queue.c b/src/util/u_queue.c
+index 90a62a9e850387204ad4877f90cfe5d73a6aec49..2a6326f2041c2cb4007c0bb65463dc7fc24d27e7 100644
+--- a/src/util/u_queue.c
++++ b/src/util/u_queue.c
+@@ -268,6 +268,8 @@ util_queue_thread_func(void *input)
+       u_thread_setname(name);
+    }
+ 
++   bool idle_pending = false;
++
+    while (1) {
+       struct util_queue_job job;
+ 
+@@ -277,7 +279,23 @@ util_queue_thread_func(void *input)
+       /* wait if the queue is empty */
+       while (thread_index < queue->num_threads && queue->num_queued == 0) {
+          util_perfetto_thread_flush();
+-         cnd_wait(&queue->has_queued_cond, &queue->lock);
++
++         if (!idle_pending) {
++            cnd_wait(&queue->has_queued_cond, &queue->lock);
++            continue;
++         }
++
++         struct timespec abs_time;
++         timespec_get(&abs_time, TIME_UTC);
++         timespec_add_nsec(&abs_time, &abs_time, queue->idle_ms * 1000000ull);
++
++         if (cnd_timedwait(&queue->has_queued_cond, &queue->lock,
++                           &abs_time) == thrd_timedout) {
++            idle_pending = false;
++            mtx_unlock(&queue->lock);
++            queue->idle_func(queue->idle_data);
++            mtx_lock(&queue->lock);
++         }
+       }
+ 
+       /* only kill threads that are above "num_threads" */
+@@ -301,6 +319,7 @@ util_queue_thread_func(void *input)
+          cnd_signal(&queue->has_space_cond);
+       if (job.job)
+          queue->total_jobs_size -= job.job_size;
++      idle_pending = queue->idle_func;
+       mtx_unlock(&queue->lock);
+ 
+       if (job.job) {
+@@ -526,6 +545,18 @@ util_queue_kill_threads_locked(struct util_queue *queue,
+    }
+ }
+ 
++void
++util_queue_set_idle_func(struct util_queue *queue,
++                         void (*func)(void *data), void *data,
++                         unsigned idle_ms)
++{
++   mtx_lock(&queue->lock);
++   queue->idle_func = func;
++   queue->idle_data = data;
++   queue->idle_ms = idle_ms;
++   mtx_unlock(&queue->lock);
++}
++
+ static void
+ util_queue_finish_execute(void *data, void *gdata, int num_thread)
+ {
+diff --git a/src/util/u_queue.h b/src/util/u_queue.h
+index de32baf3a005ab4de9e6fab6fd3a97dbf6e3aa1d..38886c78c6c4264ddf2944446a15ae078cc564d0 100644
+--- a/src/util/u_queue.h
++++ b/src/util/u_queue.h
+@@ -243,6 +243,11 @@ struct util_queue {
+    struct util_queue_job *jobs;
+    void *global_data;
+ 
++   /* called once by each thread when the queue has been empty for idle_ms */
++   void (*idle_func)(void *data);
++   void *idle_data;
++   unsigned idle_ms;
++
+    /* for cleanup at exit(), protected by exit_mutex */
+    struct list_head head;
+ };
+@@ -267,6 +272,13 @@ void util_queue_drop_job(struct util_queue *queue,
+ 
+ void util_queue_finish(struct util_queue *queue);
+ 
++/* Have each thread that ran jobs call "func" once when there have been no more
++ * for "idle_ms", e.g. to release memory.
++ */
++void util_queue_set_idle_func(struct util_queue *queue,
++                              void (*func)(void *data), void *data,
++                              unsigned idle_ms);
++
+ /* Adjust the number of active threads. The new number of threads can't be
+  * greater than the initial number of threads at the creation of the queue,
+  * and it can't be less than 1.

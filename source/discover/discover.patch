@@ -62,89 +62,479 @@ index 27fbe6c0ba64f201ea42b60e9125771e98c8c161..168a2dba44fcdfafdc3c1f2d7bdcade5
                          source: listItem.model.resource.sourceIcon
                          implicitWidth: Kirigami.Units.iconSizes.smallMedium
                          implicitHeight: Kirigami.Units.iconSizes.smallMedium
-diff --git a/notifier/NotifierItem.cpp b/notifier/NotifierItem.cpp
-index dff22e3d425730a35497cd3c7914fae75b3b37b0..8a9ca12421fe35c79f5f06bdfdc933d854be23f3 100644
---- a/notifier/NotifierItem.cpp
-+++ b/notifier/NotifierItem.cpp
-@@ -50,7 +50,11 @@ void NotifierItem::setupNotifierItem()
-     auto refreshAction = menu->addAction(QIcon::fromTheme(QStringLiteral("view-refresh")), i18n("Refresh…"));
-     connect(refreshAction, &QAction::triggered, &m_notifier, &DiscoverNotifier::recheckSystemUpdateNeededAndNotifyApp);
+diff --git a/libdiscover/backends/FlatpakBackend/CMakeLists.txt b/libdiscover/backends/FlatpakBackend/CMakeLists.txt
+index d76dd29461214cd23f74dbe9692a9380c81e4867..9f6ea11b2a80e7997d38827822a2db5990b7af2c 100644
+--- a/libdiscover/backends/FlatpakBackend/CMakeLists.txt
++++ b/libdiscover/backends/FlatpakBackend/CMakeLists.txt
+@@ -59,16 +59,20 @@ kcoreaddons_add_plugin(FlatpakNotifier SOURCES FlatpakNotifier.cpp INSTALL_NAMES
+ target_link_libraries(FlatpakNotifier
+     PRIVATE
+         Discover::Notifiers
+-        Qt::Concurrent
+-        PkgConfig::Flatpak
++        KF6::CoreAddons
+         libdiscover-backend-flatpak-logging-category
  
--    if (m_notifier.needsReboot()) {
-+    auto f = [this, menu]() {
-+        m_item->setTitle(i18n("Restart to apply installed updates"));
-+        m_item->setToolTipTitle(i18n("Click to restart the system"));
-+        m_item->setIconByName(QStringLiteral("system-reboot-update"));
+ )
+ set_target_properties(FlatpakNotifier PROPERTIES INSTALL_RPATH ${CMAKE_INSTALL_FULL_LIBDIR}/plasma-discover)
+ 
++add_executable(flatpak-updates-check FlatpakUpdatesCheck.cpp)
++target_link_libraries(flatpak-updates-check PRIVATE PkgConfig::Flatpak)
++target_compile_definitions(FlatpakNotifier PRIVATE FLATPAK_UPDATES_CHECK="${KDE_INSTALL_FULL_LIBEXECDIR}/discover/flatpak-updates-check")
++install(TARGETS flatpak-updates-check DESTINATION ${KDE_INSTALL_LIBEXECDIR}/discover)
 +
-         menu->addSeparator();
+ if (Flatpak_VERSION VERSION_LESS 1.10.2)
+     target_compile_definitions(flatpak-backend PRIVATE -DFLATPAK_EXTERNC_REQUIRED)
+-    target_compile_definitions(FlatpakNotifier PRIVATE -DFLATPAK_EXTERNC_REQUIRED)
++    target_compile_definitions(flatpak-updates-check PRIVATE -DFLATPAK_EXTERNC_REQUIRED)
+ endif()
  
-         auto rebootAction = menu->addAction(QIcon::fromTheme(QStringLiteral("system-reboot-update")), i18n("Install Updates and Restart…"));
-@@ -58,12 +62,6 @@ void NotifierItem::setupNotifierItem()
+ install(FILES org.kde.discover.flatpak.appdata.xml DESTINATION ${KDE_INSTALL_METAINFODIR} )
+diff --git a/libdiscover/backends/FlatpakBackend/FlatpakNotifier.cpp b/libdiscover/backends/FlatpakBackend/FlatpakNotifier.cpp
+index 51f2a2a522671e39090d4c8724c9d9936d63bb34..6c9ef66910fd1b289e77dd94247e67a0c21b2954 100644
+--- a/libdiscover/backends/FlatpakBackend/FlatpakNotifier.cpp
++++ b/libdiscover/backends/FlatpakBackend/FlatpakNotifier.cpp
+@@ -1,6 +1,7 @@
+ /*
+  *   SPDX-FileCopyrightText: 2013 Aleix Pol Gonzalez <aleixpol@blue-systems.com>
+  *   SPDX-FileCopyrightText: 2017 Jan Grulich <jgrulich@redhat.com>
++ *   SPDX-FileCopyrightText: 2026 Niccolò Venerandi <niccolo@venerandi.com>
+  *
+  *   SPDX-License-Identifier: GPL-2.0-only OR GPL-3.0-only OR LicenseRef-KDE-Accepted-GPL
+  */
+@@ -8,157 +9,111 @@
+ #include "FlatpakNotifier.h"
+ #include "libdiscover_backend_flatpak_debug.h"
  
-         auto shutdownAction = menu->addAction(QIcon::fromTheme(QStringLiteral("system-shutdown-update")), i18n("Install Updates and Shut Down…"));
-         connect(shutdownAction, &QAction::triggered, &m_notifier, &DiscoverNotifier::shutdownPrompt);
--    }
--
--    auto f = [this]() {
--        m_item->setTitle(i18n("Restart to apply installed updates"));
--        m_item->setToolTipTitle(i18n("Click to restart the system"));
--        m_item->setIconByName(QStringLiteral("system-reboot-update"));
-     };
-     if (m_notifier.needsReboot())
-         f();
-@@ -76,18 +74,18 @@ void NotifierItem::setupNotifierItem()
-         menu->addAction(action);
-     });
-     m_item->setContextMenu(menu);
--    m_item->setStatus(KStatusNotifierItem::Active);
--    refresh();
- }
+-#include <glib.h>
++#include <KDirWatch>
  
- void NotifierItem::refreshStatusNotifierVisibility()
- {
--    bool shouldShow = shouldShowStatusNotifier();
--    if (!m_item && shouldShow) {
--        setStatusNotifierVisibility(true);
--    } else if (m_item && !shouldShow) {
--        setStatusNotifierVisibility(false);
-+    if (!isStatusNotifierEnabled()) {
-+        delete m_item;
-+        return;
-     }
-+    if (!m_item) {
-+        setupNotifierItem();
-+    }
-+    m_item->setStatus(shouldShowStatusNotifier() ? KStatusNotifierItem::Active : KStatusNotifierItem::Passive);
-     refresh();
- }
+-#include <QFutureWatcher>
++#include <QFile>
+ #include <QTimer>
+-#include <QtConcurrentRun>
++
++#include <utility>
  
-@@ -106,17 +104,6 @@ void NotifierItem::refresh()
-     m_item->setToolTipSubTitle(m_notifier.message());
- }
+ using namespace std::chrono_literals;
++using namespace Qt::StringLiterals;
  
--void NotifierItem::setStatusNotifierVisibility(bool visible)
+-static void installationChanged(GFileMonitor *monitor, GFile *child, GFile *other_file, GFileMonitorEvent event_type, gpointer data)
 -{
--    if (visible) {
--        Q_ASSERT(!m_item);
--        setupNotifierItem();
--    } else {
--        Q_ASSERT(m_item);
--        delete m_item;
+-    Q_UNUSED(monitor);
+-    Q_UNUSED(child);
+-    Q_UNUSED(other_file);
+-    Q_UNUSED(event_type);
+-
+-    FlatpakNotifier *notifier = (FlatpakNotifier *)data;
+-    if (!notifier)
+-        return;
+-
+-    for (const auto &installation : std::as_const(notifier->m_installations)) {
+-        if (installation->m_monitor == monitor) {
+-            notifier->loadRemoteUpdates(installation);
+-        }
+-    }
+-}
++// flatpak replaces this file whenever something changes in an installation, it is what flatpak_installation_create_monitor() watches
++constexpr auto changedFile = "/.changed"_L1;
+ 
+ FlatpakNotifier::FlatpakNotifier(QObject *parent)
+     : BackendNotifierModule(parent)
+-    , m_cancellable(g_cancellable_new())
+ {
+     QTimer *dailyCheck = new QTimer(this);
+     dailyCheck->setInterval(24h); // refresh at least once every day
+     connect(dailyCheck, &QTimer::timeout, this, &FlatpakNotifier::recheckSystemUpdateNeeded);
+ 
+-    g_autoptr(GError) error = nullptr;
+-    g_autoptr(GPtrArray) installations = flatpak_get_system_installations(m_cancellable, &error);
+-    if (error) {
+-        qCWarning(LIBDISCOVER_BACKEND_FLATPAK_LOG) << "Failed to call flatpak_get_system_installations:" << error->message;
+-    }
+-    for (uint i = 0; installations && i < installations->len; i++) {
+-        auto installation = FLATPAK_INSTALLATION(g_ptr_array_index(installations, i));
+-        m_installations << std::make_shared<Installation>(this, installation);
+-    }
++    m_process.setProgram(QStringLiteral(FLATPAK_UPDATES_CHECK));
++    m_process.setProcessChannelMode(QProcess::ForwardedErrorChannel);
++    connect(&m_process, &QProcess::readyReadStandardOutput, this, [this] {
++        while (m_process.canReadLine()) {
++            readLine(m_process.readLine().chopped(1));
++        }
++    });
++    connect(&m_process, &QProcess::finished, this, [this](int exitCode, QProcess::ExitStatus exitStatus) {
++        if (exitCode != 0 || exitStatus != QProcess::NormalExit) {
++            qCWarning(LIBDISCOVER_BACKEND_FLATPAK_LOG) << "Failed to check for updates:" << exitCode << exitStatus;
++        }
++        check();
++    });
++    connect(&m_process, &QProcess::errorOccurred, this, [this](QProcess::ProcessError error) {
++        if (error == QProcess::FailedToStart) {
++            qCWarning(LIBDISCOVER_BACKEND_FLATPAK_LOG) << "Failed to start" << m_process.program() << m_process.errorString();
++        }
++    });
+ 
+-    if (auto user = flatpak_installation_new_user(m_cancellable, &error)) {
+-        m_installations << std::make_shared<Installation>(this, user);
 -    }
 -}
 -
- bool NotifierItem::shouldShowStatusNotifier() const
+-FlatpakNotifier::Installation::Installation(FlatpakNotifier *notifier, FlatpakInstallation *installation)
+-    : m_notifier(notifier)
+-    , m_installation(installation)
+-{
+-    g_object_ref(installation);
+-}
+-
+-FlatpakNotifier::Installation::~Installation()
+-{
+-    if (m_monitor)
+-        g_object_unref(m_monitor);
+-    if (m_installation)
+-        g_object_unref(m_installation);
++    connect(KDirWatch::self(), &KDirWatch::created, this, &FlatpakNotifier::onFileChanged);
++    connect(KDirWatch::self(), &KDirWatch::dirty, this, &FlatpakNotifier::onFileChanged);
++    connect(KDirWatch::self(), &KDirWatch::deleted, this, &FlatpakNotifier::onFileChanged);
+ }
+ 
+ FlatpakNotifier::~FlatpakNotifier()
  {
-     if (!isStatusNotifierEnabled()) {
-diff --git a/notifier/NotifierItem.h b/notifier/NotifierItem.h
-index 01a4524d56eb4804c9ded748aee87e5bc2f8d0b6..466e21fce261075d7d2deb6002ddc07a88175df2 100644
---- a/notifier/NotifierItem.h
-+++ b/notifier/NotifierItem.h
-@@ -29,7 +29,6 @@ private:
-     // Whether the Status Notifier Item is enabled; if disabled it will never be shown
-     bool m_statusNotifierEnabled = false;
-     void refreshStatusNotifierVisibility();
--    void setStatusNotifierVisibility(bool visible);
-     bool shouldShowStatusNotifier() const;
-     DiscoverNotifier m_notifier;
-     QPointer<KStatusNotifierItem> m_item;
+-    g_object_unref(m_cancellable);
++    m_process.disconnect(this);
+ }
+ 
+ void FlatpakNotifier::recheckSystemUpdateNeeded()
+ {
+-    setupFlatpakInstallations();
++    m_pendingAll = true;
++    check();
++}
+ 
+-    // Load updates from remote repositories
+-    for (auto &installation : std::as_const(m_installations)) {
+-        loadRemoteUpdates(installation);
++void FlatpakNotifier::onFileChanged(const QString &path)
++{
++    const QString installation = path.chopped(std::min(path.size(), changedFile.size()));
++    if (path.endsWith(changedFile) && m_installations.contains(installation)) {
++        m_pendingInstallations.insert(installation);
++        check();
+     }
+ }
+ 
+-void FlatpakNotifier::onFetchUpdatesFinished(const std::shared_ptr<Installation> &installation, bool hasUpdates)
++void FlatpakNotifier::check()
+ {
+-    if (installation->m_hasUpdates == hasUpdates) {
++    if (m_process.state() != QProcess::NotRunning || (!m_pendingAll && m_pendingInstallations.isEmpty())) {
+         return;
+     }
+-    bool hadUpdates = this->hasUpdates();
+-    installation->m_hasUpdates = hasUpdates;
++
++    const auto installations = std::exchange(m_pendingInstallations, {});
++    m_process.setArguments(std::exchange(m_pendingAll, false) ? QStringList() : installations.values());
++    m_process.start(QIODevice::ReadOnly);
++}
++
++void FlatpakNotifier::readLine(const QByteArray &line)
++{
++    // "installation PATH", then "updates PATH" or "no-updates PATH"
++    const qsizetype space = line.indexOf(' ');
++    const QByteArray what = line.first(std::max<qsizetype>(space, 0));
++    const QString installation = QFile::decodeName(line.sliced(space + 1));
++
++    if (what == "installation") {
++        if (!m_installations.contains(installation)) {
++            m_installations.insert(installation, false);
++            KDirWatch::self()->addFile(installation + changedFile);
++        }
++    } else if (what == "updates" || what == "no-updates") {
++        setHasUpdates(installation, what == "updates");
++    }
++}
++
++void FlatpakNotifier::setHasUpdates(const QString &installation, bool hasUpdates)
++{
++    const bool hadUpdates = this->hasUpdates();
++    m_installations[installation] = hasUpdates;
+ 
+     if (hadUpdates != this->hasUpdates()) {
+         Q_EMIT foundUpdates();
+     }
+ }
+ 
+-void FlatpakNotifier::loadRemoteUpdates(const std::shared_ptr<Installation> &installation)
+-{
+-    Q_ASSERT(installation->m_installation);
+-    auto fw = new QFutureWatcher<bool>(this);
+-    connect(fw, &QFutureWatcher<bool>::finished, this, [this, installation, fw]() {
+-        onFetchUpdatesFinished(installation, fw->result());
+-        fw->deleteLater();
+-    });
+-    fw->setFuture(QtConcurrent::run([installation]() -> bool {
+-        g_autoptr(GCancellable) cancellable = g_cancellable_new();
+-        g_autoptr(GError) localError = nullptr;
+-        g_autoptr(GPtrArray) fetchedUpdates = flatpak_installation_list_installed_refs_for_update(installation->m_installation, cancellable, &localError);
+-        bool hasUpdates = false;
+-
+-        if (!fetchedUpdates) {
+-            qCWarning(LIBDISCOVER_BACKEND_FLATPAK_LOG) << "Failed to get list of installed refs for listing updates: " << localError->message;
+-            return false;
+-        }
+-        for (uint i = 0; !hasUpdates && i < fetchedUpdates->len; i++) {
+-            FlatpakInstalledRef *ref = FLATPAK_INSTALLED_REF(g_ptr_array_index(fetchedUpdates, i));
+-            const QString refName = QString::fromUtf8(flatpak_ref_get_name(FLATPAK_REF(ref)));
+-            // FIXME right now I can't think of any other filter than this, in FlatpakBackend updates are matched
+-            // with apps so .Locale/.Debug subrefs are not shown and updated automatically. Also this will show
+-            // updates for refs we don't show in Discover if appstream metadata or desktop file for them is not found
+-            if (refName.endsWith(QLatin1String(".Locale")) || refName.endsWith(QLatin1String(".Debug"))) {
+-                continue;
+-            }
+-            hasUpdates = true;
+-        }
+-        return hasUpdates;
+-    }));
+-}
+-
+ bool FlatpakNotifier::hasUpdates()
+ {
+-    return std::ranges::any_of(m_installations, [](const auto &installation) {
+-        return installation->m_hasUpdates;
+-    });
+-}
+-
+-bool FlatpakNotifier::Installation::ensureInitialized(GCancellable *cancellable)
+-{
+-    if (!m_monitor) {
+-        g_autoptr(GError) error = nullptr;
+-        m_monitor = flatpak_installation_create_monitor(m_installation, cancellable, &error);
+-        if (m_monitor) {
+-            g_signal_connect(m_monitor, "changed", G_CALLBACK(installationChanged), m_notifier);
+-        } else {
+-            qCWarning(LIBDISCOVER_BACKEND_FLATPAK_LOG) << "Failed to setup flatpak installation: " << error->message;
+-        }
+-    }
+-    return m_installation && m_monitor;
+-}
+-
+-void FlatpakNotifier::setupFlatpakInstallations()
+-{
+-    for (auto &installation : m_installations) {
+-        installation->ensureInitialized(m_cancellable);
+-    }
++    return m_installations.values().contains(true);
+ }
+ 
+ #include "moc_FlatpakNotifier.cpp"
+diff --git a/libdiscover/backends/FlatpakBackend/FlatpakNotifier.h b/libdiscover/backends/FlatpakBackend/FlatpakNotifier.h
+index 0134e9f13cef196b445343f09f986565c8b1096c..55a5d95ca32e959ea586963228d65a7133679906 100644
+--- a/libdiscover/backends/FlatpakBackend/FlatpakNotifier.h
++++ b/libdiscover/backends/FlatpakBackend/FlatpakNotifier.h
+@@ -7,10 +7,17 @@
+ #pragma once
+ 
+ #include <BackendNotifierModule.h>
+-#include <functional>
+ 
+-#include "flatpak-helper.h"
++#include <QHash>
++#include <QProcess>
++#include <QSet>
+ 
++/**
++ * Tells when there are updates for Flatpak applications.
++ *
++ * libflatpak and the libraries it needs take several megabytes of memory. As they are only needed for a moment once a
++ * day, a helper (see FlatpakUpdatesCheck.cpp) does the check.
++ */
+ class FlatpakNotifier : public BackendNotifierModule
+ {
+     Q_OBJECT
+@@ -31,23 +38,14 @@ public:
+         return false;
+     }
+ 
+-    struct Installation {
+-        explicit Installation(FlatpakNotifier *notifier, FlatpakInstallation *installation);
+-        ~Installation();
+-        Q_DISABLE_COPY(Installation);
++private:
++    void check();
++    void readLine(const QByteArray &line);
++    void setHasUpdates(const QString &installation, bool hasUpdates);
++    void onFileChanged(const QString &path);
+ 
+-        bool ensureInitialized(GCancellable *);
+-
+-        FlatpakNotifier *const m_notifier;
+-        bool m_hasUpdates = false;
+-        GFileMonitor *m_monitor = nullptr;
+-        FlatpakInstallation *const m_installation;
+-    };
+-
+-    void onFetchUpdatesFinished(const std::shared_ptr<Installation> &flatpakInstallation, bool hasUpdates);
+-    void loadRemoteUpdates(const std::shared_ptr<Installation> &installation);
+-    void setupFlatpakInstallations();
+-    QList<std::shared_ptr<Installation>> m_installations;
+-    GCancellable *const m_cancellable;
+-    bool m_lastHasUpdates = false;
++    QProcess m_process;
++    QHash<QString, bool> m_installations; // path -> has updates
++    bool m_pendingAll = false;
++    QSet<QString> m_pendingInstallations;
+ };
+diff --git a/libdiscover/backends/FlatpakBackend/FlatpakUpdatesCheck.cpp b/libdiscover/backends/FlatpakBackend/FlatpakUpdatesCheck.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..272248782c13c6ac62de60f32d7c6c5e67c5abac
+--- /dev/null
++++ b/libdiscover/backends/FlatpakBackend/FlatpakUpdatesCheck.cpp
+@@ -0,0 +1,91 @@
++/*
++ *   SPDX-FileCopyrightText: 2013 Aleix Pol Gonzalez <aleixpol@blue-systems.com>
++ *   SPDX-FileCopyrightText: 2017 Jan Grulich <jgrulich@redhat.com>
++ *   SPDX-FileCopyrightText: 2026 Niccolò Venerandi <niccolo@venerandi.com>
++ *
++ *   SPDX-License-Identifier: GPL-2.0-only OR GPL-3.0-only OR LicenseRef-KDE-Accepted-GPL
++ */
++
++// Looks for updates in the Flatpak installations, or only in the ones whose paths are given as arguments. Prints
++// "installation PATH" for each one and, once it is known, "updates PATH" or "no-updates PATH".
++
++#include "flatpak-helper.h"
++
++#include <mutex>
++#include <string>
++#include <thread>
++#include <vector>
++
++static bool hasUpdates(FlatpakInstallation *installation)
++{
++    g_autoptr(GError) error = nullptr;
++    g_autoptr(GPtrArray) refs = flatpak_installation_list_installed_refs_for_update(installation, nullptr, &error);
++    if (!refs) {
++        g_printerr("Failed to get list of installed refs for listing updates: %s\n", error->message);
++        return false;
++    }
++
++    for (guint i = 0; i < refs->len; i++) {
++        const char *name = flatpak_ref_get_name(FLATPAK_REF(g_ptr_array_index(refs, i)));
++        // FIXME right now I can't think of any other filter than this, in FlatpakBackend updates are matched
++        // with apps so .Locale/.Debug subrefs are not shown and updated automatically. Also this will show
++        // updates for refs we don't show in Discover if appstream metadata or desktop file for them is not found
++        if (!g_str_has_suffix(name, ".Locale") && !g_str_has_suffix(name, ".Debug")) {
++            return true;
++        }
++    }
++    return false;
++}
++
++static void print(const char *what, const std::string &path)
++{
++    static std::mutex mutex;
++    const std::scoped_lock lock(mutex);
++    printf("%s %s\n", what, path.c_str());
++    fflush(stdout);
++}
++
++int main(int argc, char **argv)
++{
++    g_autoptr(GPtrArray) installations = nullptr;
++    {
++        g_autoptr(GError) error = nullptr;
++        installations = flatpak_get_system_installations(nullptr, &error);
++        if (!installations) {
++            g_printerr("Failed to call flatpak_get_system_installations: %s\n", error->message);
++            installations = g_ptr_array_new_with_free_func(g_object_unref);
++        }
++    }
++    {
++        g_autoptr(GError) error = nullptr;
++        if (auto user = flatpak_installation_new_user(nullptr, &error)) {
++            g_ptr_array_add(installations, user);
++        } else {
++            g_printerr("Failed to open the user's flatpak installation: %s\n", error->message);
++        }
++    }
++
++    std::vector<std::thread> threads;
++    for (guint i = 0; i < installations->len; i++) {
++        auto installation = FLATPAK_INSTALLATION(g_ptr_array_index(installations, i));
++        g_autoptr(GFile) file = flatpak_installation_get_path(installation);
++        g_autofree char *path = g_file_get_path(file);
++
++        bool wanted = argc < 2;
++        for (int arg = 1; arg < argc; arg++) {
++            wanted |= g_str_equal(argv[arg], path);
++        }
++        if (!wanted) {
++            continue;
++        }
++
++        print("installation", path);
++        threads.emplace_back([installation, path = std::string(path)] {
++            print(hasUpdates(installation) ? "updates" : "no-updates", path);
++        });
++    }
++    for (auto &thread : threads) {
++        thread.join();
++    }
++    return 0;
++}
+diff --git a/notifier/BackendNotifierFactory.cpp b/notifier/BackendNotifierFactory.cpp
+index eb286b37e033d9f71f01399c12e04baafd2dee42..74db3e5068b019bd1f6dccf65eca5692b5078164 100644
+--- a/notifier/BackendNotifierFactory.cpp
++++ b/notifier/BackendNotifierFactory.cpp
+@@ -10,6 +10,7 @@
+ #include <QDebug>
+ #include <QDir>
+ #include <QPluginLoader>
++#include <QSet>
+ 
+ using namespace Qt::StringLiterals;
+ 
+@@ -18,12 +19,18 @@ BackendNotifierFactory::BackendNotifierFactory() = default;
+ QList<BackendNotifierModule *> BackendNotifierFactory::allBackends() const
+ {
+     QList<BackendNotifierModule *> ret;
++    QSet<QString> loadedFiles;
+ 
+     const auto libraryPaths = QCoreApplication::instance()->libraryPaths();
+     for (const QString &path : libraryPaths) {
+         QDir dir(path + QStringLiteral("/discover-notifier/"));
+         const auto files = dir.entryList(QDir::Files);
+         for (const QString &file : files) {
++            // With Discover in two prefixes, a second copy would do every check again
++            if (loadedFiles.contains(file)) {
++                continue;
++            }
++
+             QString fullPath = dir.absoluteFilePath(file);
+             QPluginLoader loader(fullPath);
+             loader.load();
+@@ -37,7 +44,9 @@ QList<BackendNotifierModule *> BackendNotifierFactory::allBackends() const
+             if (ret.last() == nullptr) {
+                 qWarning() << "couldn't load" << fullPath << "because" << loader.errorString();
+                 ret.removeLast();
++                continue;
+             }
++            loadedFiles.insert(file);
+         }
+     }
+     if (ret.isEmpty())
+diff --git a/notifier/main.cpp b/notifier/main.cpp
+index 00b5ad3318a6112f9ab4fe2f408726250c53afac..adb222ba706322f377adfbdd1483865825d7e76c 100644
+--- a/notifier/main.cpp
++++ b/notifier/main.cpp
+@@ -27,7 +27,10 @@ using namespace Qt::StringLiterals;
+ 
+ int main(int argc, char **argv)
+ {
++    // Being started is no reason to start the desktop portal and its backends
++    qputenv("QT_XDG_DESKTOP_PORTAL_AUTOSTART", "0");
+     QApplication app(argc, argv);
++    qunsetenv("QT_XDG_DESKTOP_PORTAL_AUTOSTART");
+     app.setOrganizationDomain(QStringLiteral("kde.org"));
+     KCrash::setFlags(KCrash::AutoRestart);
+ 

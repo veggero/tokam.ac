@@ -1,0 +1,152 @@
+From fcb7e858bb0253d3ad40133c3515448f0b3c1356 Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Mon, 28 Dec 2026 03:59:54 +0000
+Subject: [PATCH] Load the list of windows from a plugin
+
+It is only needed once an application keeps the screen on, but linking to
+libtaskmanager loads Qt Quick into the daemon in every session.
+---
+diff --git a/daemon/CMakeLists.txt b/daemon/CMakeLists.txt
+index 106e663434fe53369f135e75f1f2ecf489663a41..fb5dec6387e9e851aa83bbe35fa7ee87672bada2 100644
+--- a/daemon/CMakeLists.txt
++++ b/daemon/CMakeLists.txt
+@@ -92,7 +92,6 @@ target_link_libraries(powerdevilcore
+     Plasma::Activities
+     Qt::DBus
+     PW::KWorkspace
+-    PW::LibTaskManager
+     KF6::CoreAddons
+     KF6::AuthCore
+     KF6::ConfigCore
+@@ -110,10 +109,17 @@ target_link_libraries(powerdevilcore
+     Qt::WaylandClient
+ )
+ 
++# Only for its headers, the model is in a plugin
++target_include_directories(powerdevilcore PRIVATE $<TARGET_PROPERTY:PW::LibTaskManager,INTERFACE_INCLUDE_DIRECTORIES>)
++
+ if(DDCUTIL_FOUND)
+     target_link_libraries(powerdevilcore ${LIBDDCUTIL_LIBRARY})
+ endif()
+ 
++kcoreaddons_add_plugin(powerdevil_windowtasksmodel SOURCES windowtasksmodelplugin.cpp INSTALL_NAMESPACE "powerdevil")
++set_target_properties(powerdevil_windowtasksmodel PROPERTIES OUTPUT_NAME windowtasksmodel)
++target_link_libraries(powerdevil_windowtasksmodel KF6::CoreAddons PW::LibTaskManager)
++
+ # target no.2 - powerdevil kded module
+ set(powerdevil_SRCS
+     powerdevil_debug.cpp
+diff --git a/daemon/powerdevilpolicyagent.cpp b/daemon/powerdevilpolicyagent.cpp
+index 296e6cc3a930e9655702fa3aca575eac56e8158e..e134e14ac60877348370af332b2bf9b18c2826a5 100644
+--- a/daemon/powerdevilpolicyagent.cpp
++++ b/daemon/powerdevilpolicyagent.cpp
+@@ -7,6 +7,7 @@
+  *   SPDX-License-Identifier: GPL-2.0-or-later
+  */
+ 
++#include <QAbstractItemModel>
+ #include <QCoreApplication>
+ #include <QDBusArgument>
+ #include <QDBusConnection>
+@@ -24,9 +25,10 @@
+ 
+ #include <KConfigGroup>
+ #include <KIdleTime>
++#include <KPluginFactory>
++#include <KPluginMetaData>
+ 
+ #include <abstracttasksmodel.h>
+-#include <windowtasksmodel.h>
+ 
+ #include <algorithm>
+ #include <unistd.h>
+@@ -816,14 +818,20 @@ void PolicyAgent::addInhibitionTypeHelper(uint cookie, PolicyAgent::RequiredPoli
+         types |= InterruptSession; // implied by ChangeScreenSettings
+ 
+         if (!m_windowTasksModel) {
+-            m_windowTasksModel = new TaskManager::WindowTasksModel(this);
+-            const auto update = [this] {
+-                updateMinimizedScreenInhibitions(unavailablePolicies());
+-            };
+-            connect(m_windowTasksModel, &QAbstractItemModel::rowsInserted, this, update);
+-            connect(m_windowTasksModel, &QAbstractItemModel::rowsRemoved, this, update);
+-            connect(m_windowTasksModel, &QAbstractItemModel::dataChanged, this, update);
+-            connect(m_windowTasksModel, &QAbstractItemModel::modelReset, this, update);
++            // From a plugin, linking to the library would load Qt Quick into the daemon
++            const KPluginMetaData plugin(u"powerdevil/windowtasksmodel"_s);
++            m_windowTasksModel = KPluginFactory::instantiatePlugin<QAbstractItemModel>(plugin, this).plugin;
++            if (m_windowTasksModel) {
++                const auto update = [this] {
++                    updateMinimizedScreenInhibitions(unavailablePolicies());
++                };
++                connect(m_windowTasksModel, &QAbstractItemModel::rowsInserted, this, update);
++                connect(m_windowTasksModel, &QAbstractItemModel::rowsRemoved, this, update);
++                connect(m_windowTasksModel, &QAbstractItemModel::dataChanged, this, update);
++                connect(m_windowTasksModel, &QAbstractItemModel::modelReset, this, update);
++            } else {
++                qCWarning(POWERDEVIL) << "Couldn't load the list of windows";
++            }
+         }
+     }
+     if (types & TurnOffDisplay) {
+diff --git a/daemon/powerdevilpolicyagent.h b/daemon/powerdevilpolicyagent.h
+index 91c3cb213d4130d7fd3a161945ddd47dfe4324c6..62109e8c0ccc36c5ab7e2bdfa93bc23eaf1a2958 100644
+--- a/daemon/powerdevilpolicyagent.h
++++ b/daemon/powerdevilpolicyagent.h
+@@ -25,16 +25,12 @@
+ #include "PowerDevilGlobalSettings.h"
+ #include "powerdevilcore_export.h"
+ 
++class QAbstractItemModel;
+ class QDBusServiceWatcher;
+ class QDBusInterface;
+ 
+ class OrgFreedesktopScreenSaverInterface;
+ 
+-namespace TaskManager
+-{
+-class WindowTasksModel;
+-}
+-
+ inline constexpr QLatin1StringView SYSTEMD_LOGIN1_SERVICE("org.freedesktop.login1");
+ inline constexpr QLatin1StringView SYSTEMD_LOGIN1_PATH("/org/freedesktop/login1");
+ inline constexpr QLatin1StringView SYSTEMD_LOGIN1_MANAGER_IFACE("org.freedesktop.login1.Manager");
+@@ -187,7 +183,7 @@ private:
+     bool hasScreenInhibition() const;
+     QSet<uint> minimizedScreenInhibitions() const;
+     void updateMinimizedScreenInhibitions(RequiredPolicies oldPolicies);
+-    TaskManager::WindowTasksModel *m_windowTasksModel = nullptr;
++    QAbstractItemModel *m_windowTasksModel = nullptr;
+     QSet<uint> m_minimizedScreenInhibitions;
+ 
+     RequiredPolicies policiesInLogindWhat(const QString &what) const;
+diff --git a/daemon/windowtasksmodelplugin.cpp b/daemon/windowtasksmodelplugin.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..33dd8bb4acaee6c24ea07ce5c7808ec9c0a73c9d
+--- /dev/null
++++ b/daemon/windowtasksmodelplugin.cpp
+@@ -0,0 +1,23 @@
++/*
++    SPDX-FileCopyrightText: 2026 Niccolò Venerandi <niccolo@venerandi.com>
++
++    SPDX-License-Identifier: GPL-2.0-or-later
++*/
++
++#include <KPluginFactory>
++
++#include <windowtasksmodel.h>
++
++class WindowTasksModelPlugin : public TaskManager::WindowTasksModel
++{
++    Q_OBJECT
++public:
++    explicit WindowTasksModelPlugin(QObject *parent, const QVariantList &)
++        : TaskManager::WindowTasksModel(parent)
++    {
++    }
++};
++
++K_PLUGIN_CLASS(WindowTasksModelPlugin)
++
++#include "windowtasksmodelplugin.moc"
+

@@ -1,0 +1,71 @@
+From 373c07e9553c37fc74db7bd62e5535b8ffba636b Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Sun, 27 Dec 2026 11:34:44 +0000
+Subject: [PATCH] scheduler: Stop extra idle workers without a host after 10 seconds
+
+A job for the previews of a folder starts up to five thumbnail workers, which
+were then kept for 3 minutes. With an open Dolphin that is 17 MB, more than
+Dolphin itself.
+
+Workers that aren't connected to a host don't have anything that is worth
+keeping, except that the next job doesn't have to start a process. So keep one
+of them, and stop the others after 10 seconds like the workers of local
+protocols. After a longer pause the first preview comes as soon as before. The
+others have to wait for new workers: all previews of 16 photos take 80-115 ms
+instead of 50-60.
+---
+diff --git a/src/core/scheduler.cpp b/src/core/scheduler.cpp
+index d4b524a512fa8d335e51cac885800248675d064e..e45d10f698657b5c886acef077a49b5716b4c659 100644
+--- a/src/core/scheduler.cpp
++++ b/src/core/scheduler.cpp
+@@ -27,7 +27,8 @@
+ 
+ // Workers may be idle for a certain time (3 minutes) before they are killed.
+ static const int s_idleWorkerLifetime = 3 * 60;
+-// Workers of local protocols have no connection that is worth keeping.
++// Workers of local protocols have no connection that is worth keeping. Neither have workers without
++// a host, like those for thumbnails, but one of them stays longer so that the next job starts right away.
+ static const int s_idleLocalWorkerLifetime = 10;
+ 
+ using namespace KIO;
+@@ -186,10 +187,16 @@ QList<Worker *> WorkerManager::allWorkers() const
+     return m_idleWorkers.values();
+ }
+ 
++int WorkerManager::lifetimeWithoutHost() const
++{
++    return m_idleWorkers.count(QString()) > 1 ? s_idleLocalWorkerLifetime : m_idleWorkerLifetime;
++}
++
+ void WorkerManager::scheduleGrimReaper()
+ {
+-    if (!m_grimTimer.isActive()) {
+-        m_grimTimer.start((m_idleWorkerLifetime / 2) * 1000);
++    const int interval = (lifetimeWithoutHost() / 2) * 1000;
++    if (!m_grimTimer.isActive() || m_grimTimer.remainingTime() > interval) {
++        m_grimTimer.start(interval);
+     }
+ }
+ 
+@@ -199,7 +206,7 @@ void WorkerManager::grimReaper()
+     QMultiHash<QString, Worker *>::Iterator it = m_idleWorkers.begin();
+     while (it != m_idleWorkers.end()) {
+         Worker *worker = it.value();
+-        if (worker->idleTime() >= m_idleWorkerLifetime) {
++        if (worker->idleTime() >= (it.key().isEmpty() ? lifetimeWithoutHost() : m_idleWorkerLifetime)) {
+             it = m_idleWorkers.erase(it);
+             if (worker->job()) {
+                 // qDebug() << "Idle worker" << worker << "still has job" << worker->job();
+diff --git a/src/core/scheduler_p.h b/src/core/scheduler_p.h
+index bec475abcd316500e9046a45e6541ce639e8fb97..a742a5ddb70346036b5b423d5858133052e6a77a 100644
+--- a/src/core/scheduler_p.h
++++ b/src/core/scheduler_p.h
+@@ -34,6 +34,7 @@ public:
+     QList<KIO::Worker *> allWorkers() const;
+ 
+ private:
++    int lifetimeWithoutHost() const;
+     void scheduleGrimReaper();
+ 
+ private Q_SLOTS:
+

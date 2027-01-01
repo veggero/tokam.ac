@@ -1,0 +1,123 @@
+From 2449b44d4351b1865ecf4f7896ab9dbb7bb87717 Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Sun, 27 Dec 2026 01:56:52 +0000
+Subject: [PATCH] IdleMonitor: Quit it when the indexer has nothing left to do
+
+It is only needed while file contents are being indexed, but kept running
+for the rest of the session. The next content indexing starts it again.
+---
+diff --git a/src/file/baloo_idle_monitor.cpp b/src/file/baloo_idle_monitor.cpp
+index 8277a6ce5fff454008e4290202cc722b5d916edd..96f1692e9ceb05706c2da2c73c3f54776d4f8db1 100644
+--- a/src/file/baloo_idle_monitor.cpp
++++ b/src/file/baloo_idle_monitor.cpp
+@@ -43,6 +43,12 @@ public:
+         });
+     }
+ 
++public Q_SLOTS:
++    Q_SCRIPTABLE void quit()
++    {
++        QCoreApplication::quit();
++    }
++
+ Q_SIGNALS:
+     void idle(bool);
+ 
+@@ -88,7 +94,7 @@ int main(int argc, char **argv)
+     }
+ 
+     Baloo::IdleMonitor monitor{};
+-    bus.registerObject(QStringLiteral("/"), &monitor, QDBusConnection::ExportScriptableProperties);
++    bus.registerObject(QStringLiteral("/"), &monitor, QDBusConnection::ExportScriptableProperties | QDBusConnection::ExportScriptableSlots);
+     QObject::connect(&monitor, &Baloo::IdleMonitor::idle, [bus](bool idle) {
+         Baloo::dbusSignalIdleChanged(bus, idle);
+     });
+diff --git a/src/file/fileindexscheduler.cpp b/src/file/fileindexscheduler.cpp
+index 00fd64fc77b03db52f1eb2dd257750733ec5d786..98fb28a269ad738e932243dfc2a679c1cfadd274 100644
+--- a/src/file/fileindexscheduler.cpp
++++ b/src/file/fileindexscheduler.cpp
+@@ -22,6 +22,7 @@
+ #include <QDBusConnection>
+ 
+ using namespace Baloo;
++using namespace std::chrono_literals;
+ 
+ FileIndexScheduler::FileIndexScheduler(Database *db, FileIndexerConfig *config, bool firstRun, QObject *parent)
+     : QObject(parent)
+@@ -54,6 +55,19 @@ FileIndexScheduler::FileIndexScheduler(Database *db, FileIndexerConfig *config,
+     });
+     connect(&m_sessionIdleMonitor, &SessionIdleMonitor::idleChanged, m_contentIndexer, &FileContentIndexer::sessionIdle);
+ 
++    m_releaseTimer.setSingleShot(true);
++    m_releaseTimer.setInterval(10s);
++    connect(&m_releaseTimer, &QTimer::timeout, this, [this] {
++        m_sessionIdleMonitor.release();
++    });
++    connect(this, &FileIndexScheduler::stateChanged, this, [this](int state) {
++        if (state == Idle || state == LowPowerIdle || state == Suspended) {
++            m_releaseTimer.start();
++        } else {
++            m_releaseTimer.stop();
++        }
++    });
++
+     QDBusConnection::sessionBus().registerObject(QStringLiteral("/scheduler"),
+                                                  this, QDBusConnection::ExportScriptableContents);
+     Q_EMIT stateChanged(m_indexerState);
+diff --git a/src/file/fileindexscheduler.h b/src/file/fileindexscheduler.h
+index 9c9aaeeec28a9de3edca01e911903270ae375e9d..21675d61e074724fa76979c4859a870c3157859f 100644
+--- a/src/file/fileindexscheduler.h
++++ b/src/file/fileindexscheduler.h
+@@ -112,6 +112,8 @@ private:
+     PowerStateMonitor m_powerMonitor;
+     SessionIdleMonitor m_sessionIdleMonitor;
+ 
++    QTimer m_releaseTimer;
++
+     IndexerState m_indexerState;
+     TimeEstimator m_timeEstimator;
+ 
+diff --git a/src/file/sessionidlemonitor.cpp b/src/file/sessionidlemonitor.cpp
+index 1790597991d1522a3fdb3422620ecdc1091a7f43..566217ece8a9d60b39b125b9f3421b0976b4a8cd 100644
+--- a/src/file/sessionidlemonitor.cpp
++++ b/src/file/sessionidlemonitor.cpp
+@@ -94,4 +94,23 @@ void SessionIdleMonitor::updateIdleState()
+         });
+ }
+ 
++void SessionIdleMonitor::release()
++{
++    if (!m_idleMonitorRegistered) {
++        return;
++    }
++
++    auto message = QDBusMessage::createMethodCall( //
++        IDLE_MONITOR_SERVICE,
++        u"/"_s,
++        u"org.kde.baloo.idle_monitor"_s,
++        u"quit"_s);
++    message.setAutoStartService(false);
++    QDBusConnection::sessionBus().send(message);
++
++    m_idleMonitorRegistered = false;
++    m_sessionIdle = false;
++    Q_EMIT idleChanged(false);
++}
++
+ #include "moc_sessionidlemonitor.cpp"
+diff --git a/src/file/sessionidlemonitor.h b/src/file/sessionidlemonitor.h
+index dc0552bb9c7596c9b6ede50205a58c4f4253b693..3c6cce0c9213719b4eb1f05b3ddf1f277c142fb7 100644
+--- a/src/file/sessionidlemonitor.h
++++ b/src/file/sessionidlemonitor.h
+@@ -21,6 +21,10 @@ class SessionIdleMonitor : public QObject
+ public:
+     SessionIdleMonitor(QObject *parent = nullptr);
+     void updateIdleState();
++    /**
++     * Quit the monitor until the next updateIdleState()
++     */
++    void release();
+ 
+ Q_SIGNALS:
+     void idleChanged(bool isIdle);
+

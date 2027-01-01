@@ -1,0 +1,266 @@
+From ffdf34383bb873fa1bffbbc87863799e207f8084 Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Sat, 26 Dec 2026 18:37:42 +0000
+Subject: [PATCH] k7zip: Load OpenSSL only for encrypted archives
+
+KArchive is part of nearly every KDE process, through KIconThemes for
+example, and OpenSSL's crypto library takes 500 KB of private memory in
+each. Only encrypted 7-Zip archives need it, so put the decryption in a
+plugin that is loaded for them. Static builds and those for Windows,
+macOS and Android still link to it directly.
+---
+diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
+index d4c80def9e21329d74c4c90a521d1cb36e6b150a..102d66fafa8e36e5c5df6ffba666778748a4ff15 100644
+--- a/src/CMakeLists.txt
++++ b/src/CMakeLists.txt
+@@ -7,6 +7,11 @@ set(HAVE_XZ_SUPPORT ${LIBLZMA_FOUND})
+ set(HAVE_OPENSSL_SUPPORT ${OpenSSL_FOUND})
+ set(HAVE_ZSTD_SUPPORT ${LibZstd_FOUND})
+ 
++# Don't load OpenSSL in every user of KArchive only for encrypted 7-Zip archives
++if (OpenSSL_FOUND AND LIBLZMA_FOUND AND BUILD_SHARED_LIBS AND UNIX AND NOT APPLE AND NOT ANDROID)
++    set(KARCHIVE_AES_PLUGIN ON)
++endif()
++
+ configure_file(config-compression.h.cmake ${CMAKE_CURRENT_BINARY_DIR}/config-compression.h)
+ 
+ add_library(KF6Archive)
+@@ -30,7 +35,8 @@ if(LIBLZMA_FOUND)
+     target_link_libraries(KF6Archive PRIVATE LibLZMA::LibLZMA)
+ endif()
+ 
+-if (OpenSSL_FOUND)
++if (OpenSSL_FOUND AND NOT KARCHIVE_AES_PLUGIN)
++    target_sources(KF6Archive PRIVATE k7zipaes.cpp)
+     target_link_libraries(KF6Archive PRIVATE OpenSSL::Crypto)
+ endif()
+ 
+@@ -99,6 +105,13 @@ ecm_generate_headers(KArchive_CamelCase_HEADERS
+     REQUIRED_HEADERS KArchive_HEADERS
+ )
+ 
++if (KARCHIVE_AES_PLUGIN)
++    add_library(karchive_aes MODULE k7zipaes.cpp k7zipaesplugin.cpp ${CMAKE_CURRENT_BINARY_DIR}/loggingcategory.cpp)
++    set_target_properties(karchive_aes PROPERTIES LIBRARY_OUTPUT_DIRECTORY "${CMAKE_LIBRARY_OUTPUT_DIRECTORY}/kf6/karchive")
++    target_link_libraries(karchive_aes PRIVATE Qt6::Core OpenSSL::Crypto)
++    install(TARGETS karchive_aes DESTINATION ${KDE_INSTALL_PLUGINDIR}/kf6/karchive)
++endif()
++
+ install(TARGETS KF6Archive
+         EXPORT KF6ArchiveTargets
+         ${KF_INSTALL_TARGETS_DEFAULT_ARGS})
+diff --git a/src/config-compression.h.cmake b/src/config-compression.h.cmake
+index 62ec209cea5f376537c1fd73baef330c62595b39..17e7fa12b7c80a7ee9167e70c673c514596cb396 100644
+--- a/src/config-compression.h.cmake
++++ b/src/config-compression.h.cmake
+@@ -9,6 +9,9 @@
+ /* Set to 1 if you have openssl */
+ #cmakedefine01 HAVE_OPENSSL_SUPPORT
+ 
++/* Set to 1 if openssl is only used through a plugin */
++#cmakedefine01 KARCHIVE_AES_PLUGIN
++
+ /* Set to 1 if you have zstd */
+ #cmakedefine01 HAVE_ZSTD_SUPPORT
+ 
+diff --git a/src/k7zip.cpp b/src/k7zip.cpp
+index 494c7da341a546fdc252bb4985c6f237d2b49234..d9e6d94109913516bc9144146fc569c45888459e 100644
+--- a/src/k7zip.cpp
++++ b/src/k7zip.cpp
+@@ -29,7 +29,10 @@
+ #include <memory>
+ 
+ #if HAVE_OPENSSL_SUPPORT
+-#include <openssl/evp.h>
++#include "k7zipaes_p.h"
++#endif
++#if KARCHIVE_AES_PLUGIN
++#include <QPluginLoader>
+ #endif
+ 
+ #ifndef QT_STAT_LNK
+@@ -1491,48 +1494,22 @@ static QByteArray decryptAES(const QList<quint8> &coderProperties, const QString
+         return QByteArray();
+     }
+ 
+-    EVP_CIPHER_CTX *ctx = EVP_CIPHER_CTX_new();
+-    if (!ctx) {
+-        qCDebug(KArchiveLog) << "Failed to create OpenSSL cipher context";
+-        return QByteArray();
+-    }
+-
+-    const auto ctxCleanupGuard = qScopeGuard([&ctx] {
+-        EVP_CIPHER_CTX_free(ctx);
+-    });
+-
+-
+     int padLen = encryptedData.size() % 16;
+     if (padLen > 0) {
+         encryptedData.append(16 - padLen, '\x00');
+     }
+ 
+-    QByteArray decryptedData;
+-    int len, plainTextLen = 0;
+-    decryptedData.resize(encryptedData.size());
+-
+-    if (EVP_DecryptInit_ex(ctx, EVP_aes_256_cbc(), nullptr, (const unsigned char *)key.constData(), (const unsigned char *)iv.constData()) != 1) {
+-        qCDebug(KArchiveLog) << "EVP_DecryptInit_ex failed";
++#if KARCHIVE_AES_PLUGIN
++    QPluginLoader loader(QStringLiteral("kf6/karchive/karchive_aes"));
++    const auto plugin = qobject_cast<K7ZipAesPlugin *>(loader.instance());
++    if (!plugin) {
++        qCWarning(KArchiveLog) << "Failed to load the AES plugin:" << loader.errorString();
+         return QByteArray();
+     }
+-
+-    // Disable automatic padding
+-    EVP_CIPHER_CTX_set_padding(ctx, 0);
+-
+-    if (EVP_DecryptUpdate(ctx, (unsigned char *)decryptedData.data(), &len, (const unsigned char *)encryptedData.constData(), encryptedData.size()) != 1) {
+-        qCDebug(KArchiveLog) << "EVP_DecryptUpdate failed";
+-        return QByteArray();
+-    }
+-    plainTextLen += len;
+-
+-    if (EVP_DecryptFinal_ex(ctx, (unsigned char *)decryptedData.data() + len, &len) != 1) {
+-        qCDebug(KArchiveLog) << "EVP_DecryptFinal_ex failed";
+-        return QByteArray();
+-    }
+-    plainTextLen += len;
+-
+-    decryptedData.resize(plainTextLen);
+-    return decryptedData;
++    return plugin->decrypt(key, iv, encryptedData);
++#else
++    return decryptAes256Cbc(key, iv, encryptedData);
++#endif
+ }
+ 
+ #endif
+diff --git a/src/k7zipaes.cpp b/src/k7zipaes.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..c1e82735e571ae4f16d2f60e237b77066b9155e1
+--- /dev/null
++++ b/src/k7zipaes.cpp
+@@ -0,0 +1,52 @@
++/* This file is part of the KDE libraries
++   SPDX-FileCopyrightText: 2011 Mario Bensi <mbensi@ipsquad.net>
++
++   SPDX-License-Identifier: LGPL-2.0-or-later
++*/
++
++#include "k7zipaes_p.h"
++#include "loggingcategory.h"
++
++#include <QScopeGuard>
++
++#include <openssl/evp.h>
++
++QByteArray decryptAes256Cbc(const QByteArray &key, const QByteArray &iv, const QByteArray &data)
++{
++    EVP_CIPHER_CTX *ctx = EVP_CIPHER_CTX_new();
++    if (!ctx) {
++        qCDebug(KArchiveLog) << "Failed to create OpenSSL cipher context";
++        return QByteArray();
++    }
++
++    const auto ctxCleanupGuard = qScopeGuard([&ctx] {
++        EVP_CIPHER_CTX_free(ctx);
++    });
++
++    QByteArray decryptedData;
++    int len, plainTextLen = 0;
++    decryptedData.resize(data.size());
++
++    if (EVP_DecryptInit_ex(ctx, EVP_aes_256_cbc(), nullptr, (const unsigned char *)key.constData(), (const unsigned char *)iv.constData()) != 1) {
++        qCDebug(KArchiveLog) << "EVP_DecryptInit_ex failed";
++        return QByteArray();
++    }
++
++    // Disable automatic padding
++    EVP_CIPHER_CTX_set_padding(ctx, 0);
++
++    if (EVP_DecryptUpdate(ctx, (unsigned char *)decryptedData.data(), &len, (const unsigned char *)data.constData(), data.size()) != 1) {
++        qCDebug(KArchiveLog) << "EVP_DecryptUpdate failed";
++        return QByteArray();
++    }
++    plainTextLen += len;
++
++    if (EVP_DecryptFinal_ex(ctx, (unsigned char *)decryptedData.data() + len, &len) != 1) {
++        qCDebug(KArchiveLog) << "EVP_DecryptFinal_ex failed";
++        return QByteArray();
++    }
++    plainTextLen += len;
++
++    decryptedData.resize(plainTextLen);
++    return decryptedData;
++}
+diff --git a/src/k7zipaes_p.h b/src/k7zipaes_p.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..e53ac00aab150a02a868bc8c07a5da2d99bd3e0f
+--- /dev/null
++++ b/src/k7zipaes_p.h
+@@ -0,0 +1,34 @@
++/* This file is part of the KDE libraries
++   SPDX-FileCopyrightText: 2011 Mario Bensi <mbensi@ipsquad.net>
++
++   SPDX-License-Identifier: LGPL-2.0-or-later
++*/
++
++#ifndef K7ZIPAES_P_H
++#define K7ZIPAES_P_H
++
++#include <QByteArray>
++#include <QObject>
++
++/*!
++ * \internal
++ * Decrypts \a data, whose size has to be a multiple of 16. Returns an empty array on failure.
++ */
++QByteArray decryptAes256Cbc(const QByteArray &key, const QByteArray &iv, const QByteArray &data);
++
++/*!
++ * \internal
++ * Interface of the plugin with decryptAes256Cbc(). OpenSSL's crypto library is big and only encrypted 7-Zip archives
++ * need it, so it is not linked to KArchive itself.
++ */
++class K7ZipAesPlugin
++{
++public:
++    virtual ~K7ZipAesPlugin() = default;
++
++    virtual QByteArray decrypt(const QByteArray &key, const QByteArray &iv, const QByteArray &data) const = 0;
++};
++
++Q_DECLARE_INTERFACE(K7ZipAesPlugin, "org.kde.karchive.K7ZipAesPlugin")
++
++#endif
+diff --git a/src/k7zipaesplugin.cpp b/src/k7zipaesplugin.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..cf103eceedf02f72799570f0acb3355c8ee9397e
+--- /dev/null
++++ b/src/k7zipaesplugin.cpp
+@@ -0,0 +1,22 @@
++/* This file is part of the KDE libraries
++   SPDX-FileCopyrightText: 2011 Mario Bensi <mbensi@ipsquad.net>
++
++   SPDX-License-Identifier: LGPL-2.0-or-later
++*/
++
++#include "k7zipaes_p.h"
++
++class K7ZipOpenSslPlugin : public QObject, public K7ZipAesPlugin
++{
++    Q_OBJECT
++    Q_PLUGIN_METADATA(IID "org.kde.karchive.K7ZipAesPlugin")
++    Q_INTERFACES(K7ZipAesPlugin)
++
++public:
++    QByteArray decrypt(const QByteArray &key, const QByteArray &iv, const QByteArray &data) const override
++    {
++        return decryptAes256Cbc(key, iv, data);
++    }
++};
++
++#include "k7zipaesplugin.moc"
+

@@ -1,0 +1,100 @@
+From e6b5958b0be09aa70c1912fd48e8b88b4a2d2c3e Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Sat, 26 Dec 2026 18:59:29 +0000
+Subject: [PATCH] applets/kicker: Update the AppStream cache in another process
+
+Kicker loads the AppStream pool when Plasma starts, to know which apps
+can be managed in the software center. When the on-disk cache is missing
+or older than the catalog (on the first login of a user, and on the first
+one after each update of Flathub's catalog), AppStream parses the whole
+catalog to rebuild it. That needs hundreds of megabytes, which are then
+freed but stay in malloc's arenas until logout: plasmashell uses about
+365 MB more in that session.
+
+Have a small helper process bring the cache up to date, and load the pool
+when it is done. With an up to date cache the helper only takes a few
+milliseconds. If it can't be started, the pool is loaded like before.
+---
+diff --git a/applets/kicker/CMakeLists.txt b/applets/kicker/CMakeLists.txt
+index 9be066d90f7ca25a648094b57dad8366ff8aedfd..b859bb4fe248ead17c4c8d23e96d2bec60a774da 100644
+--- a/applets/kicker/CMakeLists.txt
++++ b/applets/kicker/CMakeLists.txt
+@@ -1,5 +1,6 @@
+ add_definitions(
+   -DTRANSLATION_DOMAIN=\"libkicker\"
++  -DCMAKE_INSTALL_FULL_LIBEXECDIR=\"${CMAKE_INSTALL_FULL_LIBEXECDIR}\"
+ )
+ 
+ set(kickerplugin_SRCS
+@@ -103,6 +104,10 @@ qt_generate_wayland_protocol_client_sources(kickerplugin
+ 
+ if (${HAVE_APPSTREAMQT})
+ target_link_libraries(kickerplugin PRIVATE AppStreamQt)
++
++add_executable(plasma-update-appstream-cache appstreamcache.cpp)
++target_link_libraries(plasma-update-appstream-cache PRIVATE Qt::Core AppStreamQt)
++install(TARGETS plasma-update-appstream-cache DESTINATION ${KDE_INSTALL_LIBEXECDIR})
+ endif()
+ 
+ if (${HAVE_ICU})
+diff --git a/applets/kicker/actionlist.cpp b/applets/kicker/actionlist.cpp
+index 8be324a3b090615c4a1ac04335f79f7521828fe5..3505fc59c8cd7fd199c307f1ada9c7687316beeb 100644
+--- a/applets/kicker/actionlist.cpp
++++ b/applets/kicker/actionlist.cpp
+@@ -14,6 +14,7 @@
+ #include <QApplication>
+ #include <QDesktopServices>
+ #include <QDir>
++#include <QProcess>
+ #include <QStandardPaths>
+ 
+ #include <KApplicationTrader>
+@@ -517,7 +518,22 @@ void initAppstream()
+             qWarning() << "Failed to load AppStream metadata pool:" << appstreamPool->lastError();
+         }
+     });
+-    appstreamPool->loadAsync();
++
++    // If the cache is outdated, loading the pool rebuilds it. Have another process do that first,
++    // so that the pool only needs to map the result.
++    auto updateCache = new QProcess(appstreamPool);
++    updateCache->setProcessChannelMode(QProcess::ForwardedChannels);
++    const auto load = [updateCache] {
++        updateCache->deleteLater();
++        appstreamPool->loadAsync();
++    };
++    QObject::connect(updateCache, &QProcess::finished, appstreamPool, load);
++    QObject::connect(updateCache, &QProcess::errorOccurred, appstreamPool, [load](QProcess::ProcessError error) {
++        if (error == QProcess::FailedToStart) {
++            load();
++        }
++    });
++    updateCache->start(QStringLiteral(CMAKE_INSTALL_FULL_LIBEXECDIR "/plasma-update-appstream-cache"), {});
+ }
+ #else
+ void initAppstream()
+diff --git a/applets/kicker/appstreamcache.cpp b/applets/kicker/appstreamcache.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..cd73d2b25507ceb877df0cb299ef5b0ae8be8499
+--- /dev/null
++++ b/applets/kicker/appstreamcache.cpp
+@@ -0,0 +1,18 @@
++/*
++    SPDX-FileCopyrightText: 2026 Niccolò Venerandi <niccolo@venerandi.com>
++
++    SPDX-License-Identifier: GPL-2.0-or-later
++*/
++
++#include <AppStreamQt/pool.h>
++
++#include <QCoreApplication>
++
++// Brings AppStream's on-disk cache up to date. Building it takes hundreds of megabytes, which
++// malloc would hold on to for the rest of the session if a long-running process did it.
++int main(int argc, char *argv[])
++{
++    QCoreApplication app(argc, argv);
++    AppStream::Pool pool;
++    return pool.load() ? 0 : 1;
++}
+

@@ -1,3 +1,98 @@
+diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
+index eb3a86dbbe4a414fa7d6d8086c01f6c2f2fcaf75..0253b9c51beeefaada080cbc057e2981b8e5d4cc 100644
+--- a/src/CMakeLists.txt
++++ b/src/CMakeLists.txt
+@@ -21,8 +21,6 @@ add_subdirectory(quick)
+ set(kcmutils_LIB_SRCS
+     kcmoduleloader.cpp
+     kcmoduleloader.h
+-    kcmoduleqml.cpp
+-    kcmoduleqml_p.h
+     kcmultidialog.cpp
+     kcmultidialog.h
+     kcmultidialog_p.h
+@@ -69,9 +67,6 @@ target_link_libraries(KF6KCMUtils
+     KF6KCMUtilsQuick      # QML KCM class
+   PRIVATE
+     kcmutils_proxy_model
+-    Qt6::Qml
+-    Qt6::Quick
+-    Qt6::QuickWidgets
+     KF6::GuiAddons # KIconUtils
+     KF6::I18n
+     KF6::ItemViews       # KWidgetItemDelegate
+@@ -79,6 +74,23 @@ target_link_libraries(KF6KCMUtils
+     kcmutils_logging_STATIC
+ )
+ 
++# A plugin, so that applications don't load Qt Quick before their settings dialog is opened
++kcoreaddons_add_plugin(kcmutilsqmlloader
++    SOURCES
++        kcmoduleqml.cpp
++        kcmoduleqmlloader.cpp
++    INSTALL_NAMESPACE "kf6/kcmutils"
++)
++set_target_properties(kcmutilsqmlloader PROPERTIES OUTPUT_NAME qmlloader)
++target_link_libraries(kcmutilsqmlloader
++    KF6KCMUtils
++    KF6KCMUtilsQuick
++    KF6::I18n
++    Qt6::Quick
++    Qt6::QuickWidgets
++    kcmutils_logging_STATIC
++)
++
+ ecm_generate_headers(KCMUtils_CamelCase_HEADERS
+   HEADER_NAMES
+   KCModuleLoader
+diff --git a/src/kcmoduleloader.cpp b/src/kcmoduleloader.cpp
+index a1669c0204a813e8b968f9f2808e3544b426aabb..f17c916590cf7f3299b3a92d1a4e6a5dbd2937ef 100644
+--- a/src/kcmoduleloader.cpp
++++ b/src/kcmoduleloader.cpp
+@@ -10,8 +10,7 @@
+ 
+ #include "kcmoduleloader.h"
+ #include "kcmoduledata.h"
+-#include "kcmoduleqml_p.h"
+-#include "kquickconfigmoduleloader.h"
++#include "kcmoduleqmlloader_p.h"
+ #include <kcmutils_debug.h>
+ 
+ #include <QJsonArray>
+@@ -24,9 +23,6 @@
+ #include <KLocalizedString>
+ #include <KMessageBox>
+ #include <KPluginFactory>
+-#include <QQmlEngine>
+-
+-#include "quick/kquickconfigmodule.h"
+ 
+ using namespace KCModuleLoader;
+ 
+@@ -87,13 +83,17 @@ KCModule *KCModuleLoader::loadModule(const KPluginMetaData &metaData, QWidget *p
+         return new KCMError(i18n("The module %1 is disabled.", metaData.pluginId()), i18n("The module has been disabled by the system administrator."), parent);
+     }
+ 
+-    const auto qmlKcm = KQuickConfigModuleLoader::loadModule(metaData, parent, args, eng).plugin;
+-    if (qmlKcm) {
+-        if (!qmlKcm->mainUi()) {
+-            return new KCMError(i18n("Error loading QML file."), qmlKcm->errorString(), parent);
++    static const auto qmlLoaderResult = KPluginFactory::instantiatePlugin<QObject>(KPluginMetaData(QStringLiteral("kf6/kcmutils/qmlloader")));
++    if (const auto qmlLoader = qobject_cast<KCModuleQmlLoader *>(qmlLoaderResult.plugin)) {
++        std::optional<QString> qmlError;
++        if (const auto qmlKcm = qmlLoader->loadModule(metaData, parent, args, eng, qmlError)) {
++            return qmlKcm;
+         }
+-        qCDebug(KCMUTILS_LOG) << "loaded KCM" << metaData.fileName();
+-        return new KCModuleQml(qmlKcm, parent);
++        if (qmlError) {
++            return new KCMError(i18n("Error loading QML file."), *qmlError, parent);
++        }
++    } else {
++        qCWarning(KCMUTILS_LOG) << "Could not load the plugin for QML KCMs:" << qmlLoaderResult.errorString;
+     }
+ 
+     const QVariantList pluginArgs = QVariantList(args) << metaData.rawData().value(QLatin1String("X-KDE-KCM-Args")).toArray().toVariantList();
 diff --git a/src/kcmoduleqml.cpp b/src/kcmoduleqml.cpp
 index d071da2896f5889a184a68e32d41a41d7b07d37f..6c615978ab8b74c7be98e118e8cf6bbae675eead 100644
 --- a/src/kcmoduleqml.cpp
@@ -27,11 +122,120 @@ index d071da2896f5889a184a68e32d41a41d7b07d37f..6c615978ab8b74c7be98e118e8cf6bba
      implicitWidth: Math.max(pageStack.implicitWidth, Kirigami.Units.gridUnit * 36)
      implicitHeight: Math.max(pageStack.implicitHeight, Kirigami.Units.gridUnit * 20)
  
+diff --git a/src/kcmoduleqmlloader.cpp b/src/kcmoduleqmlloader.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..26e730f13640b5ff36940e686055f1c8469f0be4
+--- /dev/null
++++ b/src/kcmoduleqmlloader.cpp
+@@ -0,0 +1,50 @@
++/*
++    SPDX-FileCopyrightText: 2021 Alexander Lohnau <alexander.lohnau@gmx.de>
++    SPDX-FileCopyrightText: 2026 Niccolò Venerandi <niccolo@venerandi.com>
++
++    SPDX-License-Identifier: LGPL-2.0-only
++*/
++
++#include "kcmoduleqml_p.h"
++#include "kcmoduleqmlloader_p.h"
++#include "quick/kquickconfigmodule.h"
++#include "quick/kquickconfigmoduleloader.h"
++
++#include <kcmutils_debug.h>
++
++#include <KPluginFactory>
++#include <QQmlEngine>
++
++class KCModuleQmlLoaderPlugin : public QObject, public KCModuleQmlLoader
++{
++    Q_OBJECT
++    Q_INTERFACES(KCModuleQmlLoader)
++
++public:
++    explicit KCModuleQmlLoaderPlugin(QObject *parent, const QVariantList & = {})
++        : QObject(parent)
++    {
++    }
++
++    KCModule *loadModule(const KPluginMetaData &metaData,
++                         QWidget *parent,
++                         const QVariantList &args,
++                         const std::shared_ptr<QQmlEngine> &engine,
++                         std::optional<QString> &error) override
++    {
++        const auto kcm = KQuickConfigModuleLoader::loadModule(metaData, parent, args, engine).plugin;
++        if (!kcm) {
++            return nullptr;
++        }
++        if (!kcm->mainUi()) {
++            error = kcm->errorString();
++            return nullptr;
++        }
++        qCDebug(KCMUTILS_LOG) << "loaded KCM" << metaData.fileName();
++        return new KCModuleQml(kcm, parent);
++    }
++};
++
++K_PLUGIN_CLASS(KCModuleQmlLoaderPlugin)
++
++#include "kcmoduleqmlloader.moc"
+diff --git a/src/kcmoduleqmlloader_p.h b/src/kcmoduleqmlloader_p.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..f0288237ef9d1199fe42a3d49d8c2b522b67dd4d
+--- /dev/null
++++ b/src/kcmoduleqmlloader_p.h
+@@ -0,0 +1,39 @@
++/*
++    SPDX-FileCopyrightText: 2026 Niccolò Venerandi <niccolo@venerandi.com>
++
++    SPDX-License-Identifier: LGPL-2.0-only
++*/
++
++#ifndef KCMODULEQMLLOADER_P_H
++#define KCMODULEQMLLOADER_P_H
++
++#include <QObject>
++#include <QVariantList>
++
++#include <memory>
++#include <optional>
++
++class KCModule;
++class KPluginMetaData;
++class QQmlEngine;
++
++/*
++ * Loads QML KCMs and puts them in a KCModule. It's a plugin, so that applications which use
++ * KCMUtils for their settings dialog don't load Qt Quick before the dialog is opened.
++ */
++class KCModuleQmlLoader
++{
++public:
++    virtual ~KCModuleQmlLoader() = default;
++
++    // Returns null if it's not a QML KCM, or if its QML file could not be loaded. The error is only set in the second case.
++    virtual KCModule *loadModule(const KPluginMetaData &metaData,
++                                 QWidget *parent,
++                                 const QVariantList &args,
++                                 const std::shared_ptr<QQmlEngine> &engine,
++                                 std::optional<QString> &error) = 0;
++};
++
++Q_DECLARE_INTERFACE(KCModuleQmlLoader, "org.kde.kcmutils.KCModuleQmlLoader")
++
++#endif
 diff --git a/src/kcmultidialog.cpp b/src/kcmultidialog.cpp
-index 3a9c2b5772e6480f277da45c1f1c4d427e77dc7a..d253826ebc3b0ddec58a47b86487910097046dcb 100644
+index 3a9c2b5772e6480f277da45c1f1c4d427e77dc7a..2435a9569b5310305a637f77767ef4bff4a61f58 100644
 --- a/src/kcmultidialog.cpp
 +++ b/src/kcmultidialog.cpp
-@@ -228,6 +228,8 @@ void KCMultiDialogPrivate::init()
+@@ -11,7 +11,6 @@
+ 
+ #include "kcmultidialog.h"
+ #include "kcmoduleloader.h"
+-#include "kcmoduleqml_p.h"
+ #include "kcmultidialog_p.h"
+ #include <kcmutils_debug.h>
+ 
+@@ -228,6 +227,8 @@ void KCMultiDialogPrivate::init()
      KGuiItem::assign(buttonBox->button(QDialogButtonBox::Close), KStandardGuiItem::close());
      KGuiItem::assign(buttonBox->button(QDialogButtonBox::Reset), KStandardGuiItem::reset());
      KGuiItem::assign(buttonBox->button(QDialogButtonBox::Help), KStandardGuiItem::help());
@@ -40,6 +244,15 @@ index 3a9c2b5772e6480f277da45c1f1c4d427e77dc7a..d253826ebc3b0ddec58a47b864879100
      buttonBox->button(QDialogButtonBox::Close)->setVisible(false);
      buttonBox->button(QDialogButtonBox::Reset)->setEnabled(false);
      buttonBox->button(QDialogButtonBox::Apply)->setEnabled(false);
+@@ -402,7 +403,7 @@ KPageWidgetItem *KCMultiDialog::addModule(const KPluginMetaData &metaData, const
+     createdModule.item = item;
+     d->modules.append(createdModule);
+ 
+-    if (qobject_cast<KCModuleQml *>(kcm)) {
++    if (kcm->inherits("KCModuleQml")) {
+         item->setHeaderVisible(false);
+     }
+ 
 diff --git a/src/qml/components/AbstractKCM.qml b/src/qml/components/AbstractKCM.qml
 index bf75c47fdfda75307cf59f10d0a9a6389abce7e8..c5e472e82a76f41bed65ef1faec1d874179e106b 100644
 --- a/src/qml/components/AbstractKCM.qml
@@ -289,3 +502,86 @@ index 388c34b002f2459849a6d353ef4ddaa0547bcd6b..aaebfa38a31b6c8d77568aa827dc33c8
          }
          kcm->setInternalEngine(engine);
  
+diff --git a/startup-sections.txt b/startup-sections.txt
+new file mode 100644
+index 0000000000000000000000000000000000000000..fc6cf3a9812bc53ccddb8bd3ffd1646810c4e279
+--- /dev/null
++++ b/startup-sections.txt
+@@ -0,0 +1,77 @@
++# SPDX-FileCopyrightText: None
++# SPDX-License-Identifier: CC0-1.0
++#
++# Used until the Plasma desktop is idle after login, see KDECompilerSettings in extra-cmake-modules
++.text._Z21qmlCreateCustomParserI17SettingStateProxyEP16QQmlCustomParserv
++.text._Z21qmlCreateCustomParserI18KQuickConfigModuleEP16QQmlCustomParserv
++.text._Z35qml_register_types_org_kde_kcmutilsv
++.text._Z41qInitResources_qmlcache_kcmutilsqmlpluginv
++.text._ZN12QHashPrivate4DataINS_4NodeI7QStringPKN11QQmlPrivate13CachedQmlUnitEEEE13allocateSpansEm
++.text._ZN12QHashPrivate4DataINS_4NodeI7QStringPKN11QQmlPrivate13CachedQmlUnitEEEE8detachedEPS8_
++.text._ZN12_GLOBAL__N_18Registry16lookupCachedUnitERK4QUrl
++.text._ZN12_GLOBAL__N_18RegistryC2Ev
++.text._ZN12_GLOBAL__N_18RegistryC2Ev.*
++.text._ZN13QGlobalStaticIN14QtGlobalStatic6HolderIN12_GLOBAL__N_112_GLOBAL__N_118Q_QGS_unitRegistryEEEEclEv
++.text._ZN13QGlobalStaticIN14QtGlobalStatic6HolderIN12_GLOBAL__N_112_GLOBAL__N_118Q_QGS_unitRegistryEEEEclEv.*
++.text._ZN17QArrayDataPointerIDsED1Ev
++.text._ZN17QArrayDataPointerIDsED2Ev
++.text._ZN22org_kde_kcmutilsPlugin11qt_metacastEPKc
++.text._ZN5QHashI7QStringPKN11QQmlPrivate13CachedQmlUnitEE14emplace_helperIJS4_EEENS5_8iteratorEOS0_DpOT_
++.text._ZN5QHashI7QStringPKN11QQmlPrivate13CachedQmlUnitEE14emplace_helperIJS4_EEENS5_8iteratorEOS0_DpOT_.*
++.text._ZN5QHashI7QStringPKN11QQmlPrivate13CachedQmlUnitEE7emplaceIJS4_EEENS5_8iteratorEOS0_DpOT_
++.text._ZN5QHashI7QStringPKN11QQmlPrivate13CachedQmlUnitEE7emplaceIJS4_EEENS5_8iteratorEOS0_DpOT_.*
++.text._ZN5QHashI7QStringPKN11QQmlPrivate13CachedQmlUnitEED1Ev
++.text._ZN5QHashI7QStringPKN11QQmlPrivate13CachedQmlUnitEED2Ev
++.text._ZN9QtPrivate17MetaObjectForTypeIP11KCMLaunchervE18metaObjectFunctionEPKNS_18QMetaTypeInterfaceE
++.text._ZNK12QHashPrivate4DataINS_4NodeI7QStringPKN11QQmlPrivate13CachedQmlUnitEEEE10findBucketIS2_EENS8_6BucketERKT_
++.text._ZNK12QHashPrivate4DataINS_4NodeI7QStringPKN11QQmlPrivate13CachedQmlUnitEEEE18findBucketWithHashIS2_EENS8_6BucketERKT_m
++.text._ZNK12QHashPrivate4DataINS_4NodeI7QStringPKN11QQmlPrivate13CachedQmlUnitEEEE6Bucket6insertEv
++.text._ZNK12QHashPrivate8iteratorINS_4NodeI7QStringPKN11QQmlPrivate13CachedQmlUnitEEEE4nodeEv
++.text._ZNSt17_Function_handlerIFP7QObjectP10QQmlEngineP9QJSEngineEPS6_E10_M_managerERSt9_Any_dataRKS9_St18_Manager_operation
++.text._ZZN9QtPrivate16QMetaTypeForTypeI6QFlagsIN21KAbstractConfigModule6ButtonEEE17getLegacyRegisterEvENUlvE_4_FUNEv
++.text._ZZN9QtPrivate16QMetaTypeForTypeIN21KAbstractConfigModule6ButtonEE17getLegacyRegisterEvENUlvE_4_FUNEv
++.text._ZZN9QtPrivate16QMetaTypeForTypeIP19ConfigModuleForeignE17getLegacyRegisterEvENUlvE_4_FUNEv
++.text.qt_plugin_instance
++.rodata._Z35qml_register_types_org_kde_kcmutilsv.str1.1
++.rodata._ZL16qt_resource_name
++.rodata._ZL18qt_resource_struct
++.rodata._ZN11KCMLauncher32qt_staticMetaObjectStaticContentIN12_GLOBAL__N_130qt_meta_tag_ZN11KCMLauncherE_tEEE
++.rodata._ZN12_GLOBAL__N_18Registry16lookupCachedUnitERK4QUrl.str1.1
++.rodata._ZN12_GLOBAL__N_18RegistryC2Ev.constprop.0.str2.2
++.rodata._ZN17SettingStateProxy32qt_staticMetaObjectStaticContentIN12_GLOBAL__N_136qt_meta_tag_ZN17SettingStateProxyE_tEEE
++.rodata._ZN18KQuickConfigModule32qt_staticMetaObjectStaticContentIN12_GLOBAL__N_137qt_meta_tag_ZN18KQuickConfigModuleE_tEEE
++.rodata._ZN19ConfigModuleForeign32qt_staticMetaObjectStaticContentIN12_GLOBAL__N_138qt_meta_tag_ZN19ConfigModuleForeignE_tEEE
++.rodata._ZN21KAbstractConfigModule32qt_staticMetaObjectStaticContentIN12_GLOBAL__N_140qt_meta_tag_ZN21KAbstractConfigModuleE_tEEE
++.rodata._ZN21QmlCacheGeneratedCode37_qt_qml_org_kde_kcmutils_GridView_qml7qmlDataE
++.rodata._ZN21QmlCacheGeneratedCode38_qt_qml_org_kde_kcmutils_SimpleKCM_qml7qmlDataE
++.rodata._ZN21QmlCacheGeneratedCode39_qt_qml_org_kde_kcmutils_ScrollView_qml7qmlDataE
++.rodata._ZN21QmlCacheGeneratedCode40_qt_qml_org_kde_kcmutils_AbstractKCM_qml7qmlDataE
++.rodata._ZN21QmlCacheGeneratedCode40_qt_qml_org_kde_kcmutils_GridViewKCM_qml7qmlDataE
++.rodata._ZN21QmlCacheGeneratedCode41_qt_qml_org_kde_kcmutils_GridDelegate_qml7qmlDataE
++.rodata._ZN21QmlCacheGeneratedCode42_qt_qml_org_kde_kcmutils_ScrollViewKCM_qml7qmlDataE
++.rodata._ZN21QmlCacheGeneratedCode43_qt_qml_org_kde_kcmutils_PluginDelegate_qml7qmlDataE
++.rodata._ZN21QmlCacheGeneratedCode43_qt_qml_org_kde_kcmutils_PluginSelector_qml7qmlDataE
++.rodata._ZN21QmlCacheGeneratedCode46_qt_qml_org_kde_kcmutils_private_AboutPage_qml7qmlDataE
++.rodata._ZN21QmlCacheGeneratedCode47_qt_qml_org_kde_kcmutils_SettingHighlighter_qml7qmlDataE
++.rodata._ZN21QmlCacheGeneratedCode48_qt_qml_org_kde_kcmutils_SettingStateBinding_qml7qmlDataE
++.rodata._ZN21QmlCacheGeneratedCode49_qt_qml_org_kde_kcmutils_ContextualHelpButton_qml7qmlDataE
++.rodata._ZN21QmlCacheGeneratedCode53_qt_qml_org_kde_kcmutils_private_GridDelegateMenu_qml7qmlDataE
++.rodata._ZN21QmlCacheGeneratedCode53_qt_qml_org_kde_kcmutils_private_GridViewInternal_qml7qmlDataE
++.rodata._ZN22org_kde_kcmutilsPlugin32qt_staticMetaObjectStaticContentIN12_GLOBAL__N_141qt_meta_tag_ZN22org_kde_kcmutilsPluginE_tEEE
++.rodata._ZN9QtPrivate16QMetaTypeForTypeI11KCMLauncherE4nameE
++.rodata._ZN9QtPrivate16QMetaTypeForTypeI16QQmlListPropertyI17SettingStateProxyEE4nameE
++.rodata._ZN9QtPrivate16QMetaTypeForTypeI16QQmlListPropertyI18KQuickConfigModuleEE4nameE
++.rodata._ZN9QtPrivate16QMetaTypeForTypeI19ConfigModuleForeignE4nameE
++.rodata._ZN9QtPrivate16QMetaTypeForTypeI21KAbstractConfigModuleE4nameE
++.rodata._ZN9QtPrivate16QMetaTypeForTypeI22org_kde_kcmutilsPluginE4nameE
++.rodata._ZN9QtPrivate16QMetaTypeForTypeI6QFlagsIN21KAbstractConfigModule6ButtonEEE4nameE
++.rodata._ZN9QtPrivate16QMetaTypeForTypeIN21KAbstractConfigModule6ButtonEE4nameE
++.rodata._ZN9QtPrivate16QMetaTypeForTypeIP10QQuickItemE4nameE
++.rodata._ZN9QtPrivate16QMetaTypeForTypeIP11KCMLauncherE4nameE
++.rodata._ZN9QtPrivate16QMetaTypeForTypeIP17SettingStateProxyE4nameE
++.rodata._ZN9QtPrivate16QMetaTypeForTypeIP18KQuickConfigModuleE4nameE
++.rodata._ZN9QtPrivate16QMetaTypeForTypeIP19ConfigModuleForeignE4nameE
++.rodata._ZN9QtPrivate16QMetaTypeForTypeIP19KCoreConfigSkeletonE4nameE
++.rodata._ZN9QtPrivate16QMetaTypeForTypeIP21KAbstractConfigModuleE4nameE
++.rodata._ZZN9QtPrivate16QMetaTypeForTypeI6QFlagsIN21KAbstractConfigModule6ButtonEEE17getLegacyRegisterEvENUlvE_4_FUNEv.str1.1
++.rodata._ZZN9QtPrivate16QMetaTypeForTypeIN21KAbstractConfigModule6ButtonEE17getLegacyRegisterEvENUlvE_4_FUNEv.str1.1

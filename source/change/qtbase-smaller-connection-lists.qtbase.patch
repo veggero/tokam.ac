@@ -1,0 +1,154 @@
+From ae6bec06bd71c14a5a7a1b47300fadc03f2e6a9b Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Sun, 27 Dec 2026 23:45:08 +0000
+Subject: [PATCH] Smaller connection lists
+
+The list with the connections of each signal had an entry for every signal
+up to the one with the highest index, although most objects have only a few
+connected ones.
+---
+diff --git a/src/corelib/kernel/qobject.cpp b/src/corelib/kernel/qobject.cpp
+index 1840195c6b7cf019c4287bc7dac2eaf8ab47a24b..e665f0b020bd201ca71dc4401433f841fd890c58 100644
+--- a/src/corelib/kernel/qobject.cpp
++++ b/src/corelib/kernel/qobject.cpp
+@@ -287,9 +287,7 @@ inline void QObjectPrivate::addConnection(int signal, Connection *c)
+     Q_ASSERT(c->sender == q_ptr);
+     ensureConnectionData();
+     ConnectionData *cd = connections.loadRelaxed();
+-    cd->resizeSignalVector(signal + 1);
+-
+-    ConnectionList &connectionList = cd->connectionsForSignal(signal);
++    ConnectionList &connectionList = cd->ensureConnectionsForSignal(signal);
+     Connection *lastConnection = connectionList.last.loadRelaxed();
+     if (lastConnection) {
+         Q_ASSERT(lastConnection->receiver.loadRelaxed());
+diff --git a/src/corelib/kernel/qobject_p_p.h b/src/corelib/kernel/qobject_p_p.h
+index eb4be19266e31ae74180fbcd101fdf60c9d24f18..350dea54c5782e0bca3a211d543b6b24f5518f8e 100644
+--- a/src/corelib/kernel/qobject_p_p.h
++++ b/src/corelib/kernel/qobject_p_p.h
+@@ -121,19 +121,38 @@ struct QObjectPrivate::Connection : public ConnectionOrSignalVector
+ };
+ Q_DECLARE_TYPEINFO(QObjectPrivate::Connection, Q_RELOCATABLE_TYPE);
+ 
++// Maps signal indexes to connection lists. Most objects have connections on only a few of their many
++// signals, so lists are only stored for those, and all the others share one that is always empty.
+ struct QObjectPrivate::SignalVector : public ConnectionOrSignalVector
+ {
+-    quintptr allocated;
+-    // ConnectionList signals[]
+-    ConnectionList &at(int i) { return reinterpret_cast<ConnectionList *>(this + 1)[i + 1]; }
+-    const ConnectionList &at(int i) const
++    using Slot = std::atomic<quint16>;
++    enum : quint16 { AnySignalSlot, EmptySlot, FirstFreeSlot };
++
++    quint32 allocated; // signals
++    quint16 slotCount;
++    quint16 usedSlots; // protected by the signalSlotLock
++    // ConnectionList lists[slotCount]
++    // Slot slots[allocated]
++
++    static size_t allocationSize(size_t signalCount, size_t slotCount)
+     {
+-        return reinterpret_cast<const ConnectionList *>(this + 1)[i + 1];
++        return sizeof(SignalVector) + slotCount * sizeof(ConnectionList) + signalCount * sizeof(Slot);
+     }
++
++    ConnectionList *lists() { return reinterpret_cast<ConnectionList *>(this + 1); }
++    const ConnectionList *lists() const { return reinterpret_cast<const ConnectionList *>(this + 1); }
++    Slot &slot(int i) { return reinterpret_cast<Slot *>(lists() + slotCount)[i]; }
++    const Slot &slot(int i) const { return reinterpret_cast<const Slot *>(lists() + slotCount)[i]; }
++    int slotIndex(int i) const
++    { return i < 0 ? int(AnySignalSlot) : int(slot(i).load(std::memory_order_relaxed)); }
++
++    ConnectionList &at(int i) { return lists()[slotIndex(i)]; }
++    const ConnectionList &at(int i) const { return lists()[slotIndex(i)]; }
+     int count() const { return static_cast<int>(allocated); }
+ };
+ // it doesn't need to be, but it helps
+ static_assert(std::is_trivially_copyable_v<QObjectPrivate::SignalVector>);
++static_assert(sizeof(QObjectPrivate::SignalVector::Slot) == sizeof(quint16));
+ 
+ struct QObjectPrivate::ConnectionData
+ {
+@@ -154,7 +173,7 @@ struct QObjectPrivate::ConnectionData
+             deleteOrphaned(c);
+         SignalVector *v = signalVector.loadRelaxed();
+         if (v) {
+-            const size_t allocSize = sizeof(SignalVector) + (v->allocated + 1) * sizeof(ConnectionList);
++            const size_t allocSize = SignalVector::allocationSize(v->allocated, v->slotCount);
+             v->~SignalVector();
+             QtPrivate::sizedFree(v, allocSize);
+         }
+@@ -182,28 +201,54 @@ struct QObjectPrivate::ConnectionData
+         return signalVector.loadRelaxed()->at(signal);
+     }
+ 
++    // must be called with the sender's lock held
++    ConnectionList &ensureConnectionsForSignal(int signal)
++    {
++        SignalVector *vector = signalVector.loadRelaxed();
++        const bool hasRoomForSignal = vector && signal < vector->count();
++        if (hasRoomForSignal && vector->slotIndex(signal) != SignalVector::EmptySlot)
++            return vector->at(signal);
++        if (vector && signal < 0)
++            return vector->at(signal);
++        if (!hasRoomForSignal || vector->usedSlots == vector->slotCount) {
++            resizeSignalVector(hasRoomForSignal ? vector->allocated : signal + 1);
++            vector = signalVector.loadRelaxed();
++        }
++        if (signal >= 0) {
++            // Readers that still see the empty slot just miss the connection that is being added
++            vector->slot(signal).store(vector->usedSlots++, std::memory_order_relaxed);
++        }
++        return vector->at(signal);
++    }
++
+     void resizeSignalVector(size_t size)
+     {
+         SignalVector *vector = this->signalVector.loadRelaxed();
+-        if (vector && vector->allocated > size)
+-            return;
+-        size = (size + 7) & ~7;
+-        void *ptr = QtPrivate::fittedMalloc(sizeof(SignalVector), &size, sizeof(ConnectionList), 1);
++        const size_t usedSlots = vector ? vector->usedSlots : SignalVector::FirstFreeSlot;
++        // Grow by half, so that adding connections one by one doesn't reallocate every time
++        const size_t slotCount = usedSlots + qMax(size_t(2), usedSlots / 2);
++        Q_ASSERT(slotCount <= std::numeric_limits<quint16>::max());
++        size = (size + 3) & ~size_t(3);
++        void *ptr = malloc(SignalVector::allocationSize(size, slotCount));
++        Q_CHECK_PTR(ptr);
+         auto newVector = new (ptr) SignalVector;
+-
+-        int start = -1;
+-        if (vector) {
+-            // not (yet) existing trait:
+-            // static_assert(std::is_relocatable_v<SignalVector>);
+-            // static_assert(std::is_relocatable_v<ConnectionList>);
+-            memcpy(newVector, vector,
+-                   sizeof(SignalVector) + (vector->allocated + 1) * sizeof(ConnectionList));
+-            start = vector->count();
+-        }
+-        for (int i = start; i < int(size); ++i)
+-            new (&newVector->at(i)) ConnectionList();
+         newVector->next = nullptr;
+-        newVector->allocated = size;
++        newVector->allocated = quint32(size);
++        newVector->slotCount = quint16(slotCount);
++        newVector->usedSlots = quint16(usedSlots);
++
++        size_t list = 0;
++        size_t signal = 0;
++        if (vector) {
++            memcpy(newVector->lists(), vector->lists(), usedSlots * sizeof(ConnectionList));
++            memcpy(&newVector->slot(0), &vector->slot(0), vector->allocated * sizeof(SignalVector::Slot));
++            list = usedSlots;
++            signal = vector->allocated;
++        }
++        for (; list < slotCount; ++list)
++            new (newVector->lists() + list) ConnectionList();
++        for (; signal < size; ++signal)
++            new (&newVector->slot(int(signal))) SignalVector::Slot(SignalVector::EmptySlot);
+ 
+         signalVector.storeRelease(newVector);
+         if (vector) {
+

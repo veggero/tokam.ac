@@ -1,0 +1,83 @@
+From 6d177349569be367d5a94729341b25c7c5429986 Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Mon, 28 Dec 2026 07:40:48 +0000
+Subject: [PATCH] core: Don't use the font of a StyledFrame after it is deleted
+
+StyledFrame keeps the values that were read from it, to only tell about those
+that changed. For the font this is an object of the style, and styles use other
+objects once their properties change. What read the font while a frame told
+about its new color, or after only a transition or the color scheme changed the
+properties, got an object that doesn't exist anymore and crashed.
+
+Look it up again if that's the case, and also do so as soon as the style has
+other properties.
+---
+diff --git a/src/declarativeimports/core/styles/styledframebase.cpp b/src/declarativeimports/core/styles/styledframebase.cpp
+index 6a2623e708be276463d14c5905e01cd91f1d30c5..ee9ce1226368e7585f683ab55ae46062710bc73b 100644
+--- a/src/declarativeimports/core/styles/styledframebase.cpp
++++ b/src/declarativeimports/core/styles/styledframebase.cpp
+@@ -410,14 +410,20 @@ QVariant StyledFrameBase::lookUpValue(Value key)
+     Q_UNREACHABLE_RETURN({});
+ }
+ 
++bool StyledFrameBase::UsedValue::isDeleted() const
++{
++    return (value.metaType().flags() & QMetaType::PointerToQObject) && !object;
++}
++
+ QVariant StyledFrameBase::value(Value key)
+ {
+     auto it = std::ranges::find(m_values, key, &UsedValue::key);
+     if (it != m_values.end()) {
+-        return it->value;
++        // updateValues() follows, but other values can change before it
++        return it->isDeleted() ? lookUpValue(key) : it->value;
+     }
+     const auto result = lookUpValue(key);
+-    m_values.push_back({key, result});
++    m_values.push_back({key, result, result.value<QObject *>()});
+     return result;
+ }
+ 
+@@ -444,7 +450,8 @@ void StyledFrameBase::updateValues()
+     for (size_t i = 0; i < m_values.size(); ++i) {
+         const auto key = m_values[i].key;
+         auto newValue = lookUpValue(key);
+-        if (newValue != m_values[i].value) {
++        if (newValue != m_values[i].value || m_values[i].isDeleted()) {
++            m_values[i].object = newValue.value<QObject *>();
+             m_values[i].value = std::move(newValue);
+             Q_EMIT(this->*signalOf[key])();
+         }
+@@ -666,6 +673,7 @@ void StyledFrameBase::setUnionStyle(QObject *style)
+     m_unionStyle = style;
+     if (style) {
+         connect(style, SIGNAL(updated()), this, SLOT(updateValues()));
++        watch(style, "properties", "updateValues()");
+     }
+     Q_EMIT unionStyleChanged();
+     updateValues();
+@@ -768,6 +776,7 @@ void StyledFrameBase::updateParts()
+     }
+     if (m_partStyle) {
+         connect(m_partStyle, SIGNAL(updated()), this, SLOT(updateValues()));
++        watch(m_partStyle, "properties", "updateValues()");
+     }
+     updateValues();
+ }
+diff --git a/src/declarativeimports/core/styles/styledframebase.h b/src/declarativeimports/core/styles/styledframebase.h
+index d5f0cfc0f7a73bc0fad43bf1a0ed98b1cff360b2..2a69f56bad59a748cb798cca7d529f7555b9021f 100644
+--- a/src/declarativeimports/core/styles/styledframebase.h
++++ b/src/declarativeimports/core/styles/styledframebase.h
+@@ -312,6 +312,10 @@ private:
+     struct UsedValue {
+         Value key;
+         QVariant value;
++        // The object in the value, which is null once it is deleted
++        QPointer<QObject> object;
++
++        bool isDeleted() const;
+     };
+ 
+     bool setState(State state, bool set);
+

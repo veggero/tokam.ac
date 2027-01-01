@@ -1,0 +1,372 @@
+From 875ac2dc152c4e732068a3bbb0c1c0f638a57881 Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Sun, 27 Dec 2026 02:51:47 +0000
+Subject: [PATCH] Use less memory for each image
+
+A desktop has hundreds of Svg, FrameSvg and their items:
+- share the default image set instead of making one for each Svg
+- share equal color overrides
+- call FrameSvg directly instead of connecting it to itself
+- use one connection instead of three in SvgItem, and delete its own Svg once
+  another is set
+---
+diff --git a/src/declarativeimports/framesvgitem.cpp b/src/declarativeimports/framesvgitem.cpp
+index 7e7bc6dd0ada1432b27d2577e12b8566fc4f6559..728b76b2729366c040b34c47d5c0c637dd7c64fa 100644
+--- a/src/declarativeimports/framesvgitem.cpp
++++ b/src/declarativeimports/framesvgitem.cpp
+@@ -320,7 +320,6 @@ FrameSvgItem::FrameSvgItem(QQuickItem *parent)
+     setFlag(ItemHasContents, true);
+     connect(m_frameSvg, &FrameSvg::repaintNeeded, this, &FrameSvgItem::doUpdate);
+     connect(m_frameSvg, &Svg::fromCurrentImageSetChanged, this, &FrameSvgItem::fromCurrentImageSetChanged);
+-    connect(m_frameSvg, &Svg::statusChanged, this, &FrameSvgItem::statusChanged);
+ }
+ 
+ FrameSvgItem::~FrameSvgItem()
+@@ -469,7 +468,11 @@ bool FrameSvgItem::fromCurrentImageSet() const
+ 
+ void FrameSvgItem::setStatus(KSvg::Svg::Status status)
+ {
++    if (m_frameSvg->status() == status) {
++        return;
++    }
+     m_frameSvg->setStatus(status);
++    Q_EMIT statusChanged();
+ }
+ 
+ KSvg::Svg::Status FrameSvgItem::status() const
+diff --git a/src/declarativeimports/svgitem.cpp b/src/declarativeimports/svgitem.cpp
+index 8e9ef4835962c98cb7367abbf45e951ffbb7080b..51fb341aa4dd10bbd865810fc0e13d4d6df3bcae 100644
+--- a/src/declarativeimports/svgitem.cpp
++++ b/src/declarativeimports/svgitem.cpp
+@@ -28,14 +28,11 @@ SvgItem::SvgItem(QQuickItem *parent)
+     : QQuickItem(parent)
+     , m_textureChanged(false)
+ {
+-    m_svg = new KSvg::Svg(this);
++    m_ownSvg = new KSvg::Svg(this);
++    m_svg = m_ownSvg;
+     setFlag(QQuickItem::ItemHasContents, true);
+ 
+-    connect(m_svg, &Svg::repaintNeeded, this, &SvgItem::updateNeeded);
+-    connect(m_svg, &Svg::repaintNeeded, this, &SvgItem::naturalSizeChanged);
+-    connect(m_svg, &Svg::sizeChanged, this, &SvgItem::naturalSizeChanged);
+-    connect(m_svg, &Svg::repaintNeeded, this, &SvgItem::elementRectChanged);
+-    connect(m_svg, &Svg::sizeChanged, this, &SvgItem::elementRectChanged);
++    connectSvg();
+ }
+ 
+ SvgItem::~SvgItem()
+@@ -138,14 +135,14 @@ void SvgItem::setSvg(KSvg::Svg *svg)
+         disconnect(m_svg.data(), nullptr, this, nullptr);
+     }
+     m_svg = svg;
++    if (m_ownSvg && m_ownSvg != svg) {
++        m_ownSvg->deleteLater();
++        m_ownSvg = nullptr;
++    }
+     updateDevicePixelRatio();
+ 
+     if (svg) {
+-        connect(svg, &Svg::repaintNeeded, this, &SvgItem::updateNeeded);
+-        connect(svg, &Svg::repaintNeeded, this, &SvgItem::naturalSizeChanged);
+-        connect(svg, &Svg::repaintNeeded, this, &SvgItem::elementRectChanged);
+-        connect(svg, &Svg::sizeChanged, this, &SvgItem::naturalSizeChanged);
+-        connect(svg, &Svg::sizeChanged, this, &SvgItem::elementRectChanged);
++        connectSvg();
+     }
+ 
+     if (implicitWidth() <= 0) {
+@@ -237,6 +234,18 @@ QSGNode *SvgItem::updatePaintNode(QSGNode *oldNode, UpdatePaintNodeData *updateP
+     return textureNode;
+ }
+ 
++void SvgItem::connectSvg()
++{
++    connect(m_svg, &Svg::repaintNeeded, this, &SvgItem::updateNeeded);
++    connect(m_svg, &Svg::sizeChanged, this, &SvgItem::updateSize);
++}
++
++void SvgItem::updateSize()
++{
++    Q_EMIT naturalSizeChanged();
++    Q_EMIT elementRectChanged();
++}
++
+ void SvgItem::updateNeeded()
+ {
+     if (implicitWidth() <= 0) {
+@@ -246,6 +255,7 @@ void SvgItem::updateNeeded()
+         setImplicitHeight(naturalSize().height());
+     }
+     scheduleImageUpdate();
++    updateSize();
+ }
+ 
+ void SvgItem::scheduleImageUpdate()
+diff --git a/src/declarativeimports/svgitem.h b/src/declarativeimports/svgitem.h
+index 9ff50c99ec73f6f74146a782e54df0d5ddeed188..eb254bddff48c7401cf124f22f99db64405c83ad 100644
+--- a/src/declarativeimports/svgitem.h
++++ b/src/declarativeimports/svgitem.h
+@@ -117,6 +117,8 @@ Q_SIGNALS:
+     void elementRectChanged();
+ 
+ protected Q_SLOTS:
++    void connectSvg();
++    void updateSize();
+     void updateNeeded();
+ 
+ private:
+@@ -126,6 +128,8 @@ private:
+     void geometryChange(const QRectF &newGeometry, const QRectF &oldGeometry) override;
+ 
+     QPointer<KSvg::Svg> m_svg;
++    // The one made by the item itself, until another is set
++    KSvg::Svg *m_ownSvg;
+     Kirigami::Platform::PlatformTheme *m_kirigamiTheme;
+     QString m_elementID;
+     QImage m_image;
+diff --git a/src/ksvg/framesvg.cpp b/src/ksvg/framesvg.cpp
+index 881514d97259b0b5c4cde44f6b9478c8da228983..856a08c064c92a0040fda8210491f6516b910f73 100644
+--- a/src/ksvg/framesvg.cpp
++++ b/src/ksvg/framesvg.cpp
+@@ -44,13 +44,6 @@ FrameSvg::FrameSvg(QObject *parent)
+     : Svg(parent)
+     , d(new FrameSvgPrivate(this))
+ {
+-    connect(this, &FrameSvg::colorSetChanged, this, [this]() {
+-        if (!d->repaintBlocked) {
+-            d->updateFrameData(Svg::d->lastModified);
+-        }
+-    });
+-
+-    connect(this, &FrameSvg::repaintNeeded, this, std::bind(&FrameSvgPrivate::updateNeeded, d));
+ }
+ 
+ FrameSvg::~FrameSvg()
+@@ -1071,6 +1064,7 @@ void FrameSvgPrivate::updateAndSignalSizes()
+         return;
+     }
+     updateSizes(frame);
++    updateNeeded();
+     Q_EMIT q->repaintNeeded();
+ }
+ 
+@@ -1107,6 +1101,11 @@ void FrameSvg::setRepaintBlocked(bool blocked)
+     }
+ }
+ 
++void FrameSvg::updateNeeded()
++{
++    d->updateNeeded();
++}
++
+ void FrameSvg::colorOverridesChange()
+ {
+     if (!d->repaintBlocked) {
+diff --git a/src/ksvg/framesvg.h b/src/ksvg/framesvg.h
+index 15c914f86775bf607d470b81e499ab20fc514fa5..ea6ee37ac1001d0d29f80b2cdfb61a53b02a9893 100644
+--- a/src/ksvg/framesvg.h
++++ b/src/ksvg/framesvg.h
+@@ -498,11 +498,13 @@ public:
+ 
+ private:
+     // Never call this from an inline function
++    void updateNeeded();
+     void colorOverridesChange();
+ 
+     FrameSvgPrivate *const d;
+     friend class FrameData;
+     friend class Svg;
++    friend class SvgPrivate;
+ };
+ 
+ Q_DECLARE_OPERATORS_FOR_FLAGS(FrameSvg::EnabledBorders)
+diff --git a/src/ksvg/private/svg_p.h b/src/ksvg/private/svg_p.h
+index e9a43f06f01dc5fa61d189bd78516cdd5bea9589..e93c20faf96d7b861f17f6a46d6caa5aefbf9ada 100644
+--- a/src/ksvg/private/svg_p.h
++++ b/src/ksvg/private/svg_p.h
+@@ -9,6 +9,7 @@
+ 
+ #include "svg.h"
+ 
++#include <memory>
+ #include <shared_mutex>
+ 
+ #include <KColorScheme>
+@@ -91,6 +92,9 @@ public:
+ 
+     QRectF makeUniform(const QRectF &orig, const QRectF &dst);
+ 
++    // Updates the frame, if this is a FrameSvg, before telling others
++    void repaintNeeded();
++
+     // Slots
+     void imageSetChanged();
+     void colorsChanged();
+@@ -101,6 +105,8 @@ public:
+ 
+     Svg *q;
+     QPointer<ImageSet> theme;
++    // Keeps theme alive when it's the default one, shared by all images
++    std::shared_ptr<ImageSet> defaultImageSet;
+     SharedSvgRenderer::Ptr renderer;
+     QString themePath;
+     QString path;
+diff --git a/src/ksvg/svg.cpp b/src/ksvg/svg.cpp
+index 4fddda907982a891bcbe92c74925db6d92bc542f..5cdfbe05f11fa014807e94d5d5bd1f33e7843675 100644
+--- a/src/ksvg/svg.cpp
++++ b/src/ksvg/svg.cpp
+@@ -10,6 +10,7 @@
+ #include "private/imageset_p.h"
+ #include "private/svg_p.h"
+ 
++#include <algorithm>
+ #include <array>
+ #include <cmath>
+ #include <mutex>
+@@ -398,7 +399,17 @@ bool SvgPrivate::setImagePath(const QString &imagePath)
+ ImageSet *SvgPrivate::actualImageSet()
+ {
+     if (!theme) {
+-        theme = new KSvg::ImageSet(q);
++        if (q->thread() == qGuiApp->thread()) {
++            static std::weak_ptr<ImageSet> s_defaultImageSet;
++            defaultImageSet = s_defaultImageSet.lock();
++            if (!defaultImageSet) {
++                defaultImageSet = std::make_shared<ImageSet>();
++                s_defaultImageSet = defaultImageSet;
++            }
++            theme = defaultImageSet.get();
++        } else {
++            theme = new KSvg::ImageSet(q);
++        }
+     }
+ 
+     return theme.data();
+@@ -701,6 +712,14 @@ QRectF SvgPrivate::makeUniform(const QRectF &orig, const QRectF &dst)
+     return res;
+ }
+ 
++void SvgPrivate::repaintNeeded()
++{
++    if (auto frameSvg = qobject_cast<FrameSvg *>(q)) {
++        frameSvg->updateNeeded();
++    }
++    Q_EMIT q->repaintNeeded();
++}
++
+ void SvgPrivate::imageSetChanged()
+ {
+     if (q->imagePath().isEmpty()) {
+@@ -718,7 +737,7 @@ void SvgPrivate::imageSetChanged()
+     q->resize();
+ 
+     // qCDebug(LOG_KSVG) << themePath << ">>>>>>>>>>>>>>>>>> theme changed";
+-    Q_EMIT q->repaintNeeded();
++    repaintNeeded();
+     Q_EMIT q->imageSetChanged(q->imageSet());
+ }
+ 
+@@ -727,7 +746,7 @@ void SvgPrivate::colorsChanged()
+     eraseRenderer();
+     qCDebug(LOG_KSVG) << "repaint needed from colorsChanged";
+ 
+-    Q_EMIT q->repaintNeeded();
++    repaintNeeded();
+ }
+ 
+ std::shared_mutex SvgPrivate::s_renderersLock;
+@@ -753,7 +772,7 @@ void Svg::setDevicePixelRatio(qreal ratio)
+ 
+     d->devicePixelRatio = ratio;
+ 
+-    Q_EMIT repaintNeeded();
++    d->repaintNeeded();
+ }
+ 
+ qreal Svg::devicePixelRatio() const
+@@ -912,7 +931,7 @@ bool Svg::containsMultipleImages() const
+ void Svg::setImagePath(const QString &svgFilePath)
+ {
+     if (d->setImagePath(svgFilePath)) {
+-        Q_EMIT repaintNeeded();
++        d->repaintNeeded();
+     }
+ }
+ 
+@@ -924,7 +943,7 @@ QString Svg::imagePath() const
+ void Svg::setUsingRenderingCache(bool useCache)
+ {
+     d->cacheRendering = useCache;
+-    Q_EMIT repaintNeeded();
++    d->repaintNeeded();
+ }
+ 
+ bool Svg::isUsingRenderingCache() const
+@@ -948,6 +967,7 @@ void Svg::setImageSet(KSvg::ImageSet *theme)
+     }
+ 
+     d->theme = theme;
++    d->defaultImageSet.reset();
+     connect(theme, SIGNAL(imageSetChanged(QString)), this, SLOT(imageSetChanged()));
+     d->imageSetChanged();
+ }
+@@ -966,7 +986,7 @@ void Svg::setStatus(KSvg::Svg::Status status)
+     d->status = status;
+     d->eraseRenderer();
+     Q_EMIT statusChanged(status);
+-    Q_EMIT repaintNeeded();
++    d->repaintNeeded();
+ }
+ 
+ Svg::Status Svg::status() const
+@@ -983,8 +1003,11 @@ void Svg::setColorSet(KSvg::Svg::ColorSet colorSet)
+ 
+     d->colorSet = convertedSet;
+     d->eraseRenderer();
++    if (auto frameSvg = qobject_cast<FrameSvg *>(this)) {
++        frameSvg->colorOverridesChange();
++    }
+     Q_EMIT colorSetChanged(colorSet);
+-    Q_EMIT repaintNeeded();
++    d->repaintNeeded();
+ }
+ 
+ Svg::ColorSet Svg::colorSet() const
+@@ -1027,6 +1050,17 @@ void Svg::setColors(const QMap<StyleSheetColor, QColor> &colors)
+         return;
+     }
+ 
++    // Most images have the same few sets of colors, so share them
++    static thread_local std::array<QMap<StyleSheetColor, QColor>, 8> s_recentColors;
++    static thread_local std::size_t s_oldestColors = 0;
++    const auto it = std::find(s_recentColors.cbegin(), s_recentColors.cend(), d->colorOverrides);
++    if (it != s_recentColors.cend()) {
++        d->colorOverrides = *it;
++    } else {
++        s_recentColors[s_oldestColors] = d->colorOverrides;
++        s_oldestColors = (s_oldestColors + 1) % s_recentColors.size();
++    }
++
+     d->stylesheetOverride.clear();
+ 
+     d->eraseRenderer();
+@@ -1036,7 +1070,7 @@ void Svg::setColors(const QMap<StyleSheetColor, QColor> &colors)
+         frameSvg->colorOverridesChange();
+     }
+ 
+-    Q_EMIT repaintNeeded();
++    d->repaintNeeded();
+ }
+ 
+ QMap<Svg::StyleSheetColor, QColor> Svg::colorOverrides() const
+@@ -1052,7 +1086,7 @@ void Svg::clearColorOverrides()
+     if (auto frameSvg = qobject_cast<FrameSvg *>(this)) {
+         frameSvg->colorOverridesChange();
+     }
+-    Q_EMIT repaintNeeded();
++    d->repaintNeeded();
+ }
+ 
+ } // KSvg namespace
+

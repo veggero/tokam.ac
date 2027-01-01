@@ -1,0 +1,131 @@
+From 90b9222cbbf7193f5d85e040cab924f04f556a76 Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Sat, 26 Dec 2026 19:07:32 +0000
+Subject: [PATCH] core/renderdevice: Don't create a separate share context
+
+Every render device had two OpenGL contexts: the one used for rendering and
+an otherwise unused one that it shared resources with, so that Qt's context
+could be in the same group. Contexts can share with the rendering context
+directly, which saves creating a context at startup and about 1.5 MiB with
+radeonsi.
+
+If the rendering context gets replaced after a graphics reset, the next Qt
+context is created with a platform context that shares with the new one.
+---
+diff --git a/src/core/renderdevice.cpp b/src/core/renderdevice.cpp
+index f5a9e07a039151dfaf32973c859e882b0b9108de..48ab3642296e95b449521fae1479e0940311c14f 100644
+--- a/src/core/renderdevice.cpp
++++ b/src/core/renderdevice.cpp
+@@ -180,11 +180,7 @@ std::shared_ptr<EglContext> RenderDevice::eglContext()
+ {
+     auto ret = m_eglContext.lock();
+     if (!ret || ret->isFailed()) {
+-        const auto share = eglShareContext();
+-        if (!share) {
+-            return nullptr;
+-        }
+-        ret = EglContext::create(m_display.get(), EGL_NO_CONFIG_KHR, share);
++        ret = EglContext::create(m_display.get(), EGL_NO_CONFIG_KHR, nullptr);
+         if (!ret) {
+             Q_EMIT resetDetected();
+             return nullptr;
+@@ -195,16 +191,6 @@ std::shared_ptr<EglContext> RenderDevice::eglContext()
+     return ret;
+ }
+ 
+-std::shared_ptr<EglContext> RenderDevice::eglShareContext()
+-{
+-    auto ret = m_shareContext.lock();
+-    if (!ret || ret->isFailed()) {
+-        ret = EglContext::create(m_display.get(), EGL_NO_CONFIG_KHR, nullptr);
+-        m_shareContext = ret;
+-    }
+-    return ret;
+-}
+-
+ VulkanDevice *RenderDevice::vulkanDevice() const
+ {
+     return m_vulkanDevice.get();
+diff --git a/src/core/renderdevice.h b/src/core/renderdevice.h
+index c0aa6906fc551df13d570a04981c072bad9ed0ba..2fa81f0ad0c2b20fc5286a0b59b820a3a06e7907 100644
+--- a/src/core/renderdevice.h
++++ b/src/core/renderdevice.h
+@@ -53,16 +53,10 @@ public:
+      * @returns an EGL context suitable for rendering with this render device,
+      * Note that the EGL context is lazily created, and destroyed once no
+      * references to it exist anymore.
+-     * This context is shared with eglShareContext.
++     * It can be used as a share context for other OpenGL contexts
++     * targeting this device.
+      */
+     std::shared_ptr<EglContext> eglContext();
+-    /**
+-     * @returns an EGL context that can be used as a share context for
+-     *          OpenGL contexts targeting this device.
+-     *          Note that the EGL context is lazily created, and destroyed
+-     *          once no references to it exist anymore.
+-     */
+-    std::shared_ptr<EglContext> eglShareContext();
+ 
+     /**
+      * Loading Vulkan maps all of the installed drivers and takes a lot of memory,
+@@ -153,7 +147,6 @@ private:
+     std::unique_ptr<VulkanDevice> m_vulkanDevice;
+     FormatModifierMap m_allImportableFormats;
+     FormatModifierMap m_renderableFormats;
+-    std::weak_ptr<EglContext> m_shareContext;
+     std::weak_ptr<EglContext> m_eglContext;
+     bool m_inReset = false;
+     const QString m_path;
+diff --git a/src/plugins/qpa/integration.cpp b/src/plugins/qpa/integration.cpp
+index d6e9e02e2978eac1fcfdee1b2eb3f95fa4ca81ae..20f5c66a174a85ec028d7fc74c63f8c63af4b5d6 100644
+--- a/src/plugins/qpa/integration.cpp
++++ b/src/plugins/qpa/integration.cpp
+@@ -157,7 +157,7 @@ QStringList Integration::themeNames() const
+ 
+ QPlatformOpenGLContext *Integration::createPlatformOpenGLContext(QOpenGLContext *context) const
+ {
+-    if (!m_eglContext || m_eglContext->isFailed()) {
++    if (!m_eglContext || m_eglContext->isFailed() || !isSharedWithPrimaryDevice()) {
+         updateEglContext();
+     }
+     if (!m_eglContext) {
+@@ -202,9 +202,23 @@ void Integration::handleWorkspaceCreated()
+ 
+ void Integration::updateEglContext() const
+ {
+-    if (RenderDevice *device = Compositor::self()->primaryDevice()) {
+-        m_eglContext = EglContext::create(device->eglDisplay(), EGL_NO_CONFIG_KHR, device->eglShareContext());
++    RenderDevice *device = Compositor::self()->primaryDevice();
++    if (!device) {
++        return;
+     }
++    if (const auto shareContext = device->eglContext()) {
++        m_eglContext = EglContext::create(device->eglDisplay(), EGL_NO_CONFIG_KHR, shareContext);
++    } else {
++        m_eglContext.reset();
++    }
++}
++
++bool Integration::isSharedWithPrimaryDevice() const
++{
++    // the context of the render device gets replaced after a graphics reset
++    RenderDevice *device = Compositor::self()->primaryDevice();
++    const auto deviceContext = device ? device->eglContext() : nullptr;
++    return deviceContext && m_eglContext->isCompatibleWith(deviceContext.get());
+ }
+ 
+ void Integration::handleOutputEnabled(LogicalOutput *output)
+diff --git a/src/plugins/qpa/integration.h b/src/plugins/qpa/integration.h
+index 9a7c9ac9333c0738b657edebbc86be2f88e0de0c..cdf794588eb804e69a2127f13339cf11b7487282 100644
+--- a/src/plugins/qpa/integration.h
++++ b/src/plugins/qpa/integration.h
+@@ -65,6 +65,7 @@ private:
+      * because it needs to be called from createPlatformOpenGLContext
+      */
+     void updateEglContext() const;
++    bool isSharedWithPrimaryDevice() const;
+ 
+     std::unique_ptr<QPlatformFontDatabase> m_fontDb;
+     mutable std::unique_ptr<QPlatformAccessibility> m_accessibility;
+

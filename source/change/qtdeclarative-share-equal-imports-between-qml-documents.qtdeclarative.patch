@@ -1,0 +1,204 @@
+From 8d39e72fa57a2ccaf00a285822d8bb3c8e990d02 Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Sun, 27 Dec 2026 06:12:52 +0000
+Subject: [PATCH] Share equal imports between QML documents
+
+Every document kept its own copy of the data of each import, though most
+import the same modules. Share the ones that are equal when a document has
+finished loading.
+---
+diff --git a/src/qml/qml/qqmlimport.cpp b/src/qml/qml/qqmlimport.cpp
+index f3ef829b6d3affa0f22656632d8e5c3b05b0108f..5804cc60cf87f6c5364c54d764b282d12dca6e99 100644
+--- a/src/qml/qml/qqmlimport.cpp
++++ b/src/qml/qml/qqmlimport.cpp
+@@ -202,6 +202,28 @@ void QQmlImports::setBaseUrl(const QUrl& url, const QString &urlString)
+         m_base = urlString;
+ }
+ 
++void QQmlImports::shareImports(QSet<QQmlSharedImportInstance> *sharedImports)
++{
++    const auto share = [sharedImports](QQmlImportNamespace *nameSpace) {
++        for (QQmlImportInstance *&import : nameSpace->imports) {
++            // These are only used by the document that contains the inline component.
++            if (import->isInlineComponent)
++                continue;
++
++            QQmlImportInstance *shared
++                    = sharedImports->insert(QQmlSharedImportInstance(import))->data();
++            if (shared == import)
++                continue;
++            shared->addref();
++            std::exchange(import, shared)->release();
++        }
++    };
++
++    share(&m_unqualifiedset);
++    for (QQmlImportNamespace *ns = m_qualifiedSets.first(); ns; ns = m_qualifiedSets.next(ns))
++        share(ns);
++}
++
+ /*!
+   \fn QQmlImports::baseUrl()
+   \internal
+@@ -517,6 +539,15 @@ bool QQmlImportInstance::setQmldirContent(const QString &resolvedUrl,
+     return true;
+ }
+ 
++bool QQmlImportInstance::isEqual(const QQmlImportInstance &other) const
++{
++    return uri == other.uri && url == other.url && version == other.version
++            && isLibrary == other.isLibrary && implicitlyImported == other.implicitlyImported
++            && isInlineComponent == other.isInlineComponent && precedence == other.precedence
++            && qmlDirComponents.isSharedWith(other.qmlDirComponents)
++            && qmlDirScripts.isSharedWith(other.qmlDirScripts);
++}
++
+ QQmlDirScripts QQmlImportInstance::getVersionedScripts(const QQmlDirScripts &qmldirscripts,
+                                                        QTypeRevision version)
+ {
+diff --git a/src/qml/qml/qqmlimport_p.h b/src/qml/qml/qqmlimport_p.h
+index 3ceff6104e659aad534bcf6c0a2376141a8a76df..2bb230d96aad37cab871fb730b20f439360988a0 100644
+--- a/src/qml/qml/qqmlimport_p.h
++++ b/src/qml/qml/qqmlimport_p.h
+@@ -17,6 +17,7 @@
+ 
+ #include <private/qfieldlist_p.h>
+ #include <private/qqmldirparser_p.h>
++#include <private/qqmlrefcount_p.h>
+ #include <private/qqmltype_p.h>
+ #include <private/qstringhash_p.h>
+ 
+@@ -48,7 +49,7 @@ namespace QQmlImport {
+     enum RecursionRestriction { PreventRecursion, AllowRecursion };
+ }
+ 
+-struct QQmlImportInstance
++struct QQmlImportInstance final : QQmlRefCounted<QQmlImportInstance>
+ {
+     enum Precedence {
+         Lowest = std::numeric_limits<quint8>::max(),
+@@ -74,6 +75,10 @@ struct QQmlImportInstance
+     bool setQmldirContent(const QString &resolvedUrl, const QQmlTypeLoaderQmldirContent &qmldir,
+                           QQmlImportNamespace *nameSpace, QList<QQmlError> *errors);
+ 
++    // Whether both can be used interchangeably. This is conservative: The contents of the qmldir
++    // have to be the same copy.
++    bool isEqual(const QQmlImportInstance &other) const;
++
+     static QQmlDirScripts getVersionedScripts(const QQmlDirScripts &qmldirscripts,
+                                               QTypeRevision version);
+ 
+@@ -85,11 +90,36 @@ struct QQmlImportInstance
+                      QList<QQmlError> *errors = nullptr) const;
+ };
+ 
++// Compares and hashes the import instance, not the pointer
++class QQmlSharedImportInstance
++{
++public:
++    explicit QQmlSharedImportInstance(QQmlImportInstance *import) : m_import(import) {}
++    QQmlImportInstance *data() const { return m_import.data(); }
++
++private:
++    friend bool operator==(const QQmlSharedImportInstance &a, const QQmlSharedImportInstance &b)
++    {
++        return a.m_import->isEqual(*b.m_import);
++    }
++
++    friend size_t qHash(const QQmlSharedImportInstance &key, size_t seed = 0)
++    {
++        return qHashMulti(seed, key.m_import->uri, key.m_import->url, key.m_import->precedence);
++    }
++
++    QQmlRefPointer<QQmlImportInstance> m_import;
++};
++
+ class QQmlImportNamespace
+ {
+ public:
+     QQmlImportNamespace() : nextNamespace(nullptr) {}
+-    ~QQmlImportNamespace() { qDeleteAll(imports); }
++    ~QQmlImportNamespace()
++    {
++        for (QQmlImportInstance *import : std::as_const(imports))
++            import->release();
++    }
+ 
+     QList<QQmlImportInstance *> imports;
+ 
+@@ -187,6 +217,10 @@ public:
+ 
+     void populateCache(QQmlTypeNameCache *cache) const;
+ 
++    // Most documents have the same imports. Once all of them are loaded and won't change anymore,
++    // replace the ones that already are in sharedImports, and add the others to it.
++    void shareImports(QSet<QQmlSharedImportInstance> *sharedImports);
++
+     struct ScriptReference
+     {
+         QString nameSpace;
+diff --git a/src/qml/qml/qqmltypedata.cpp b/src/qml/qml/qqmltypedata.cpp
+index 084d979b25c7bef69a673375bcd59014807964d6..1658b46d834219a9ab0897b11c5ee4f36ac8e111 100644
+--- a/src/qml/qml/qqmltypedata.cpp
++++ b/src/qml/qml/qqmltypedata.cpp
+@@ -740,6 +740,8 @@ void QQmlTypeData::done()
+             m_compiledData->dependentScripts << scriptData;
+         }
+     }
++
++    m_typeLoader->shareImports(m_importCache.data());
+ }
+ 
+ bool QQmlTypeData::loadImplicitImport()
+diff --git a/src/qml/qml/qqmltypeloader.cpp b/src/qml/qml/qqmltypeloader.cpp
+index 6854cf073dc98369109e51bad8cc1d80e51629b3..5daf3f5aac9dcd4a560b1271ae2acb41272f189c 100644
+--- a/src/qml/qml/qqmltypeloader.cpp
++++ b/src/qml/qml/qqmltypeloader.cpp
+@@ -1835,6 +1835,7 @@ void QQmlTypeLoader::clearCache()
+     qDeleteAll(threadData->importQmlDirCache);
+     threadData->checksumCache.clear();
+     threadData->importQmlDirCache.clear();
++    threadData->sharedImports.clear();
+ 
+     QQmlTypeLoaderSharedDataPtr data(&m_data);
+     clearBlobs(&data->typeCache);
+diff --git a/src/qml/qml/qqmltypeloader_p.h b/src/qml/qml/qqmltypeloader_p.h
+index 8231c4c0af8b0e820c8614e98ae9ba5d9fc5026f..7dd9545562b3e935d5b663f4e78b6fba6ca98ea8 100644
+--- a/src/qml/qml/qqmltypeloader_p.h
++++ b/src/qml/qml/qqmltypeloader_p.h
+@@ -274,6 +274,12 @@ public:
+     void setPluginPathList(const QStringList &paths);
+     void addPluginPath(const QString& path, AddPathMode mode);
+ 
++    void shareImports(QQmlImports *imports)
++    {
++        QQmlTypeLoaderThreadDataPtr data(&m_data);
++        imports->shareImports(&data->sharedImports);
++    }
++
+     void setPluginInitialized(const QString &plugin)
+     {
+         QQmlTypeLoaderThreadDataPtr data(&m_data);
+diff --git a/src/qml/qml/qqmltypeloaderdata_p.h b/src/qml/qml/qqmltypeloaderdata_p.h
+index 95fdb52cac2c7d695e60f8410b0806af2cf69940..59be4c2c7313f4fd2a1ea49b6d3e30d4869069ef 100644
+--- a/src/qml/qml/qqmltypeloaderdata_p.h
++++ b/src/qml/qml/qqmltypeloaderdata_p.h
+@@ -16,6 +16,7 @@
+ // We mean it.
+ //
+ 
++#include <private/qqmlimport_p.h>
+ #include <private/qqmlrefcount_p.h>
+ #include <private/qqmltypeloaderqmldircontent_p.h>
+ #include <private/qqmltypeloaderthread_p.h>
+@@ -74,6 +75,9 @@ public:
+     ImportQmlDirCache importQmlDirCache;
+     ChecksumCache checksumCache;
+ 
++    // The imports of all documents, see QQmlImports::shareImports()
++    QSet<QQmlSharedImportInstance> sharedImports;
++
+     // Maps from an import to a linked list of qmldir info.
+     // Used in locateLocalQmldir()
+     QStringHash<QmldirInfo *> qmldirInfo;
+

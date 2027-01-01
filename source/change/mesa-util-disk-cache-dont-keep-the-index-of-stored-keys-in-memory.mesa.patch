@@ -1,0 +1,178 @@
+From c3a61fb3ee5491c5cb0b946570a0a2afe3bc4d20 Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Sun, 27 Dec 2026 19:58:49 +0000
+Subject: [PATCH] util/disk_cache: don't keep the index of stored keys in memory
+
+The keys are spread over a 1.3 MB file, so after some shaders all of it is
+resident in every process that uses the cache. Read and write the single keys
+instead; only the size at the start of the file stays mapped.
+---
+diff --git a/src/util/disk_cache.c b/src/util/disk_cache.c
+index b659e779753be9175ec40b3bb64e06a3587f6cb6..83a202a4dcf8f7b91ad2d274e07fb8df9188ac0d 100644
+--- a/src/util/disk_cache.c
++++ b/src/util/disk_cache.c
+@@ -651,7 +651,6 @@ disk_cache_put_key(struct disk_cache *cache, const cache_key key)
+ {
+    const uint32_t *key_chunk = (const uint32_t *) key;
+    int i = CPU_TO_LE32(*key_chunk) & CACHE_INDEX_KEY_MASK;
+-   unsigned char *entry;
+ 
+    if (cache->blob_put_cb) {
+       cache->blob_put_cb(key, CACHE_KEY_SIZE, key_chunk, sizeof(uint32_t));
+@@ -661,14 +660,12 @@ disk_cache_put_key(struct disk_cache *cache, const cache_key key)
+    if (cache->path_init_failed)
+       return;
+ 
+-   entry = &cache->stored_keys[i * CACHE_KEY_SIZE];
+-
+-   memcpy(entry, key, CACHE_KEY_SIZE);
++   disk_cache_write_index_key(cache, i, key);
+ }
+ 
+ /* This function lets us test whether a given key was previously
+- * stored in the cache with disk_cache_put_key(). The implement is
+- * efficient by not using syscalls or hitting the disk. It's not
++ * stored in the cache with disk_cache_put_key(). It only reads the key
++ * from the index and not the item from the disk. It's not
+  * race-free, but the races are benign. If we race with someone else
+  * calling disk_cache_put_key, then that's just an extra cache miss and an
+  * extra recompile.
+@@ -678,7 +675,7 @@ disk_cache_has_key(struct disk_cache *cache, const cache_key key)
+ {
+    const uint32_t *key_chunk = (const uint32_t *) key;
+    int i = CPU_TO_LE32(*key_chunk) & CACHE_INDEX_KEY_MASK;
+-   unsigned char *entry;
++   cache_key entry;
+ 
+    if (cache->blob_get_cb) {
+       uint32_t blob;
+@@ -688,9 +685,8 @@ disk_cache_has_key(struct disk_cache *cache, const cache_key key)
+    if (cache->path_init_failed)
+       return false;
+ 
+-   entry = &cache->stored_keys[i * CACHE_KEY_SIZE];
+-
+-   return memcmp(entry, key, CACHE_KEY_SIZE) == 0;
++   return disk_cache_read_index_key(cache, i, entry) &&
++          memcmp(entry, key, CACHE_KEY_SIZE) == 0;
+ }
+ 
+ void
+diff --git a/src/util/disk_cache_os.c b/src/util/disk_cache_os.c
+index 15b6a819b6866a74c4e64738fecc297a224811e1..8be2e8295eaae722871d1ebc6bb00ed1ce5bbdbb 100644
+--- a/src/util/disk_cache_os.c
++++ b/src/util/disk_cache_os.c
+@@ -1222,8 +1222,9 @@ disk_cache_mmap_cache_index(void *mem_ctx, struct disk_cache *cache)
+ #endif
+    }
+ 
+-   /* We map this shared so that other processes see updates that we
+-    * make.
++   /* We map the size shared so that other processes see updates that we
++    * make. The keys are more than 1 MB and spread all over the file, so they
++    * are read and written one by one instead of keeping them in memory.
+     *
+     * Note: We do use atomic addition to ensure that multiple
+     * processes don't scramble the cache size recorded in the
+@@ -1238,14 +1239,14 @@ disk_cache_mmap_cache_index(void *mem_ctx, struct disk_cache *cache)
+     * unlikely to ever match a real cache key).
+     */
+    const size_t page_size = sysconf(_SC_PAGESIZE);
+-   const size_t reserve_size = ALIGN_POT(size, page_size) + 2 * page_size;
++   const size_t reserve_size = 3 * page_size;
+    uint8_t *reserve = mmap(NULL, reserve_size, PROT_NONE,
+                            MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (reserve == MAP_FAILED)
+       goto path_fail;
+ 
+-   cache->index_mmap = mmap(reserve + page_size, size, PROT_READ | PROT_WRITE,
+-                            MAP_SHARED | MAP_FIXED, fd, 0);
++   cache->index_mmap = mmap(reserve + page_size, sizeof(*cache->size),
++                            PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, fd, 0);
+    if (cache->index_mmap == MAP_FAILED) {
+       munmap(reserve, reserve_size);
+       goto path_fail;
+@@ -1254,7 +1255,8 @@ disk_cache_mmap_cache_index(void *mem_ctx, struct disk_cache *cache)
+    cache->index_reserve_size = reserve_size;
+ 
+    cache->size = (p_atomic_uint64_t *) cache->index_mmap;
+-   cache->stored_keys = cache->index_mmap + sizeof(uint64_t);
++   cache->index_fd = fd;
++   fd = -1;
+    mapped = true;
+ 
+ path_fail:
+@@ -1268,6 +1270,30 @@ void
+ disk_cache_destroy_mmap(struct disk_cache *cache)
+ {
+    munmap(cache->index_reserve, cache->index_reserve_size);
++   close(cache->index_fd);
++}
++
++static off_t
++index_key_offset(unsigned i)
++{
++   return sizeof(uint64_t) + (off_t)i * CACHE_KEY_SIZE;
++}
++
++void
++disk_cache_write_index_key(struct disk_cache *cache, unsigned i,
++                           const cache_key key)
++{
++   /* if it fails, that's only an extra cache miss */
++   ssize_t ret = pwrite(cache->index_fd, key, CACHE_KEY_SIZE,
++                        index_key_offset(i));
++   (void)ret;
++}
++
++bool
++disk_cache_read_index_key(struct disk_cache *cache, unsigned i, cache_key key)
++{
++   return pread(cache->index_fd, key, CACHE_KEY_SIZE,
++                index_key_offset(i)) == CACHE_KEY_SIZE;
+ }
+ 
+ void *
+diff --git a/src/util/disk_cache_os.h b/src/util/disk_cache_os.h
+index 40251f347d6adae2793e009aa993690b369c81c6..2a4c2eacdda0f8575238bfde665b2030948e387c 100644
+--- a/src/util/disk_cache_os.h
++++ b/src/util/disk_cache_os.h
+@@ -74,17 +74,19 @@ struct disk_cache {
+    /* Seed for rand, which is used to pick a random directory */
+    uint64_t seed_xorshift128plus[2];
+ 
+-   /* A pointer to the mmapped index file within the cache directory. */
++   /* The mmapped start of the index file, between two guard pages. */
+    uint8_t *index_mmap;
+    uint8_t *index_reserve;
+    size_t index_reserve_size;
+ 
++   /* The index file within the cache directory: the total size of all objects
++    * in the cache, followed by the stored keys.
++    */
++   int index_fd;
++
+    /* Pointer to total size of all objects in cache (within index_mmap) */
+    p_atomic_uint64_t *size;
+ 
+-   /* Pointer to stored keys, (within index_mmap). */
+-   uint8_t *stored_keys;
+-
+    /* Maximum size of all cached objects (in bytes). */
+    uint64_t max_size;
+ 
+@@ -180,6 +182,13 @@ disk_cache_mmap_cache_index(void *mem_ctx, struct disk_cache *cache);
+ void
+ disk_cache_destroy_mmap(struct disk_cache *cache);
+ 
++void
++disk_cache_write_index_key(struct disk_cache *cache, unsigned i,
++                           const cache_key key);
++
++bool
++disk_cache_read_index_key(struct disk_cache *cache, unsigned i, cache_key key);
++
+ void *
+ disk_cache_db_load_item(struct disk_cache *cache, const cache_key key,
+                         size_t *size);
+

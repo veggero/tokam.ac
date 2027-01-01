@@ -1,0 +1,508 @@
+From 14bb30b8a803ae09be3559d25c1a0ff709303a6f Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Sat, 26 Dec 2026 18:37:41 +0000
+Subject: [PATCH] imobile: Load libimobiledevice only when it is needed
+
+libimobiledevice brings OpenSSL, libplist and libusbmuxd with it, so every
+process that uses Solid loaded them, which costs about 700 KB of memory in
+each. The backend already waits for usbmuxd's socket, which only exists
+once an iOS device was connected, before it calls the library. Put the
+code that uses it in a plugin and load that at the same moment.
+---
+diff --git a/src/solid/devices/backends/imobile/CMakeLists.txt b/src/solid/devices/backends/imobile/CMakeLists.txt
+index 626e90a46f3c3aa4887f1a5807d8c243f15db62f..55c3f7d20559d3336b4d9f31964643ff09b71146 100644
+--- a/src/solid/devices/backends/imobile/CMakeLists.txt
++++ b/src/solid/devices/backends/imobile/CMakeLists.txt
+@@ -5,7 +5,6 @@ set(backend_sources
+     imobiledeviceinterface.cpp
+     imobileportablemediaplayer.cpp
+ )
+-set(backend_libs IMobileDevice::IMobileDevice PList::PList)
+ 
+ ecm_qt_declare_logging_category(backend_sources
+     HEADER imobile_debug.h
+@@ -14,3 +13,8 @@ ecm_qt_declare_logging_category(backend_sources
+     DESCRIPTION "IMobileDevice (Solid)"
+     EXPORT SOLID
+ )
++
++add_library(solid_imobile MODULE ${CMAKE_CURRENT_LIST_DIR}/imobilelibrary.cpp ${CMAKE_CURRENT_BINARY_DIR}/imobile_debug.cpp)
++set_target_properties(solid_imobile PROPERTIES LIBRARY_OUTPUT_DIRECTORY "${CMAKE_LIBRARY_OUTPUT_DIRECTORY}/kf6/solid")
++target_link_libraries(solid_imobile PRIVATE Qt6::Core IMobileDevice::IMobileDevice PList::PList)
++install(TARGETS solid_imobile DESTINATION ${KDE_INSTALL_PLUGINDIR}/kf6/solid)
+diff --git a/src/solid/devices/backends/imobile/imobile.cpp b/src/solid/devices/backends/imobile/imobile.cpp
+index c46073b0b95a8e195144671b1c7f74db97f65836..986c3a71d3efd3c83eb4b698f0756bfa4b200846 100644
+--- a/src/solid/devices/backends/imobile/imobile.cpp
++++ b/src/solid/devices/backends/imobile/imobile.cpp
+@@ -7,7 +7,25 @@
+ 
+ #include "imobile.h"
+ 
++#include <QPluginLoader>
++
++#include "imobile_debug.h"
++#include "imobilelibrary.h"
++
+ QString Solid::Backends::IMobile::udiPrefix()
+ {
+     return QStringLiteral("/org/kde/solid/imobile");
+ }
++
++Solid::Backends::IMobile::Library *Solid::Backends::IMobile::library()
++{
++    static Library *const s_library = [] {
++        QPluginLoader loader(QStringLiteral("kf6/solid/solid_imobile"));
++        auto lib = qobject_cast<Library *>(loader.instance());
++        if (!lib) {
++            qCWarning(IMOBILE) << "Failed to load the iOS device support:" << loader.errorString();
++        }
++        return lib;
++    }();
++    return s_library;
++}
+diff --git a/src/solid/devices/backends/imobile/imobile.h b/src/solid/devices/backends/imobile/imobile.h
+index 9892594af072429e5759c8ab096ea79fd4fa675a..47feba14326b8c5b29be823b0895f76a9f164c7d 100644
+--- a/src/solid/devices/backends/imobile/imobile.h
++++ b/src/solid/devices/backends/imobile/imobile.h
+@@ -16,8 +16,13 @@ namespace Backends
+ {
+ namespace IMobile
+ {
++class Library;
++
+ QString udiPrefix();
+ 
++// Loads libimobiledevice when first called, null if that fails.
++Library *library();
++
+ } // namespace IMobile
+ } // namespace Backends
+ } // namespace Solid
+diff --git a/src/solid/devices/backends/imobile/imobiledevice.cpp b/src/solid/devices/backends/imobile/imobiledevice.cpp
+index 7a15b151a937178d0ff44d598006448470b7ada9..d75e1dd55ab81a8ea76bed71af91f59712f1ebea 100644
+--- a/src/solid/devices/backends/imobile/imobiledevice.cpp
++++ b/src/solid/devices/backends/imobile/imobiledevice.cpp
+@@ -8,16 +8,11 @@
+ #include "imobiledevice.h"
+ 
+ #include <QCoreApplication>
+-#include <QScopeGuard>
+-
+-#include "imobile_debug.h"
+ 
+ #include "imobile.h"
++#include "imobilelibrary.h"
+ #include "imobileportablemediaplayer.h"
+ 
+-#include <libimobiledevice/libimobiledevice.h>
+-#include <libimobiledevice/lockdown.h>
+-
+ using namespace Solid::Backends::IMobile;
+ 
+ IMobileDevice::IMobileDevice(const QString &udi)
+@@ -26,48 +21,10 @@ IMobileDevice::IMobileDevice(const QString &udi)
+ {
+     const QString deviceId = udi.mid(udiPrefix().length() + 1);
+ 
+-    idevice_t device;
+-    auto ret = idevice_new(&device, deviceId.toUtf8().constData());
+-    if (ret != IDEVICE_E_SUCCESS) {
+-        qCWarning(IMOBILE) << "Failed to create device instance for" << deviceId << ret;
+-        return;
+-    }
+-
+-    auto deviceCleanup = qScopeGuard([device] {
+-        idevice_free(device);
+-    });
+-
+-    lockdownd_client_t lockdowndClient = nullptr;
+-    auto lockdownRet = lockdownd_client_new(device, &lockdowndClient, "kde_solid_imobile");
+-    if (lockdownRet != LOCKDOWN_E_SUCCESS || !lockdowndClient) {
+-        qCWarning(IMOBILE) << "Failed to create lockdownd client for" << deviceId;
+-        return;
+-    }
+-
+-    auto lockdowndClientCleanup = qScopeGuard([lockdowndClient] {
+-        lockdownd_client_free(lockdowndClient);
+-    });
+-
+-    char *name = nullptr;
+-    lockdownRet = lockdownd_get_device_name(lockdowndClient, &name);
+-    if (lockdownRet != LOCKDOWN_E_SUCCESS) {
+-        qCWarning(IMOBILE) << "Failed to get device name for" << deviceId << lockdownRet;
+-    } else if (name) {
+-        m_name = QString::fromUtf8(name);
+-        free(name);
+-    }
+-
+-    plist_t deviceClassEntry = nullptr;
+-    lockdownRet = lockdownd_get_value(lockdowndClient, nullptr /*global domain*/, "DeviceClass", &deviceClassEntry);
+-    if (lockdownRet != LOCKDOWN_E_SUCCESS) {
+-        qCWarning(IMOBILE) << "Failed to get device class for" << deviceId << lockdownRet;
+-    } else {
+-        char *deviceClass = nullptr;
+-        plist_get_string_val(deviceClassEntry, &deviceClass);
+-        if (deviceClass) {
+-            m_deviceClass = QString::fromUtf8(deviceClass);
+-            free(deviceClass);
+-        }
++    if (Library *lib = library()) {
++        const Library::DeviceInfo info = lib->deviceInfo(deviceId);
++        m_name = info.name;
++        m_deviceClass = info.deviceClass;
+     }
+ }
+ 
+diff --git a/src/solid/devices/backends/imobile/imobilelibrary.cpp b/src/solid/devices/backends/imobile/imobilelibrary.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..ad73cc840bbdf76e7fc91064cd27a72e2d7ee9b0
+--- /dev/null
++++ b/src/solid/devices/backends/imobile/imobilelibrary.cpp
+@@ -0,0 +1,147 @@
++/*
++    SPDX-FileCopyrightText: 2020 MBition GmbH
++    SPDX-FileContributor: Kai Uwe Broulik <kai_uwe.broulik@mbition.io>
++    SPDX-FileCopyrightText: 2023 Harald Sitter <sitter@kde.org>
++
++    SPDX-License-Identifier: LGPL-2.1-only OR LGPL-3.0-only OR LicenseRef-KDE-Accepted-LGPL
++*/
++
++#include "imobilelibrary.h"
++
++#include <QScopeGuard>
++
++#include "imobile_debug.h"
++
++#include <libimobiledevice/libimobiledevice.h>
++#include <libimobiledevice/lockdown.h>
++
++namespace Solid
++{
++namespace Backends
++{
++namespace IMobile
++{
++class LibIMobileDevice : public QObject, public Library
++{
++    Q_OBJECT
++    Q_PLUGIN_METADATA(IID "org.kde.solid.IMobileLibrary")
++    Q_INTERFACES(Solid::Backends::IMobile::Library)
++
++public:
++    void subscribe(Listener *listener) override
++    {
++        auto ret = idevice_event_subscribe(
++            [](const idevice_event_t *event, void *user_data) {
++                // NOTE this is called from a different thread.
++                onDeviceEvent(static_cast<Listener *>(user_data), event);
++            },
++            listener);
++        if (ret != IDEVICE_E_SUCCESS) {
++            qCWarning(IMOBILE) << "Failed to subscribe to device events";
++        }
++    }
++
++    void unsubscribe() override
++    {
++        idevice_event_unsubscribe();
++    }
++
++    QStringList devices() const override
++    {
++        char **devices = nullptr;
++        int count = 0;
++
++        auto ret = idevice_get_device_list(&devices, &count);
++        if (ret != IDEVICE_E_SUCCESS && ret != IDEVICE_E_NO_DEVICE) {
++            qCWarning(IMOBILE) << "Failed to get list of iOS devices" << ret;
++            return {};
++        }
++
++        QStringList ids;
++        ids.reserve(count);
++        for (int i = 0; i < count; ++i) {
++            ids.append(QString::fromLatin1(devices[i]));
++        }
++
++        if (devices) {
++            idevice_device_list_free(devices);
++        }
++        return ids;
++    }
++
++    DeviceInfo deviceInfo(const QString &deviceId) const override
++    {
++        DeviceInfo info;
++
++        idevice_t device;
++        auto ret = idevice_new(&device, deviceId.toUtf8().constData());
++        if (ret != IDEVICE_E_SUCCESS) {
++            qCWarning(IMOBILE) << "Failed to create device instance for" << deviceId << ret;
++            return info;
++        }
++
++        auto deviceCleanup = qScopeGuard([device] {
++            idevice_free(device);
++        });
++
++        lockdownd_client_t lockdowndClient = nullptr;
++        auto lockdownRet = lockdownd_client_new(device, &lockdowndClient, "kde_solid_imobile");
++        if (lockdownRet != LOCKDOWN_E_SUCCESS || !lockdowndClient) {
++            qCWarning(IMOBILE) << "Failed to create lockdownd client for" << deviceId;
++            return info;
++        }
++
++        auto lockdowndClientCleanup = qScopeGuard([lockdowndClient] {
++            lockdownd_client_free(lockdowndClient);
++        });
++
++        char *name = nullptr;
++        lockdownRet = lockdownd_get_device_name(lockdowndClient, &name);
++        if (lockdownRet != LOCKDOWN_E_SUCCESS) {
++            qCWarning(IMOBILE) << "Failed to get device name for" << deviceId << lockdownRet;
++        } else if (name) {
++            info.name = QString::fromUtf8(name);
++            free(name);
++        }
++
++        plist_t deviceClassEntry = nullptr;
++        lockdownRet = lockdownd_get_value(lockdowndClient, nullptr /*global domain*/, "DeviceClass", &deviceClassEntry);
++        if (lockdownRet != LOCKDOWN_E_SUCCESS) {
++            qCWarning(IMOBILE) << "Failed to get device class for" << deviceId << lockdownRet;
++        } else {
++            char *deviceClass = nullptr;
++            plist_get_string_val(deviceClassEntry, &deviceClass);
++            if (deviceClass) {
++                info.deviceClass = QString::fromUtf8(deviceClass);
++                free(deviceClass);
++            }
++        }
++
++        return info;
++    }
++
++private:
++    static void onDeviceEvent(Listener *listener, const idevice_event_t *event)
++    {
++        switch (event->event) {
++        case IDEVICE_DEVICE_ADD:
++            listener->onDeviceEvent(QString::fromLatin1(event->udid), true);
++            return;
++        case IDEVICE_DEVICE_REMOVE:
++            listener->onDeviceEvent(QString::fromLatin1(event->udid), false);
++            return;
++#if IMOBILEDEVICE_API >= QT_VERSION_CHECK(1, 3, 0)
++        case IDEVICE_DEVICE_PAIRED:
++            return;
++#endif
++        }
++
++        qCDebug(IMOBILE) << "Unhandled device event" << event->event << "for" << event->udid;
++    }
++};
++
++} // namespace IMobile
++} // namespace Backends
++} // namespace Solid
++
++#include "imobilelibrary.moc"
+diff --git a/src/solid/devices/backends/imobile/imobilelibrary.h b/src/solid/devices/backends/imobile/imobilelibrary.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..0b49d925cbbf9421aebb984d52a89b90029ce870
+--- /dev/null
++++ b/src/solid/devices/backends/imobile/imobilelibrary.h
+@@ -0,0 +1,55 @@
++/*
++    SPDX-FileCopyrightText: 2020 MBition GmbH
++    SPDX-FileContributor: Kai Uwe Broulik <kai_uwe.broulik@mbition.io>
++    SPDX-FileCopyrightText: 2023 Harald Sitter <sitter@kde.org>
++
++    SPDX-License-Identifier: LGPL-2.1-only OR LGPL-3.0-only OR LicenseRef-KDE-Accepted-LGPL
++*/
++
++#ifndef SOLID_BACKENDS_IMOBILE_IMOBILELIBRARY_H
++#define SOLID_BACKENDS_IMOBILE_IMOBILELIBRARY_H
++
++#include <QObject>
++#include <QStringList>
++
++namespace Solid
++{
++namespace Backends
++{
++namespace IMobile
++{
++/*
++ * Everything that needs libimobiledevice. It is a plugin because that library brings OpenSSL and others with it,
++ * which would otherwise be loaded by every user of Solid, even though few computers ever see an iOS device.
++ */
++class Library
++{
++public:
++    class Listener
++    {
++    public:
++        virtual ~Listener() = default;
++        // Called from a different thread.
++        virtual void onDeviceEvent(const QString &deviceId, bool added) = 0;
++    };
++
++    virtual ~Library() = default;
++
++    struct DeviceInfo {
++        QString name;
++        QString deviceClass;
++    };
++
++    virtual void subscribe(Listener *listener) = 0;
++    virtual void unsubscribe() = 0;
++    virtual QStringList devices() const = 0;
++    virtual DeviceInfo deviceInfo(const QString &deviceId) const = 0;
++};
++
++} // namespace IMobile
++} // namespace Backends
++} // namespace Solid
++
++Q_DECLARE_INTERFACE(Solid::Backends::IMobile::Library, "org.kde.solid.IMobileLibrary")
++
++#endif // SOLID_BACKENDS_IMOBILE_IMOBILELIBRARY_H
+diff --git a/src/solid/devices/backends/imobile/imobilemanager.cpp b/src/solid/devices/backends/imobile/imobilemanager.cpp
+index f6527972ab83b8575f8dd2cbd36a0fe12ede35e4..485b60cffad9d24081fa918e2957166570d900d0 100644
+--- a/src/solid/devices/backends/imobile/imobilemanager.cpp
++++ b/src/solid/devices/backends/imobile/imobilemanager.cpp
+@@ -11,8 +11,6 @@
+ #include <QFile>
+ #include <QFileSystemWatcher>
+ 
+-#include "imobile_debug.h"
+-
+ #include "../shared/rootdevice.h"
+ #include "imobile.h"
+ #include "imobiledevice.h"
+@@ -50,7 +48,9 @@ Manager::Manager(QObject *parent)
+ Manager::~Manager()
+ {
+     if (m_spunUp) {
+-        idevice_event_unsubscribe();
++        if (Library *lib = library()) {
++            lib->unsubscribe();
++        }
+     }
+ }
+ 
+@@ -64,33 +64,17 @@ void Manager::spinUp()
+     // Deleting later because this function gets called by a signal from m_watcher so we mustn't delete it just now.
+     m_watcher.release()->deleteLater();
+ 
+-    auto ret = idevice_event_subscribe(
+-        [](const idevice_event_t *event, void *user_data) {
+-            // NOTE this is called from a different thread.
+-            static_cast<Manager *>(user_data)->onDeviceEvent(event);
+-        },
+-        this);
+-    if (ret != IDEVICE_E_SUCCESS) {
+-        qCWarning(IMOBILE) << "Failed to subscribe to device events";
+-    }
+-
+-    char **devices = nullptr;
+-    int count = 0;
+-
+-    ret = idevice_get_device_list(&devices, &count);
+-    if (ret != IDEVICE_E_SUCCESS && ret != IDEVICE_E_NO_DEVICE) {
+-        qCWarning(IMOBILE) << "Failed to get list of iOS devices" << ret;
++    Library *lib = library();
++    if (!lib) {
+         return;
+     }
+ 
+-    m_deviceUdis.reserve(count);
++    lib->subscribe(this);
+ 
+-    for (int i = 0; i < count; ++i) {
+-        m_deviceUdis.append(Solid::Backends::IMobile::udiPrefix() + QLatin1Char('/') + QString::fromLatin1(devices[i]));
+-    }
+-
+-    if (devices) {
+-        idevice_device_list_free(devices);
++    const QStringList deviceIds = lib->devices();
++    m_deviceUdis.reserve(deviceIds.size());
++    for (const QString &deviceId : deviceIds) {
++        m_deviceUdis.append(Solid::Backends::IMobile::udiPrefix() + QLatin1Char('/') + deviceId);
+     }
+ }
+ 
+@@ -148,34 +132,25 @@ QString Manager::udiPrefix() const
+     return Solid::Backends::IMobile::udiPrefix();
+ }
+ 
+-void Manager::onDeviceEvent(const idevice_event_t *event)
++void Manager::onDeviceEvent(const QString &deviceId, bool added)
+ {
+-    const QString udi = Solid::Backends::IMobile::udiPrefix() + QLatin1Char('/') + QString::fromLatin1(event->udid);
++    const QString udi = Solid::Backends::IMobile::udiPrefix() + QLatin1Char('/') + deviceId;
+ 
+-    switch (event->event) {
+-    case IDEVICE_DEVICE_ADD:
+-        // Post it to the right thread.
++    // Post it to the right thread.
++    if (added) {
+         QMetaObject::invokeMethod(this, [this, udi] {
+             if (!m_deviceUdis.contains(udi)) {
+                 m_deviceUdis.append(udi);
+                 Q_EMIT deviceAdded(udi);
+             }
+         });
+-        return;
+-    case IDEVICE_DEVICE_REMOVE:
++    } else {
+         QMetaObject::invokeMethod(this, [this, udi] {
+             if (m_deviceUdis.removeOne(udi)) {
+                 Q_EMIT deviceRemoved(udi);
+             }
+         });
+-        return;
+-#if IMOBILEDEVICE_API >= QT_VERSION_CHECK(1, 3, 0)
+-    case IDEVICE_DEVICE_PAIRED:
+-        return;
+-#endif
+     }
+-
+-    qCDebug(IMOBILE) << "Unhandled device event" << event->event << "for" << event->udid;
+ }
+ 
+ #include "moc_imobilemanager.cpp"
+diff --git a/src/solid/devices/backends/imobile/imobilemanager.h b/src/solid/devices/backends/imobile/imobilemanager.h
+index e5c57807340657e297c7e6f85920c048f66075fa..bea6ac797b096581219bfae458802616287a2899 100644
+--- a/src/solid/devices/backends/imobile/imobilemanager.h
++++ b/src/solid/devices/backends/imobile/imobilemanager.h
+@@ -11,7 +11,7 @@
+ 
+ #include <solid/devices/ifaces/devicemanager.h>
+ 
+-#include <libimobiledevice/libimobiledevice.h>
++#include "imobilelibrary.h"
+ 
+ class QFileSystemWatcher;
+ 
+@@ -21,7 +21,7 @@ namespace Backends
+ {
+ namespace IMobile
+ {
+-class Manager : public Solid::Ifaces::DeviceManager
++class Manager : public Solid::Ifaces::DeviceManager, public Library::Listener
+ {
+     Q_OBJECT
+ 
+@@ -35,9 +35,8 @@ public:
+     QSet<Solid::DeviceInterface::Type> supportedInterfaces() const override;
+     QString udiPrefix() const override;
+ 
+-    void onDeviceEvent(const idevice_event_t *event);
+-
+ private:
++    void onDeviceEvent(const QString &deviceId, bool added) override;
+     void spinUp();
+     bool m_spunUp = false;
+     QStringList m_deviceUdis;
+

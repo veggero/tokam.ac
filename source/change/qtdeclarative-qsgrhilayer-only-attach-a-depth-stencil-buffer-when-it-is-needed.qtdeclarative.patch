@@ -1,0 +1,222 @@
+From cbce961c98b641ba10a88ff50bf94cff242a7203 Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Sun, 27 Dec 2026 10:19:36 +0000
+Subject: [PATCH] QSGRhiLayer: Only attach a depth-stencil buffer when it is needed
+
+Every layer got one, which takes as much memory as the texture itself.
+When the 2D content is rendered without the depth buffer
+(QQuickGraphicsConfiguration::setDepthBufferFor2D(false)), it is only
+used by clips that are not rectangles on the screen and by render nodes.
+Look for these before creating the render target, and add the buffer
+when they turn up later.
+---
+diff --git a/src/quick/scenegraph/qsgrhilayer.cpp b/src/quick/scenegraph/qsgrhilayer.cpp
+index b580e8b83ec730d64afed7d29417aed633d7bd2a..61b72538d4cffa8a97fbdc662f44214574dd46f2 100644
+--- a/src/quick/scenegraph/qsgrhilayer.cpp
++++ b/src/quick/scenegraph/qsgrhilayer.cpp
+@@ -245,6 +245,33 @@ void QSGRhiLayer::clearMainTexture()
+     }
+ }
+ 
++// Clips that are not rectangles on the screen are drawn to the stencil buffer (see
++// QSGBatchRenderer::Renderer::updateClipState()), and render nodes may use both buffers.
++static bool needsDepthStencil(const QSGNode *node, bool transformed = false)
++{
++    switch (node->type()) {
++    case QSGNode::RenderNodeType:
++        return true;
++    case QSGNode::TransformNodeType: {
++        const QMatrix4x4 &m = static_cast<const QSGTransformNode *>(node)->matrix();
++        transformed = transformed || !m.isAffine() || !qFuzzyIsNull(m(0, 1)) || !qFuzzyIsNull(m(1, 0));
++        break;
++    }
++    case QSGNode::ClipNodeType:
++        if (transformed || !static_cast<const QSGClipNode *>(node)->isRectangular())
++            return true;
++        break;
++    default:
++        break;
++    }
++
++    for (const QSGNode *child = node->firstChild(); child; child = child->nextSibling()) {
++        if (needsDepthStencil(child, transformed))
++            return true;
++    }
++    return false;
++}
++
+ void QSGRhiLayer::grab()
+ {
+     if (!m_item || m_pixelSize.isEmpty()) {
+@@ -258,7 +285,21 @@ void QSGRhiLayer::grab()
+     if (effectiveSamples <= 1)
+         effectiveSamples = m_context->msaaSampleCount();
+ 
+-    const bool needsNewRt = !m_rt || m_rt->pixelSize() != m_pixelSize || (m_recursive && !m_secondaryTexture) || (m_texture && m_texture->format() != m_format);
++    // Not the same as m_context->useDepthBufferFor2D(), only the env.var
++    // is to be checked here. Consider a layer with a non-offscreen View3D
++    // in it. That still needs a depth buffer, even when the 2D content
++    // renders without relying on it (i.e. RenderMode2DNoDepthBuffer does
++    // not imply not having a depth/stencil attachment for the render
++    // target! The env.var serves as a hard switch, on the other hand, and
++    // that will likely break 3D for instance but that's fine)
++    static const bool depthBufferEnabled = qEnvironmentVariableIsEmpty("QSG_NO_DEPTH_BUFFER");
++    // When the 2D content doesn't use the depth buffer, most layers don't need
++    // the attachment, which takes as much memory as the texture. Keep it once
++    // it was needed.
++    const bool useDepthStencil = depthBufferEnabled
++            && (m_ds || m_context->useDepthBufferFor2D() || needsDepthStencil(m_item));
++
++    const bool needsNewRt = !m_rt || (useDepthStencil && !m_ds) || m_rt->pixelSize() != m_pixelSize || (m_recursive && !m_secondaryTexture) || (m_texture && m_texture->format() != m_format);
+     const bool mipmapSettingChanged = m_texture && m_texture->flags().testFlag(QRhiTexture::MipMapped) != m_mipmap;
+     const bool msaaSettingChanged = (effectiveSamples > 1 && !m_msaaColorBuffer) || (effectiveSamples <= 1 && m_msaaColorBuffer);
+ 
+@@ -275,15 +316,6 @@ void QSGRhiLayer::grab()
+         if (m_mipmap)
+             textureFlags |= QRhiTexture::MipMapped | QRhiTexture::UsedWithGenerateMips;
+ 
+-        // Not the same as m_context->useDepthBufferFor2D(), only the env.var
+-        // is to be checked here. Consider a layer with a non-offscreen View3D
+-        // in it. That still needs a depth buffer, even when the 2D content
+-        // renders without relying on it (i.e. RenderMode2DNoDepthBuffer does
+-        // not imply not having a depth/stencil attachment for the render
+-        // target! The env.var serves as a hard switch, on the other hand, and
+-        // that will likely break 3D for instance but that's fine)
+-        static bool depthBufferEnabled = qEnvironmentVariableIsEmpty("QSG_NO_DEPTH_BUFFER");
+-
+         if (m_recursive && m_texture) {
+             if (m_prevTexture != m_texture)
+                 delete m_prevTexture;
+@@ -306,7 +338,7 @@ void QSGRhiLayer::grab()
+                 releaseResources();
+                 return;
+             }
+-            if (depthBufferEnabled) {
++            if (useDepthStencil) {
+                 m_ds = m_context->getDepthStencilBuffer(m_pixelSize, effectiveSamples);
+                 if (!m_ds) {
+                     releaseResources();
+@@ -329,7 +361,7 @@ void QSGRhiLayer::grab()
+                 color0.setResolveTexture(m_texture);
+             }
+             desc.setColorAttachments({ color0 });
+-            if (depthBufferEnabled)
++            if (useDepthStencil)
+                 desc.setDepthStencilBuffer(m_ds->ds);
+             m_rt = m_rhi->newTextureRenderTarget(desc);
+             m_rtRp = m_rt->newCompatibleRenderPassDescriptor();
+@@ -351,7 +383,7 @@ void QSGRhiLayer::grab()
+                 releaseResources();
+                 return;
+             }
+-            if (depthBufferEnabled) {
++            if (useDepthStencil) {
+                 m_ds = m_context->getDepthStencilBuffer(m_pixelSize, 1);
+                 if (!m_ds) {
+                     releaseResources();
+@@ -373,7 +405,7 @@ void QSGRhiLayer::grab()
+                     clearMainTexture();
+             }
+             QRhiTextureRenderTargetDescription desc({ color0 });
+-            if (depthBufferEnabled)
++            if (useDepthStencil)
+                 desc.setDepthStencilBuffer(m_ds->ds);
+             m_rt = m_rhi->newTextureRenderTarget(desc);
+             m_rtRp = m_rt->newCompatibleRenderPassDescriptor();
+diff --git a/tests/auto/quick/qquickitemlayer/data/RotatedClip.qml b/tests/auto/quick/qquickitemlayer/data/RotatedClip.qml
+new file mode 100644
+index 0000000000000000000000000000000000000000..01601dff466d9cc4fdf903053123a9ee010c9475
+--- /dev/null
++++ b/tests/auto/quick/qquickitemlayer/data/RotatedClip.qml
+@@ -0,0 +1,29 @@
++import QtQuick
++
++Rectangle {
++    width: 200
++    height: 200
++    color: "blue"
++
++    property alias clipRotation: clipper.rotation
++
++    Item {
++        anchors.fill: parent
++        layer.enabled: true
++
++        Item {
++            id: clipper
++            anchors.centerIn: parent
++            width: 100
++            height: 100
++            clip: true
++
++            Rectangle {
++                anchors.centerIn: parent
++                width: 200
++                height: 200
++                color: "red"
++            }
++        }
++    }
++}
+diff --git a/tests/auto/quick/qquickitemlayer/tst_qquickitemlayer.cpp b/tests/auto/quick/qquickitemlayer/tst_qquickitemlayer.cpp
+index c6e76ca56c0650f0212c4313e315a59f668efebe..4bee71883051e14864ab488e63782869c8dbf302 100644
+--- a/tests/auto/quick/qquickitemlayer/tst_qquickitemlayer.cpp
++++ b/tests/auto/quick/qquickitemlayer/tst_qquickitemlayer.cpp
+@@ -3,6 +3,7 @@
+ 
+ #include <qtest.h>
+ 
++#include <QtQuick/qquickgraphicsconfiguration.h>
+ #include <QtQuick/qquickitem.h>
+ #include <QtQuick/qquickview.h>
+ #include <QtQuick/qsgrendererinterface.h>
+@@ -76,6 +77,8 @@ private slots:
+     void layerBlitsTextureOneToOne_data();
+     void layerBlitsTextureOneToOne();
+ 
++    void rotatedClipWithoutDepthBuffer();
++
+ private:
+     void mirroringCheck(int mirroring, int x, bool shouldMirror, const QImage &fb);
+ };
+@@ -639,6 +642,39 @@ void tst_QQuickItemLayer::layerBlitsTextureOneToOne()
+                                 .arg(firstMisplaced)));
+ }
+ 
++// A layer that doesn't use the depth buffer gets a stencil buffer when a clip needs it
++void tst_QQuickItemLayer::rotatedClipWithoutDepthBuffer()
++{
++    if (isOffscreen())
++        QSKIP(skipOffscreenMsg);
++
++    QQuickGraphicsConfiguration config;
++    config.setDepthBufferFor2D(false);
++    QQuickView view;
++    view.setGraphicsConfiguration(config);
++    view.setSource(testFileUrl("RotatedClip.qml"));
++    view.show();
++    QVERIFY(QTest::qWaitForWindowExposed(&view));
++
++    const qreal dpr = view.effectiveDevicePixelRatio();
++    const QPoint corner = (QPointF(55, 55) * dpr).toPoint();
++    const QPoint top = (QPointF(100, 35) * dpr).toPoint();
++
++    QImage image = view.grabWindow();
++    QCOMPARE(image.pixel(corner), qRgb(0xff, 0, 0));
++    QCOMPARE(image.pixel(top), qRgb(0, 0, 0xff));
++
++    view.rootObject()->setProperty("clipRotation", 45);
++    image = view.grabWindow();
++    QCOMPARE(image.pixel(corner), qRgb(0, 0, 0xff));
++    QCOMPARE(image.pixel(top), qRgb(0xff, 0, 0));
++
++    view.rootObject()->setProperty("clipRotation", 0);
++    image = view.grabWindow();
++    QCOMPARE(image.pixel(corner), qRgb(0xff, 0, 0));
++    QCOMPARE(image.pixel(top), qRgb(0, 0, 0xff));
++}
++
+ void tst_QQuickItemLayer::mirroringCheck(int mirroring, int x, bool shouldMirror, const QImage &fb)
+ {
+     int offset = 10;
+

@@ -1,0 +1,217 @@
+From 40e9eb55193ec75b81b597f32c8a5a23ec77a504 Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Sun, 27 Dec 2026 05:00:49 +0000
+Subject: [PATCH] QRecyclePool: Don't store the pool in each item
+
+Allocate aligned pages and store the pool once in each of them. That makes
+the guards of expressions, of which there are tens of thousands in larger
+applications, 48 instead of 56 bytes, and the unused rest of the last page
+is smaller.
+---
+diff --git a/src/qml/qml/ftw/qrecyclepool_p.h b/src/qml/qml/ftw/qrecyclepool_p.h
+index 8810d680ea7e9560289263c425974972940ed82f..fa1b1ebcd6933fc949859854a55f25b5d888d62b 100644
+--- a/src/qml/qml/ftw/qrecyclepool_p.h
++++ b/src/qml/qml/ftw/qrecyclepool_p.h
+@@ -20,50 +20,52 @@
+ 
+ #include <QtCore/q20memory.h>
+ 
++#include <new>
++
+ QT_BEGIN_NAMESPACE
+ 
+ #define QRECYCLEPOOLCOOKIE 0x33218ADF
+ 
+-template<typename T, int Step>
++template<typename T>
+ class QRecyclePoolPrivate
+ {
+ public:
+-    QRecyclePoolPrivate()
+-    : recyclePoolHold(true), outstandingItems(0), cookie(QRECYCLEPOOLCOOKIE),
+-      currentPage(nullptr), nextAllocated(nullptr)
+-    {
+-    }
++    bool recyclePoolHold = true;
++    int outstandingItems = 0;
++    quint32 cookie = QRECYCLEPOOLCOOKIE;
+ 
+-    bool recyclePoolHold;
+-    int outstandingItems;
+-    quint32 cookie;
+-
+-    struct PoolType : public T {
+-        union {
+-            QRecyclePoolPrivate<T, Step> *pool;
+-            PoolType *nextAllocated;
+-        };
++    union Item {
++        Item *nextAllocated;
++        alignas(T) char data[sizeof(T)];
+     };
+ 
+-    struct Page {
+-        Page *nextPage;
++    struct PageHeader {
++        QRecyclePoolPrivate<T> *pool;
++        PageHeader *nextPage;
+         unsigned int free;
+-        union {
+-            char array[Step * sizeof(PoolType)];
+-            qint64 q_for_alignment_1;
+-            double q_for_alignment_2;
+-        };
+     };
+ 
+-    Page *currentPage;
+-    PoolType *nextAllocated;
++    // Pages are aligned, so that the pool of an item can be found without storing it in each of
++    // them. A bit is left for the header of the allocator, so that pages can follow each other.
++    static constexpr size_t PageAlignment = 4096;
++    static constexpr size_t PageSize = PageAlignment - 2 * sizeof(void *);
++    static constexpr size_t Step = (PageSize - sizeof(PageHeader) - alignof(Item)) / sizeof(Item);
++    static_assert(Step > 1);
++
++    struct Page : PageHeader {
++        Item items[Step];
++    };
++    static_assert(sizeof(Page) <= PageSize);
++
++    PageHeader *currentPage = nullptr;
++    Item *nextAllocated = nullptr;
+ 
+     inline T *allocate();
+     static inline void dispose(T *);
+     inline void releaseIfPossible();
+ };
+ 
+-template<typename T, int Step = 1024>
++template<typename T>
+ class QRecyclePool
+ {
+ public:
+@@ -76,86 +78,87 @@ public:
+     static inline void Delete(T *);
+ 
+ private:
+-    QRecyclePoolPrivate<T, Step> *d;
++    QRecyclePoolPrivate<T> *d;
+ };
+ 
+-template<typename T, int Step>
+-QRecyclePool<T, Step>::QRecyclePool()
+-: d(new QRecyclePoolPrivate<T, Step>())
++template<typename T>
++QRecyclePool<T>::QRecyclePool()
++: d(new QRecyclePoolPrivate<T>())
+ {
+ }
+ 
+-template<typename T, int Step>
+-QRecyclePool<T, Step>::~QRecyclePool()
++template<typename T>
++QRecyclePool<T>::~QRecyclePool()
+ {
+     d->recyclePoolHold = false;
+     d->releaseIfPossible();
+ }
+ 
+-template<typename T, int Step>
++template<typename T>
+ template<typename...Args>
+-T *QRecyclePool<T, Step>::New(Args&&...args)
++T *QRecyclePool<T>::New(Args&&...args)
+ {
+     return q20::construct_at(d->allocate(), std::forward<Args>(args)...);
+ }
+ 
+-template<typename T, int Step>
+-void QRecyclePool<T, Step>::Delete(T *t)
++template<typename T>
++void QRecyclePool<T>::Delete(T *t)
+ {
+     t->~T();
+-    QRecyclePoolPrivate<T, Step>::dispose(t);
++    QRecyclePoolPrivate<T>::dispose(t);
+ }
+ 
+-template<typename T, int Step>
+-void QRecyclePoolPrivate<T, Step>::releaseIfPossible()
++template<typename T>
++void QRecyclePoolPrivate<T>::releaseIfPossible()
+ {
+     if (recyclePoolHold || outstandingItems)
+         return;
+ 
+-    Page *p = currentPage;
++    PageHeader *p = currentPage;
+     while (p) {
+-        Page *n = p->nextPage;
+-        free(p);
++        PageHeader *n = p->nextPage;
++        ::operator delete(p, std::align_val_t(PageAlignment));
+         p = n;
+     }
+ 
+     delete this;
+ }
+ 
+-template<typename T, int Step>
+-T *QRecyclePoolPrivate<T, Step>::allocate()
++template<typename T>
++T *QRecyclePoolPrivate<T>::allocate()
+ {
+-    PoolType *rv = nullptr;
++    Item *rv = nullptr;
+     if (nextAllocated) {
+         rv = nextAllocated;
+         nextAllocated = rv->nextAllocated;
+-    } else if (currentPage && currentPage->free) {
+-        rv = (PoolType *)(currentPage->array + (Step - currentPage->free) * sizeof(PoolType));
+-        currentPage->free--;
+     } else {
+-        Page *p = (Page *)malloc(sizeof(Page));
+-        p->nextPage = currentPage;
+-        p->free = Step;
+-        currentPage = p;
++        if (!currentPage || !currentPage->free) {
++            Page *p = static_cast<Page *>(
++                    ::operator new(sizeof(Page), std::align_val_t(PageAlignment)));
++            p->pool = this;
++            p->nextPage = currentPage;
++            p->free = Step;
++            currentPage = p;
++        }
+ 
+-        rv = (PoolType *)currentPage->array;
++        rv = static_cast<Page *>(currentPage)->items + (Step - currentPage->free);
+         currentPage->free--;
+     }
+ 
+-    rv->pool = this;
+     ++outstandingItems;
+-    return rv;
++    return reinterpret_cast<T *>(rv);
+ }
+ 
+-template<typename T, int Step>
+-void QRecyclePoolPrivate<T, Step>::dispose(T *t)
++template<typename T>
++void QRecyclePoolPrivate<T>::dispose(T *t)
+ {
+-    PoolType *pt = static_cast<PoolType *>(t);
+-    Q_ASSERT(pt->pool && pt->pool->cookie == QRECYCLEPOOLCOOKIE);
++    Item *item = reinterpret_cast<Item *>(t);
++    QRecyclePoolPrivate<T> *This
++            = reinterpret_cast<PageHeader *>(quintptr(t) & ~quintptr(PageAlignment - 1))->pool;
++    Q_ASSERT(This && This->cookie == QRECYCLEPOOLCOOKIE);
+ 
+-    QRecyclePoolPrivate<T, Step> *This = pt->pool;
+-    pt->nextAllocated = This->nextAllocated;
+-    This->nextAllocated = pt;
++    item->nextAllocated = This->nextAllocated;
++    This->nextAllocated = item;
+     --This->outstandingItems;
+     This->releaseIfPossible();
+ }
+

@@ -1,0 +1,371 @@
+From c7a158f819f039babcca9aa6472901c997082bae Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Sun, 27 Dec 2026 12:33:24 +0000
+Subject: [PATCH] Quick: Watch the ancestors of an element with less memory
+
+This used a connection to each of the ancestors, and an object for it even
+where the element of the same item does it already. It is an item change
+listener now. The states of an element are only created if they are used.
+---
+diff --git a/src/output/qtquick/plugin/AncestorWatcher.h b/src/output/qtquick/plugin/AncestorWatcher.h
+index c2fbe97d7a2d1f8e26f1834112b2e6d8abec098d..f1fac21129fa500d049c22a2b8d23cfb5c70dcec 100644
+--- a/src/output/qtquick/plugin/AncestorWatcher.h
++++ b/src/output/qtquick/plugin/AncestorWatcher.h
+@@ -9,6 +9,9 @@
+ #include <QPointer>
+ #include <QQuickItem>
+ 
++#include <private/qquickitem_p.h>
++#include <private/qquickitemchangelistener_p.h>
++
+ namespace Union
+ {
+ namespace Quick
+@@ -24,7 +27,7 @@ namespace Quick
+  * again when that item gets a different parent item or window, but not when an
+  * item further up does. In that case, the attached object needs to do it itself.
+  */
+-class AncestorWatcher : public QObject
++class AncestorWatcher : public QQuickItemChangeListener
+ {
+ public:
+     explicit AncestorWatcher(std::function<void()> callback)
+@@ -32,39 +35,27 @@ public:
+     {
+     }
+ 
++    ~AncestorWatcher() override
++    {
++        clear();
++    }
++
++    Q_DISABLE_COPY_MOVE(AncestorWatcher)
++
+     /*!
+      * Watch the items between \a object and \a ancestor, or all ancestors if
+      * \a ancestor isn't an item.
+      */
+     void watch(QObject *object, QObject *ancestor)
+     {
+-        for (const auto &connection : std::as_const(m_connections)) {
+-            disconnect(connection);
+-        }
+-        m_connections.clear();
++        clear();
+ 
+-        const auto item = qobject_cast<QQuickItem *>(object);
+-        if (!item) {
+-            return;
+-        }
++        m_item = qobject_cast<QQuickItem *>(object);
++        m_ancestor = ancestor;
+ 
+-        // The attached object is told about a new parent of its own item, but only if there is another
+-        // attached parent because of that. Otherwise it does not need to do anything, unless it did
+-        // not do so when it lost the last one.
+-        m_connections.append(connect(item, &QQuickItem::parentChanged, this, [this, object, ancestor = QPointer{ancestor}](QQuickItem *newParent) {
+-            watch(object, ancestor);
+-            if (newParent && std::exchange(m_isDetached, false)) {
+-                m_callback();
+-            }
+-        }));
+-
+-        for (auto parent = item->parentItem(); parent && parent != ancestor; parent = parent->parentItem()) {
+-            m_connections.append(connect(parent, &QQuickItem::parentChanged, this, [this](QQuickItem *newParent) {
+-                // Items that are being destroyed lose their parent.
+-                if (newParent) {
+-                    m_callback();
+-                }
+-            }));
++        for (auto item = m_item; item && (item == m_item || item != ancestor); item = item->parentItem()) {
++            QQuickItemPrivate::get(item)->addItemChangeListener(this, ChangeTypes);
++            m_watchedItems.append(item);
+         }
+     }
+ 
+@@ -76,16 +67,61 @@ public:
+      * is not, as items that are being destroyed lose their parent first. The bindings that use
+      * the attached object cannot be evaluated any more in that case.
+      */
+-    bool isDetached(const QObject *attached, const QObject *oldParent)
++    static bool isDetached(const QObject *attached, const QObject *oldParent)
+     {
+         const auto item = qobject_cast<const QQuickItem *>(attached->parent());
+-        m_isDetached = oldParent && item && !item->parentItem();
+-        return m_isDetached;
++        return oldParent && item && !item->parentItem();
++    }
++
++    /*!
++     * Set whether the item is detached, in which case the callback is called once it
++     * has a parent again.
++     */
++    void setDetached(bool newDetached)
++    {
++        m_isDetached = newDetached;
++    }
++
++protected:
++    void itemParentChanged(QQuickItem *item, QQuickItem *newParent) override
++    {
++        if (item == m_item) {
++            // The attached object is told about a new parent of its own item, but only if there is another
++            // attached parent because of that. Otherwise it does not need to do anything, unless it did
++            // not do so when it lost the last one.
++            watch(m_item, m_ancestor);
++            if (newParent && std::exchange(m_isDetached, false)) {
++                m_callback();
++            }
++        } else if (newParent) {
++            // Items that are being destroyed lose their parent.
++            m_callback();
++        }
++    }
++
++    void itemDestroyed(QQuickItem *item) override
++    {
++        m_watchedItems.removeAll(item);
++        if (item == m_item) {
++            m_item = nullptr;
++            clear();
++        }
+     }
+ 
+ private:
++    static constexpr auto ChangeTypes = QQuickItemPrivate::ChangeTypes{QQuickItemPrivate::Parent | QQuickItemPrivate::Destroyed};
++
++    void clear()
++    {
++        for (const auto item : std::exchange(m_watchedItems, {})) {
++            QQuickItemPrivate::get(item)->removeItemChangeListener(this, ChangeTypes);
++        }
++    }
++
+     std::function<void()> m_callback;
+-    QList<QMetaObject::Connection> m_connections;
++    QQuickItem *m_item = nullptr;
++    QPointer<QObject> m_ancestor;
++    QList<QQuickItem *> m_watchedItems;
+     bool m_isDetached = false;
+ };
+ 
+diff --git a/src/output/qtquick/plugin/QuickElement.cpp b/src/output/qtquick/plugin/QuickElement.cpp
+index c444f509047ced37c7d03f8f5b38e40777746530..668a1dacaffb8a5bb52484658a0b2c966453e0d5 100644
+--- a/src/output/qtquick/plugin/QuickElement.cpp
++++ b/src/output/qtquick/plugin/QuickElement.cpp
+@@ -14,6 +14,7 @@
+ #include <Style.h>
+ #include <StyleRegistry.h>
+ 
++#include "AncestorWatcher.h"
+ #include "ControlTypes.h"
+ #include "QuickStyle.h"
+ #include "WindowHandler.h"
+@@ -299,18 +300,16 @@ void ElementAttribute::resetValue()
+ 
+ QuickElement::QuickElement(QObject *parent)
+     : QQuickAttachedPropertyPropagator(parent)
+-    , m_ancestorWatcher([this] {
++    , m_ancestorWatcher(std::make_unique<AncestorWatcher>([this] {
+         initialize();
+         watchAncestors();
+-    })
++    }))
+ {
+     m_element = Element::create();
+     m_element->installEventFilter(this);
+ 
+     StyleRegistry::instance()->platform()->installEventFilter(this);
+ 
+-    m_statesGroup = std::make_unique<StatesGroup>(this);
+-
+     initialize();
+     watchAncestors();
+ 
+@@ -437,6 +436,11 @@ QQmlListProperty<ElementAttribute> QuickElement::attributes()
+ 
+ StatesGroup *QuickElement::states() const
+ {
++    // Only the elements that react to input use this.
++    if (!m_statesGroup) {
++        m_statesGroup = std::make_unique<StatesGroup>(const_cast<QuickElement *>(this));
++        m_statesGroup->setActiveStates(m_element->states());
++    }
+     return m_statesGroup.get();
+ }
+ 
+@@ -483,7 +487,9 @@ QuickElement *QuickElement::qmlAttachedProperties(QObject *parent)
+ void QuickElement::attachedParentChange(QQuickAttachedPropertyPropagator * /*newParent*/, QQuickAttachedPropertyPropagator *oldParent)
+ {
+     watchAncestors();
+-    if (m_ancestorWatcher.isDetached(this, oldParent)) {
++    const auto isDetached = AncestorWatcher::isDetached(this, oldParent);
++    m_ancestorWatcher->setDetached(isDetached);
++    if (isDetached) {
+         return;
+     }
+     updateStyleFromParent();
+@@ -501,7 +507,9 @@ bool QuickElement::eventFilter(QObject *watched, QEvent *event)
+             Q_EMIT elementIdChanged();
+         }
+         if (changeEvent->changes & Element::Change::States) {
+-            m_statesGroup->setActiveStates(m_element->states());
++            if (m_statesGroup) {
++                m_statesGroup->setActiveStates(m_element->states());
++            }
+         }
+         if (changeEvent->changes & Element::Change::Hints) {
+             Q_EMIT hintsChanged();
+@@ -833,7 +841,7 @@ void Quick::QuickElement::updateStyleFromParent()
+ 
+ void QuickElement::watchAncestors()
+ {
+-    m_ancestorWatcher.watch(parent(), attachedParent() ? attachedParent()->parent() : nullptr);
++    m_ancestorWatcher->watch(parent(), attachedParent() ? attachedParent()->parent() : nullptr);
+ }
+ 
+ QuickElementUpdatedEvent::QuickElementUpdatedEvent()
+diff --git a/src/output/qtquick/plugin/QuickElement.h b/src/output/qtquick/plugin/QuickElement.h
+index f52cb6918e5f3a25af7f13f9f94f443c81886f17..65748a39f65326f21e4845f387846318d2877b17 100644
+--- a/src/output/qtquick/plugin/QuickElement.h
++++ b/src/output/qtquick/plugin/QuickElement.h
+@@ -16,7 +16,6 @@
+ #include <Selector.h>
+ #include <StyleTransition.h>
+ 
+-#include "AncestorWatcher.h"
+ #include "unionquickimpl_export.h"
+ 
+ namespace Union
+@@ -26,6 +25,7 @@ class FrameAnimation;
+ namespace Quick
+ {
+ 
++class AncestorWatcher;
+ class QuickElement;
+ 
+ class UNIONQUICKIMPL_EXPORT StatesGroup : public QObject
+@@ -550,7 +550,7 @@ private:
+     void updateColors();
+ 
+     std::shared_ptr<Union::Element> m_element;
+-    std::unique_ptr<StatesGroup> m_statesGroup;
++    mutable std::unique_ptr<StatesGroup> m_statesGroup;
+ 
+     QList<ElementHint *> m_hints;
+     QStringList m_additionalHints;
+@@ -568,7 +568,7 @@ private:
+     std::shared_ptr<const Union::ColorSchemeOverrides> m_ownColorOverrides;
+     std::shared_ptr<const Union::ColorSchemeOverrides> m_colorOverrides;
+ 
+-    AncestorWatcher m_ancestorWatcher;
++    std::unique_ptr<AncestorWatcher> m_ancestorWatcher;
+ 
+     bool m_completed = false;
+ };
+diff --git a/src/output/qtquick/plugin/QuickStyle.cpp b/src/output/qtquick/plugin/QuickStyle.cpp
+index 943e8b13465993f1c7ce26eee6751fa46ee6a930..ed51da64688380ae3acd25857d15b54ed714c377 100644
+--- a/src/output/qtquick/plugin/QuickStyle.cpp
++++ b/src/output/qtquick/plugin/QuickStyle.cpp
+@@ -11,6 +11,7 @@
+ #include <Style.h>
+ #include <StyleRegistry.h>
+ 
++#include "AncestorWatcher.h"
+ #include "QuickElement.h"
+ 
+ using namespace Union;
+@@ -39,10 +40,6 @@ QEasingCurve TransitionTimings::easing(const QString &property) const
+ QuickStyle::QuickStyle(QQmlEngine *engine, QObject *parent)
+     : QQuickAttachedPropertyPropagator(parent)
+     , m_engine(engine)
+-    , m_ancestorWatcher([this] {
+-        initialize();
+-        watchAncestors();
+-    })
+ {
+     m_properties = std::make_unique<StylePropertyGroupQuick>(this);
+     connect(m_properties->display(), &DisplayPropertyGroupQuick::transitionsChanged, this, &QuickStyle::transitionsChanged);
+@@ -53,6 +50,8 @@ QuickStyle::QuickStyle(QQmlEngine *engine, QObject *parent)
+     update();
+ }
+ 
++QuickStyle::~QuickStyle() = default;
++
+ StylePropertyGroupQuick *QuickStyle::properties() const
+ {
+     return m_properties.get();
+@@ -110,7 +109,11 @@ QuickStyle *QuickStyle::qmlAttachedProperties(QObject *parent)
+ void QuickStyle::attachedParentChange(QQuickAttachedPropertyPropagator * /*newParent*/, QQuickAttachedPropertyPropagator *oldParent)
+ {
+     watchAncestors();
+-    if (m_ancestorWatcher.isDetached(this, oldParent)) {
++    const auto isDetached = AncestorWatcher::isDetached(this, oldParent);
++    if (m_ancestorWatcher) {
++        m_ancestorWatcher->setDetached(isDetached);
++    }
++    if (isDetached) {
+         return;
+     }
+     update();
+@@ -120,11 +123,19 @@ void QuickStyle::watchAncestors()
+ {
+     // The element on the same item does this already, and that is the only one that matters here.
+     if (qmlAttachedPropertiesObject<QuickElement>(parent(), false)) {
+-        m_ancestorWatcher.watch(nullptr, nullptr);
++        if (m_ancestorWatcher) {
++            m_ancestorWatcher->watch(nullptr, nullptr);
++        }
+         return;
+     }
+ 
+-    m_ancestorWatcher.watch(parent(), attachedParent() ? attachedParent()->parent() : nullptr);
++    if (!m_ancestorWatcher) {
++        m_ancestorWatcher = std::make_unique<AncestorWatcher>([this] {
++            initialize();
++            watchAncestors();
++        });
++    }
++    m_ancestorWatcher->watch(parent(), attachedParent() ? attachedParent()->parent() : nullptr);
+ }
+ 
+ bool QuickStyle::event(QEvent *event)
+diff --git a/src/output/qtquick/plugin/QuickStyle.h b/src/output/qtquick/plugin/QuickStyle.h
+index 15dc75df39ffa2c247a5e64eb6e611f16de64db1..1906ff034c31355277709e4a53739b843b60fc27 100644
+--- a/src/output/qtquick/plugin/QuickStyle.h
++++ b/src/output/qtquick/plugin/QuickStyle.h
+@@ -17,7 +17,6 @@
+ #include <ElementQuery.h>
+ #include <Selector.h>
+ 
+-#include "AncestorWatcher.h"
+ #include "Types.h"
+ #include "properties/StylePropertyGroupQuick.h"
+ 
+@@ -28,6 +27,7 @@ namespace Union
+ namespace Quick
+ {
+ 
++class AncestorWatcher;
+ class QuickElement;
+ 
+ /*!
+@@ -81,6 +81,7 @@ class UNIONQUICKIMPL_EXPORT QuickStyle : public QQuickAttachedPropertyPropagator
+ 
+ public:
+     QuickStyle(QQmlEngine *engine, QObject *parent = nullptr);
++    ~QuickStyle() override;
+ 
+     /*!
+      * \qmlattachedproperty StylePropertyGroup* Style::properties
+@@ -170,7 +171,8 @@ private:
+     // What sends the events about changes: the element, or the style if there is none.
+     QPointer<QObject> m_eventSource;
+     QQmlEngine *m_engine = nullptr;
+-    AncestorWatcher m_ancestorWatcher;
++    // Only exists if there is no element on the same item, that watches them otherwise.
++    std::unique_ptr<AncestorWatcher> m_ancestorWatcher;
+ };
+ 
+ class QuickStyleUpdatedEvent : public QEvent
+

@@ -1,0 +1,877 @@
+From ec7139d88770439d3c0eeb1a66b1714e9c260f0d Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Sun, 27 Dec 2026 05:26:40 +0000
+Subject: [PATCH] Load ICU only when it is needed
+
+ICU is used for collation, for the names of time zones, for the case
+conversion of a few locales and for uncommon text encodings. Most programs
+never do any of that, but had the three libraries mapped and relocated
+because QtCore is linked to them. That took 170 KB of private memory in each
+process.
+
+Add a feature, icu-runtime, which loads the libraries when the first function
+is called. It's on by default on Linux with a shared Qt. Note that packages
+don't get the dependency on ICU from the ELF headers of QtCore then.
+---
+diff --git a/src/corelib/CMakeLists.txt b/src/corelib/CMakeLists.txt
+index bbcd79acbcead7119b1a62700aa343692bdd4231..ed55a41ab90fdce13a538f23c5deff0fe5e771a5 100644
+--- a/src/corelib/CMakeLists.txt
++++ b/src/corelib/CMakeLists.txt
+@@ -999,11 +999,22 @@ qt_internal_extend_target(Core CONDITION MSVC AND CLANG
+ qt_internal_extend_target(Core CONDITION QT_FEATURE_icu
+     SOURCES
+         text/qcollator_icu.cpp
++        text/qicu_p.h
+         text/qlocale_icu.cpp
++)
++
++qt_internal_extend_target(Core CONDITION QT_FEATURE_icu AND NOT QT_FEATURE_icu_runtime
+     LIBRARIES
+         ICU::i18n ICU::uc ICU::data
+ )
+ 
++qt_internal_extend_target(Core CONDITION QT_FEATURE_icu_runtime
++    SOURCES
++        text/qicu.cpp
++    INCLUDE_DIRECTORIES
++        $<TARGET_PROPERTY:ICU::uc,INTERFACE_INCLUDE_DIRECTORIES>
++)
++
+ qt_internal_extend_target(Core CONDITION WIN32 AND NOT QT_FEATURE_icu
+     SOURCES
+         text/qcollator_win.cpp
+diff --git a/src/corelib/configure.cmake b/src/corelib/configure.cmake
+index 2ea1b416c8d2830c25fe23cb4d1f3e1ef7a4bf24..40c72caecdd3645d13dabb89c0e3d8ef54e08af3 100644
+--- a/src/corelib/configure.cmake
++++ b/src/corelib/configure.cmake
+@@ -846,6 +846,10 @@ qt_feature("icu" PRIVATE
+     AUTODETECT NOT WIN32
+     CONDITION ICU_FOUND
+ )
++qt_feature("icu-runtime" PRIVATE
++    LABEL "ICU is loaded when it is needed"
++    CONDITION QT_FEATURE_icu AND QT_FEATURE_shared AND LINUX AND NOT ANDROID
++)
+ qt_feature("winsdkicu" PRIVATE
+     LABEL "ICU (Windows SDK)"
+     AUTODETECT WIN32
+@@ -1382,6 +1386,7 @@ qt_configure_add_summary_entry(ARGS "system-doubleconversion")
+ qt_configure_add_summary_entry(ARGS "forkfd_pidfd" CONDITION LINUX)
+ qt_configure_add_summary_entry(ARGS "glib")
+ qt_configure_add_summary_entry(ARGS "icu")
++qt_configure_add_summary_entry(ARGS "icu-runtime")
+ qt_configure_add_summary_entry(ARGS "jemalloc")
+ qt_configure_add_summary_entry(ARGS "liburing")
+ qt_configure_add_summary_entry(ARGS "windows-ioring")
+diff --git a/src/corelib/text/qcollator_icu.cpp b/src/corelib/text/qcollator_icu.cpp
+index b2a0d9081afcfb210b43ab8961666eebe181c8ef..d313fcc2121773a8df47e5dfa6a3f23d143eedb2 100644
+--- a/src/corelib/text/qcollator_icu.cpp
++++ b/src/corelib/text/qcollator_icu.cpp
+@@ -8,10 +8,7 @@
+ #include "qstringlist.h"
+ #include "qstring.h"
+ 
+-#include <unicode/utypes.h>
+-#include <unicode/ucol.h>
+-#include <unicode/ustring.h>
+-#include <unicode/ures.h>
++#include "qicu_p.h"
+ 
+ #include "qdebug.h"
+ 
+@@ -25,7 +22,7 @@ void QCollatorPrivate::init()
+ 
+     UErrorCode status = U_ZERO_ERROR;
+     QByteArray name = QLocalePrivate::get(locale)->bcp47Name('_');
+-    collator = ucol_open(name.constData(), &status);
++    collator = QIcu::ucol_open(name.constData(), &status);
+     if (U_FAILURE(status)) {
+         qWarning("Could not create collator: %d", status);
+         collator = nullptr;
+@@ -34,7 +31,7 @@ void QCollatorPrivate::init()
+     }
+ 
+     // enable normalization by default
+-    ucol_setAttribute(collator, UCOL_NORMALIZATION_MODE, UCOL_ON, &status);
++    QIcu::ucol_setAttribute(collator, UCOL_NORMALIZATION_MODE, UCOL_ON, &status);
+ 
+     // The strength attribute in ICU is rather badly documented. Basically UCOL_PRIMARY
+     // ignores differences between base characters and accented characters as well as case.
+@@ -47,17 +44,17 @@ void QCollatorPrivate::init()
+         ? UCOL_DEFAULT_STRENGTH : UCOL_SECONDARY;
+ 
+     status = U_ZERO_ERROR;
+-    ucol_setAttribute(collator, UCOL_STRENGTH, val, &status);
++    QIcu::ucol_setAttribute(collator, UCOL_STRENGTH, val, &status);
+     if (U_FAILURE(status))
+         qWarning("ucol_setAttribute: Case First failed: %d", status);
+ 
+     status = U_ZERO_ERROR;
+-    ucol_setAttribute(collator, UCOL_NUMERIC_COLLATION, numericMode ? UCOL_ON : UCOL_OFF, &status);
++    QIcu::ucol_setAttribute(collator, UCOL_NUMERIC_COLLATION, numericMode ? UCOL_ON : UCOL_OFF, &status);
+     if (U_FAILURE(status))
+         qWarning("ucol_setAttribute: numeric collation failed: %d", status);
+ 
+     status = U_ZERO_ERROR;
+-    ucol_setAttribute(collator, UCOL_ALTERNATE_HANDLING,
++    QIcu::ucol_setAttribute(collator, UCOL_ALTERNATE_HANDLING,
+                       ignorePunctuation ? UCOL_SHIFTED : UCOL_NON_IGNORABLE, &status);
+     if (U_FAILURE(status))
+         qWarning("ucol_setAttribute: Alternate handling failed: %d", status);
+@@ -68,7 +65,7 @@ void QCollatorPrivate::init()
+ void QCollatorPrivate::cleanup()
+ {
+     if (collator)
+-        ucol_close(collator);
++        QIcu::ucol_close(collator);
+     collator = nullptr;
+ }
+ 
+@@ -86,7 +83,7 @@ int QCollator::compare(QStringView s1, QStringView s2) const
+ 
+     if (d->collator) {
+         // truncating sizes (QTBUG-105038)
+-        return ucol_strcoll(d->collator,
++        return QIcu::ucol_strcoll(d->collator,
+                             reinterpret_cast<const UChar *>(s1.data()), s1.size(),
+                             reinterpret_cast<const UChar *>(s2.data()), s2.size());
+     }
+@@ -107,11 +104,11 @@ QCollatorSortKey QCollator::sortKey(const QString &string) const
+     if (d->collator) {
+         QByteArray result(16 + string.size() + (string.size() >> 2), Qt::Uninitialized);
+         // truncating sizes (QTBUG-105038)
+-        int size = ucol_getSortKey(d->collator, (const UChar *)string.constData(),
++        int size = QIcu::ucol_getSortKey(d->collator, (const UChar *)string.constData(),
+                                    string.size(), (uint8_t *)result.data(), result.size());
+         if (size > result.size()) {
+             result.resize(size);
+-            size = ucol_getSortKey(d->collator, (const UChar *)string.constData(),
++            size = QIcu::ucol_getSortKey(d->collator, (const UChar *)string.constData(),
+                                    string.size(), (uint8_t *)result.data(), result.size());
+         }
+         result.truncate(size);
+diff --git a/src/corelib/text/qicu.cpp b/src/corelib/text/qicu.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..ab47ed0169aff844e44d9a284ce4a19a7b2fdb94
+--- /dev/null
++++ b/src/corelib/text/qicu.cpp
+@@ -0,0 +1,26 @@
++// Copyright (C) 2026 The Qt Company Ltd.
++// SPDX-License-Identifier: LicenseRef-Qt-Commercial OR LGPL-3.0-only OR GPL-2.0-only OR GPL-3.0-only
++
++#include "qicu_p.h"
++
++#include <dlfcn.h>
++
++QT_BEGIN_NAMESPACE
++
++QFunctionPointer QIcu::resolve(const char *name)
++{
++    // Its dependency, libicuuc, is searched as well. ICU's ABI depends on its major version.
++    static void *const library = [] {
++        void *handle = dlopen("libicui18n.so." QT_STRINGIFY(U_ICU_VERSION_MAJOR_NUM), RTLD_LAZY);
++        if (!handle)
++            qFatal("Could not load ICU: %s", dlerror());
++        return handle;
++    }();
++
++    void *function = dlsym(library, name);
++    if (!function)
++        qFatal("Could not find the ICU function %s: %s", name, dlerror());
++    return reinterpret_cast<QFunctionPointer>(function);
++}
++
++QT_END_NAMESPACE
+diff --git a/src/corelib/text/qicu_p.h b/src/corelib/text/qicu_p.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..6392190421a7930d3024021c52b1eaf72fb58d05
+--- /dev/null
++++ b/src/corelib/text/qicu_p.h
+@@ -0,0 +1,107 @@
++// Copyright (C) 2026 The Qt Company Ltd.
++// SPDX-License-Identifier: LicenseRef-Qt-Commercial OR LGPL-3.0-only OR GPL-2.0-only OR GPL-3.0-only
++
++#ifndef QICU_P_H
++#define QICU_P_H
++
++//
++//  W A R N I N G
++//  -------------
++//
++// This file is not part of the Qt API.  It exists purely as an
++// implementation detail.  This header file may change from version to
++// version without notice, or even be removed.
++//
++// We mean it.
++//
++
++#include <QtCore/private/qglobal_p.h>
++
++#if QT_CONFIG(winsdkicu)
++#  include <icu.h>
++#else
++#  include <unicode/ucal.h>
++#  include <unicode/ucnv.h>
++#  include <unicode/ucnv_cb.h>
++#  include <unicode/ucnv_err.h>
++#  include <unicode/ucol.h>
++#  include <unicode/ustring.h>
++#endif
++
++QT_BEGIN_NAMESPACE
++
++// The ICU functions used by QtCore. With the icu_runtime feature ICU is only
++// loaded when the first of them is called.
++namespace QIcu {
++
++#if QT_CONFIG(icu_runtime)
++QFunctionPointer resolve(const char *name);
++
++// ICU's headers define the name of most functions as a macro for the versioned one.
++#  define QT_ICU_FUNCTION(name) \
++    template <typename... Args> \
++    auto name(Args... args) \
++    { \
++        static const auto function = reinterpret_cast<decltype(&::name)>(resolve(QT_STRINGIFY(name))); \
++        return function(args...); \
++    }
++#else
++#  define QT_ICU_FUNCTION(name) using ::name;
++#endif
++
++#if QT_CONFIG(timezone)
++QT_ICU_FUNCTION(ucal_clone)
++QT_ICU_FUNCTION(ucal_close)
++QT_ICU_FUNCTION(ucal_get)
++QT_ICU_FUNCTION(ucal_getCanonicalTimeZoneID)
++QT_ICU_FUNCTION(ucal_getDefaultTimeZone)
++QT_ICU_FUNCTION(ucal_getDSTSavings)
++QT_ICU_FUNCTION(ucal_getTimeZoneDisplayName)
++QT_ICU_FUNCTION(ucal_getTimeZoneTransitionDate)
++QT_ICU_FUNCTION(ucal_inDaylightTime)
++QT_ICU_FUNCTION(ucal_open)
++QT_ICU_FUNCTION(ucal_openCountryTimeZones)
++QT_ICU_FUNCTION(ucal_openTimeZoneIDEnumeration)
++QT_ICU_FUNCTION(ucal_openTimeZones)
++QT_ICU_FUNCTION(ucal_setMillis)
++QT_ICU_FUNCTION(uenum_close)
++QT_ICU_FUNCTION(uenum_next)
++#endif
++
++QT_ICU_FUNCTION(ucnv_cbFromUWriteUChars)
++QT_ICU_FUNCTION(ucnv_cbToUWriteUChars)
++QT_ICU_FUNCTION(ucnv_close)
++QT_ICU_FUNCTION(ucnv_countAvailable)
++QT_ICU_FUNCTION(ucnv_fromUCountPending)
++QT_ICU_FUNCTION(ucnv_fromUnicode)
++QT_ICU_FUNCTION(ucnv_getAvailableName)
++QT_ICU_FUNCTION(ucnv_getFromUCallBack)
++QT_ICU_FUNCTION(ucnv_getMaxCharSize)
++QT_ICU_FUNCTION(ucnv_getName)
++QT_ICU_FUNCTION(ucnv_getStandardName)
++QT_ICU_FUNCTION(ucnv_getToUCallBack)
++QT_ICU_FUNCTION(ucnv_open)
++QT_ICU_FUNCTION(ucnv_reset)
++QT_ICU_FUNCTION(ucnv_setFromUCallBack)
++QT_ICU_FUNCTION(ucnv_setToUCallBack)
++QT_ICU_FUNCTION(ucnv_toUCountPending)
++QT_ICU_FUNCTION(ucnv_toUnicode)
++QT_ICU_FUNCTION(UCNV_FROM_U_CALLBACK_SUBSTITUTE)
++QT_ICU_FUNCTION(UCNV_TO_U_CALLBACK_SUBSTITUTE)
++
++QT_ICU_FUNCTION(ucol_close)
++QT_ICU_FUNCTION(ucol_getSortKey)
++QT_ICU_FUNCTION(ucol_open)
++QT_ICU_FUNCTION(ucol_setAttribute)
++QT_ICU_FUNCTION(ucol_strcoll)
++
++QT_ICU_FUNCTION(u_strToLower)
++QT_ICU_FUNCTION(u_strToUpper)
++
++#undef QT_ICU_FUNCTION
++
++} // namespace QIcu
++
++QT_END_NAMESPACE
++
++#endif // QICU_P_H
+diff --git a/src/corelib/text/qlocale_icu.cpp b/src/corelib/text/qlocale_icu.cpp
+index 7e1dba5ee9224e3c558bd03654e65aeabf0ef15c..3f44d372d0f634ce7fcce09ec9aae53314ad9dc2 100644
+--- a/src/corelib/text/qlocale_icu.cpp
++++ b/src/corelib/text/qlocale_icu.cpp
+@@ -7,8 +7,7 @@
+ #include "qlocale_p.h"
+ #include "qmutex.h"
+ 
+-#include "unicode/uloc.h"
+-#include "unicode/ustring.h"
++#include "qicu_p.h"
+ 
+ QT_BEGIN_NAMESPACE
+ 
+@@ -32,12 +31,12 @@ static bool qt_u_strToCase(const QString &str, QString *out, const char *localeI
+ 
+     const auto caseFunc = [conv] (auto&&...args) {
+             // try to be a completely transparent wrapper:
+-            using R [[maybe_unused]] = decltype(u_strToUpper(std::forward<decltype(args)>(args)...));
++            using R [[maybe_unused]] = decltype(QIcu::u_strToUpper(std::forward<decltype(args)>(args)...));
+             switch (conv) {
+             case IcuCaseConversion::Upper:
+-                return u_strToUpper(std::forward<decltype(args)>(args)...);
++                return QIcu::u_strToUpper(std::forward<decltype(args)>(args)...);
+             case IcuCaseConversion::Lower:
+-                return u_strToLower(std::forward<decltype(args)>(args)...);
++                return QIcu::u_strToLower(std::forward<decltype(args)>(args)...);
+             };
+             Q_UNREACHABLE_RETURN(R{0});
+         };
+diff --git a/src/corelib/text/qstringconverter.cpp b/src/corelib/text/qstringconverter.cpp
+index 488652705bb65658b23462c84b8c2699c8247b75..417f28a5cf4a72fe970d3d7915dabf4d30bae30f 100644
+--- a/src/corelib/text/qstringconverter.cpp
++++ b/src/corelib/text/qstringconverter.cpp
+@@ -16,16 +16,13 @@
+ 
+ #if QT_CONFIG(icu)
+ 
+-#include <unicode/ucnv.h>
+-#include <unicode/ucnv_cb.h>
+-#include <unicode/ucnv_err.h>
+-#include <unicode/ustring.h>
++#include <private/qicu_p.h>
+ #define QT_USE_ICU_CODECS
+ #define QT_COM_THREAD_INIT
+ 
+ #elif QT_CONFIG(winsdkicu)
+ 
+-#include <icu.h>
++#include <private/qicu_p.h>
+ #include <private/qfunctions_win_p.h>
+ #define QT_USE_ICU_CODECS
+ #define QT_COM_THREAD_INIT qt_win_ensureComInitializedOnThisThread();
+@@ -1832,7 +1829,7 @@ void QStringConverter::State::reset() noexcept
+         QT_COM_THREAD_INIT
+         UConverter *converter = static_cast<UConverter *>(d[0]);
+         if (converter)
+-            ucnv_reset(converter);
++            QIcu::ucnv_reset(converter);
+ #else
+         Q_UNREACHABLE();
+ #endif
+@@ -2159,7 +2156,7 @@ struct QStringConverterICU : QStringConverter
+     static void clear_function(QStringConverter::State *state) noexcept
+     {
+         QT_COM_THREAD_INIT
+-        ucnv_close(static_cast<UConverter *>(state->d[0]));
++        QIcu::ucnv_close(static_cast<UConverter *>(state->d[0]));
+         state->d[0] = nullptr;
+     }
+ 
+@@ -2192,16 +2189,16 @@ struct QStringConverterICU : QStringConverter
+         // If the QStringConverter was moved, the state that we used as a context is stale now.
+         UConverterToUCallback action;
+         const void *context;
+-        ucnv_getToUCallBack(icu_conv, &action, &context);
++        QIcu::ucnv_getToUCallBack(icu_conv, &action, &context);
+         if (context != state)
+-             ucnv_setToUCallBack(icu_conv, action, state, nullptr, nullptr, &err);
++             QIcu::ucnv_setToUCallBack(icu_conv, action, state, nullptr, nullptr, &err);
+ 
+-        ucnv_toUnicode(icu_conv, &target, targetLimit, &source, sourceLimit, nullptr, flush, &err);
++        QIcu::ucnv_toUnicode(icu_conv, &target, targetLimit, &source, sourceLimit, nullptr, flush, &err);
+         // We did reserve enough space:
+         Q_ASSERT(err != U_BUFFER_OVERFLOW_ERROR);
+         if (state->flags.testFlag(QStringConverter::Flag::Stateless)) {
+-            if (auto leftOver = ucnv_toUCountPending(icu_conv, &err)) {
+-                ucnv_reset(icu_conv);
++            if (auto leftOver = QIcu::ucnv_toUCountPending(icu_conv, &err)) {
++                QIcu::ucnv_reset(icu_conv);
+                 state->invalidChars += leftOver;
+             }
+         }
+@@ -2217,7 +2214,7 @@ struct QStringConverterICU : QStringConverter
+         auto source = reinterpret_cast<const UChar *>(in.data());
+         auto sourceLimit = reinterpret_cast<const UChar *>(in.data() + in.size());
+ 
+-        qsizetype length = UCNV_GET_MAX_BYTES_FOR_STRING(in.size(), ucnv_getMaxCharSize(icu_conv));
++        qsizetype length = UCNV_GET_MAX_BYTES_FOR_STRING(in.size(), QIcu::ucnv_getMaxCharSize(icu_conv));
+ 
+         char *target = out;
+         char *targetLimit = out + length;
+@@ -2226,16 +2223,16 @@ struct QStringConverterICU : QStringConverter
+         // If the QStringConverter was moved, the state that we used as a context is stale now.
+         UConverterFromUCallback action;
+         const void *context;
+-        ucnv_getFromUCallBack(icu_conv, &action, &context);
++        QIcu::ucnv_getFromUCallBack(icu_conv, &action, &context);
+         if (context != state)
+-             ucnv_setFromUCallBack(icu_conv, action, state, nullptr, nullptr, &err);
++             QIcu::ucnv_setFromUCallBack(icu_conv, action, state, nullptr, nullptr, &err);
+ 
+-        ucnv_fromUnicode(icu_conv, &target, targetLimit, &source, sourceLimit, nullptr, flush, &err);
++        QIcu::ucnv_fromUnicode(icu_conv, &target, targetLimit, &source, sourceLimit, nullptr, flush, &err);
+         // We did reserve enough space:
+         Q_ASSERT(err != U_BUFFER_OVERFLOW_ERROR);
+         if (state->flags.testFlag(QStringConverter::Flag::Stateless)) {
+-            if (auto leftOver = ucnv_fromUCountPending(icu_conv, &err)) {
+-                ucnv_reset(icu_conv);
++            if (auto leftOver = QIcu::ucnv_fromUCountPending(icu_conv, &err)) {
++                QIcu::ucnv_reset(icu_conv);
+                 state->invalidChars += leftOver;
+             }
+         }
+@@ -2279,9 +2276,9 @@ struct QStringConverterICU : QStringConverter
+         Q_ASSERT(state);
+         QT_COM_THREAD_INIT
+         UErrorCode status = U_ZERO_ERROR;
+-        UConverter *conv = ucnv_open(name, &status);
++        UConverter *conv = QIcu::ucnv_open(name, &status);
+         if (status != U_ZERO_ERROR && status != U_AMBIGUOUS_ALIAS_WARNING) {
+-            ucnv_close(conv);
++            QIcu::ucnv_close(conv);
+             return nullptr;
+         }
+ 
+@@ -2294,13 +2291,13 @@ struct QStringConverterICU : QStringConverter
+                 if (reason <= UCNV_IRREGULAR) {
+                     *err = U_ZERO_ERROR;
+                     UChar c = '\0';
+-                    ucnv_cbToUWriteUChars(toUArgs, &c, 1, 0, err);
++                    QIcu::ucnv_cbToUWriteUChars(toUArgs, &c, 1, 0, err);
+                     // Recover outer scope's state (which isn't const) from context:
+                     auto state = const_cast<State *>(static_cast<const State *>(context));
+                     state->invalidChars += length;
+                 }
+             };
+-            ucnv_setToUCallBack(conv, nullToSubstituter, state, nullptr, nullptr, &error);
++            QIcu::ucnv_setToUCallBack(conv, nullToSubstituter, state, nullptr, nullptr, &error);
+ 
+             auto nullFromSubstituter = [](const void *context, UConverterFromUnicodeArgs *fromUArgs,
+                                           const UChar *, int32_t length,
+@@ -2309,13 +2306,13 @@ struct QStringConverterICU : QStringConverter
+                     *err = U_ZERO_ERROR;
+                     const UChar replacement[] = { 0 };
+                     const UChar *stringBegin = std::begin(replacement);
+-                    ucnv_cbFromUWriteUChars(fromUArgs, &stringBegin, std::end(replacement), 0, err);
++                    QIcu::ucnv_cbFromUWriteUChars(fromUArgs, &stringBegin, std::end(replacement), 0, err);
+                     // Recover outer scope's state (which isn't const) from context:
+                     auto state = const_cast<State *>(static_cast<const State *>(context));
+                     state->invalidChars += length;
+                 }
+             };
+-            ucnv_setFromUCallBack(conv, nullFromSubstituter, state, nullptr, nullptr, &error);
++            QIcu::ucnv_setFromUCallBack(conv, nullFromSubstituter, state, nullptr, nullptr, &error);
+         } else {
+             UErrorCode error = U_ZERO_ERROR;
+ 
+@@ -2328,10 +2325,10 @@ struct QStringConverterICU : QStringConverter
+                     state->invalidChars += length;
+                 }
+                 // use existing ICU callback for logic
+-                UCNV_TO_U_CALLBACK_SUBSTITUTE(nullptr, toUArgs, codeUnits, length, reason, err);
++                QIcu::UCNV_TO_U_CALLBACK_SUBSTITUTE(nullptr, toUArgs, codeUnits, length, reason, err);
+ 
+             };
+-            ucnv_setToUCallBack(conv, qmarkToSubstituter, state, nullptr, nullptr, &error);
++            QIcu::ucnv_setToUCallBack(conv, qmarkToSubstituter, state, nullptr, nullptr, &error);
+ 
+             auto qmarkFromSubstituter = [](const void *context, UConverterFromUnicodeArgs *fromUArgs,
+                                            const UChar *codeUnits, int32_t length,
+@@ -2342,10 +2339,10 @@ struct QStringConverterICU : QStringConverter
+                     state->invalidChars += length;
+                 }
+                 // use existing ICU callback for logic
+-                UCNV_FROM_U_CALLBACK_SUBSTITUTE(nullptr, fromUArgs, codeUnits, length,
++                QIcu::UCNV_FROM_U_CALLBACK_SUBSTITUTE(nullptr, fromUArgs, codeUnits, length,
+                                                 codePoint, reason, err);
+             };
+-            ucnv_setFromUCallBack(conv, qmarkFromSubstituter, state, nullptr, nullptr, &error);
++            QIcu::ucnv_setFromUCallBack(conv, qmarkFromSubstituter, state, nullptr, nullptr, &error);
+         }
+         return conv;
+     }
+@@ -2390,18 +2387,18 @@ struct QStringConverterICU : QStringConverter
+         if (!conv)
+             return nullptr;
+ 
+-        const char *icuName = ucnv_getName(conv, &status);
++        const char *icuName = QIcu::ucnv_getName(conv, &status);
+         // ucnv_getStandardName returns a name which is owned by the library
+         // we can thus store it in the state without worrying aobut its lifetime
+-        const char *persistentName = ucnv_getStandardName(icuName, "MIME", &status);
++        const char *persistentName = QIcu::ucnv_getStandardName(icuName, "MIME", &status);
+         if (U_FAILURE(status) || !persistentName) {
+              status = U_ZERO_ERROR;
+-             persistentName = ucnv_getStandardName(icuName, "IANA", &status);
++             persistentName = QIcu::ucnv_getStandardName(icuName, "IANA", &status);
+         }
+         state->d[1] = const_cast<char *>(persistentName);
+         state->d[0] = conv;
+         state->flags |= QStringConverter::Flag::UsesIcu;
+-        qsizetype maxCharSize = ucnv_getMaxCharSize(conv);
++        qsizetype maxCharSize = QIcu::ucnv_getMaxCharSize(conv);
+         state->clearFn = QStringConverterICU::clear_function;
+         if (maxCharSize > 8 || maxCharSize < 1) {
+             qWarning("Encountered unexpected codec \"%s\" which requires >8x space", name);
+@@ -2522,9 +2519,9 @@ static int partiallyParsedDataCount(QStringConverter::State *state)
+         UErrorCode err = U_ZERO_ERROR;
+         int32_t leftOver;
+         if constexpr (Direction == ConversionDirection::Decoding)
+-            leftOver = ucnv_toUCountPending(converter, &err);
++            leftOver = QIcu::ucnv_toUCountPending(converter, &err);
+         else
+-            leftOver = ucnv_fromUCountPending(converter, &err);
++            leftOver = QIcu::ucnv_fromUCountPending(converter, &err);
+         // If there is an error, leftOver is -1, so no need for an additional
+         // check.
+         return std::max(leftOver, 0);
+@@ -2650,7 +2647,7 @@ static qsizetype availableCodecCount()
+     /* icu contains also the names of what Qt provides
+        except for the special Locale one (so add one for it)
+     */
+-    return 1 + ucnv_countAvailable();
++    return 1 + QIcu::ucnv_countAvailable();
+ #endif
+ }
+ 
+@@ -2680,11 +2677,11 @@ QStringList QStringConverter::availableCodecs()
+         QT_COM_THREAD_INIT
+         // this mirrors the setup we do to set a converters name
+         UErrorCode status = U_ZERO_ERROR;
+-        auto icuName = ucnv_getAvailableName(int32_t(index - 1));
+-        const char *standardName = ucnv_getStandardName(icuName, "MIME", &status);
++        auto icuName = QIcu::ucnv_getAvailableName(int32_t(index - 1));
++        const char *standardName = QIcu::ucnv_getStandardName(icuName, "MIME", &status);
+         if (U_FAILURE(status) || !standardName) {
+             status = U_ZERO_ERROR;
+-            standardName = ucnv_getStandardName(icuName, "IANA", &status);
++            standardName = QIcu::ucnv_getStandardName(icuName, "IANA", &status);
+         }
+         if (!standardName)
+             standardName = icuName;
+@@ -2792,14 +2789,14 @@ auto QStringDecoder::finalize(char16_t *out, qsizetype maxlen) -> FinalizeResult
+         // If the QStringConverter was moved, the state that we used as a context is stale now.
+         UConverterToUCallback action;
+         const void *context;
+-        ucnv_getToUCallBack(icu_conv, &action, &context);
++        QIcu::ucnv_getToUCallBack(icu_conv, &action, &context);
+         if (context != &state)
+-            ucnv_setToUCallBack(icu_conv, action, &state, nullptr, nullptr, &err);
++            QIcu::ucnv_setToUCallBack(icu_conv, action, &state, nullptr, nullptr, &err);
+ 
+         const char *dummyInput = "";
+         auto *target = reinterpret_cast<UChar *>(out);
+         const UChar *targetLimit = target + maxlen;
+-        ucnv_toUnicode(icu_conv, &target, targetLimit, &dummyInput, dummyInput, nullptr, true,
++        QIcu::ucnv_toUnicode(icu_conv, &target, targetLimit, &dummyInput, dummyInput, nullptr, true,
+                        &err);
+         out = reinterpret_cast<char16_t *>(target);
+         const qint16 invalidChars = q26::saturating_cast<qint16>(state.invalidChars);
+@@ -2889,12 +2886,12 @@ auto QStringEncoder::finalize(char *out, qsizetype maxlen) -> QStringEncoder::Fi
+         // If the QStringConverter was moved, the state that we used as a context is stale now.
+         UConverterFromUCallback action;
+         const void *context;
+-        ucnv_getFromUCallBack(icu_conv, &action, &context);
++        QIcu::ucnv_getFromUCallBack(icu_conv, &action, &context);
+         if (context != &state)
+-            ucnv_setFromUCallBack(icu_conv, action, &state, nullptr, nullptr, &err);
++            QIcu::ucnv_setFromUCallBack(icu_conv, action, &state, nullptr, nullptr, &err);
+         const UChar *dummyInput = u"";
+         const char *outEnd = out + maxlen;
+-        ucnv_fromUnicode(icu_conv, &out, outEnd, &dummyInput, dummyInput, nullptr, flush, &err);
++        QIcu::ucnv_fromUnicode(icu_conv, &out, outEnd, &dummyInput, dummyInput, nullptr, flush, &err);
+         if (err == U_BUFFER_OVERFLOW_ERROR)
+             return {out, invalidChars, Error::NotEnoughSpace};
+         resetState();
+diff --git a/src/corelib/time/qtimezonelocale.cpp b/src/corelib/time/qtimezonelocale.cpp
+index f1fd14618135d232a34b1c23309921bcd625f0c2..cb7044f5d5bcaae38a4101e7b445ba6024ebe764 100644
+--- a/src/corelib/time/qtimezonelocale.cpp
++++ b/src/corelib/time/qtimezonelocale.cpp
+@@ -5,7 +5,9 @@
+ #include <private/qtimezonelocale_p.h>
+ #include <private/qtimezoneprivate_p.h>
+ 
+-#if !QT_CONFIG(icu)
++#if QT_CONFIG(icu)
++#  include <private/qicu_p.h>
++#else
+ #  include <QtCore/qspan.h>
+ #  include <private/qdatetime_p.h>
+ #  include <private/qtools_p.h>
+@@ -79,14 +81,14 @@ QString ucalTimeZoneDisplayName(UCalendar *ucal,
+     const UCalendarDisplayNameType utype = ucalDisplayNameType(timeType, nameType);
+ 
+     // size = ucal_getTimeZoneDisplayName(cal, type, locale, result, resultLength, status)
+-    size = ucal_getTimeZoneDisplayName(ucal, utype, localeCode.constData(),
++    size = QIcu::ucal_getTimeZoneDisplayName(ucal, utype, localeCode.constData(),
+                                        dst(), size, &status);
+ 
+     // If overflow, then resize and retry
+     if (size > BigNameLength || status == U_BUFFER_OVERFLOW_ERROR) {
+         result.resize(size);
+         status = U_ZERO_ERROR;
+-        size = ucal_getTimeZoneDisplayName(ucal, utype, localeCode.constData(),
++        size = QIcu::ucal_getTimeZoneDisplayName(ucal, utype, localeCode.constData(),
+                                            dst(), size, &status);
+     }
+ 
+@@ -111,7 +113,7 @@ bool ucalKnownTimeZoneId(const QString &ianaStr)
+     UErrorCode status = U_ZERO_ERROR;
+     UBool isSys = false;
+     // Returns the length of the IANA zone name (but we don't care):
+-    ucal_getCanonicalTimeZoneID(name, ianaStr.size(), buffer, size, &isSys, &status);
++    QIcu::ucal_getCanonicalTimeZoneID(name, ianaStr.size(), buffer, size, &isSys, &status);
+     // We're only interested if the result is a "system" (i.e. IANA) ID:
+     return isSys;
+ }
+@@ -140,10 +142,10 @@ QString QTimeZonePrivate::localeName(qint64 atMSecsSinceEpoch, int offsetFromUtc
+     const QByteArray loc = locale.name().toUtf8();
+     UErrorCode status = U_ZERO_ERROR;
+     // TODO: QTBUG-124271 can we cache any of this ?
+-    UCalendar *ucal = ucal_open(reinterpret_cast<const UChar *>(id.data()), id.size(),
++    UCalendar *ucal = QIcu::ucal_open(reinterpret_cast<const UChar *>(id.data()), id.size(),
+                                 loc.constData(), UCAL_DEFAULT, &status);
+     if (ucal && U_SUCCESS(status)) {
+-        auto tidier = qScopeGuard([ucal]() { ucal_close(ucal); });
++        auto tidier = qScopeGuard([ucal]() { QIcu::ucal_close(ucal); });
+         return QtTimeZoneLocale::ucalTimeZoneDisplayName(ucal, timeType, nameType, loc);
+     }
+     return QString();
+diff --git a/src/corelib/time/qtimezoneprivate_icu.cpp b/src/corelib/time/qtimezoneprivate_icu.cpp
+index 77850c9366798743cc1c099572740098bd5f24a4..48543af7daddf2859fc548d1362e04a92d49ed0a 100644
+--- a/src/corelib/time/qtimezoneprivate_icu.cpp
++++ b/src/corelib/time/qtimezoneprivate_icu.cpp
+@@ -7,7 +7,7 @@
+ #include "qtimezoneprivate_p.h"
+ #include "qtimezonelocale_p.h"
+ 
+-#include <unicode/ucal.h>
++#include <private/qicu_p.h>
+ 
+ #include <qdebug.h>
+ #include <qlist.h>
+@@ -43,13 +43,13 @@ static QByteArray ucalDefaultTimeZoneId()
+     UErrorCode status = U_ZERO_ERROR;
+ 
+     // size = ucal_getDefaultTimeZone(result, resultLength, status)
+-    size = ucal_getDefaultTimeZone(reinterpret_cast<UChar *>(result.data()), size, &status);
++    size = QIcu::ucal_getDefaultTimeZone(reinterpret_cast<UChar *>(result.data()), size, &status);
+ 
+     // If overflow, then resize and retry
+     if (status == U_BUFFER_OVERFLOW_ERROR) {
+         result.resize(size);
+         status = U_ZERO_ERROR;
+-        size = ucal_getDefaultTimeZone(reinterpret_cast<UChar *>(result.data()), size, &status);
++        size = QIcu::ucal_getDefaultTimeZone(reinterpret_cast<UChar *>(result.data()), size, &status);
+     }
+ 
+     // If successful on first or second go, resize and return
+@@ -70,29 +70,29 @@ static bool ucalOffsetsAtTime(UCalendar *m_ucal, qint64 atMSecsSinceEpoch,
+ 
+     // Clone the ucal so we don't change the shared object
+     UErrorCode status = U_ZERO_ERROR;
+-    UCalendar *ucal = ucal_clone(m_ucal, &status);
++    UCalendar *ucal = QIcu::ucal_clone(m_ucal, &status);
+     if (!U_SUCCESS(status))
+         return false;
+ 
+     // Set the date to find the offset for
+     status = U_ZERO_ERROR;
+-    ucal_setMillis(ucal, atMSecsSinceEpoch, &status);
++    QIcu::ucal_setMillis(ucal, atMSecsSinceEpoch, &status);
+ 
+     int32_t utc = 0;
+     if (U_SUCCESS(status)) {
+         status = U_ZERO_ERROR;
+         // Returns msecs
+-        utc = ucal_get(ucal, UCAL_ZONE_OFFSET, &status) / 1000;
++        utc = QIcu::ucal_get(ucal, UCAL_ZONE_OFFSET, &status) / 1000;
+     }
+ 
+     int32_t dst = 0;
+     if (U_SUCCESS(status)) {
+         status = U_ZERO_ERROR;
+         // Returns msecs
+-        dst = ucal_get(ucal, UCAL_DST_OFFSET, &status) / 1000;
++        dst = QIcu::ucal_get(ucal, UCAL_DST_OFFSET, &status) / 1000;
+     }
+ 
+-    ucal_close(ucal);
++    QIcu::ucal_close(ucal);
+     if (U_SUCCESS(status)) {
+         *utcOffset = utc;
+         *dstOffset = dst;
+@@ -111,19 +111,19 @@ static QTimeZonePrivate::Data ucalTimeZoneTransition(UCalendar *m_ucal,
+ 
+     // Clone the ucal so we don't change the shared object
+     UErrorCode status = U_ZERO_ERROR;
+-    UCalendar *ucal = ucal_clone(m_ucal, &status);
++    UCalendar *ucal = QIcu::ucal_clone(m_ucal, &status);
+     if (!U_SUCCESS(status))
+         return tran;
+ 
+     // Set the date to find the transition for
+     status = U_ZERO_ERROR;
+     const UDate when = UDate(atMSecsSinceEpoch);
+-    ucal_setMillis(ucal, when, &status);
++    QIcu::ucal_setMillis(ucal, when, &status);
+ 
+     // Find the transition time
+     UDate tranMSecs = 0;
+     status = U_ZERO_ERROR;
+-    bool ok = ucal_getTimeZoneTransitionDate(ucal, type, &tranMSecs, &status);
++    bool ok = QIcu::ucal_getTimeZoneTransitionDate(ucal, type, &tranMSecs, &status);
+ 
+     // Catch a known violation (in ICU 67) of the specified behavior:
+     if (U_SUCCESS(status) && ok && type == UCAL_TZ_TRANSITION_NEXT) {
+@@ -136,22 +136,22 @@ static QTimeZonePrivate::Data ucalTimeZoneTransition(UCalendar *m_ucal,
+     // Set the transition time to find the offsets for
+     if (U_SUCCESS(status) && ok) {
+         status = U_ZERO_ERROR;
+-        ucal_setMillis(ucal, tranMSecs, &status);
++        QIcu::ucal_setMillis(ucal, tranMSecs, &status);
+     }
+ 
+     int32_t utc = 0;
+     if (U_SUCCESS(status) && ok) {
+         status = U_ZERO_ERROR;
+-        utc = ucal_get(ucal, UCAL_ZONE_OFFSET, &status) / 1000;
++        utc = QIcu::ucal_get(ucal, UCAL_ZONE_OFFSET, &status) / 1000;
+     }
+ 
+     int32_t dst = 0;
+     if (U_SUCCESS(status) && ok) {
+         status = U_ZERO_ERROR;
+-        dst = ucal_get(ucal, UCAL_DST_OFFSET, &status) / 1000;
++        dst = QIcu::ucal_get(ucal, UCAL_DST_OFFSET, &status) / 1000;
+     }
+ 
+-    ucal_close(ucal);
++    QIcu::ucal_close(ucal);
+     if (!U_SUCCESS(status) || !ok)
+         return tran;
+     tran.atMSecsSinceEpoch = qint64(tranMSecs);
+@@ -174,7 +174,7 @@ static QList<QByteArray> uenumToIdList(UEnumeration *uenum)
+     int32_t size = 0;
+     UErrorCode status = U_ZERO_ERROR;
+     // TODO Perhaps use uenum_unext instead?
+-    QByteArray result = uenum_next(uenum, &size, &status);
++    QByteArray result = QIcu::uenum_next(uenum, &size, &status);
+     while (U_SUCCESS(status) && !result.isEmpty()) {
+         list << result;
+         // Include the CLDR-canonical name, as well
+@@ -184,7 +184,7 @@ static QList<QByteArray> uenumToIdList(UEnumeration *uenum)
+             Q_ASSERT(QTimeZonePrivate::aliasToIana(zone).isEmpty());
+         }
+         status = U_ZERO_ERROR;
+-        result = uenum_next(uenum, &size, &status);
++        result = QIcu::uenum_next(uenum, &size, &status);
+     }
+ 
+     std::sort(list.begin(), list.end());
+@@ -197,7 +197,7 @@ static int ucalDaylightOffset(const QByteArray &id)
+ {
+     UErrorCode status = U_ZERO_ERROR;
+     const QString utf16 = QString::fromLatin1(id);
+-    const int32_t dstMSecs = ucal_getDSTSavings(
++    const int32_t dstMSecs = QIcu::ucal_getDSTSavings(
+         reinterpret_cast<const UChar *>(utf16.data()), &status);
+     return U_SUCCESS(status) ? dstMSecs / 1000 : 0;
+ }
+@@ -224,7 +224,7 @@ QIcuTimeZonePrivate::QIcuTimeZonePrivate(const QIcuTimeZonePrivate &other)
+ {
+     // Clone the ucal so we don't close the shared object
+     UErrorCode status = U_ZERO_ERROR;
+-    m_ucal = ucal_clone(other.m_ucal, &status);
++    m_ucal = QIcu::ucal_clone(other.m_ucal, &status);
+     if (!U_SUCCESS(status)) {
+         m_id.clear();
+         m_ucal = nullptr;
+@@ -233,7 +233,7 @@ QIcuTimeZonePrivate::QIcuTimeZonePrivate(const QIcuTimeZonePrivate &other)
+ 
+ QIcuTimeZonePrivate::~QIcuTimeZonePrivate()
+ {
+-    ucal_close(m_ucal);
++    QIcu::ucal_close(m_ucal);
+ }
+ 
+ QIcuTimeZonePrivate *QIcuTimeZonePrivate::clone() const
+@@ -248,7 +248,7 @@ void QIcuTimeZonePrivate::init(const QByteArray &ianaId)
+     const QString id = QString::fromUtf8(m_id);
+     UErrorCode status = U_ZERO_ERROR;
+     //TODO Use UCAL_GREGORIAN for now to match QLocale, change to UCAL_DEFAULT once full ICU support
+-    m_ucal = ucal_open(reinterpret_cast<const UChar *>(id.data()), id.size(),
++    m_ucal = QIcu::ucal_open(reinterpret_cast<const UChar *>(id.data()), id.size(),
+                        QLocale().name().toUtf8(), UCAL_GREGORIAN, &status);
+ 
+     if (!U_SUCCESS(status)) {
+@@ -324,21 +324,21 @@ bool QIcuTimeZonePrivate::isDaylightTime(qint64 atMSecsSinceEpoch) const
+ {
+     // Clone the ucal so we don't change the shared object
+     UErrorCode status = U_ZERO_ERROR;
+-    UCalendar *ucal = ucal_clone(m_ucal, &status);
++    UCalendar *ucal = QIcu::ucal_clone(m_ucal, &status);
+     if (!U_SUCCESS(status))
+         return false;
+ 
+     // Set the date to find the offset for
+     status = U_ZERO_ERROR;
+-    ucal_setMillis(ucal, atMSecsSinceEpoch, &status);
++    QIcu::ucal_setMillis(ucal, atMSecsSinceEpoch, &status);
+ 
+     bool result = false;
+     if (U_SUCCESS(status)) {
+         status = U_ZERO_ERROR;
+-        result = ucal_inDaylightTime(ucal, &status);
++        result = QIcu::ucal_inDaylightTime(ucal, &status);
+     }
+ 
+-    ucal_close(ucal);
++    QIcu::ucal_close(ucal);
+     return result;
+ }
+ 
+@@ -413,12 +413,12 @@ bool QIcuTimeZonePrivate::isTimeZoneIdAvailable(QByteArrayView ianaId) const
+ QList<QByteArray> QIcuTimeZonePrivate::availableTimeZoneIds() const
+ {
+     UErrorCode status = U_ZERO_ERROR;
+-    UEnumeration *uenum = ucal_openTimeZones(&status);
++    UEnumeration *uenum = QIcu::ucal_openTimeZones(&status);
+     // Does not document order of entries.
+     QList<QByteArray> result;
+     if (U_SUCCESS(status))
+         result = uenumToIdList(uenum); // Ensures sorted, unique.
+-    uenum_close(uenum);
++    QIcu::uenum_close(uenum);
+     return result;
+ }
+ 
+@@ -427,11 +427,11 @@ QList<QByteArray> QIcuTimeZonePrivate::availableTimeZoneIds(QLocale::Territory t
+     const QLatin1StringView regionCode = QLocalePrivate::territoryToCode(territory);
+     const QByteArray regionCodeUtf8 = QString(regionCode).toUtf8();
+     UErrorCode status = U_ZERO_ERROR;
+-    UEnumeration *uenum = ucal_openCountryTimeZones(regionCodeUtf8.data(), &status);
++    UEnumeration *uenum = QIcu::ucal_openCountryTimeZones(regionCodeUtf8.data(), &status);
+     QList<QByteArray> result;
+     if (U_SUCCESS(status))
+         result = uenumToIdList(uenum);
+-    uenum_close(uenum);
++    QIcu::uenum_close(uenum);
+     // We could merge in what matchingTimeZoneIds(territory) gives us, but
+     // hopefully that's redundant, as ICU packages CLDR.
+     return result;
+@@ -442,12 +442,12 @@ QList<QByteArray> QIcuTimeZonePrivate::availableTimeZoneIds(int offsetFromUtc) c
+ // TODO Available directly in C++ api but not C api, from 4.8 onwards new filter method works
+ #if U_ICU_VERSION_MAJOR_NUM >= 49 || (U_ICU_VERSION_MAJOR_NUM == 4 && U_ICU_VERSION_MINOR_NUM == 8)
+     UErrorCode status = U_ZERO_ERROR;
+-    UEnumeration *uenum = ucal_openTimeZoneIDEnumeration(UCAL_ZONE_TYPE_ANY, nullptr,
++    UEnumeration *uenum = QIcu::ucal_openTimeZoneIDEnumeration(UCAL_ZONE_TYPE_ANY, nullptr,
+                                                          &offsetFromUtc, &status);
+     QList<QByteArray> result;
+     if (U_SUCCESS(status))
+         result = uenumToIdList(uenum);
+-    uenum_close(uenum);
++    QIcu::uenum_close(uenum);
+     // We could merge in what matchingTimeZoneIds(offsetFromUtc) gives us, but
+     // hopefully that's redundant, as ICU packages CLDR.
+     return result;
+

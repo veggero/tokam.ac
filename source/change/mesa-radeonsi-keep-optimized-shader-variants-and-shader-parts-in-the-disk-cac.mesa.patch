@@ -1,0 +1,231 @@
+From 8842b46ed70198e8d5310202f0e86189085c8eea Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Sun, 27 Dec 2026 19:58:48 +0000
+Subject: [PATCH] radeonsi: keep optimized shader variants and shader parts in the disk cache
+
+They were compiled again at every start of every program, which for a
+desktop shell meant loading and running the whole compiler just for one
+or two small shaders.
+---
+diff --git a/src/gallium/drivers/radeonsi/gfx/si_gfx.h b/src/gallium/drivers/radeonsi/gfx/si_gfx.h
+index 7a3c51b91b8164bcbbf7642d36dd0951abc35d71..8270c973af484dcd5b3251c1e327619f454c3cb1 100644
+--- a/src/gallium/drivers/radeonsi/gfx/si_gfx.h
++++ b/src/gallium/drivers/radeonsi/gfx/si_gfx.h
+@@ -82,6 +82,7 @@ void si_init_screen_live_shader_cache(struct si_screen *sscreen);
+ 
+ void si_destroy_shader_cache(struct si_screen *sscreen);
+ 
++bool si_get_variant_cache_key(struct si_shader *shader, unsigned char cache_key[BLAKE3_KEY_LEN]);
+ bool si_shader_cache_load_shader(struct si_screen *sscreen, unsigned char ir_blake3_cache_key[BLAKE3_KEY_LEN],
+                                  struct si_shader *shader);
+ 
+diff --git a/src/gallium/drivers/radeonsi/gfx/si_shader.c b/src/gallium/drivers/radeonsi/gfx/si_shader.c
+index 8969699d124cb335ce57319d9667d9c67b036230..cdded9f326969f7d3b82d16d6bdd04dd0a794445 100644
+--- a/src/gallium/drivers/radeonsi/gfx/si_shader.c
++++ b/src/gallium/drivers/radeonsi/gfx/si_shader.c
+@@ -11,8 +11,10 @@
+ #include "nir_serialize.h"
+ #include "nir_tcs_info.h"
+ #include "nir_xfb_info.h"
++#include "si_gfx.h"
+ #include "si_pipe.h"
+ #include "si_shader_internal.h"
++#include "util/disk_cache.h"
+ 
+ static void si_fix_resource_usage(struct si_screen *sscreen, struct si_shader *shader);
+ 
+@@ -1644,6 +1646,79 @@ out:
+    return ret;
+ }
+ 
++struct si_shader_part_blob {
++   uint32_t num_sgprs;
++   uint32_t num_vgprs;
++   uint32_t exec_size;
++   uint32_t code_size;
++   char code[];
++};
++
++static void
++si_get_shader_part_disk_key(struct si_screen *sscreen, mesa_shader_stage stage, bool prolog,
++                            const union si_shader_part_key *key, cache_key disk_key)
++{
++   struct {
++      char name[8];
++      uint32_t stage;
++      uint32_t prolog;
++      union si_shader_part_key key;
++   } data;
++
++   memset(&data, 0, sizeof(data));
++   memcpy(data.name, "si_part", sizeof(data.name));
++   data.stage = stage;
++   data.prolog = prolog;
++   memcpy(&data.key, key, sizeof(*key));
++   disk_cache_compute_key(sscreen->disk_shader_cache, &data, sizeof(data), disk_key);
++}
++
++static bool
++si_load_shader_part(struct si_screen *sscreen, const cache_key disk_key,
++                    struct si_shader_part *part)
++{
++   size_t size;
++   struct si_shader_part_blob *blob =
++      (struct si_shader_part_blob *)disk_cache_get(sscreen->disk_shader_cache, disk_key, &size);
++   if (!blob)
++      return false;
++
++   if (size < sizeof(*blob) || size != sizeof(*blob) + blob->code_size) {
++      free(blob);
++      return false;
++   }
++
++   part->binary.type = SI_SHADER_BINARY_RAW;
++   part->binary.code_buffer = (const char *)mem_dup(blob->code, blob->code_size);
++   part->binary.code_size = blob->code_size;
++   part->binary.exec_size = blob->exec_size;
++   part->num_sgprs = blob->num_sgprs;
++   part->num_vgprs = blob->num_vgprs;
++   free(blob);
++   return true;
++}
++
++static void
++si_store_shader_part(struct si_screen *sscreen, const cache_key disk_key,
++                     const struct si_shader_part *part)
++{
++   if (part->binary.type != SI_SHADER_BINARY_RAW || part->binary.disasm_size)
++      return;
++
++   size_t size = sizeof(struct si_shader_part_blob) + part->binary.code_size;
++   struct si_shader_part_blob *blob = (struct si_shader_part_blob *)MALLOC(size);
++   if (!blob)
++      return;
++
++   blob->num_sgprs = part->num_sgprs;
++   blob->num_vgprs = part->num_vgprs;
++   blob->exec_size = part->binary.exec_size;
++   blob->code_size = part->binary.code_size;
++   memcpy(blob->code, part->binary.code_buffer, part->binary.code_size);
++   disk_cache_put(sscreen->disk_shader_cache, disk_key, blob, size, NULL);
++   FREE(blob);
++}
++
+ /**
+  * Create, compile and return a shader part (prolog or epilog).
+  *
+@@ -1678,15 +1753,30 @@ si_get_shader_part(struct si_screen *sscreen, struct si_shader_part **list,
+    result = CALLOC_STRUCT(si_shader_part);
+    result->key = *key;
+ 
+-   bool ok =
++   cache_key disk_key;
++   bool use_disk_cache = sscreen->disk_shader_cache != NULL;
++   bool ok = false;
++
++   if (use_disk_cache) {
++      si_get_shader_part_disk_key(sscreen, stage, prolog, key, disk_key);
++      ok = si_load_shader_part(sscreen, disk_key, result);
++      use_disk_cache = !ok;
++   }
++
++   if (!ok) {
++      ok =
+ #if AMD_LLVM_AVAILABLE
+-      !(sscreen->use_aco ||
+-        (stage == MESA_SHADER_FRAGMENT &&
+-         ((prolog && key->ps_prolog.use_aco) ||
+-          (!prolog && key->ps_epilog.use_aco)))) ?
+-      si_llvm_build_shader_part(sscreen, stage, prolog, compiler, debug, name, result) :
++         !(sscreen->use_aco ||
++           (stage == MESA_SHADER_FRAGMENT &&
++            ((prolog && key->ps_prolog.use_aco) ||
++             (!prolog && key->ps_epilog.use_aco)))) ?
++         si_llvm_build_shader_part(sscreen, stage, prolog, compiler, debug, name, result) :
+ #endif
+-      si_aco_build_shader_part(sscreen, stage, prolog, debug, name, result);
++         si_aco_build_shader_part(sscreen, stage, prolog, debug, name, result);
++
++      if (ok && use_disk_cache)
++         si_store_shader_part(sscreen, disk_key, result);
++   }
+ 
+    if (ok) {
+       result->next = *list;
+@@ -2008,8 +2098,28 @@ bool si_create_shader_variant(struct si_screen *sscreen, struct ac_llvm_compiler
+       /* Monolithic shader (compiled as a whole, has many variants,
+        * may take a long time to compile).
+        */
+-      if (!si_compile_shader(sscreen, compiler, shader, debug))
+-         return false;
++      unsigned char variant_key[BLAKE3_KEY_LEN];
++      bool use_cache = si_get_variant_cache_key(shader, variant_key);
++      bool found = false;
++
++      if (use_cache) {
++         simple_mtx_lock(&sscreen->shader_cache_mutex);
++         found = si_shader_cache_load_shader(sscreen, variant_key, shader);
++         simple_mtx_unlock(&sscreen->shader_cache_mutex);
++      }
++
++      if (found) {
++         si_shader_dump_stats_for_shader_db(sscreen, shader, debug);
++      } else {
++         if (!si_compile_shader(sscreen, compiler, shader, debug))
++            return false;
++
++         if (use_cache) {
++            simple_mtx_lock(&sscreen->shader_cache_mutex);
++            si_shader_cache_insert_shader(sscreen, variant_key, shader, true);
++            simple_mtx_unlock(&sscreen->shader_cache_mutex);
++         }
++      }
+    } else {
+       /* The shader consists of several parts:
+        *
+diff --git a/src/gallium/drivers/radeonsi/gfx/si_shader_cache.c b/src/gallium/drivers/radeonsi/gfx/si_shader_cache.c
+index f9d3e11bea14917922ed9c6ae366423e15b4d193..87289e355df75d82b114b14d82baf95b85676a2f 100644
+--- a/src/gallium/drivers/radeonsi/gfx/si_shader_cache.c
++++ b/src/gallium/drivers/radeonsi/gfx/si_shader_cache.c
+@@ -84,6 +84,40 @@ void si_get_ir_cache_key(struct si_shader *shader, unsigned char ir_blake3_cache
+       blob_finish(&blob);
+ }
+ 
++/**
++ * Return the key for a monolithic shader variant. Return false if it shouldn't be cached.
++ */
++bool si_get_variant_cache_key(struct si_shader *shader, unsigned char cache_key[BLAKE3_KEY_LEN])
++{
++   struct si_shader_selector *sel = shader->selector;
++
++   /* Only shaders whose variant key doesn't point to another shader, and not the many variants
++    * that inlined uniforms can create.
++    */
++   switch (sel->stage) {
++   case MESA_SHADER_VERTEX:
++   case MESA_SHADER_TESS_EVAL:
++      if (shader->key.ge.opt.inline_uniforms)
++         return false;
++      break;
++   case MESA_SHADER_FRAGMENT:
++      if (shader->key.ps.opt.inline_uniforms)
++         return false;
++      break;
++   default:
++      return false;
++   }
++
++   si_get_ir_cache_key(shader, cache_key);
++
++   blake3_hasher ctx;
++   _mesa_blake3_init(&ctx);
++   _mesa_blake3_update(&ctx, cache_key, BLAKE3_KEY_LEN);
++   _mesa_blake3_update(&ctx, &shader->key, sizeof(shader->key));
++   _mesa_blake3_final(&ctx, cache_key);
++   return true;
++}
++
+ /** Copy "data" to "ptr" and return the next dword following copied data. */
+ static uint32_t *write_data(uint32_t *ptr, const void *data, unsigned size)
+ {
+

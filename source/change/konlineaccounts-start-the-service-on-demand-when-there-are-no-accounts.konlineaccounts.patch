@@ -1,0 +1,113 @@
+From 0afcb9c24138fb4c1855dbd0e2a3152d895dbac8 Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Mon, 28 Dec 2026 03:59:59 +0000
+Subject: [PATCH] Start the service on demand when there are no accounts
+
+Without accounts the service has nothing to do, so don't start it at login
+then. D-Bus starts it when an application calls it or when the settings
+page is opened. With accounts it is started at login as before.
+---
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index dc47385a327e2bead58559fed1dc1683027f725a..9bb54818113ed6fb682e9dc9c8fc9a9dbd374f98 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -20,6 +20,7 @@ include(ECMQmlModule)
+ include(ECMGenerateExportHeader)
+ include(ECMQtDeclareLoggingCategory)
+ include(ECMFindQmlModule)
++include(ECMConfiguredInstall)
+ 
+ find_package(Qt6 6.10 REQUIRED COMPONENTS Core DBus NetworkAuth WebEngineCore WebEngineQuick)
+ 
+diff --git a/daemon/CMakeLists.txt b/daemon/CMakeLists.txt
+index 7f2750270e8190188bc62731d7653c414633d495..c82546f41c28d093787a498a4dc67b390e40ce8e 100644
+--- a/daemon/CMakeLists.txt
++++ b/daemon/CMakeLists.txt
+@@ -24,6 +24,11 @@ install(FILES org.kde.konlineaccountsd.desktop DESTINATION ${KDE_INSTALL_APPDIR}
+ 
+ configure_file(konlineaccountsd.service.in ${CMAKE_CURRENT_BINARY_DIR}/konlineaccountsd.service)
+ install(FILES ${CMAKE_CURRENT_BINARY_DIR}/konlineaccountsd.service DESTINATION ${KDE_INSTALL_SYSTEMDUSERUNITDIR})
++ecm_install_configured_files(INPUT
++    org.kde.KOnlineAccounts.service.in
++    org.kde.private.KOnlineAccounts.service.in
++    DESTINATION ${KDE_INSTALL_DBUSSERVICEDIR} @ONLY
++)
+ install(CODE "
+     include(${CMAKE_SOURCE_DIR}/cmake/SystemctlEnable.cmake)
+     systemctl_enable(konlineaccountsd.service graphical-session.target ${KDE_INSTALL_FULL_SYSTEMDUSERUNITDIR})
+diff --git a/daemon/konlineaccountsd.service.in b/daemon/konlineaccountsd.service.in
+index 5758ea764cdf144ebee9eac2f234f5c060b8f6a4..cefd1417554a414029019d09a8bb21f5120237ff 100644
+--- a/daemon/konlineaccountsd.service.in
++++ b/daemon/konlineaccountsd.service.in
+@@ -5,6 +5,8 @@
+ Description=KOnlineAccounts Service
+ PartOf=graphical-session.target
+ After=graphical-session.target
++# Without accounts there is nothing to do until an application or the settings call the service
++ConditionPathExists=%E/konlineaccountsrc
+ 
+ [Service]
+ ExecStart=@KDE_INSTALL_FULL_BINDIR@/konlineaccountsd
+diff --git a/daemon/org.kde.KOnlineAccounts.service.in b/daemon/org.kde.KOnlineAccounts.service.in
+new file mode 100644
+index 0000000000000000000000000000000000000000..197c3054bbc1b40f60701a99454cae71294cf38d
+--- /dev/null
++++ b/daemon/org.kde.KOnlineAccounts.service.in
+@@ -0,0 +1,6 @@
++# SPDX-FileCopyrightText: 2026 Niccolò Venerandi <niccolo@venerandi.com>
++# SPDX-License-Identifier: CC0-1.0
++
++[D-BUS Service]
++Name=org.kde.KOnlineAccounts
++Exec=@KDE_INSTALL_FULL_BINDIR@/konlineaccountsd
+diff --git a/daemon/org.kde.private.KOnlineAccounts.service.in b/daemon/org.kde.private.KOnlineAccounts.service.in
+new file mode 100644
+index 0000000000000000000000000000000000000000..fb08f55ccd0fe1592a393cb471f78f55060e02fc
+--- /dev/null
++++ b/daemon/org.kde.private.KOnlineAccounts.service.in
+@@ -0,0 +1,6 @@
++# SPDX-FileCopyrightText: 2026 Niccolò Venerandi <niccolo@venerandi.com>
++# SPDX-License-Identifier: CC0-1.0
++
++[D-BUS Service]
++Name=org.kde.private.KOnlineAccounts
++Exec=@KDE_INSTALL_FULL_BINDIR@/konlineaccountsd
+diff --git a/kcm/accountsmodel.cpp b/kcm/accountsmodel.cpp
+index acd53c6890e61c5cac80237492a257ff5929e227..b3ee9511c75bcfef64b97755742c05da3f97d501 100644
+--- a/kcm/accountsmodel.cpp
++++ b/kcm/accountsmodel.cpp
+@@ -24,7 +24,8 @@ AccountsModel::AccountsModel(QObject *parent)
+ {
+     m_config = KSharedConfig::openConfig(u"konlineaccountsrc"_s);
+ 
+-    if (QDBusConnection::sessionBus().interface()->isServiceRegistered(u"org.kde.KOnlineAccounts"_s)) {
++    const auto bus = QDBusConnection::sessionBus().interface();
++    if (bus->isServiceRegistered(u"org.kde.KOnlineAccounts"_s) || bus->activatableServiceNames().value().contains(u"org.kde.KOnlineAccounts"_s)) {
+         m_accountIds = m_config->group(u"Accounts"_s).readEntry("accounts", QStringList());
+     }
+ 
+diff --git a/kcm/kcm.cpp b/kcm/kcm.cpp
+index 3084b6360635fbab8d8e5252e1a81e6ce8c69f5d..3a6503afd621e962f2ad43ae9be7b445167eb21b 100644
+--- a/kcm/kcm.cpp
++++ b/kcm/kcm.cpp
+@@ -50,6 +50,9 @@ AccountsSettings::AccountsSettings(QObject *parent, const KPluginMetaData &data,
+ 
+     setButtons(KQuickConfigModule::NoAdditionalButton);
+ 
++    // The service only runs from the login on when there are accounts. Have it ready when it's needed.
++    QDBusConnection::sessionBus().interface()->asyncCall(u"StartServiceByName"_s, u"org.kde.KOnlineAccounts"_s, 0u);
++
+     connect(
+         this,
+         &KQuickConfigModule::mainUiReady,
+@@ -120,7 +123,8 @@ QString AccountsSettings::accountName(const QString &accountId)
+ 
+ bool AccountsSettings::serviceRunning() const
+ {
+-    return QDBusConnection::sessionBus().interface()->isServiceRegistered(u"org.kde.KOnlineAccounts"_s);
++    const auto bus = QDBusConnection::sessionBus().interface();
++    return bus->isServiceRegistered(u"org.kde.KOnlineAccounts"_s) || bus->activatableServiceNames().value().contains(u"org.kde.KOnlineAccounts"_s);
+ }
+ 
+ #include "kcm.moc"
+

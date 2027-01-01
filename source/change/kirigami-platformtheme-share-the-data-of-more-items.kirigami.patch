@@ -1,0 +1,273 @@
+From 6d10336d6d5eebec5f39df3e16f919f49d61b19d Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Sun, 27 Dec 2026 04:12:37 +0000
+Subject: [PATCH] PlatformTheme: Share the data of more items
+
+Items that have no theme to inherit from each had their own copy of the
+same default colors and fonts, and so did all items that are disabled.
+
+Now the first ones share those of the topmost item in the window, unless
+they change something, and disabled items inherit from a parent that is
+disabled as well. In plasmashell this leaves about 40 copies instead of
+590, and as many less to update when colors change.
+---
+diff --git a/autotests/tst_theme.qml b/autotests/tst_theme.qml
+index ff2cd3b3d0c332640e2e0f3edad49e4d4680e02c..0f814df47939b31cd5c5ff6b3b5d6bbb68d0f812 100644
+--- a/autotests/tst_theme.qml
++++ b/autotests/tst_theme.qml
+@@ -167,6 +167,77 @@ TestCase {
+         compare(child.color, "#00ff00")
+     }
+ 
++    Component {
++        id: siblings
++
++        Item {
++            property alias plain: plainRect
++            property alias custom: customRect
++            property alias child: childRect
++
++            Rectangle {
++                id: plainRect
++                color: Kirigami.Theme.backgroundColor
++            }
++            Rectangle {
++                id: customRect
++                color: Kirigami.Theme.backgroundColor
++
++                Rectangle {
++                    id: childRect
++                    color: Kirigami.Theme.backgroundColor
++                }
++            }
++        }
++    }
++
++    // Without a parent that sets a theme, items use the default colors but can
++    // still change them for themselves and their children
++    function test_no_parent_theme() {
++        var item = createTemporaryObject(siblings, testCase)
++        verify(item)
++
++        compare(item.plain.color, "#eff0f1")
++        compare(item.custom.color, "#eff0f1")
++        compare(item.child.color, "#eff0f1")
++
++        item.custom.Kirigami.Theme.colorSet = Kirigami.Theme.View
++
++        compare(item.plain.color, "#eff0f1")
++        compare(item.custom.color, "#fcfcfc")
++        compare(item.child.color, "#fcfcfc")
++
++        item.custom.Kirigami.Theme.backgroundColor = "#ff0000"
++
++        compare(item.plain.color, "#eff0f1")
++        compare(item.custom.color, "#ff0000")
++        compare(item.child.color, "#ff0000")
++
++        item.plain.Kirigami.Theme.backgroundColor = "#00ff00"
++
++        compare(item.plain.color, "#00ff00")
++        compare(item.child.color, "#ff0000")
++    }
++
++    function test_disabled() {
++        var item = createTemporaryObject(siblings, testCase)
++        verify(item)
++        item.custom.Kirigami.Theme.inherit = false
++        item.custom.Kirigami.Theme.colorSet = Kirigami.Theme.View
++
++        for (let i = 0; i < 2; ++i) {
++            item.custom.enabled = false
++            waitForRendering(testCase, 50)
++            compare(item.child.Kirigami.Theme.colorSet, Kirigami.Theme.View)
++            compare(item.child.color, item.custom.color)
++
++            item.custom.enabled = true
++            waitForRendering(testCase, 50)
++            compare(item.child.Kirigami.Theme.colorSet, Kirigami.Theme.View)
++            compare(item.child.color, "#fcfcfc")
++        }
++    }
++
+     Component {
+         id: deepInherit
+ 
+diff --git a/src/platform/platformtheme.cpp b/src/platform/platformtheme.cpp
+index 95171ac31c139fa46a9b95f7104cea474d205299..d8da605147ffb130f9bd8cb5264d16d0b8af57e8 100644
+--- a/src/platform/platformtheme.cpp
++++ b/src/platform/platformtheme.cpp
+@@ -288,6 +288,7 @@ public:
+         , pendingColorChange(false)
+         , pendingChildUpdate(false)
+         , useAlternateBackgroundColor(false)
++        , isDefault(false)
+         , colorSet(PlatformTheme::Window)
+         , colorGroup(PlatformTheme::Active)
+         , frameContrast(DefaultFrameContrast)
+@@ -350,9 +351,25 @@ public:
+ 
+         if (data) {
+             data->setColor(theme, color, value);
++            leaveDefaultData(theme);
+         }
+     }
+ 
++    // Themes that change something need their own data, instead of that of a
++    // default theme, for their children to inherit it.
++    inline void leaveDefaultData(PlatformTheme *theme)
++    {
++        if (data && data->owner != theme && data->owner && data->owner->d->isDefault) {
++            theme->update();
++        }
++    }
++
++    inline bool canUseData(const PlatformTheme *owner) const
++    {
++        return !owner->d->isDefault
++            || (colorSet == PlatformTheme::Window && colorGroup == PlatformTheme::Active && (!localOverrides || localOverrides->empty()));
++    }
++
+     inline void setDataColor(PlatformTheme *theme, PlatformThemeData::ColorRole color, const QColor &value)
+     {
+         // Only set color if we have no local override of the color.
+@@ -393,6 +410,9 @@ public:
+     bool pendingChildUpdate : 1;
+     bool useAlternateBackgroundColor : 1;
+     bool isConstructing : 1 = false;
++    // Whether this theme was only created to be shared by the items below it
++    // that have no other theme to inherit from.
++    bool isDefault : 1;
+ 
+     // Note: We use these to store local values of PlatformTheme::ColorSet and
+     // PlatformTheme::ColorGroup. While these are standard enums and thus 32
+@@ -448,6 +468,7 @@ void PlatformTheme::setColorSet(PlatformTheme::ColorSet colorSet)
+ 
+     if (d->data) {
+         d->data->setColorSet(this, colorSet);
++        d->leaveDefaultData(this);
+     }
+ }
+ 
+@@ -463,6 +484,7 @@ void PlatformTheme::setColorGroup(PlatformTheme::ColorGroup colorGroup)
+ 
+     if (d->data) {
+         d->data->setColorGroup(this, colorGroup);
++        d->leaveDefaultData(this);
+     }
+ }
+ 
+@@ -1059,42 +1081,29 @@ void PlatformTheme::update()
+ 
+     auto oldData = d->data;
+ 
+-    bool actualInherit = d->inherit;
+-    if (parentItem) {
+-        // For inactive windows it should work already, as also the non inherit themes get it
+-        if (colorGroup() != Disabled && !parentItem->isEnabled()) {
+-            actualInherit = false;
+-        }
+-    }
+-
+-    if (actualInherit) {
+-        QObject *candidate = parent();
+-        while (true) {
+-            candidate = determineParent(candidate);
+-            if (!candidate) {
+-                break;
+-            }
+-
+-            auto t = static_cast<PlatformTheme *>(qmlAttachedPropertiesObject<PlatformTheme>(candidate, false));
+-            if (t && t->d->data && t->d->data->owner == t) {
+-                if (d->data == t->d->data) {
+-                    // Inheritance is already correct, do nothing.
+-                    return;
+-                }
+-
+-                d->data = t->d->data;
+-
+-                PlatformThemeEvents::DataChangedEvent event{this, oldData, t->d->data};
+-                QCoreApplication::sendEvent(this, &event);
++    // For inactive windows it should work already, as also the non inherit themes get it
++    const bool disabled = parentItem && colorGroup() != Disabled && !parentItem->isEnabled();
+ 
++    if (d->inherit) {
++        if (auto theme = findDataOwner(disabled)) {
++            if (d->data == theme->d->data) {
++                // Inheritance is already correct, do nothing.
+                 return;
+             }
++
++            d->data = theme->d->data;
++
++            PlatformThemeEvents::DataChangedEvent event{this, oldData, d->data};
++            QCoreApplication::sendEvent(this, &event);
++
++            return;
+         }
+     }
+ 
++    const bool actualInherit = d->inherit && !disabled;
+     if (d->data && d->data->owner != this) {
+-        // We either no longer want to inherit or no longer have a parent to
+-        // inherit from, clear the data so it is recreated below.
++        // We no longer want to inherit or can not do so anymore, clear the data
++        // so it is recreated below.
+         d->data = nullptr;
+     }
+ 
+@@ -1124,6 +1133,41 @@ void PlatformTheme::update()
+     QCoreApplication::sendEvent(this, &event);
+ }
+ 
++PlatformTheme *PlatformTheme::findDataOwner(bool disabled)
++{
++    QQuickItem *topItem = nullptr;
++    for (auto candidate = determineParent(parent()); candidate; candidate = determineParent(candidate)) {
++        auto item = qobject_cast<QQuickItem *>(candidate);
++        if (disabled && (!item || item->isEnabled())) {
++            // Disabled items use different colors, which they can only share
++            // with other disabled items.
++            return nullptr;
++        }
++
++        auto theme = static_cast<PlatformTheme *>(qmlAttachedPropertiesObject<PlatformTheme>(candidate, false));
++        if (theme && theme->ownsData()) {
++            return d->canUseData(theme) ? theme : nullptr;
++        }
++
++        if (item && qmlEngine(item)) {
++            topItem = item;
++        }
++    }
++
++    // Without a theme to inherit from, share the data with everything else in
++    // the window that has none either.
++    if (disabled || !topItem) {
++        return nullptr;
++    }
++
++    auto theme = static_cast<PlatformTheme *>(qmlAttachedPropertiesObject<PlatformTheme>(topItem));
++    if (!theme || !theme->ownsData()) {
++        return nullptr;
++    }
++    theme->d->isDefault = true;
++    return d->canUseData(theme) ? theme : nullptr;
++}
++
+ void PlatformTheme::updateChildren(QObject *object)
+ {
+     if (!object) {
+diff --git a/src/platform/platformtheme.h b/src/platform/platformtheme.h
+index ed1a5352738de35c33fce9379ede7530a541195d..65dcc38198dd840d5731862eace0c5d04553ebe8 100644
+--- a/src/platform/platformtheme.h
++++ b/src/platform/platformtheme.h
+@@ -691,6 +691,7 @@ protected:
+ 
+ private:
+     KIRIGAMIPLATFORM_NO_EXPORT void update();
++    KIRIGAMIPLATFORM_NO_EXPORT PlatformTheme *findDataOwner(bool disabled);
+     KIRIGAMIPLATFORM_NO_EXPORT void updateChildren(QObject *item);
+     KIRIGAMIPLATFORM_NO_EXPORT QObject *determineParent(QObject *object);
+     KIRIGAMIPLATFORM_NO_EXPORT void emitSignalsForChanges(int changes);
+

@@ -1,0 +1,104 @@
+From c9ec4e2428872b1ca84aaff67c466debda455f04 Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Sat, 26 Dec 2026 20:18:06 +0000
+Subject: [PATCH] Svg: Use any loaded renderer of the image to look up sizes
+
+Renderers are shared by image and colors, and looking up the size of an
+element loaded the image once more for every combination of colors, even
+if it was never painted with them. The colors don't change the sizes,
+so use a renderer that is already there.
+---
+diff --git a/src/ksvg/private/svg_p.h b/src/ksvg/private/svg_p.h
+index 8cbc20e019c48406bf026f0dd9c52542a7ba346a..e9a43f06f01dc5fa61d189bd78516cdd5bea9589 100644
+--- a/src/ksvg/private/svg_p.h
++++ b/src/ksvg/private/svg_p.h
+@@ -78,6 +78,8 @@ public:
+     QPixmap findInCache(const QString &elementId, qreal ratio, const QSizeF &s = QSizeF());
+ 
+     void createRenderer();
++    // A renderer of the image in any color, for everything but painting
++    SharedSvgRenderer::Ptr geometryRenderer();
+     void eraseRenderer();
+ 
+     QRectF elementRect(QStringView elementId);
+diff --git a/src/ksvg/svg.cpp b/src/ksvg/svg.cpp
+index 38d28cd8b92d44a993924662f698fd1dad64e941..4fddda907982a891bcbe92c74925db6d92bc542f 100644
+--- a/src/ksvg/svg.cpp
++++ b/src/ksvg/svg.cpp
+@@ -384,8 +384,7 @@ bool SvgPrivate::setImagePath(const QString &imagePath)
+     if (imageExists) {
+         naturalSize = SvgRectsCache::instance()->naturalSize(path);
+         if (naturalSize.isEmpty()) {
+-            createRenderer();
+-            naturalSize = renderer->defaultSize();
++            naturalSize = geometryRenderer()->defaultSize();
+             SvgRectsCache::instance()->setNaturalSize(path, naturalSize);
+         }
+     }
+@@ -562,6 +561,25 @@ void SvgPrivate::createRenderer()
+     }
+ }
+ 
++SharedSvgRenderer::Ptr SvgPrivate::geometryRenderer()
++{
++    if (!renderer && q->thread() == qGuiApp->thread()) {
++        std::shared_lock lock(s_renderersLock);
++        for (auto it = s_renderers.constBegin(); it != s_renderers.constEnd(); ++it) {
++            // The key is the checksum of the style sheet, as one character, followed by the path
++            if (QStringView(it.key()).sliced(1) == path) {
++                if (size == QSizeF()) {
++                    size = it.value()->defaultSize();
++                }
++                return it.value();
++            }
++        }
++    }
++
++    createRenderer();
++    return renderer;
++}
++
+ void SvgPrivate::eraseRenderer()
+ {
+     if (renderer && renderer->ref.loadRelaxed() == 2) {
+@@ -606,22 +624,22 @@ QRectF SvgPrivate::elementRect(QStringView elementId)
+ 
+ QRectF SvgPrivate::findAndCacheElementRect(QStringView elementId)
+ {
+-    // we need to check the id before createRenderer(), otherwise it may generate a different id compared to the previous cacheId)( call
++    // we need to check the id before geometryRenderer(), otherwise it may generate a different id compared to the previous cacheId)( call
+     const CacheId cacheId = SvgPrivate::cacheId(elementId);
+ 
+-    createRenderer();
++    const SharedSvgRenderer::Ptr geometry = geometryRenderer();
+ 
+     auto elementIdString = elementId.toString();
+ 
+     // This code will usually never be run because createRenderer already caches all the boundingRect in the elements in the svg
+-    QRectF elementRect = renderer->elementExists(elementIdString)
+-        ? renderer->transformForElement(elementIdString).map(renderer->boundsOnElement(elementIdString)).boundingRect()
++    QRectF elementRect = geometry->elementExists(elementIdString)
++        ? geometry->transformForElement(elementIdString).map(geometry->boundsOnElement(elementIdString)).boundingRect()
+         : QRectF();
+ 
+-    naturalSize = renderer->defaultSize();
++    naturalSize = geometry->defaultSize();
+ 
+-    qreal dx = size.width() / renderer->defaultSize().width();
+-    qreal dy = size.height() / renderer->defaultSize().height();
++    qreal dx = size.width() / geometry->defaultSize().width();
++    qreal dy = size.height() / geometry->defaultSize().height();
+ 
+     elementRect = QRectF(elementRect.x() * dx, elementRect.y() * dy, elementRect.width() * dx, elementRect.height() * dy);
+     SvgRectsCache::instance()->insert(cacheId, elementRect);
+@@ -878,8 +896,7 @@ bool Svg::isValid() const
+     if (d->path.isEmpty() || !QFileInfo::exists(d->path)) {
+         return false;
+     }
+-    d->createRenderer();
+-    return d->renderer->isValid();
++    return d->geometryRenderer()->isValid();
+ }
+ 
+ void Svg::setContainsMultipleImages(bool multiple)
+

@@ -1,0 +1,87 @@
+From aa6ffdf12c0a9ce9632a373c7ba8e1621cc88d93 Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Sun, 27 Dec 2026 03:27:08 +0000
+Subject: [PATCH] KPluginMetaData: Share the metadata read from the same plugin
+
+The metadata of a plugin is often read several times, for example when
+listing plugins and when loading each of them, and can be big because it
+contains translations. Use the data of an existing KPluginMetaData of the
+same file if it's the same.
+
+This saves 0.5 MB in plasmashell, which has the metadata of all the
+widgets it loaded in the system tray twice.
+---
+diff --git a/src/lib/plugin/kpluginmetadata.cpp b/src/lib/plugin/kpluginmetadata.cpp
+index 39658a271c442eed26723f6a059e15ccc94f1883..6ebbe4cfabe7494f8cfac7ff78db2a90d6ef17de 100644
+--- a/src/lib/plugin/kpluginmetadata.cpp
++++ b/src/lib/plugin/kpluginmetadata.cpp
+@@ -16,11 +16,13 @@
+ #include <QDir>
+ #include <QDirIterator>
+ #include <QFileInfo>
++#include <QHash>
+ #include <QJsonArray>
+ #include <QJsonDocument>
+ #include <QLocale>
+ #include <QMap>
+ #include <QMimeDatabase>
++#include <QMutex>
+ #include <QPluginLoader>
+ #include <QSet>
+ #include <QStandardPaths>
+@@ -33,16 +35,52 @@
+ using PluginCache = std::unordered_map<QString, std::vector<KPluginMetaData>>;
+ Q_GLOBAL_STATIC(PluginCache, s_pluginNamespaceCache)
+ 
++struct LiveMetaData {
++    QMutex mutex;
++    QHash<QString, KPluginMetaDataPrivate *> byFileName;
++};
++Q_GLOBAL_STATIC(LiveMetaData, s_liveMetaData)
++
+ class KPluginMetaDataPrivate : public QSharedData
+ {
+ public:
+     KPluginMetaDataPrivate(const QJsonObject &obj, const QString &fileName, KPluginMetaData::KPluginMetaDataOptions options = {})
+-        : m_metaData(obj)
+-        , m_rootObj(obj.value(QLatin1String("KPlugin")).toObject())
++        : m_metaData(shared(obj, fileName))
++        , m_rootObj(m_metaData.value(QLatin1String("KPlugin")).toObject())
+         , m_fileName(fileName)
+         , m_options(options)
+     {
++        if (!m_fileName.isEmpty() && !s_liveMetaData.isDestroyed()) {
++            QMutexLocker lock(&s_liveMetaData->mutex);
++            s_liveMetaData->byFileName.insert(m_fileName, this);
++        }
+     }
++
++    ~KPluginMetaDataPrivate()
++    {
++        if (!m_fileName.isEmpty() && !s_liveMetaData.isDestroyed()) {
++            QMutexLocker lock(&s_liveMetaData->mutex);
++            if (const auto it = s_liveMetaData->byFileName.constFind(m_fileName); it != s_liveMetaData->byFileName.constEnd() && *it == this) {
++                s_liveMetaData->byFileName.erase(it);
++            }
++        }
++    }
++
++    Q_DISABLE_COPY(KPluginMetaDataPrivate)
++
++    // The metadata of a plugin can be big because of its translations, and is often read
++    // several times: for a list of plugins, and when each of them is loaded.
++    static QJsonObject shared(const QJsonObject &obj, const QString &fileName)
++    {
++        if (!fileName.isEmpty() && !s_liveMetaData.isDestroyed()) {
++            QMutexLocker lock(&s_liveMetaData->mutex);
++            if (const auto live = s_liveMetaData->byFileName.value(fileName); live && live->m_metaData == obj) {
++                return live->m_metaData;
++            }
++        }
++        return obj;
++    }
++
+     const QJsonObject m_metaData;
+     const QJsonObject m_rootObj;
+     // If we want to load a file, but it does not exist we want to keep the requested file name for logging
+

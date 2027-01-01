@@ -6,6 +6,15 @@ export TOKAMAK=1
 export QT_QUICK_CONTROLS_STYLE=org.kde.union   # QML apps in the Tokamak style too
 export PATH=$P/bin:$PATH
 export LD_LIBRARY_PATH=$P/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}
+# Its functions: which graphics drivers fit this computer
+. "$P/libexec/tokamak-mesa-check"
+# Without an NVIDIA card, don't load its driver into everything that draws. Flatpak doesn't pass the variable on.
+if egl_vendors; then
+  export __EGL_VENDOR_LIBRARY_FILENAMES=$EGL_VENDORS
+fi
+# The test of Tokamak's own OpenGL driver draws a picture, meanwhile the units below are put in place
+mesa_check &
+mesa=$!
 export QT_PLUGIN_PATH=$P/lib/plugins:$P/lib/qt6/plugins${QT_PLUGIN_PATH:+:$QT_PLUGIN_PATH}
 # Only this one: Flatpaks set it to their own, but would keep a QML_IMPORT_PATH, and those that may read all files (Haruna) then
 # took Tokamak's QML files with their own libraries and didn't start.
@@ -35,13 +44,6 @@ for u in "$P"/lib/systemd/user/*; do
   [ -e "$D/$n" ] && continue
   cp -r "$u" "$D/$n" && installed+=("$n")
 done
-# The programs that start at login: systemd made its services for them before this session, with KDE Linux's paths. Its session restore
-# doesn't know the mark that Tokamak's leaves when it saves: programs came back at every login, also after they were closed.
-own() {
-  mkdir -p "$D/$1.d" && printf '[Service]\nExecStart=\nExecStart=:%s\n' "$2" > "$D/$1.d/tokamak.conf" && installed+=("$1.d")
-}
-own 'app-org.kde.plasma\x2dfallback\x2dsession\x2drestore@autostart.service' "$P/lib/libexec/plasma-fallback-session-restore"
-own 'app-org.kde.discover.notifier@autostart.service' "$P/lib/libexec/DiscoverNotifier --check-delay 20"
 # Merkuro's reminders, which KDE Linux doesn't have, for who uses Merkuro
 n=app-org.kde.kalendarac@autostart.service; w=xdg-desktop-autostart.target.wants
 if [ -d "${XDG_DATA_HOME:-$HOME/.local/share}/akonadi" ] && [ ! -e "$D/$n" ]; then
@@ -52,6 +54,7 @@ After=graphical-session.target
 PartOf=graphical-session.target
 [Service]
 Type=exec
+Environment=QT_XDG_DESKTOP_PORTAL_AUTOSTART=0
 ExecCondition=/usr/bin/kde-systemd-start-condition --condition "kalendaracrc:General:Autostart:true"
 ExecStart=$P/bin/kalendarac
 TimeoutStopSec=5s
@@ -74,7 +77,18 @@ cleanup() {
   systemctl --user daemon-reload
 }
 trap 'kill -TERM $PID 2>/dev/null; wait $PID; cleanup' TERM
+# "Lock after automatically logging in" of the Login Screen page: KDE Linux's login service doesn't know it. KWin starts locked when
+# logind says that the session is.
+if [ "$(loginctl show-session "$XDG_SESSION_ID" -p Service --value)" = plasmalogin-autologin ] &&
+  [ "$(cat /etc/plasmalogin.conf.d/*.conf /etc/plasmalogin.conf 2>/dev/null | awk -F= '/^\[/ {g = $0} g == "[Autologin]" && $1 == "Lock" {l = $2} END {print l}')" = true ]; then
+  busctl call org.freedesktop.login1 /org/freedesktop/login1/session/auto org.freedesktop.login1.Session SetLockedHint b true
+fi
 [ ! -d /run/tokamak/session ] || : > "/run/tokamak/session/started-$(id -u)"   # the updater counts this start (/etc/tokamak/mark)
+# Tokamak's own OpenGL driver, only on computers where it works (see tokamak-mesa-check). It lies in front of the system's
+# Mesa through LD_LIBRARY_PATH alone, which Flatpak doesn't pass on: Flatpaks, Vulkan and video decoding keep the system's.
+if wait $mesa; then
+  export LD_LIBRARY_PATH=$P/mesa/lib:$LD_LIBRARY_PATH
+fi
 /usr/lib/plasma-dbus-run-session-if-needed "$P/bin/startplasma-wayland" &
 PID=$!
 wait $PID

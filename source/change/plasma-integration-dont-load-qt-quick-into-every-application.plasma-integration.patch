@@ -1,0 +1,374 @@
+From 1aae1662f2b5b2e520987731d0a4fdfa8fa4b89c Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Sat, 26 Dec 2026 19:45:15 +0000
+Subject: [PATCH] Don't load Qt Quick into every application
+
+The platform theme linked to Qt Quick and Qt Quick Controls, only to
+choose the default Qt Quick Controls style and the scene graph backend.
+Applications that don't use Qt Quick had to load them too.
+
+Set the style with a qtquickcontrols2.conf resource, which Qt Quick
+Controls reads when it gets loaded. When that isn't enough, because the
+application already uses Qt Quick Controls or a renderer has been chosen
+in the settings, load a small plugin that uses the Qt Quick API.
+---
+diff --git a/qt6/autotests/CMakeLists.txt b/qt6/autotests/CMakeLists.txt
+index b4993242fda888b8ef7fef24bab6b1944f1fc8e1..ec347c603315ebe0d63af54f28db6b56e0395508 100644
+--- a/qt6/autotests/CMakeLists.txt
++++ b/qt6/autotests/CMakeLists.txt
+@@ -33,7 +33,6 @@ macro(FRAMEWORKINTEGRATION_TESTS _testname)
+         Qt6::GuiPrivate
+         Qt6::Test
+         Qt6::DBus
+-        Qt6::QuickControls2
+         KF6::ConfigCore
+         KF6::ConfigGui
+         KF6::IconThemes
+@@ -84,6 +83,7 @@ target_sources(kdeplatformtheme_unittest6 PRIVATE
+   ${dbus_interface}
+   ${wayland_interfaces}
+ )
++target_link_libraries(kdeplatformtheme_unittest6 plasmaintegration_qtquickintegration)
+ # TODO KF6 Port D-Bus menu support
+ target_compile_definitions(kdeplatformtheme_unittest6 PRIVATE -DKF6_TODO_DBUS_MENUBAR)
+ 
+diff --git a/qt6/src/platformtheme/CMakeLists.txt b/qt6/src/platformtheme/CMakeLists.txt
+index c6272597a53674cd6672209ae357d0364463b4e2..6136a41e4253424bbad23bc97a562bc943707606 100644
+--- a/qt6/src/platformtheme/CMakeLists.txt
++++ b/qt6/src/platformtheme/CMakeLists.txt
+@@ -25,6 +25,21 @@ if(WITH_X11)
+     )
+ endif()
+ 
++# Also used by the tests
++add_library(plasmaintegration_qtquickintegration STATIC qtquickintegration.cpp qtquickintegration.h)
++target_link_libraries(plasmaintegration_qtquickintegration PRIVATE Qt6::GuiPrivate ${CMAKE_DL_LIBS})
++foreach(style breeze desktop union)
++    set_source_files_properties(qtquickcontrols/${style}.conf PROPERTIES QT_RESOURCE_ALIAS qtquickcontrols2.conf)
++    qt6_add_resources(plasmaintegration_qtquickintegration qtquickcontrols_${style} PREFIX / FILES qtquickcontrols/${style}.conf)
++endforeach()
++
++set(qtquickplugin_SRCS qtquickplugin.cpp qtquickintegration.h)
++kconfig_add_kcfg_files(qtquickplugin_SRCS renderersettings.kcfgc)
++add_library(plasmaintegration_qtquick MODULE ${qtquickplugin_SRCS})
++target_link_libraries(plasmaintegration_qtquick PRIVATE Qt6::QuickControls2 KF6::ConfigCore KF6::ConfigGui)
++set_target_properties(plasmaintegration_qtquick PROPERTIES LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin/plasma-integration/")
++install(TARGETS plasmaintegration_qtquick DESTINATION ${KDE_INSTALL_QTPLUGINDIR}/plasma-integration)
++
+ qt6_add_dbus_interface(platformtheme_SRCS org.kde.StatusNotifierWatcher.xml statusnotifierwatcher_interface)
+ kconfig_add_kcfg_files(platformtheme_SRCS renderersettings.kcfgc)
+ add_library(KDEPlasmaPlatformTheme6 MODULE)
+@@ -46,7 +61,7 @@ target_link_libraries(KDEPlasmaPlatformTheme6
+         Qt6::Gui
+         Qt6::GuiPrivate
+         Qt6::DBus
+-        Qt6::QuickControls2
++        plasmaintegration_qtquickintegration
+         KF6::ConfigCore
+         KF6::ConfigGui
+         KF6::IconThemes
+diff --git a/qt6/src/platformtheme/kdeplatformtheme.cpp b/qt6/src/platformtheme/kdeplatformtheme.cpp
+index a0f940d6969c7a215e63eb0f2d17f06b9c5e787f..6cefc462858d8a6a2560dedb211de4deca289467 100644
+--- a/qt6/src/platformtheme/kdeplatformtheme.cpp
++++ b/qt6/src/platformtheme/kdeplatformtheme.cpp
+@@ -18,6 +18,7 @@
+ #include "khintssettings.h"
+ #include "kiodelegate.h"
+ #include "kwaylandintegration.h"
++#include "qtquickintegration.h"
+ #include "x11integration.h"
+ 
+ #include <QApplication>
+@@ -34,7 +35,6 @@
+ #include <QStyle>
+ #include <QVariant>
+ #include <QWindow>
+-#include <QtQuickControls2/QQuickStyle>
+ 
+ #include <KConfigGroup>
+ #include <KIO/Global>
+@@ -429,31 +429,24 @@ QPlatformMenuBar *KdePlatformTheme::createPlatformMenuBar() const
+ // and org.kde.breeze for QGuiApplication unless it's otherwise set.
+ void KdePlatformTheme::setQtQuickControlsTheme()
+ {
+-    // if the user has explicitly set something else, don't meddle
+-    if (!QQuickStyle::name().isEmpty()) {
+-        // Ignore the default Fusion style if it was not explicitly set
+-        if (QQuickStyle::name() != QLatin1String("Fusion") || qEnvironmentVariableIsSet("QT_QUICK_CONTROLS_STYLE")) {
+-            return;
+-        }
+-    }
+-
+-    // if the user is running only a QGuiApplication, use org.kde.breeze style if it's installed.
++    QString style;
+     if (!qobject_cast<QApplication *>(QCoreApplication::instance())) {
++        // if the user is running only a QGuiApplication, use org.kde.breeze style if it's installed.
+         // /org/kde/breeze/components is not installed by org.kde.breeze, but the impl folder is
+         if (checkIfThemeExists(QStringLiteral("/org/kde/breeze/impl"))) {
+-            QQuickStyle::setStyle(QStringLiteral("org.kde.breeze"));
++            style = QStringLiteral("org.kde.breeze");
++        }
++    } else {
++        KConfigGroup cg(KSharedConfig::openConfig(), "KDE");
++        const QString theme = cg.readEntry(QStringLiteral("widgetStyle"), QStringLiteral("breeze")).toLower();
++        // Can't use qApp->style()->name() here because accessing it will reset to breeze
++        if (theme == QStringLiteral("union") && checkIfThemeExists(QStringLiteral("/org/kde/union"))) {
++            style = QStringLiteral("org.kde.union");
++        } else if (checkIfThemeExists(QStringLiteral("/org/kde/desktop"))) {
++            style = QStringLiteral("org.kde.desktop");
+         }
+-        return;
+-    }
+-
+-    KConfigGroup cg(KSharedConfig::openConfig(), "KDE");
+-    const QString theme = cg.readEntry(QStringLiteral("widgetStyle"), QStringLiteral("breeze")).toLower();
+-    // Can't use qApp->style()->name() here because accessing it will reset to breeze
+-    if (theme == QStringLiteral("union") && checkIfThemeExists(QStringLiteral("/org/kde/union"))) {
+-        QQuickStyle::setStyle(QStringLiteral("org.kde.union"));
+-    } else if (checkIfThemeExists(QStringLiteral("/org/kde/desktop"))) {
+-        QQuickStyle::setStyle(QStringLiteral("org.kde.desktop"));
+     }
++    setQtQuickControlsStyle(style);
+ }
+ 
+ bool KdePlatformTheme::useXdgDesktopPortal()
+diff --git a/qt6/src/platformtheme/qtquickcontrols/breeze.conf b/qt6/src/platformtheme/qtquickcontrols/breeze.conf
+new file mode 100644
+index 0000000000000000000000000000000000000000..24006ae115e132b637999afe46fd7909ae4bd15b
+--- /dev/null
++++ b/qt6/src/platformtheme/qtquickcontrols/breeze.conf
+@@ -0,0 +1,4 @@
++; SPDX-FileCopyrightText: None
++; SPDX-License-Identifier: CC0-1.0
++[Controls]
++Style=org.kde.breeze
+diff --git a/qt6/src/platformtheme/qtquickcontrols/desktop.conf b/qt6/src/platformtheme/qtquickcontrols/desktop.conf
+new file mode 100644
+index 0000000000000000000000000000000000000000..21b577f13a263b22be85fd7cdd366270f5574f6f
+--- /dev/null
++++ b/qt6/src/platformtheme/qtquickcontrols/desktop.conf
+@@ -0,0 +1,4 @@
++; SPDX-FileCopyrightText: None
++; SPDX-License-Identifier: CC0-1.0
++[Controls]
++Style=org.kde.desktop
+diff --git a/qt6/src/platformtheme/qtquickcontrols/union.conf b/qt6/src/platformtheme/qtquickcontrols/union.conf
+new file mode 100644
+index 0000000000000000000000000000000000000000..04b7a514199c39fea572373dcfbc85fcb8270ad8
+--- /dev/null
++++ b/qt6/src/platformtheme/qtquickcontrols/union.conf
+@@ -0,0 +1,4 @@
++; SPDX-FileCopyrightText: None
++; SPDX-License-Identifier: CC0-1.0
++[Controls]
++Style=org.kde.union
+diff --git a/qt6/src/platformtheme/qtquickintegration.cpp b/qt6/src/platformtheme/qtquickintegration.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..b629109631d2e6c61fa897da8ec6d96a8c57d1a9
+--- /dev/null
++++ b/qt6/src/platformtheme/qtquickintegration.cpp
+@@ -0,0 +1,63 @@
++/*  This file is part of the KDE libraries
++    SPDX-FileCopyrightText: 2026 Niccolò Venerandi <niccolo@venerandi.com>
++
++    SPDX-License-Identifier: LGPL-2.0-only OR LGPL-3.0-only OR LicenseRef-KDE-Accepted-LGPL
++*/
++
++#include "qtquickintegration.h"
++
++#include <QDebug>
++#include <QFile>
++#include <QPluginLoader>
++
++#include <private/qguiapplication_p.h>
++
++#include <dlfcn.h>
++
++QtQuickPlugin *qtQuickPlugin()
++{
++    QPluginLoader loader(QStringLiteral("plasma-integration/plasmaintegration_qtquick"));
++    const auto plugin = qobject_cast<QtQuickPlugin *>(loader.instance());
++    if (!plugin) {
++        qWarning() << "Failed to load the Qt Quick plugin of the platform theme:" << loader.errorString();
++    }
++    return plugin;
++}
++
++static bool usesQtQuickControls()
++{
++    void *library = dlopen("libQt6QuickControls2.so.6", RTLD_LAZY | RTLD_NOLOAD);
++    if (library) {
++        dlclose(library);
++    }
++    return library;
++}
++
++void setQtQuickControlsStyle(const QString &style)
++{
++    // They register themselves
++    Q_CLEANUP_RESOURCE(qtquickcontrols_breeze);
++    Q_CLEANUP_RESOURCE(qtquickcontrols_desktop);
++    Q_CLEANUP_RESOURCE(qtquickcontrols_union);
++
++    if (style.isEmpty()) {
++        return;
++    }
++
++    if (usesQtQuickControls() || !QGuiApplicationPrivate::styleOverride.isEmpty() || qEnvironmentVariableIsSet("QT_QUICK_CONTROLS_CONF")
++        || QFile::exists(QStringLiteral(":/qtquickcontrols2.conf"))) {
++        if (const auto plugin = qtQuickPlugin()) {
++            plugin->setControlsStyle(style);
++        }
++        return;
++    }
++
++    // Qt Quick Controls may still be loaded later. They read this file then.
++    if (style == QLatin1String("org.kde.breeze")) {
++        Q_INIT_RESOURCE(qtquickcontrols_breeze);
++    } else if (style == QLatin1String("org.kde.desktop")) {
++        Q_INIT_RESOURCE(qtquickcontrols_desktop);
++    } else if (style == QLatin1String("org.kde.union")) {
++        Q_INIT_RESOURCE(qtquickcontrols_union);
++    }
++}
+diff --git a/qt6/src/platformtheme/qtquickintegration.h b/qt6/src/platformtheme/qtquickintegration.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..646f933992a9c3eb6632e052ddbaa841802e3396
+--- /dev/null
++++ b/qt6/src/platformtheme/qtquickintegration.h
+@@ -0,0 +1,31 @@
++/*  This file is part of the KDE libraries
++    SPDX-FileCopyrightText: 2026 Niccolò Venerandi <niccolo@venerandi.com>
++
++    SPDX-License-Identifier: LGPL-2.0-only OR LGPL-3.0-only OR LicenseRef-KDE-Accepted-LGPL
++*/
++
++#pragma once
++
++#include <QObject>
++
++/*
++ * The platform theme configures Qt Quick, but is loaded into every application. To not load Qt Quick into those that don't
++ * use it, everything that needs its libraries is in a plugin.
++ */
++class QtQuickPlugin
++{
++public:
++    virtual ~QtQuickPlugin() = default;
++
++    virtual void setControlsStyle(const QString &style) const = 0;
++    //! @param backend a PlasmaQtQuickSettings::RendererSettings::SceneGraphBackendType
++    virtual void setSceneGraphBackend(int backend) const = 0;
++};
++
++Q_DECLARE_INTERFACE(QtQuickPlugin, "org.kde.plasma-integration.QtQuickPlugin")
++
++//! Loads the plugin, and Qt Quick with it. May return null.
++QtQuickPlugin *qtQuickPlugin();
++
++//! Sets the style of Qt Quick Controls, if it isn't empty, unless the user or the application has chosen another
++void setQtQuickControlsStyle(const QString &style);
+diff --git a/qt6/src/platformtheme/qtquickplugin.cpp b/qt6/src/platformtheme/qtquickplugin.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..97d452c31a8841f00113163795c383c3280c4341
+--- /dev/null
++++ b/qt6/src/platformtheme/qtquickplugin.cpp
+@@ -0,0 +1,50 @@
++/*  This file is part of the KDE libraries
++    SPDX-FileCopyrightText: 2026 Niccolò Venerandi <niccolo@venerandi.com>
++
++    SPDX-License-Identifier: LGPL-2.0-only OR LGPL-3.0-only OR LicenseRef-KDE-Accepted-LGPL
++*/
++
++#include "qtquickintegration.h"
++#include "renderersettings.h"
++
++#include <QQuickStyle>
++#include <QQuickWindow>
++
++class PlasmaIntegrationQtQuickPlugin : public QObject, public QtQuickPlugin
++{
++    Q_OBJECT
++    Q_PLUGIN_METADATA(IID "org.kde.plasma-integration.QtQuickPlugin")
++    Q_INTERFACES(QtQuickPlugin)
++
++public:
++    void setControlsStyle(const QString &style) const override
++    {
++        // if the user has explicitly set something else, don't meddle
++        if (!QQuickStyle::name().isEmpty()) {
++            // Ignore the default Fusion style if it was not explicitly set
++            if (QQuickStyle::name() != QLatin1String("Fusion") || qEnvironmentVariableIsSet("QT_QUICK_CONTROLS_STYLE")) {
++                return;
++            }
++        }
++        QQuickStyle::setStyle(style);
++    }
++
++    void setSceneGraphBackend(int backend) const override
++    {
++        switch (backend) {
++        case PlasmaQtQuickSettings::RendererSettings::software:
++            QQuickWindow::setGraphicsApi(QSGRendererInterface::Software);
++            break;
++        case PlasmaQtQuickSettings::RendererSettings::opengl:
++            QQuickWindow::setGraphicsApi(QSGRendererInterface::OpenGL);
++            break;
++        case PlasmaQtQuickSettings::RendererSettings::vulkan:
++            QQuickWindow::setGraphicsApi(QSGRendererInterface::Vulkan);
++            break;
++        default:
++            break;
++        }
++    }
++};
++
++#include "qtquickplugin.moc"
+diff --git a/qt6/src/platformtheme/qtquickrenderersettings.cpp b/qt6/src/platformtheme/qtquickrenderersettings.cpp
+index d3a419628679208e9df0496f51eb8dff9451ff70..f056d2a415898066d9d80eddc3311e1dde0e4ef8 100644
+--- a/qt6/src/platformtheme/qtquickrenderersettings.cpp
++++ b/qt6/src/platformtheme/qtquickrenderersettings.cpp
+@@ -6,36 +6,22 @@
+     SPDX-License-Identifier: LGPL-2.0-or-later
+ */
+ 
++#include "qtquickintegration.h"
+ #include "renderersettings.h"
+ 
+ #include <KConfigGroup>
+ #include <KSharedConfig>
+ 
+-#include <QGuiApplication>
+-#include <QQuickWindow>
++#include <QCoreApplication>
+ 
+ void initializeRendererSessions()
+ {
+     PlasmaQtQuickSettings::RendererSettings s;
+ 
+-    QSGRendererInterface::GraphicsApi graphicsApi = QSGRendererInterface::Unknown;
+-
+-    switch (s.sceneGraphBackend()) {
+-    case PlasmaQtQuickSettings::RendererSettings::software:
+-        graphicsApi = QSGRendererInterface::Software;
+-        break;
+-    case PlasmaQtQuickSettings::RendererSettings::opengl:
+-        graphicsApi = QSGRendererInterface::OpenGL;
+-        break;
+-    case PlasmaQtQuickSettings::RendererSettings::vulkan:
+-        graphicsApi = QSGRendererInterface::Vulkan;
+-        break;
+-    default:
+-        break;
+-    }
+-
+-    if (graphicsApi != QSGRendererInterface::Unknown) {
+-        QQuickWindow::setGraphicsApi(graphicsApi);
++    if (s.sceneGraphBackend() != PlasmaQtQuickSettings::RendererSettings::automaticbackend) {
++        if (const auto plugin = qtQuickPlugin()) {
++            plugin->setSceneGraphBackend(s.sceneGraphBackend());
++        }
+     }
+ 
+     if (!qEnvironmentVariableIsSet("QSG_RENDER_LOOP")) {
+

@@ -1,0 +1,108 @@
+From 1442b2d1e88416a0b8b6d9639336734ac377d3a6 Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Sat, 26 Dec 2026 20:52:30 +0000
+Subject: [PATCH] Don't capture the same property twice in an expression
+
+Every read of a property in a binding connected a guard of its own, also
+when the expression had read the same property just before. Check the last
+guards captured in this evaluation first.
+
+In Plasma's desktop shell 9000 of 63000 guards were duplicates, 0.55 MB,
+and all of them were connected and notified.
+---
+diff --git a/src/qml/qml/qqmljavascriptexpression.cpp b/src/qml/qml/qqmljavascriptexpression.cpp
+index 6e93860a3e0671120e6560712673375957d73f86..429ffcf98c1e65fbb59bedbd0beb70ac96f812ec 100644
+--- a/src/qml/qml/qqmljavascriptexpression.cpp
++++ b/src/qml/qml/qqmljavascriptexpression.cpp
+@@ -281,21 +281,41 @@ void QQmlPropertyCapture::captureProperty(QQmlNotifier *n)
+         return;
+ 
+     Q_ASSERT(expression);
+-    // Try and find a matching guard
+-    while (!guards.isEmpty() && !guards.first()->isConnected(n))
+-        guards.takeFirst()->Delete();
++    if (reuseGuard(n))
++        return;
+ 
+-    QQmlJavaScriptExpressionGuard *g = nullptr;
+-    if (!guards.isEmpty()) {
+-        g = guards.takeFirst();
+-        g->cancelNotify();
+-        Q_ASSERT(g->isConnected(n));
+-    } else {
+-        g = QQmlJavaScriptExpressionGuard::New(expression, engine);
+-        n->connect(g);
++    QQmlJavaScriptExpressionGuard *g = QQmlJavaScriptExpressionGuard::New(expression, engine);
++    n->connect(g);
++    expression->activeGuards.prepend(g);
++}
++
++/*! \internal
++    Finds a guard connected to \a source, either one of the previous evaluation or one
++    already captured during this evaluation. An expression often reads the same few properties
++    several times, so the latest captures are checked in order not to connect to them again.
++*/
++template<typename... Source>
++bool QQmlPropertyCapture::reuseGuard(Source... source)
++{
++    if (guards.isEmpty() || !guards.first()->isConnected(source...)) {
++        constexpr int MaxRecentGuards = 8;
++        QQmlJavaScriptExpressionGuard *recent = expression->activeGuards.first();
++        for (int i = 0; recent && i < MaxRecentGuards; ++i, recent = recent->next) {
++            if (recent->isConnected(source...))
++                return true;
++        }
++
++        while (!guards.isEmpty() && !guards.first()->isConnected(source...))
++            guards.takeFirst()->Delete();
++
++        if (guards.isEmpty())
++            return false;
+     }
+ 
++    QQmlJavaScriptExpressionGuard *g = guards.takeFirst();
++    g->cancelNotify();
+     expression->activeGuards.prepend(g);
++    return true;
+ }
+ 
+ /*! \internal
+@@ -418,20 +438,11 @@ void QQmlPropertyCapture::captureNonBindableProperty(QObject *o, int n, int c, b
+         errorString->append(error);
+     } else {
+ 
+-        // Try and find a matching guard
+-        while (!guards.isEmpty() && !guards.first()->isConnected(o, n))
+-            guards.takeFirst()->Delete();
+-
+-        QQmlJavaScriptExpressionGuard *g = nullptr;
+-        if (!guards.isEmpty()) {
+-            g = guards.takeFirst();
+-            g->cancelNotify();
+-            Q_ASSERT(g->isConnected(o, n));
+-        } else {
+-            g = QQmlJavaScriptExpressionGuard::New(expression, engine);
+-            QQmlData::connectEndpoint(g, o, n, engine, doNotify);
+-        }
++        if (reuseGuard(o, n))
++            return;
+ 
++        QQmlJavaScriptExpressionGuard *g = QQmlJavaScriptExpressionGuard::New(expression, engine);
++        QQmlData::connectEndpoint(g, o, n, engine, doNotify);
+         expression->activeGuards.prepend(g);
+     }
+ }
+diff --git a/src/qml/qml/qqmljavascriptexpression_p.h b/src/qml/qml/qqmljavascriptexpression_p.h
+index 6fbbf81739fb968116f1bfbeeae0a76483a78286..bbb83a81e2fee070f3c489ca5d245a6e58d6d506 100644
+--- a/src/qml/qml/qqmljavascriptexpression_p.h
++++ b/src/qml/qml/qqmljavascriptexpression_p.h
+@@ -216,6 +216,8 @@ public:
+ private:
+     void captureBindableProperty(QObject *o, const QMetaObject *metaObjectForBindable, int c);
+     void captureNonBindableProperty(QObject *o, int n, int c, bool doNotify);
++    template<typename... Source>
++    bool reuseGuard(Source... source);
+ };
+ 
+ QQmlJavaScriptExpression::DeleteWatcher::DeleteWatcher(QQmlJavaScriptExpression *e)
+

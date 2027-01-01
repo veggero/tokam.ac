@@ -1,0 +1,155 @@
+From 1f1b57c7de0f29e08686a80d706d30151095c3d6 Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Sun, 27 Dec 2026 01:56:52 +0000
+Subject: [PATCH] Give memory back after indexing
+
+LMDB keeps the page buffers of past write transactions for the next one.
+The first run adds up to 20000 files per transaction, so the file indexer
+kept 14 MB it never needed again after adding 21000 small files. Open the
+database again after the first run and once the indexer is idle, and give
+the freed memory back to the system.
+---
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 41835d6113d88ad2dcb44f09c51e6b2dd34d0cd3..cc290adc12417f6a59fed6ad4d968f69a2f8ce8d 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -88,6 +88,8 @@ set_package_properties(Inotify PROPERTIES
+     PURPOSE "Filesystem alteration notifications using inotify")
+ set(BUILD_KINOTIFY ${Inotify_FOUND})
+ 
++include(CheckFunctionExists)
++check_function_exists(malloc_trim HAVE_MALLOC_TRIM)
+ configure_file(config.h.in ${CMAKE_BINARY_DIR}/config.h)
+ 
+ include_directories(
+diff --git a/config.h.in b/config.h.in
+index 329a998dbd5592c4a572e5a88c5472147e1812d2..8dfedd2e9087f73092ca166a30e4adfb24841f60 100644
+--- a/config.h.in
++++ b/config.h.in
+@@ -3,4 +3,6 @@
+ 
+ #define KDE_INSTALL_FULL_LIBEXECDIR_KF "@KDE_INSTALL_FULL_LIBEXECDIR_KF@"
+ 
++#cmakedefine01 HAVE_MALLOC_TRIM
++
+ #endif
+diff --git a/src/engine/database.cpp b/src/engine/database.cpp
+index ca8aecca3a5e58067550ff71b08c89fdb4245065..43d2934983be0a3fb78f681e4fb5fbe2d6a4c78b 100644
+--- a/src/engine/database.cpp
++++ b/src/engine/database.cpp
+@@ -59,6 +59,17 @@ Database::~Database()
+     }
+ }
+ 
++Database::OpenResult Database::reopen()
++{
++    {
++        QMutexLocker locker(&m_mutex);
++        Q_ASSERT(m_env);
++        mdb_env_close(m_env);
++        m_env = nullptr;
++    }
++    return open(m_mode);
++}
++
+ Database::OpenResult Database::open(OpenMode mode)
+ {
+     QMutexLocker locker(&m_mutex);
+diff --git a/src/engine/database.h b/src/engine/database.h
+index 963e023720ae87ffe3b49e69f5cbd19667659c71..3e9697a6ec9b14486949ae9da06728aeefe0023b 100644
+--- a/src/engine/database.h
++++ b/src/engine/database.h
+@@ -70,6 +70,12 @@ public:
+      */
+     OpenResult open(OpenMode mode);
+ 
++    /**
++     * Close the database and open it again, which releases the page buffers LMDB keeps
++     * from past write transactions. There must not be any transaction on any thread.
++     */
++    OpenResult reopen();
++
+ private:
+     /**
+      * serialize access, as open might be called from multiple threads
+diff --git a/src/file/fileindexscheduler.cpp b/src/file/fileindexscheduler.cpp
+index 98fb28a269ad738e932243dfc2a679c1cfadd274..7eebce0f2164c0cb9101606966964adf4a966bee 100644
+--- a/src/file/fileindexscheduler.cpp
++++ b/src/file/fileindexscheduler.cpp
+@@ -7,6 +7,8 @@
+ #include "fileindexscheduler.h"
+ 
+ #include "baloodebug.h"
++#include "config.h"
++#include "database.h"
+ #include "firstrunindexer.h"
+ #include "newfileindexer.h"
+ #include "modifiedfileindexer.h"
+@@ -21,6 +23,10 @@
+ 
+ #include <QDBusConnection>
+ 
++#if HAVE_MALLOC_TRIM
++#include <malloc.h>
++#endif
++
+ using namespace Baloo;
+ using namespace std::chrono_literals;
+ 
+@@ -59,6 +65,7 @@ FileIndexScheduler::FileIndexScheduler(Database *db, FileIndexerConfig *config,
+     m_releaseTimer.setInterval(10s);
+     connect(&m_releaseTimer, &QTimer::timeout, this, [this] {
+         m_sessionIdleMonitor.release();
++        releaseMemory();
+     });
+     connect(this, &FileIndexScheduler::stateChanged, this, [this](int state) {
+         if (state == Idle || state == LowPowerIdle || state == Suspended) {
+@@ -91,6 +98,10 @@ void FileIndexScheduler::scheduleIndexing()
+     }
+     m_isGoingIdle = false;
+ 
++    if (m_indexerState == FirstRun) {
++        releaseMemory();
++    }
++
+     if (m_isSuspended) {
+         if (m_indexerState != Suspended) {
+             m_indexerState = Suspended;
+@@ -207,6 +218,24 @@ void FileIndexScheduler::scheduleIndexing()
+     }
+ }
+ 
++void FileIndexScheduler::releaseMemory()
++{
++#if HAVE_MALLOC_TRIM
++    // LMDB asks for a 2 MB list that it hardly uses, keep it out of the heap where all of it would be cleared
++    mallopt(M_MMAP_THRESHOLD, 128 * 1024);
++#endif
++
++    // LMDB keeps the pages of the largest transaction, which may have added thousands of files, for the next one
++    if (m_db->reopen() != Database::OpenResult::Success) {
++        qCCritical(BALOO) << "Not able to reopen the DB. Exiting";
++        exit(1);
++    }
++
++#if HAVE_MALLOC_TRIM
++    malloc_trim(0);
++#endif
++}
++
+ static void removeStartsWith(QStringList& list, const QString& dir)
+ {
+     const auto tail = std::remove_if(list.begin(), list.end(),
+diff --git a/src/file/fileindexscheduler.h b/src/file/fileindexscheduler.h
+index 21675d61e074724fa76979c4859a870c3157859f..c6a5c5423105cec62a8ca92631d4829d685e4052 100644
+--- a/src/file/fileindexscheduler.h
++++ b/src/file/fileindexscheduler.h
+@@ -88,6 +88,7 @@ private Q_SLOTS:
+     void powerManagementStatusChanged(bool isOnBattery);
+ 
+ private:
++    void releaseMemory();
+     void setSuspend(bool suspend);
+     bool isIndexerIdle() {
+         return m_isGoingIdle ||
+

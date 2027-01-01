@@ -1,0 +1,377 @@
+From 4600499d0e60bd9d5ac1c94528de2a628fce2c66 Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Sun, 27 Dec 2026 19:58:48 +0000
+Subject: [PATCH] egl/wayland: release the back buffers of idle windows
+
+A window that stopped drawing kept its back buffers until the next swap, e.g.
+8 MB more than needed for a maximized 1080p window. Release them after a second
+without swaps, from a small thread that sleeps when no window has any.
+---
+diff --git a/src/egl/drivers/dri2/egl_dri2.h b/src/egl/drivers/dri2/egl_dri2.h
+index 31916f825e7862ea21d609e1a24e0ce0a482f102..fd17930e464b2d85de4852ef28ecaac5d5870fa6 100644
+--- a/src/egl/drivers/dri2/egl_dri2.h
++++ b/src/egl/drivers/dri2/egl_dri2.h
+@@ -95,6 +95,8 @@ struct zwp_linux_dmabuf_feedback_v1;
+ #include "eglsync.h"
+ 
+ #include "util/bitset.h"
++#include "util/cnd_monotonic.h"
++#include "util/list.h"
+ #include "util/u_dynarray.h"
+ #include "util/u_vector.h"
+ #include "util/format/u_format.h"
+@@ -283,6 +285,16 @@ struct dri2_egl_display {
+    dev_t display_device_dev;
+    bool is_render_node;
+    clockid_t presentation_clock_id;
++
++   /* Releases the back buffers of windows that stopped drawing. */
++   struct {
++      mtx_t mutex;
++      struct u_cnd_monotonic cond;
++      thrd_t thread;
++      bool initialized;
++      bool exit;
++      struct list_head surfaces;
++   } wl_trim;
+ #endif
+ 
+ #ifdef HAVE_ANDROID_PLATFORM
+@@ -328,6 +340,11 @@ struct dri2_egl_surface {
+    int format;
+    bool resized;
+    bool received_dmabuf_feedback;
++
++   /* Protects color_buffers and the dispatching of wl_queue against wl_trim. */
++   mtx_t buffers_mutex;
++   struct list_head trim_link; /* protected by wl_trim.mutex */
++   int64_t swap_time;
+ #endif
+ 
+ #ifdef HAVE_DRM_PLATFORM
+diff --git a/src/egl/drivers/dri2/platform_wayland.c b/src/egl/drivers/dri2/platform_wayland.c
+index 30f9ca1e102f2413f8ed572a418509f377c32b74..d98ee5c1c2b77b795403c7fd787b9f758d6d8d02 100644
+--- a/src/egl/drivers/dri2/platform_wayland.c
++++ b/src/egl/drivers/dri2/platform_wayland.c
+@@ -42,6 +42,7 @@
+ #include <vulkan/vulkan_wayland.h>
+ 
+ #include "util/anon_file.h"
++#include "util/os_time.h"
+ #include "util/perf/cpu_trace.h"
+ #include "util/u_vector.h"
+ #include "util/format/u_formats.h"
+@@ -844,6 +845,7 @@ dri2_wl_create_window_surface(_EGLDisplay *disp, _EGLConfig *conf,
+       goto cleanup_dmabuf_feedback;
+ 
+    dri2_surf->base.SwapInterval = dri2_dpy->default_swap_interval;
++   mtx_init(&dri2_surf->buffers_mutex, mtx_plain);
+ 
+    return &dri2_surf->base;
+ 
+@@ -942,8 +944,14 @@ dri2_wl_create_pixmap_surface(_EGLDisplay *disp, _EGLConfig *conf,
+ static EGLBoolean
+ dri2_wl_destroy_surface(_EGLDisplay *disp, _EGLSurface *surf)
+ {
++   struct dri2_egl_display *dri2_dpy = dri2_egl_display(disp);
+    struct dri2_egl_surface *dri2_surf = dri2_egl_surface(surf);
+ 
++   mtx_lock(&dri2_dpy->wl_trim.mutex);
++   if (list_is_linked(&dri2_surf->trim_link))
++      list_del(&dri2_surf->trim_link);
++   mtx_unlock(&dri2_dpy->wl_trim.mutex);
++
+    driDestroyDrawable(dri2_surf->dri_drawable);
+ 
+    if (dri2_surf->base.Type == EGL_PBUFFER_BIT) {
+@@ -988,6 +996,7 @@ dri2_wl_destroy_surface(_EGLDisplay *disp, _EGLSurface *surf)
+       dmabuf_feedback_fini(&dri2_surf->pending_dmabuf_feedback);
+    }
+    wl_event_queue_destroy(dri2_surf->wl_queue);
++   mtx_destroy(&dri2_surf->buffers_mutex);
+ 
+    dri2_fini_surface(surf);
+    free(surf);
+@@ -1481,6 +1490,20 @@ fail:
+    return -1;
+ }
+ 
++static void
++free_unused_buffer(struct dri2_egl_surface *dri2_surf,
++                   struct dri2_egl_buffer *buffer)
++{
++   loader_wayland_buffer_destroy(&buffer->wayland_buffer);
++   dri2_destroy_image(buffer->dri_image);
++   if (buffer->linear_copy)
++      dri2_destroy_image(buffer->linear_copy);
++   buffer->wayland_buffer.buffer = NULL;
++   buffer->dri_image = NULL;
++   buffer->linear_copy = NULL;
++   buffer->age = 0;
++}
++
+ /* Value chosen empirically as a compromise between avoiding frequent
+  * reallocations and extended time of increased memory consumption due to
+  * unused buffers being kept.
+@@ -1491,9 +1514,6 @@ static int
+ update_buffers(struct dri2_egl_surface *dri2_surf,
+                struct mesa_trace_flow *flow)
+ {
+-   struct dri2_egl_display *dri2_dpy =
+-      dri2_egl_display(dri2_surf->base.Resource.Display);
+-
+    MESA_TRACE_FUNC_FLOW(flow);
+ 
+    if (dri2_surf->wl_win &&
+@@ -1525,17 +1545,8 @@ update_buffers(struct dri2_egl_surface *dri2_surf,
+    for (int i = 0; i < ARRAY_SIZE(dri2_surf->color_buffers); i++) {
+       if (!dri2_surf->color_buffers[i].locked &&
+           dri2_surf->color_buffers[i].wayland_buffer.buffer &&
+-          dri2_surf->color_buffers[i].age > BUFFER_TRIM_AGE_HYSTERESIS) {
+-         loader_wayland_buffer_destroy(&dri2_surf->color_buffers[i].wayland_buffer);
+-         dri2_destroy_image(dri2_surf->color_buffers[i].dri_image);
+-         if (dri2_dpy->fd_render_gpu != dri2_dpy->fd_display_gpu)
+-            dri2_destroy_image(
+-               dri2_surf->color_buffers[i].linear_copy);
+-         dri2_surf->color_buffers[i].wayland_buffer.buffer = NULL;
+-         dri2_surf->color_buffers[i].dri_image = NULL;
+-         dri2_surf->color_buffers[i].linear_copy = NULL;
+-         dri2_surf->color_buffers[i].age = 0;
+-      }
++          dri2_surf->color_buffers[i].age > BUFFER_TRIM_AGE_HYSTERESIS)
++         free_unused_buffer(dri2_surf, &dri2_surf->color_buffers[i]);
+    }
+ 
+    return 0;
+@@ -1575,7 +1586,10 @@ image_get_buffers(struct dri_drawable *driDrawable, unsigned int format,
+       return 1;
+    }
+ 
+-   if (update_buffers_if_needed(dri2_surf, &flow) < 0)
++   mtx_lock(&dri2_surf->buffers_mutex);
++   int ret = update_buffers_if_needed(dri2_surf, &flow);
++   mtx_unlock(&dri2_surf->buffers_mutex);
++   if (ret < 0)
+       return 0;
+ 
+    buffers->image_mask = __DRI_IMAGE_BUFFER_BACK;
+@@ -1813,6 +1827,111 @@ throttle(struct dri2_egl_display *dri2_dpy,
+    return 0;
+ }
+ 
++/* Release the back buffers of a window that hasn't been drawn for this long. They take
++ * as much memory as the visible one, and most windows show the same content for minutes.
++ */
++#define BUFFER_TRIM_IDLE_NS 1000000000ll
++
++/* Returns false if the compositor still uses more than one buffer. */
++static bool
++trim_buffers(struct dri2_egl_display *dri2_dpy,
++             struct dri2_egl_surface *dri2_surf)
++{
++   int num_locked = 0;
++   bool trimmed = false;
++
++   /* There might be a buffer release already queued that wasn't processed */
++   wl_display_dispatch_queue_pending(dri2_dpy->wl_dpy, dri2_surf->wl_queue);
++
++   for (int i = 0; i < ARRAY_SIZE(dri2_surf->color_buffers); i++) {
++      if (dri2_surf->color_buffers[i].locked) {
++         num_locked++;
++      } else if (dri2_surf->color_buffers[i].wayland_buffer.buffer) {
++         free_unused_buffer(dri2_surf, &dri2_surf->color_buffers[i]);
++         trimmed = true;
++      }
++   }
++
++   if (trimmed)
++      wl_display_flush(dri2_dpy->wl_dpy);
++
++   return num_locked <= 1;
++}
++
++static int
++trim_thread(void *data)
++{
++   struct dri2_egl_display *dri2_dpy = data;
++
++   u_thread_setname("wl:trim");
++   mtx_lock(&dri2_dpy->wl_trim.mutex);
++
++   while (!dri2_dpy->wl_trim.exit) {
++      int64_t now = os_time_get_nano();
++      int64_t next = INT64_MAX;
++
++      list_for_each_entry_safe(struct dri2_egl_surface, dri2_surf,
++                               &dri2_dpy->wl_trim.surfaces, trim_link) {
++         int64_t time = p_atomic_read(&dri2_surf->swap_time) + BUFFER_TRIM_IDLE_NS;
++
++         if (time <= now) {
++            /* If the surface is busy, it is being drawn. */
++            if (mtx_trylock(&dri2_surf->buffers_mutex) == thrd_success) {
++               bool done = trim_buffers(dri2_dpy, dri2_surf);
++               mtx_unlock(&dri2_surf->buffers_mutex);
++
++               /* Give up if the compositor keeps the buffers for some reason. */
++               if (done || now - time > 5 * BUFFER_TRIM_IDLE_NS) {
++                  list_del(&dri2_surf->trim_link);
++                  continue;
++               }
++            }
++            time = now + BUFFER_TRIM_IDLE_NS;
++         }
++         next = MIN2(next, time);
++      }
++
++      if (next == INT64_MAX) {
++         u_cnd_monotonic_wait(&dri2_dpy->wl_trim.cond, &dri2_dpy->wl_trim.mutex);
++      } else {
++         struct timespec ts;
++         timespec_from_nsec(&ts, next);
++         u_cnd_monotonic_timedwait(&dri2_dpy->wl_trim.cond,
++                                   &dri2_dpy->wl_trim.mutex, &ts);
++      }
++   }
++
++   mtx_unlock(&dri2_dpy->wl_trim.mutex);
++   return 0;
++}
++
++static void
++trim_when_idle(struct dri2_egl_display *dri2_dpy,
++               struct dri2_egl_surface *dri2_surf)
++{
++   p_atomic_set(&dri2_surf->swap_time, os_time_get_nano());
++
++   mtx_lock(&dri2_dpy->wl_trim.mutex);
++   if (!list_is_linked(&dri2_surf->trim_link)) {
++      int num_buffers = 0;
++      for (int i = 0; i < ARRAY_SIZE(dri2_surf->color_buffers); i++)
++         num_buffers += dri2_surf->color_buffers[i].wayland_buffer.buffer != NULL;
++
++      if (num_buffers > 1) {
++         if (!dri2_dpy->wl_trim.initialized)
++            dri2_dpy->wl_trim.initialized =
++               u_thread_create(&dri2_dpy->wl_trim.thread, trim_thread,
++                               dri2_dpy) == thrd_success;
++
++         if (dri2_dpy->wl_trim.initialized) {
++            list_add(&dri2_surf->trim_link, &dri2_dpy->wl_trim.surfaces);
++            u_cnd_monotonic_signal(&dri2_dpy->wl_trim.cond);
++         }
++      }
++   }
++   mtx_unlock(&dri2_dpy->wl_trim.mutex);
++}
++
+ /**
+  * Called via eglSwapBuffers(), drv->SwapBuffers().
+  */
+@@ -1845,8 +1964,12 @@ dri2_wl_swap_buffers(_EGLDisplay *disp, _EGLSurface *draw,
+    dri2_flush_drawable_for_swapbuffers(disp, draw);
+    dri_invalidate_drawable(dri2_surf->dri_drawable);
+ 
+-   if (dri2_surf->throttle_callback && throttle(dri2_dpy, dri2_surf) == -1)
++   mtx_lock(&dri2_surf->buffers_mutex);
++
++   if (dri2_surf->throttle_callback && throttle(dri2_dpy, dri2_surf) == -1) {
++      mtx_unlock(&dri2_surf->buffers_mutex);
+       return -1;
++   }
+ 
+    for (int i = 0; i < ARRAY_SIZE(dri2_surf->color_buffers); i++)
+       if (dri2_surf->color_buffers[i].age > 0)
+@@ -1854,8 +1977,10 @@ dri2_wl_swap_buffers(_EGLDisplay *disp, _EGLSurface *draw,
+ 
+    /* Make sure we have a back buffer in case we're swapping without ever
+     * rendering. */
+-   if (update_buffers_if_needed(dri2_surf, &flow) < 0)
++   if (update_buffers_if_needed(dri2_surf, &flow) < 0) {
++      mtx_unlock(&dri2_surf->buffers_mutex);
+       return _eglError(EGL_BAD_ALLOC, "dri2_swap_buffers");
++   }
+ 
+    if (draw->SwapInterval > 0) {
+       dri2_surf->throttle_callback =
+@@ -1878,8 +2003,10 @@ dri2_wl_swap_buffers(_EGLDisplay *disp, _EGLSurface *draw,
+          image = dri2_surf->current->dri_image;
+ 
+       buffer = create_wl_buffer(dri2_dpy, dri2_surf, image);
+-      if (buffer == NULL)
++      if (buffer == NULL) {
++         mtx_unlock(&dri2_surf->buffers_mutex);
+          return _eglError(EGL_BAD_ALLOC, "dri2_swap_buffers");
++      }
+       loader_wayland_wrap_buffer(&dri2_surf->current->wayland_buffer, buffer);
+ 
+       dri2_surf->current->wl_release = false;
+@@ -1910,6 +2037,8 @@ dri2_wl_swap_buffers(_EGLDisplay *disp, _EGLSurface *draw,
+                         INT32_MAX);
+ 
+    if (dri2_dpy->fd_render_gpu != dri2_dpy->fd_display_gpu) {
++      /* flushing the drawable may call image_get_buffers */
++      mtx_unlock(&dri2_surf->buffers_mutex);
+       _EGLContext *ctx = _eglGetCurrentContext();
+       struct dri2_egl_context *dri2_ctx = dri2_egl_context(ctx);
+       struct dri_drawable *dri_drawable = dri2_surface_get_dri_drawable(draw);
+@@ -1919,6 +2048,7 @@ dri2_wl_swap_buffers(_EGLDisplay *disp, _EGLSurface *draw,
+          dri2_surf->base.Height, 0, 0, dri2_surf->base.Width,
+          dri2_surf->base.Height, 0);
+       dri_flush_drawable(dri_drawable);
++      mtx_lock(&dri2_surf->buffers_mutex);
+    }
+ 
+    loader_wayland_presentation_feedback(&dri2_surf->wayland_presentation,
+@@ -1939,6 +2069,9 @@ dri2_wl_swap_buffers(_EGLDisplay *disp, _EGLSurface *draw,
+ 
+    wl_display_flush(dri2_dpy->wl_dpy);
+ 
++   trim_when_idle(dri2_dpy, dri2_surf);
++   mtx_unlock(&dri2_surf->buffers_mutex);
++
+    return EGL_TRUE;
+ }
+ 
+@@ -1953,7 +2086,10 @@ dri2_wl_query_buffer_age(_EGLDisplay *disp, _EGLSurface *surface)
+    if (dri2_surf->base.Type == EGL_PBUFFER_BIT)
+       return 0;
+ 
+-   if (update_buffers_if_needed(dri2_surf, &flow) < 0) {
++   mtx_lock(&dri2_surf->buffers_mutex);
++   int ret = update_buffers_if_needed(dri2_surf, &flow);
++   mtx_unlock(&dri2_surf->buffers_mutex);
++   if (ret < 0) {
+       _eglError(EGL_BAD_ALLOC, "dri2_query_buffer_age");
+       return -1;
+    }
+@@ -3342,6 +3478,12 @@ cleanup:
+ EGLBoolean
+ dri2_initialize_wayland(_EGLDisplay *disp)
+ {
++   struct dri2_egl_display *dri2_dpy = dri2_egl_display(disp);
++
++   mtx_init(&dri2_dpy->wl_trim.mutex, mtx_plain);
++   u_cnd_monotonic_init(&dri2_dpy->wl_trim.cond);
++   list_inithead(&dri2_dpy->wl_trim.surfaces);
++
+    if (disp->Options.ForceSoftware)
+       return dri2_initialize_wayland_swrast(disp);
+    else
+@@ -3351,6 +3493,16 @@ dri2_initialize_wayland(_EGLDisplay *disp)
+ void
+ dri2_teardown_wayland(struct dri2_egl_display *dri2_dpy)
+ {
++   if (dri2_dpy->wl_trim.initialized) {
++      mtx_lock(&dri2_dpy->wl_trim.mutex);
++      dri2_dpy->wl_trim.exit = true;
++      u_cnd_monotonic_signal(&dri2_dpy->wl_trim.cond);
++      mtx_unlock(&dri2_dpy->wl_trim.mutex);
++      thrd_join(dri2_dpy->wl_trim.thread, NULL);
++   }
++   u_cnd_monotonic_destroy(&dri2_dpy->wl_trim.cond);
++   mtx_destroy(&dri2_dpy->wl_trim.mutex);
++
+    dri2_wl_formats_fini(&dri2_dpy->formats);
+    dmabuf_feedback_fini(&dri2_dpy->dmabuf_feedback);
+    if (dri2_dpy->wp_presentation)
+

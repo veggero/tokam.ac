@@ -1,0 +1,68 @@
+From 2109d27b9a7db30c82b7165c4547b184cf5380af Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Mon, 28 Dec 2026 03:59:50 +0000
+Subject: [PATCH] Release the memory used while starting to the system
+
+Starting an application allocates and frees a lot: configuration, themes,
+D-Bus replies, parsed files. glibc keeps most of that memory, since the
+blocks freed are below ones still in use, and a service that then has
+nothing to do keeps it for the whole session.
+
+Call malloc_trim() once, ten seconds after exec() has started. It takes
+between half a millisecond and three.
+---
+diff --git a/src/corelib/kernel/qcoreapplication.cpp b/src/corelib/kernel/qcoreapplication.cpp
+index 52bcb6cbcbb9d588b63bdd8fc1aeddc5dac29c25..e03976cc18c3d67854195d7ec0fb542859b08e0f 100644
+--- a/src/corelib/kernel/qcoreapplication.cpp
++++ b/src/corelib/kernel/qcoreapplication.cpp
+@@ -103,6 +103,12 @@
+ #  include <sys/auxv.h>
+ #endif
+ 
++#if defined(Q_OS_LINUX) && defined(__GLIBC__) && !defined(QT_BOOTSTRAPPED)
++#  include <malloc.h>
++#  include <qbasictimer.h>
++#  define QT_RELEASE_MEMORY_AFTER_START
++#endif
++
+ #ifdef Q_OS_VXWORKS
+ #  include <taskLib.h>
+ #endif
+@@ -1413,6 +1419,26 @@ void QCoreApplication::processEvents(QEventLoop::ProcessEventsFlags flags, QDead
+   Main event loop wrappers
+  *****************************************************************************/
+ 
++#ifdef QT_RELEASE_MEMORY_AFTER_START
++// Starting an application takes much more memory than it keeps, but the
++// allocator holds on to all of it. Give it back once the start is over.
++class ReleaseMemoryAfterStart : public QObject
++{
++public:
++    ReleaseMemoryAfterStart() { m_timer.start(std::chrono::seconds(10), Qt::VeryCoarseTimer, this); }
++
++protected:
++    void timerEvent(QTimerEvent *) override
++    {
++        m_timer.stop();
++        malloc_trim(0);
++    }
++
++private:
++    QBasicTimer m_timer;
++};
++#endif
++
+ /*!
+     Enters the main event loop and waits until exit() is called.  Returns
+     the value that was passed to exit() (which is 0 if exit() is called via
+@@ -1458,6 +1484,9 @@ int QCoreApplication::exec()
+     QEventLoop eventLoop;
+     self->d_func()->in_exec = true;
+     self->d_func()->aboutToQuitEmitted = false;
++#ifdef QT_RELEASE_MEMORY_AFTER_START
++    const ReleaseMemoryAfterStart releaseMemoryAfterStart;
++#endif
+     int returnCode = eventLoop.exec(QEventLoop::ApplicationExec);
+     threadData->quitNow = false;
+ 
+

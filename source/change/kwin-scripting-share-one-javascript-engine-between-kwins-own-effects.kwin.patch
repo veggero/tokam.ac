@@ -1,0 +1,409 @@
+From 437293fd4cf12d54a3cd22761ce9257cb378c5e6 Mon Sep 17 00:00:00 2001
+From: Niccolò Venerandi <niccolo@venerandi.com>
+Date: Sun, 27 Dec 2026 02:27:12 +0000
+Subject: [PATCH] scripting: Share one JavaScript engine between KWin's own effects
+
+Every scripted effect had an engine of its own, which takes more than
+300 KB before the script does anything. Twelve scripted effects are
+enabled by default.
+
+Effects that set X-KWin-Shared-Engine in their metadata now run in the
+same engine. Their script is evaluated as the body of a function that
+gets the "effect" object and the global functions as arguments, so each
+effect still has its own variables. The key is only set for the effects
+that are shipped with KWin and enabled by default, others keep their own
+engine.
+
+What a script has connected to is only disconnected when the engine is
+deleted. When one of these effects gets unloaded, the others are loaded
+again in a new engine.
+
+This saves 4 MB of private memory in KWin.
+---
+diff --git a/autotests/integration/effects/toplevel_open_close_animation_test.cpp b/autotests/integration/effects/toplevel_open_close_animation_test.cpp
+index a5ab931918dd7e68eef1333a100d2d1f8e922b7b..bb28cdaf0d92acbf13b7648cfc40b833573dbe04 100644
+--- a/autotests/integration/effects/toplevel_open_close_animation_test.cpp
++++ b/autotests/integration/effects/toplevel_open_close_animation_test.cpp
+@@ -32,6 +32,7 @@ private Q_SLOTS:
+     void testAnimateToplevels();
+     void testDontAnimatePopups_data();
+     void testDontAnimatePopups();
++    void testSharedEngine();
+ };
+ 
+ void ToplevelOpenCloseAnimationTest::initTestCase()
+@@ -179,5 +180,32 @@ void ToplevelOpenCloseAnimationTest::testDontAnimatePopups()
+     QVERIFY(Test::waitForWindowClosed(mainWindow));
+ }
+ 
++void ToplevelOpenCloseAnimationTest::testSharedEngine()
++{
++    // This test verifies that unloading a scripted effect doesn't stop the
++    // other effects that share its JavaScript engine.
++    QVERIFY(effects->loadEffect(QStringLiteral("scale")));
++    QVERIFY(effects->loadEffect(QStringLiteral("fullscreen")));
++    QVERIFY(effects->loadEffect(QStringLiteral("dialogparent")));
++
++    effects->unloadEffect(QStringLiteral("fullscreen"));
++    QVERIFY(!effects->isEffectLoaded(QStringLiteral("fullscreen")));
++    QVERIFY(effects->isEffectLoaded(QStringLiteral("scale")));
++    QVERIFY(effects->isEffectLoaded(QStringLiteral("dialogparent")));
++
++    std::unique_ptr<KWayland::Client::Surface> surface(Test::createSurface());
++    QVERIFY(surface != nullptr);
++    std::unique_ptr<Test::XdgToplevel> shellSurface(Test::createXdgToplevelSurface(surface.get()));
++    QVERIFY(shellSurface != nullptr);
++    Window *window = Test::renderAndWaitForShown(surface.get(), QSize(100, 50), Qt::blue);
++    QVERIFY(window);
++    QVERIFY(effects->findEffect(QStringLiteral("scale"))->isActive());
++    QTRY_VERIFY(!effects->findEffect(QStringLiteral("scale"))->isActive());
++
++    shellSurface.reset();
++    surface.reset();
++    QVERIFY(Test::waitForWindowClosed(window));
++}
++
+ WAYLANDTEST_MAIN(ToplevelOpenCloseAnimationTest)
+ #include "toplevel_open_close_animation_test.moc"
+diff --git a/src/effect/effecthandler.cpp b/src/effect/effecthandler.cpp
+index eea2e592e2101785cd1568502b3357b7d91efdca..3fc3d2d9025404ce5e328218046e308d2c25792e 100644
+--- a/src/effect/effecthandler.cpp
++++ b/src/effect/effecthandler.cpp
+@@ -39,6 +39,7 @@
+ #include "scene/windowitem.h"
+ #include "scene/workspacescene.h"
+ #include "screenedge.h"
++#include "scripting/scriptedeffect.h"
+ #include "scripting/scripting.h"
+ #include "sm.h"
+ #include "virtualdesktops.h"
+@@ -1189,9 +1190,32 @@ void EffectsHandler::unloadEffect(const QString &name)
+     }
+ 
+     qCDebug(KWIN_CORE) << "EffectsHandler::unloadEffect : Unloading Effect :" << name;
++    const auto sharesEngine = [](Effect *effect) {
++        const auto scriptedEffect = qobject_cast<ScriptedEffect *>(effect);
++        return scriptedEffect && scriptedEffect->sharesEngine();
++    };
++    const bool reloadSharedEngine = sharesEngine((*it).second);
+     destroyEffect((*it).second);
+     effect_order.erase(it);
++
++    // What a script has connected to other objects is only disconnected when its engine goes away,
++    // so the other effects in the same engine have to start again with a new one.
++    QStringList effectsToReload;
++    if (reloadSharedEngine) {
++        for (auto other = effect_order.begin(); other != effect_order.end();) {
++            if (sharesEngine((*other).second)) {
++                effectsToReload.append((*other).first);
++                destroyEffect((*other).second);
++                other = effect_order.erase(other);
++            } else {
++                ++other;
++            }
++        }
++    }
+     effectsChanged();
++    for (const QString &effect : std::as_const(effectsToReload)) {
++        m_effectLoader->loadEffect(effect);
++    }
+ 
+     m_scene->addRepaintFull();
+ }
+diff --git a/src/plugins/dialogparent/package/metadata.json b/src/plugins/dialogparent/package/metadata.json
+index c9d94acee9404bcecc923cebc008dbda595f21be..83e57e57678e06b6885c46fea0d5aed6bb95a618 100644
+--- a/src/plugins/dialogparent/package/metadata.json
++++ b/src/plugins/dialogparent/package/metadata.json
+@@ -171,5 +171,6 @@
+         "Name[zh_TW]": "對話框上層"
+     },
+     "X-KDE-Ordering": 70,
++    "X-KWin-Shared-Engine": true,
+     "X-Plasma-API": "javascript"
+ }
+diff --git a/src/plugins/dimscreen/package/metadata.json b/src/plugins/dimscreen/package/metadata.json
+index cd53de01b9108882fb5c7df0db6c621538539240..6dcc036d65dd584873607e3ac3cea72c7531ee20 100644
+--- a/src/plugins/dimscreen/package/metadata.json
++++ b/src/plugins/dimscreen/package/metadata.json
+@@ -170,5 +170,6 @@
+         "Name[zh_TW]": "為管理員模式暗化螢幕"
+     },
+     "X-KDE-Ordering": 60,
++    "X-KWin-Shared-Engine": true,
+     "X-Plasma-API": "javascript"
+ }
+diff --git a/src/plugins/fadingpopups/package/metadata.json b/src/plugins/fadingpopups/package/metadata.json
+index 7db1ec38730c8c1dbfdccaebcf3449ea5874a519..9686856cb21459390bef479015c57585affe2a15 100644
+--- a/src/plugins/fadingpopups/package/metadata.json
++++ b/src/plugins/fadingpopups/package/metadata.json
+@@ -150,5 +150,6 @@
+     },
+     "X-KDE-Ordering": 60,
+     "X-KWin-Replaced-By": "morph",
++    "X-KWin-Shared-Engine": true,
+     "X-Plasma-API": "javascript"
+ }
+diff --git a/src/plugins/frozenapp/package/metadata.json b/src/plugins/frozenapp/package/metadata.json
+index 270e1a09a0693975aa330a391c7f5762052bc85f..01742ff8138cff8fc48d2f47f4665a299d6f7226 100644
+--- a/src/plugins/frozenapp/package/metadata.json
++++ b/src/plugins/frozenapp/package/metadata.json
+@@ -172,5 +172,6 @@
+     "X-KDE-ConfigModule": "kcm_kwin4_genericscripted",
+     "X-KDE-Ordering": 60,
+     "X-KWin-Config-TranslationDomain": "kwin",
++    "X-KWin-Shared-Engine": true,
+     "X-Plasma-API": "javascript"
+ }
+diff --git a/src/plugins/fullscreen/package/metadata.json b/src/plugins/fullscreen/package/metadata.json
+index 11e7c2d6727bd6da49e640a8a6bbaccc55dc8ed5..758f0c01d737e7af131880dcfb8f9325999d80ff 100644
+--- a/src/plugins/fullscreen/package/metadata.json
++++ b/src/plugins/fullscreen/package/metadata.json
+@@ -150,5 +150,6 @@
+     "X-KDE-Ordering": 60,
+     "X-KWin-Exclusive-Category": "fullscreen",
+     "X-KWin-Replaced-By": "morph",
++    "X-KWin-Shared-Engine": true,
+     "X-Plasma-API": "javascript"
+ }
+diff --git a/src/plugins/login/package/metadata.json b/src/plugins/login/package/metadata.json
+index 961a63aced60689971395c842f6ab1b2aef98e2e..19744f8d0522bc49c0af59ad25c03433fca198f9 100644
+--- a/src/plugins/login/package/metadata.json
++++ b/src/plugins/login/package/metadata.json
+@@ -161,5 +161,6 @@
+     "X-KDE-ConfigModule": "kcm_kwin4_genericscripted",
+     "X-KDE-Ordering": 40,
+     "X-KWin-Config-TranslationDomain": "kwin",
++    "X-KWin-Shared-Engine": true,
+     "X-Plasma-API": "javascript"
+ }
+diff --git a/src/plugins/logout/package/metadata.json b/src/plugins/logout/package/metadata.json
+index f29493299cb34612c56dd0caa119d07847bb336a..b37aecae7c06d94a556a6d8e76a868d482ea5f7f 100644
+--- a/src/plugins/logout/package/metadata.json
++++ b/src/plugins/logout/package/metadata.json
+@@ -160,5 +160,6 @@
+         "Name[zh_TW]": "登出"
+     },
+     "X-KDE-Ordering": 40,
++    "X-KWin-Shared-Engine": true,
+     "X-Plasma-API": "javascript"
+ }
+diff --git a/src/plugins/maximize/package/metadata.json b/src/plugins/maximize/package/metadata.json
+index 1b0fb5f0e9d58fdabd6a1ae70dd0900efc9028dd..c3f2bf3296aee3fa2350b87a530f3740ffaf48f7 100644
+--- a/src/plugins/maximize/package/metadata.json
++++ b/src/plugins/maximize/package/metadata.json
+@@ -150,5 +150,6 @@
+     "X-KDE-Ordering": 60,
+     "X-KWin-Exclusive-Category": "maximize",
+     "X-KWin-Replaced-By": "morph",
++    "X-KWin-Shared-Engine": true,
+     "X-Plasma-API": "javascript"
+ }
+diff --git a/src/plugins/scale/package/metadata.json b/src/plugins/scale/package/metadata.json
+index 0930ece3825b474653ca168e5f22901a0f9eeb7f..666377c5b9cce418024d6789fa197d2e93c8d339 100644
+--- a/src/plugins/scale/package/metadata.json
++++ b/src/plugins/scale/package/metadata.json
+@@ -164,5 +164,6 @@
+     "X-KWin-Config-TranslationDomain": "kwin",
+     "X-KWin-Exclusive-Category": "toplevel-open-close-animation",
+     "X-KWin-Replaced-By": "morph",
++    "X-KWin-Shared-Engine": true,
+     "X-Plasma-API": "javascript"
+ }
+diff --git a/src/plugins/sessionquit/package/contents/code/main.js b/src/plugins/sessionquit/package/contents/code/main.js
+index a9da0f1cedffba702120dfec978141e88c300bd6..7c880289a6e76825b2839dc270053d14d34523ed 100644
+--- a/src/plugins/sessionquit/package/contents/code/main.js
++++ b/src/plugins/sessionquit/package/contents/code/main.js
+@@ -17,7 +17,7 @@ var quitEffect = {
+         if (!effect.grab(window, Effect.WindowClosedGrabRole)) {
+             return;
+         }
+-        window.outAnimation = animate({
++        window.quitAnimation = animate({
+             window: window,
+             duration: 30 * 1000, // 30 seconds should be long enough for any shutdown
+             type: Effect.Generic, // do nothing, just hold a reference
+diff --git a/src/plugins/sessionquit/package/metadata.json b/src/plugins/sessionquit/package/metadata.json
+index 96e762ce368e050d559f97efb122812ce63ae72f..088bbce73698a09c1243c81951609922ec47f3b7 100644
+--- a/src/plugins/sessionquit/package/metadata.json
++++ b/src/plugins/sessionquit/package/metadata.json
+@@ -170,5 +170,6 @@
+     },
+     "X-KDE-Ordering": 40,
+     "X-KWin-Internal": "true",
++    "X-KWin-Shared-Engine": true,
+     "X-Plasma-API": "javascript"
+ }
+diff --git a/src/plugins/squash/package/metadata.json b/src/plugins/squash/package/metadata.json
+index 0dab7edf5bb79219677c11ed163b9e356e0291fc..0edfd6a73373c77e003e20054059d480888467de 100644
+--- a/src/plugins/squash/package/metadata.json
++++ b/src/plugins/squash/package/metadata.json
+@@ -172,5 +172,6 @@
+     "X-KDE-Ordering": 60,
+     "X-KWin-Exclusive-Category": "minimize",
+     "X-KWin-Replaced-By": "morph",
++    "X-KWin-Shared-Engine": true,
+     "X-Plasma-API": "javascript"
+ }
+diff --git a/src/plugins/windowaperture/package/metadata.json b/src/plugins/windowaperture/package/metadata.json
+index 90b166a1d94b1f5b1001c4d41144452078f1f46c..4f46ea7371a7830b16cba0f16067117c7c91aad6 100644
+--- a/src/plugins/windowaperture/package/metadata.json
++++ b/src/plugins/windowaperture/package/metadata.json
+@@ -169,5 +169,6 @@
+     },
+     "X-KDE-Ordering": 50,
+     "X-KWin-Exclusive-Category": "show-desktop",
++    "X-KWin-Shared-Engine": true,
+     "X-Plasma-API": "javascript"
+ }
+diff --git a/src/scripting/scriptedeffect.cpp b/src/scripting/scriptedeffect.cpp
+index 064f05da922e08e81c9dae34bfa12e89e383fa82..c6874b74da8ccba6d29678b7eead8d57ccb0becd 100644
+--- a/src/scripting/scriptedeffect.cpp
++++ b/src/scripting/scriptedeffect.cpp
+@@ -181,12 +181,22 @@ ScriptedEffect *ScriptedEffect::create(const KPluginMetaData &effect)
+         return nullptr;
+     }
+ 
+-    return ScriptedEffect::create(name, scriptFile, effect.value(QStringLiteral("X-KDE-Ordering"), 0), effect.value(QStringLiteral("X-KWin-Exclusive-Category")));
++    std::shared_ptr<QJSEngine> engine;
++    if (effect.value(QStringLiteral("X-KWin-Shared-Engine"), false)) {
++        static std::weak_ptr<QJSEngine> s_sharedEngine;
++        engine = s_sharedEngine.lock();
++        if (!engine) {
++            engine = std::make_shared<QJSEngine>();
++            s_sharedEngine = engine;
++        }
++    }
++
++    return ScriptedEffect::create(name, scriptFile, effect.value(QStringLiteral("X-KDE-Ordering"), 0), effect.value(QStringLiteral("X-KWin-Exclusive-Category")), engine);
+ }
+ 
+-ScriptedEffect *ScriptedEffect::create(const QString &effectName, const QString &pathToScript, int chainPosition, const QString &exclusiveCategory)
++ScriptedEffect *ScriptedEffect::create(const QString &effectName, const QString &pathToScript, int chainPosition, const QString &exclusiveCategory, const std::shared_ptr<QJSEngine> &engine)
+ {
+-    ScriptedEffect *effect = new ScriptedEffect();
++    ScriptedEffect *effect = new ScriptedEffect(engine);
+     effect->m_exclusiveCategory = exclusiveCategory;
+     if (!effect->init(effectName, pathToScript)) {
+         delete effect;
+@@ -202,9 +212,10 @@ bool ScriptedEffect::supported()
+     return effects->animationsSupported();
+ }
+ 
+-ScriptedEffect::ScriptedEffect()
++ScriptedEffect::ScriptedEffect(const std::shared_ptr<QJSEngine> &engine)
+     : AnimationEffect()
+-    , m_engine(new QJSEngine(this))
++    , m_sharesEngine(engine != nullptr)
++    , m_engine(engine ? engine : std::make_shared<QJSEngine>())
+     , m_scriptFile(QString())
+     , m_config(nullptr)
+     , m_chainPosition(0)
+@@ -256,7 +267,6 @@ bool ScriptedEffect::init(const QString &effectName, const QString &pathToScript
+ 
+     QJSValue selfObject = m_engine->newQObject(this);
+     QJSEngine::setObjectOwnership(this, QJSEngine::CppOwnership);
+-    globalObject.setProperty(QStringLiteral("effect"), selfObject);
+ 
+     const QString script = QString::fromUtf8(scriptFile.readAll());
+ 
+@@ -268,7 +278,7 @@ bool ScriptedEffect::init(const QString &effectName, const QString &pathToScript
+         {QStringLiteral("QEasingCurve"), &QEasingCurve::staticMetaObject},
+     };
+     for (const auto &[name, metaObject] : enums) {
+-        if (script.contains(name)) {
++        if (script.contains(name) && !globalObject.hasProperty(name)) {
+             globalObject.setProperty(name, m_engine->newQMetaObject(metaObject));
+         }
+     }
+@@ -296,12 +306,25 @@ bool ScriptedEffect::init(const QString &effectName, const QString &pathToScript
+         QStringLiteral("setUniform"),
+     };
+ 
+-    for (const QString &propertyName : globalProperties) {
+-        globalObject.setProperty(propertyName, selfObject.property(propertyName));
++    QJSValue result;
++    if (m_sharesEngine) {
++        // What belongs to this effect is passed to the script as arguments, not as global properties
++        QJSValueList arguments{selfObject};
++        for (const QString &propertyName : globalProperties) {
++            arguments.append(selfObject.property(propertyName));
++        }
++        result = m_engine->evaluate(QLatin1StringView("(function(effect, ") + globalProperties.join(QLatin1StringView(", ")) + QLatin1StringView(") {") + script + QLatin1StringView("\n})"));
++        if (!result.isError()) {
++            result = result.call(arguments);
++        }
++    } else {
++        globalObject.setProperty(QStringLiteral("effect"), selfObject);
++        for (const QString &propertyName : globalProperties) {
++            globalObject.setProperty(propertyName, selfObject.property(propertyName));
++        }
++        result = m_engine->evaluate(script);
+     }
+ 
+-    const QJSValue result = m_engine->evaluate(script);
+-
+     if (result.isError()) {
+         qCWarning(KWIN_SCRIPTING, "%s:%d: error: %s", qPrintable(scriptFile.fileName()),
+                   result.property(QStringLiteral("lineNumber")).toInt(),
+@@ -783,7 +806,12 @@ bool ScriptedEffect::unregisterTouchScreenEdge(int edge)
+ 
+ QJSEngine *ScriptedEffect::engine() const
+ {
+-    return m_engine;
++    return m_engine.get();
++}
++
++bool ScriptedEffect::sharesEngine() const
++{
++    return m_sharesEngine;
+ }
+ 
+ uint ScriptedEffect::addFragmentShader(ShaderTrait traits, const QString &fragmentShaderFile)
+diff --git a/src/scripting/scriptedeffect.h b/src/scripting/scriptedeffect.h
+index 8df42f057dc35c69654782c8c2d9e74024dba616..f30880e35c5528a1ea2f808f64e5324da4f9b159 100644
+--- a/src/scripting/scriptedeffect.h
++++ b/src/scripting/scriptedeffect.h
+@@ -15,6 +15,8 @@
+ #include <QJSEngine>
+ #include <QJSValue>
+ 
++#include <memory>
++
+ class KConfigLoader;
+ class KPluginMetaData;
+ 
+@@ -78,9 +80,13 @@ public:
+     }
+     QString activeConfig() const;
+     void setActiveConfig(const QString &name);
+-    static ScriptedEffect *create(const QString &effectName, const QString &pathToScript, int chainPosition, const QString &exclusiveCategory);
++    static ScriptedEffect *create(const QString &effectName, const QString &pathToScript, int chainPosition, const QString &exclusiveCategory, const std::shared_ptr<QJSEngine> &engine = nullptr);
+     static ScriptedEffect *create(const KPluginMetaData &effect);
+     static bool supported();
++    /**
++     * Whether the script runs in the engine that the effects shipped with KWin share.
++     */
++    bool sharesEngine() const;
+     ~ScriptedEffect() override;
+     /**
+      * Whether another effect has grabbed the @p w with the given @p grabRole.
+@@ -192,7 +198,7 @@ Q_SIGNALS:
+     void isActiveFullScreenEffectChanged();
+ 
+ protected:
+-    ScriptedEffect();
++    explicit ScriptedEffect(const std::shared_ptr<QJSEngine> &engine = nullptr);
+     QJSEngine *engine() const;
+     bool init(const QString &effectName, const QString &pathToScript);
+ 
+@@ -206,7 +212,8 @@ private:
+ 
+     FragmentShaderInfo *findShader(uint shaderId);
+ 
+-    QJSEngine *m_engine;
++    const bool m_sharesEngine;
++    const std::shared_ptr<QJSEngine> m_engine;
+     QString m_effectName;
+     QString m_scriptFile;
+     QString m_exclusiveCategory;
+
